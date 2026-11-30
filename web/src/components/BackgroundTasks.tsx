@@ -132,6 +132,11 @@ function BackgroundTaskRow({
   const [error, setError] = useState<string | null>(null);
   const { label, Icon } = kindMeta[task.kind] ?? { label: task.kind, Icon: SquareTerminal };
   const duration = formatTaskDuration(now - Date.parse(task.started_at));
+  const description = task.description?.trim() ?? "";
+  const command = task.command?.trim() ?? "";
+  const showSeparateCommand = command !== "" && command !== description;
+  const primaryText = description || command || label;
+  const primaryIsCommand = command !== "" && (!description || command === description);
 
   async function handleStop() {
     setStopping(true);
@@ -155,8 +160,11 @@ function BackgroundTaskRow({
       <div className="flex min-h-6 items-center gap-2">
         <Icon className="h-3.5 w-3.5 shrink-0" aria-label={label} />
         {agentName && <span className="shrink-0 font-medium text-foreground">{agentName}</span>}
-        <span className="min-w-0 flex-1 truncate" title={task.description}>
-          {task.description || label}
+        <span
+          className={`min-w-0 flex-1 truncate${primaryIsCommand ? " font-mono text-[11px] text-foreground" : ""}`}
+          title={primaryText}
+        >
+          {primaryText}
         </span>
         <span className="shrink-0 text-foreground">Running · {duration}</span>
         {task.has_output && (
@@ -187,6 +195,13 @@ function BackgroundTaskRow({
           <span>{stopping ? "Stopping…" : "Stop"}</span>
         </Button>
       </div>
+      {showSeparateCommand && (
+        <div className="pb-0.5 pl-5.5">
+          <code className="block truncate font-mono text-[11px] text-muted-foreground" title={command}>
+            $ {command}
+          </code>
+        </div>
+      )}
       {error && <div className="pb-1 pl-5.5 text-destructive">{error}</div>}
       {showOutput && <BackgroundTaskOutputView conversation={conversation} task={task} />}
     </div>

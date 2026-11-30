@@ -763,6 +763,7 @@ export interface BackgroundTask {
   agent_id: string;
   kind: BackgroundTaskKind | string;
   description?: string;
+  command?: string;
   tool_call_id?: string;
   status: string;
   summary?: string;

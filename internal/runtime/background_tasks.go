@@ -25,6 +25,8 @@ type BackgroundTask struct {
 	ID          string
 	Kind        string
 	Description string
+	// Command is the shell command executed by the task, when applicable.
+	Command string
 	// ToolCallID is the tool call that started the task.
 	ToolCallID string
 	Status     string

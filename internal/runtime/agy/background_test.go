@@ -298,7 +298,7 @@ func TestBackgroundShellTaskAndWakeupTurn(t *testing.T) {
 	}
 	initialTask := taskHistory[0][0]
 	taskMu.Unlock()
-	if initialTask.ID != "task-2" || initialTask.Kind != runtime.BackgroundTaskShell || initialTask.Status != runtime.BackgroundTaskRunning || initialTask.Description != "Rebuild server" || initialTask.ToolCallID != "call_bg_1" || initialTask.OutputFile == "" {
+	if initialTask.ID != "task-2" || initialTask.Kind != runtime.BackgroundTaskShell || initialTask.Status != runtime.BackgroundTaskRunning || initialTask.Description != "Rebuild server" || initialTask.Command != "make build" || initialTask.ToolCallID != "call_bg_1" || initialTask.OutputFile == "" {
 		t.Fatalf("initialTask = %+v", initialTask)
 	}
 

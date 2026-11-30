@@ -62,7 +62,7 @@ func TestBackgroundTasksArePublishedListedReadAndStopped(t *testing.T) {
 	started := time.Now().UTC()
 	key := agentSessionKey(bootstrap.Agent.ID, domain.ConversationChannel, bootstrap.Channel.ID)
 	rt.report(key, []agentruntime.BackgroundTask{
-		{ID: "b1", Kind: agentruntime.BackgroundTaskShell, Description: "Build", Status: agentruntime.BackgroundTaskRunning, OutputFile: output, StartedAt: started},
+		{ID: "b1", Kind: agentruntime.BackgroundTaskShell, Description: "Build", Command: "make build", Status: agentruntime.BackgroundTaskRunning, OutputFile: output, StartedAt: started},
 		{ID: "a1", Kind: agentruntime.BackgroundTaskAgent, Description: "Research", Status: agentruntime.BackgroundTaskRunning, StartedAt: started.Add(time.Second)},
 		{ID: "done1", Kind: agentruntime.BackgroundTaskShell, Status: "completed", StartedAt: started.Add(2 * time.Second), EndedAt: started.Add(3 * time.Second)},
 	})
@@ -70,7 +70,7 @@ func TestBackgroundTasksArePublishedListedReadAndStopped(t *testing.T) {
 	select {
 	case evt := <-events:
 		payload, ok := evt.Payload.(domain.AgentBackgroundTasksPayload)
-		if evt.Type != domain.EventAgentBackgroundTasksUpdated || !ok || payload.AgentID != bootstrap.Agent.ID || len(payload.Tasks) != 2 {
+		if evt.Type != domain.EventAgentBackgroundTasksUpdated || !ok || payload.AgentID != bootstrap.Agent.ID || len(payload.Tasks) != 2 || payload.Tasks[0].Command != "make build" {
 			t.Fatalf("event = %s %#v", evt.Type, evt.Payload)
 		}
 	case <-time.After(3 * time.Second):
@@ -78,7 +78,7 @@ func TestBackgroundTasksArePublishedListedReadAndStopped(t *testing.T) {
 	}
 
 	tasks := app.ListBackgroundTasks(domain.ConversationChannel, bootstrap.Channel.ID)
-	if len(tasks) != 2 || tasks[0].ID != "b1" || !tasks[0].HasOutput || tasks[0].EndedAt != nil || tasks[1].ID != "a1" || tasks[1].HasOutput {
+	if len(tasks) != 2 || tasks[0].ID != "b1" || tasks[0].Command != "make build" || !tasks[0].HasOutput || tasks[0].EndedAt != nil || tasks[1].ID != "a1" || tasks[1].HasOutput {
 		t.Fatalf("tasks = %#v", tasks)
 	}
 	if other := app.ListBackgroundTasks(domain.ConversationThread, bootstrap.Channel.ID); len(other) != 0 {

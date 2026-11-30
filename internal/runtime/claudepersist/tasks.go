@@ -31,11 +31,13 @@ type taskRegistry struct {
 	mu        sync.Mutex
 	sessionID string
 	tasks     map[string]*runtime.BackgroundTask
-	// toolNames and outputs are keyed by tool call id: the tool that started a
-	// task tells a monitor from a plain shell command, and a background Bash
-	// result names its output file.
-	toolNames map[string]string
-	outputs   map[string]string
+	// toolNames, toolCommands and outputs are keyed by tool call id: the tool
+	// that started a task tells a monitor from a plain shell command and
+	// carries the command line, and a background Bash result names its output
+	// file.
+	toolNames    map[string]string
+	toolCommands map[string]string
+	outputs      map[string]string
 }
 
 type taskRegistryKey struct{}
@@ -44,12 +46,13 @@ var outputFilePattern = regexp.MustCompile(`Output is being written to: (\S+)`)
 
 func newTaskRegistry(key string, workspace string, env []string, report func(string, []runtime.BackgroundTask)) *taskRegistry {
 	return &taskRegistry{
-		key:        key,
-		report:     report,
-		outputBase: claudeTaskOutputBase(workspace, env),
-		tasks:      map[string]*runtime.BackgroundTask{},
-		toolNames:  map[string]string{},
-		outputs:    map[string]string{},
+		key:          key,
+		report:       report,
+		outputBase:   claudeTaskOutputBase(workspace, env),
+		tasks:        map[string]*runtime.BackgroundTask{},
+		toolNames:    map[string]string{},
+		toolCommands: map[string]string{},
+		outputs:      map[string]string{},
 	}
 }
 
@@ -107,6 +110,11 @@ func (r *taskRegistry) apply(payload map[string]any) bool {
 			case "tool_use":
 				if id := claude.StringValue(block, "id"); id != "" {
 					r.toolNames[id] = claude.StringValue(block, "name")
+					if input, _ := block["input"].(map[string]any); input != nil {
+						if cmd := strings.TrimSpace(claude.StringValue(input, "command")); cmd != "" {
+							r.toolCommands[id] = cmd
+						}
+					}
 				}
 			case "tool_result":
 				if match := outputFilePattern.FindStringSubmatch(toolResultText(block["content"])); match != nil {
@@ -122,7 +130,7 @@ func (r *taskRegistry) applySystem(payload map[string]any) bool {
 	switch claude.StringValue(payload, "subtype") {
 	case "task_started":
 		return r.start(claude.StringValue(payload, "task_id"), claude.StringValue(payload, "task_type"),
-			claude.StringValue(payload, "description"), claude.StringValue(payload, "tool_use_id"))
+			claude.StringValue(payload, "description"), claude.StringValue(payload, "command"), claude.StringValue(payload, "tool_use_id"))
 	case "background_tasks_changed":
 		tasks, _ := payload["tasks"].([]any)
 		live := map[string]struct{}{}
@@ -139,7 +147,7 @@ func (r *taskRegistry) applySystem(payload map[string]any) bool {
 				continue
 			}
 			live[taskID] = struct{}{}
-			changed = r.start(taskID, claude.StringValue(task, "task_type"), claude.StringValue(task, "description"), claude.StringValue(task, "tool_use_id")) || changed
+			changed = r.start(taskID, claude.StringValue(task, "task_type"), claude.StringValue(task, "description"), claude.StringValue(task, "command"), claude.StringValue(task, "tool_use_id")) || changed
 		}
 		// The list carries every live background task, so one that dropped
 		// out of it has ended. Subagents running in the foreground are never
@@ -166,7 +174,7 @@ func (r *taskRegistry) applySystem(payload map[string]any) bool {
 
 // start records a running task, filling in details later messages add. It
 // reports whether anything changed.
-func (r *taskRegistry) start(taskID string, taskType string, description string, toolUseID string) bool {
+func (r *taskRegistry) start(taskID string, taskType string, description string, command string, toolUseID string) bool {
 	if taskID == "" {
 		return false
 	}
@@ -181,6 +189,13 @@ func (r *taskRegistry) start(taskID string, taskType string, description string,
 	}
 	if task.Description == "" {
 		task.Description = description
+	}
+	if task.Command == "" {
+		if cmd := strings.TrimSpace(command); cmd != "" {
+			task.Command = cmd
+		} else if cmd := r.toolCommands[task.ToolCallID]; cmd != "" {
+			task.Command = cmd
+		}
 	}
 	if kind := r.kind(taskType, task.ToolCallID); kind != "" {
 		task.Kind = kind
@@ -287,6 +302,9 @@ func (r *taskRegistry) snapshotLocked() []runtime.BackgroundTask {
 	}
 	tasks := make([]runtime.BackgroundTask, 0, len(r.tasks))
 	for _, task := range r.tasks {
+		if task.Command == "" && task.ToolCallID != "" {
+			task.Command = r.toolCommands[task.ToolCallID]
+		}
 		if task.OutputFile == "" {
 			task.OutputFile = r.outputFile(task)
 		}

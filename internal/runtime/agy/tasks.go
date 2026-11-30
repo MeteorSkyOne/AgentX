@@ -376,12 +376,15 @@ func (r *taskRegistry) applyGenericStepLocked(content string, meta pendingToolMe
 	// 1. Background task spawned (`run_command` exceeding WaitMsBeforeAsync, or `schedule`).
 	if m := bgTaskStartedPattern.FindStringSubmatch(content); m != nil {
 		taskID := normalizeTaskID(m[1])
-		var cmdLine string
-		if dm := bgTaskDescPattern.FindStringSubmatch(content); dm != nil {
-			cmdLine = strings.TrimSpace(dm[1])
+		kind := meta.kind
+		if kind == "" {
+			kind = runtime.BackgroundTaskShell
 		}
-		if cmdLine == "" {
-			cmdLine = meta.commandLine
+		cmdLine := meta.commandLine
+		if cmdLine == "" && kind == runtime.BackgroundTaskShell {
+			if dm := bgTaskDescPattern.FindStringSubmatch(content); dm != nil {
+				cmdLine = strings.TrimSpace(dm[1])
+			}
 		}
 		var outputFile string
 		if lm := bgTaskLogPattern.FindStringSubmatch(content); lm != nil {
@@ -389,10 +392,6 @@ func (r *taskRegistry) applyGenericStepLocked(content string, meta pendingToolMe
 		}
 		if outputFile == "" && r.appDataDir != "" && r.sessionID != "" && taskID != "" {
 			outputFile = filepath.Join(r.appDataDir, "brain", r.sessionID, ".system_generated", "tasks", taskID+".log")
-		}
-		kind := meta.kind
-		if kind == "" {
-			kind = runtime.BackgroundTaskShell
 		}
 		desc := meta.description
 		if desc == "" {
@@ -559,6 +558,9 @@ func (r *taskRegistry) startLocked(taskID string, kind string, description strin
 	}
 	if t.Description == "" && description != "" {
 		t.Description = description
+	}
+	if t.Command == "" && cmdLine != "" {
+		t.Command = cmdLine
 	}
 	if t.ToolCallID == "" && toolCallID != "" {
 		t.ToolCallID = toolCallID

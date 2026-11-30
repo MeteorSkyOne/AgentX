@@ -96,9 +96,9 @@ describe("BackgroundTasks", () => {
     expect(screen.queryByText("Background tasks")).toBeNull();
   });
 
-  it("shows running tasks expanded by default, displays output, and clears on manual stop", async () => {
+  it("shows running tasks expanded by default, displays command and output, and clears on manual stop", async () => {
     vi.mocked(listBackgroundTasks).mockResolvedValue([
-      task({ id: "m1", kind: "monitor", description: "Watch deploy log" }),
+      task({ id: "m1", kind: "monitor", description: "Watch deploy log", command: "tail -f deploy.log" }),
       task({
         id: "a1",
         agent_id: "agt_2",
@@ -118,6 +118,7 @@ describe("BackgroundTasks", () => {
     expect(toggle.textContent).not.toContain("finished");
     // Expanded by default so the running task and manual Stop button are immediately accessible.
     expect(screen.getByText("Watch deploy log")).toBeTruthy();
+    expect(screen.getByText("$ tail -f deploy.log")).toBeTruthy();
     expect(screen.queryByText("Completed research")).toBeNull();
 
     fireEvent.click(screen.getByRole("button", { name: "Show output" }));
@@ -134,5 +135,15 @@ describe("BackgroundTasks", () => {
     fireEvent.click(screen.getByRole("button", { name: "Stop task" }));
     await waitFor(() => expect(stopBackgroundTask).toHaveBeenCalledWith("channel", "chn_1", "agt_1", "m1"));
     await waitFor(() => expect(screen.queryByText("Background tasks")).toBeNull());
+  });
+
+  it("does not duplicate command when description matches command", async () => {
+    vi.mocked(listBackgroundTasks).mockResolvedValue([
+      task({ id: "b1", kind: "shell", description: "make test", command: "make test" })
+    ]);
+    renderTasks();
+
+    expect(await screen.findByText("make test")).toBeTruthy();
+    expect(screen.queryByText("$ make test")).toBeNull();
   });
 });

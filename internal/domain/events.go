@@ -89,6 +89,7 @@ type BackgroundTask struct {
 	AgentID     string     `json:"agent_id"`
 	Kind        string     `json:"kind"`
 	Description string     `json:"description,omitempty"`
+	Command     string     `json:"command,omitempty"`
 	ToolCallID  string     `json:"tool_call_id,omitempty"`
 	Status      string     `json:"status"`
 	Summary     string     `json:"summary,omitempty"`

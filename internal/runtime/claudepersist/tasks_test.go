@@ -54,7 +54,7 @@ func TestRegistryTracksMonitorFromStartToEnd(t *testing.T) {
 		t.Fatalf("tasks = %#v", running)
 	}
 	task := running[0]
-	if task.Kind != runtime.BackgroundTaskMonitor || task.Status != runtime.BackgroundTaskRunning || task.Description != "Watch the log" || task.ToolCallID != "toolu_m" {
+	if task.Kind != runtime.BackgroundTaskMonitor || task.Status != runtime.BackgroundTaskRunning || task.Description != "Watch the log" || task.Command != "tail -f log" || task.ToolCallID != "toolu_m" {
 		t.Fatalf("running monitor = %#v", task)
 	}
 	if want := filepath.Join(outputDir, "m1.output"); task.OutputFile != want {
@@ -96,12 +96,12 @@ func TestRegistryReadsBackgroundBashOutputFileAndEndsOnExit(t *testing.T) {
 	var last []runtime.BackgroundTask
 	registry := newTaskRegistry("k", t.TempDir(), nil, func(_ string, tasks []runtime.BackgroundTask) { last = tasks })
 	observeLines(t, registry,
-		`{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_b","name":"Bash"}]}}`,
+		`{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_b","name":"Bash","input":{"command":"make build"}}]}}`,
 		`{"type":"system","subtype":"task_started","task_id":"b1","task_type":"local_bash","tool_use_id":"toolu_b","description":"Build"}`,
 		`{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_b","content":[{"type":"text","text":"Command running in background with ID: b1. Output is being written to: /tmp/claude-1/p/s/tasks/b1.output"}]}]}}`,
 		`{"type":"system","subtype":"task_started","task_id":"a1","task_type":"local_agent","tool_use_id":"toolu_a","description":"Research"}`,
 	)
-	if len(last) != 2 || last[0].Kind != runtime.BackgroundTaskShell || last[1].Kind != runtime.BackgroundTaskAgent {
+	if len(last) != 2 || last[0].Kind != runtime.BackgroundTaskShell || last[0].Command != "make build" || last[1].Kind != runtime.BackgroundTaskAgent || last[1].Command != "" {
 		t.Fatalf("tasks = %#v", last)
 	}
 	if last[0].OutputFile != "/tmp/claude-1/p/s/tasks/b1.output" {

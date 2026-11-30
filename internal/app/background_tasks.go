@@ -191,6 +191,7 @@ func backgroundTaskToDomain(agentID string, task agentruntime.BackgroundTask) do
 		AgentID:     agentID,
 		Kind:        task.Kind,
 		Description: task.Description,
+		Command:     task.Command,
 		ToolCallID:  task.ToolCallID,
 		Status:      task.Status,
 		Summary:     task.Summary,
