@@ -12,7 +12,7 @@ import {
   Save,
   Trash2,
 } from "lucide-react";
-import type { ConversationAgentContext, Message, MessageReference, TeamMetadata, UserPreferences } from "@/api/types";
+import type { ConversationAgentContext, Message, MessageReference, ProcessItem, TeamMetadata, UserPreferences } from "@/api/types";
 import type { ThemeMode } from "@/theme";
 import type { WorkspacePathTarget } from "@/lib/workspacePaths";
 import type { MentionLabels } from "../MarkdownRenderer";
@@ -153,6 +153,7 @@ export function TeamDiscussionItem({
 
 interface MessageItemProps {
   message: Message;
+  display?: { text: string; process: ProcessItem[] };
   agentName?: string;
   agentKind?: string;
   agentID?: string;
@@ -179,6 +180,7 @@ export const MessageItem = memo(function MessageItem(props: MessageItemProps) {
 
 function ConversationMessageItem({
   message,
+  display,
   agentName,
   agentKind,
   agentID,
@@ -205,7 +207,7 @@ function ConversationMessageItem({
   const isSystem = message.sender_type === "system";
   const label = isBot ? agentName ?? "Agent" : isSystem ? "System" : "You";
   const initial = label.charAt(0).toUpperCase();
-  const process = isBot ? processFromMetadata(message.metadata) : [];
+  const process = display?.process ?? (isBot ? processFromMetadata(message.metadata) : []);
   const errorText =
     typeof message.metadata?.error === "string" && message.metadata.error.trim() !== ""
       ? message.metadata.error
@@ -427,7 +429,7 @@ function ConversationMessageItem({
           <>
             {error && <p className="text-sm text-destructive">{error}</p>}
             <InterleavedMessageBody
-              text={message.body}
+              text={display?.text ?? message.body}
               processItems={process}
               messageID={message.id}
               workspacePath={workspacePath}

@@ -2,6 +2,7 @@ package app
 
 import (
 	"testing"
+	"time"
 
 	agentruntime "github.com/meteorsky/agentx/internal/runtime"
 )
@@ -24,5 +25,24 @@ func TestRuntimeProcessItemsCarrySubagentAttribution(t *testing.T) {
 	}
 	if items[1].ParentToolCallID != "toolu_parent" {
 		t.Errorf("subagent attribution lost in conversion: %#v", items[1])
+	}
+}
+
+func TestRuntimeProcessItemsTimestamp(t *testing.T) {
+	for _, event := range []agentruntime.Event{
+		{Thinking: "thinking"},
+		{Process: []agentruntime.ProcessItem{{Type: "tool_call"}}},
+	} {
+		before := time.Now().UTC()
+		items := runtimeProcessItems(event)
+		stamp, err := time.Parse(time.RFC3339Nano, items[0].CreatedAt)
+		if err != nil || stamp.Before(before) || stamp.After(time.Now().UTC()) {
+			t.Fatalf("invalid process timestamp: %q (%v)", items[0].CreatedAt, err)
+		}
+	}
+	const original = "2026-12-01T00:00:00Z"
+	items := runtimeProcessItems(agentruntime.Event{Process: []agentruntime.ProcessItem{{Type: "thinking", CreatedAt: original}}})
+	if items[0].CreatedAt != original {
+		t.Fatal("provider timestamp overwritten")
 	}
 }

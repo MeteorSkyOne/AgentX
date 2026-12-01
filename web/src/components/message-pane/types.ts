@@ -59,5 +59,5 @@ export type DisplayProcessToolFragment = {
 export type DisplayProcessEntry = DisplayProcessItem | DisplayProcessToolFragment;
 
 export type MessageRenderItem =
-  | { type: "message"; message: Message }
+  | { type: "message"; message: Message; display?: { text: string; process: ProcessItem[] } }
   | { type: "team"; sessionID: string; messages: Message[] };

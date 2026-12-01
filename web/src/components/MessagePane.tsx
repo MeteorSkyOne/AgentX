@@ -4,7 +4,8 @@ import { Button } from "@/components/ui/button";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { buildMentionLabels, MentionLabelsContext } from "./message-pane/markdown";
 import { groupTeamDiscussionMessages, MessageItem, TeamDiscussionItem } from "./message-pane/MessageItems";
-import { StreamingItem } from "./message-pane/ProcessTimeline";
+import { InterleavedMessageBody, StreamingItem } from "./message-pane/ProcessTimeline";
+import { buildConversationTimeline } from "./message-pane/conversationTimeline";
 import { QuestionPrompt } from "./message-pane/QuestionPrompt";
 import type { MessagePaneProps } from "./message-pane/types";
 import { cssEscape, isNearViewportBottom } from "./message-pane/utils";
@@ -50,6 +51,7 @@ export function MessagePane({
   const agentByID = useMemo(() => new Map(agents.map((item) => [item.agent.id, item.agent])), [agents]);
   const messagesByID = useMemo(() => new Map(messages.map((message) => [message.id, message])), [messages]);
   const messageItems = useMemo(() => groupTeamDiscussionMessages(messages), [messages]);
+  const timeline = useMemo(() => buildConversationTimeline(messageItems, streaming), [messageItems, streaming]);
   const mentionLabels = useMemo(() => buildMentionLabels(agents), [agents]);
   // Only the trailing agent reply can be retried in place, and only when no run
   // is currently streaming for the conversation.
@@ -163,7 +165,26 @@ export function MessagePane({
                   Loading older messages...
                 </div>
               )}
-              {messageItems.map((item) => {
+              {timeline.map((item) => {
+                if (item.type === "process") {
+                  const agent = item.senderID ? agentByBotID.get(item.senderID) : agentByID.get(item.agentID ?? "");
+                  return (
+                    <div key={item.key} className="min-w-0 space-y-1 px-2">
+                      <span className="font-semibold">{agent?.name ?? "Agent"}</span>
+                      <InterleavedMessageBody text={item.text} processItems={item.process}
+                        messageID={item.messageID} defaultProcessOpen={!item.messageID}
+                        workspacePath={workspacePath} onOpenWorkspacePath={onOpenWorkspacePath}
+                        onStopSubagent={item.messageID ? undefined : onStopSubagent} />
+                    </div>
+                  );
+                }
+                if (item.type === "stream") {
+                  const agent = agentByID.get(item.item.agentID ?? "");
+                  return <StreamingItem key={item.item.runID} item={item.item}
+                    agentName={agent?.name} agentKind={agent?.kind} agentID={agent?.id}
+                    hideAvatar={preferences.hide_avatars} workspacePath={workspacePath}
+                    onOpenWorkspacePath={onOpenWorkspacePath} onStopSubagent={onStopSubagent} />;
+                }
                 if (item.type === "team") {
                   return (
                     <TeamDiscussionItem
@@ -192,6 +213,7 @@ export function MessagePane({
                   <MessageItem
                     key={message.id}
                     message={message}
+                    display={item.display}
                     agentName={agent?.name}
                     agentKind={agent?.kind}
                     agentID={agent?.id}
@@ -209,22 +231,6 @@ export function MessagePane({
                     theme={theme}
                     workspacePath={workspacePath}
                     onOpenWorkspacePath={onOpenWorkspacePath}
-                  />
-                );
-              })}
-              {streaming.map((item) => {
-                const agent = agentByID.get(item.agentID ?? "");
-                return (
-                  <StreamingItem
-                    key={item.runID}
-                    item={item}
-                    agentName={agent?.name}
-                    agentKind={agent?.kind}
-                    agentID={agent?.id}
-                    hideAvatar={preferences.hide_avatars}
-                    workspacePath={workspacePath}
-                    onOpenWorkspacePath={onOpenWorkspacePath}
-                    onStopSubagent={onStopSubagent}
                   />
                 );
               })}

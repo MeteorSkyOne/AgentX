@@ -131,17 +131,22 @@ func agentRunLogAttrs(runID string, message domain.Message, agent domain.Agent, 
 }
 
 func runtimeProcessItems(evt agentruntime.Event) []domain.ProcessItem {
+	now := time.Now().UTC().Format(time.RFC3339Nano)
 	if len(evt.Process) == 0 {
 		if evt.Thinking == "" {
 			return nil
 		}
 		return []domain.ProcessItem{{
-			Type: "thinking",
-			Text: evt.Thinking,
+			Type:      "thinking",
+			Text:      evt.Thinking,
+			CreatedAt: now,
 		}}
 	}
 	items := make([]domain.ProcessItem, 0, len(evt.Process))
 	for _, item := range evt.Process {
+		if item.CreatedAt == "" {
+			item.CreatedAt = now
+		}
 		items = append(items, domain.ProcessItem{
 			Type:             item.Type,
 			Text:             item.Text,
