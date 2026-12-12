@@ -1037,6 +1037,13 @@ for await (const chunk of Bun.stdin.stream()) {
       send({ id: msg.id, result: {} });
     } else if (msg.method === "thread/start") {
       send({ id: msg.id, result: { thread: { id: "thr_codex_fresh_" + process.pid }, model: "gpt-5.3-codex" } });
+    } else if (msg.method === "thread/resume") {
+      const tid = msg.params?.threadId;
+      if (tid === "thr_stale_dead") {
+        send({ id: msg.id, error: { code: -32602, message: "no rollout found for thread id " + tid } });
+      } else {
+        send({ id: msg.id, result: { thread: { id: tid }, model: "gpt-5.3-codex" } });
+      }
     } else if (msg.method === "turn/start") {
       const tid = msg.params?.threadId;
       const prompt = msg.params?.input?.[0]?.text ?? "";

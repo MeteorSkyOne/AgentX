@@ -1,12 +1,13 @@
-import type { AgentGoal, RuntimeEvent } from "@agentx/plugin-sdk";
+import type { AgentGoal, RuntimeEvent, RuntimeUsage } from "@agentx/plugin-sdk";
 import {
   completedAgentMessageText,
   extractNotificationError,
+  extractTurnError,
   isAgentMessageItem,
-  isStaleCodexThreadError,
   itemToProcessItem,
   parseGoalState,
   parsePlanUpdate,
+  parseThreadTokenUsage,
   parseTurnUsage,
   strField,
 } from "./protocol.ts";
@@ -19,16 +20,20 @@ export interface TurnNotificationState {
   streamedPlanItems: Set<string>;
   sawAssistantOutput: boolean;
   lastGoal: AgentGoal | null;
+  lastUsage?: RuntimeUsage;
+  model: string;
 }
 
 export interface NotificationApplyResult {
   events: RuntimeEvent[];
   activeTurnId?: string;
   clearActiveTurn?: boolean;
-  shouldRecycle?: boolean;
 }
 
-export function createTurnNotificationState(lastGoal: AgentGoal | null): TurnNotificationState {
+export function createTurnNotificationState(
+  lastGoal: AgentGoal | null,
+  model: string,
+): TurnNotificationState {
   return {
     accumulatedText: "",
     pendingItemText: "",
@@ -36,13 +41,13 @@ export function createTurnNotificationState(lastGoal: AgentGoal | null): TurnNot
     streamedPlanItems: new Set(),
     sawAssistantOutput: false,
     lastGoal,
+    model,
   };
 }
 
 export function applyCodexNotification(
   msg: JsonRpcMessage,
   state: TurnNotificationState,
-  usedResumedThread: boolean,
 ): NotificationApplyResult {
   const params = msg.params ?? {};
   const events: RuntimeEvent[] = [];
@@ -143,24 +148,34 @@ export function applyCodexNotification(
       }
       return { events };
     }
+    case "thread/tokenUsage/updated": {
+      const usage = parseThreadTokenUsage(params, state.model);
+      if (usage) state.lastUsage = usage;
+      return { events };
+    }
     case "turn/completed": {
       const turn = params.turn as Record<string, unknown> | undefined;
       const status = strField(turn, "status") || strField(params, "status");
       const finalText = state.completedPlanText || state.accumulatedText + state.pendingItemText;
-      const usage = parseTurnUsage(params);
-      events.push(
-        status === "interrupted"
-          ? { type: "canceled" }
-          : { type: "completed", text: finalText, usage },
-      );
+      const usage = parseTurnUsage(params) ?? state.lastUsage;
+      if (status === "interrupted") {
+        events.push({ type: "canceled" });
+      } else if (status === "failed") {
+        events.push({ type: "failed", error: extractTurnError(params) });
+      } else {
+        events.push({ type: "completed", text: finalText, usage });
+      }
       return { events, clearActiveTurn: true };
     }
     case "error": {
+      // Transient reconnection / stream retry errors must NOT end the turn or release the lock.
+      if (params.willRetry === true) {
+        return { events };
+      }
+      // Once a turn has started, runtime/model/MCP errors are never stale-session retries.
       const errMsg = extractNotificationError(params);
-      const stale =
-        usedResumedThread && !state.sawAssistantOutput && isStaleCodexThreadError(errMsg);
-      events.push({ type: "failed", error: errMsg, staleSession: stale || undefined });
-      return { events, shouldRecycle: stale };
+      events.push({ type: "failed", error: errMsg });
+      return { events };
     }
     case "thread/closed": {
       const finalText = state.completedPlanText || state.accumulatedText + state.pendingItemText;

@@ -9,10 +9,11 @@ import type {
 import { applyCodexNotification, createTurnNotificationState } from "./notifications.ts";
 import {
   buildCodexThreadParams,
+  buildCodexThreadResumeParams,
   buildCodexTurnParams,
   buildCodexUserInput,
   isStaleCodexThreadError,
-  parseUserInputRequest,
+  parseUserInputRequests,
   strField,
 } from "./protocol.ts";
 import type { CodexRpcClient, JsonRpcMessage } from "./rpc.ts";
@@ -25,18 +26,22 @@ export interface CodexSessionOptions {
   onRecycle: () => Promise<void>;
 }
 
-interface PendingUserInput {
+interface PendingQuestionBatch {
   rpcId: string | number;
+  remainingCount: number;
+  answers: Record<string, { answers: string[] }>;
+}
+
+interface PendingUserInput {
+  batch: PendingQuestionBatch;
   questionRefId: string;
 }
 
-const AUTO_APPROVE_METHODS = new Set([
+const ACCEPT_APPROVAL_METHODS = new Set([
   "item/commandExecution/requestApproval",
   "item/fileChange/requestApproval",
-  "item/permissions/requestApproval",
-  "execCommandApproval",
-  "applyPatchApproval",
 ]);
+const REVIEW_APPROVAL_METHODS = new Set(["execCommandApproval", "applyPatchApproval"]);
 
 let questionSeq = 0;
 
@@ -46,15 +51,12 @@ export class CodexPersistentSession implements AgentSessionHandle {
   private readonly req: StartSessionRequest;
   private readonly interruptTimeoutMs: number;
   private readonly onRecycle: () => Promise<void>;
-  private readonly resumedThreadId?: string;
   private readonly eventQueue: RuntimeEvent[] = [];
   private readonly closeAbort = new AbortController();
   private readonly pendingInputs = new Map<string, PendingUserInput>();
-
   private eventWaiter: (() => void) | null = null;
   private threadId: string;
   private sessionId: string;
-  private serverModel = "";
   private activeTurnId = "";
   private turnDone = false;
   private interruptSent = false;
@@ -67,7 +69,6 @@ export class CodexPersistentSession implements AgentSessionHandle {
     this.req = options.req;
     this.interruptTimeoutMs = options.interruptTimeoutMs;
     this.onRecycle = options.onRecycle;
-    this.resumedThreadId = options.resumedThreadId;
     this.threadId = options.resumedThreadId ?? "";
     this.sessionId = options.resumedThreadId || options.fallbackSessionId;
   }
@@ -151,8 +152,6 @@ export class CodexPersistentSession implements AgentSessionHandle {
     this.turnDone = false;
     this.interruptSent = false;
     this.activeTurnId = "";
-    const usedResumedThread = Boolean(this.resumedThreadId);
-    const notifState = createTurnNotificationState(this.lastGoal);
     let turnStartSent = false;
 
     try {
@@ -173,13 +172,46 @@ export class CodexPersistentSession implements AgentSessionHandle {
         }
         this.threadId = tid;
         this.sessionId = tid;
-        this.serverModel = strField(res, "model");
+        this.rpc.recordLoadedThread(tid, strField(res, "model"));
+      } else if (!this.rpc.loadedThreads.has(this.threadId)) {
+        // Fresh/rebuilt process with an existing persisted threadId: explicitly resume via thread/resume.
+        try {
+          const res = await this.rpc.call(
+            "thread/resume",
+            buildCodexThreadResumeParams(this.req, this.threadId),
+            signal,
+          );
+          const thread = res.thread as Record<string, unknown> | undefined;
+          const resumedId = strField(thread, "id") || this.threadId;
+          this.threadId = resumedId;
+          this.sessionId = resumedId;
+          this.rpc.recordLoadedThread(resumedId, strField(res, "model"));
+        } catch (err) {
+          if (signal.aborted) {
+            this.pushEvent({ type: "canceled" });
+            return;
+          }
+          const message = err instanceof Error ? err.message : String(err);
+          const stale = isStaleCodexThreadError(message);
+          if (stale) {
+            await this.onRecycle();
+          }
+          this.pushEvent({
+            type: "failed",
+            error: message,
+            staleSession: stale || undefined,
+          });
+          return;
+        }
       }
+
+      const resolvedModel = this.req.model.trim() || this.rpc.getThreadModel(this.threadId);
+      const notifState = createTurnNotificationState(this.lastGoal, resolvedModel);
 
       turnStartSent = true;
       const turnRes = await this.rpc.call(
         "turn/start",
-        buildCodexTurnParams(this.req, this.threadId, this.serverModel, input),
+        buildCodexTurnParams(this.req, this.threadId, resolvedModel, input),
         signal,
       );
       const startedTurn = turnRes.turn as Record<string, unknown> | undefined;
@@ -209,25 +241,20 @@ export class CodexPersistentSession implements AgentSessionHandle {
         if (read.kind === "timeout") continue;
 
         const msg = read.msg;
+        const foreign = this.isForeignMessage(msg);
         if (msg.id !== undefined && msg.method) {
-          await this.handleServerRequest(msg);
-          if (msg.method === "item/tool/requestUserInput") {
+          await this.handleServerRequest(msg, foreign);
+          if (!foreign && msg.method === "item/tool/requestUserInput") {
             notifState.sawAssistantOutput = true;
           }
           continue;
         }
+        if (foreign) continue;
 
-        const msgThreadId = strField(msg.params, "threadId");
-        if (msgThreadId && this.threadId && msgThreadId !== this.threadId) {
-          // Ignore sub-agent / foreign thread notifications sharing this connection.
-          continue;
-        }
-
-        const applied = applyCodexNotification(msg, notifState, usedResumedThread);
+        const applied = applyCodexNotification(msg, notifState);
         this.lastGoal = notifState.lastGoal;
         if (applied.activeTurnId) this.activeTurnId = applied.activeTurnId;
         if (applied.clearActiveTurn) this.activeTurnId = "";
-        if (applied.shouldRecycle) await this.onRecycle();
         for (const ev of applied.events) {
           this.pushEvent(ev);
         }
@@ -237,16 +264,7 @@ export class CodexPersistentSession implements AgentSessionHandle {
         await this.cancelActiveTurnAndSynchronize(turnStartSent);
       } else {
         const message = err instanceof Error ? err.message : String(err);
-        const stale =
-          usedResumedThread && !notifState.sawAssistantOutput && isStaleCodexThreadError(message);
-        if (stale) {
-          await this.onRecycle();
-        }
-        this.pushEvent({
-          type: "failed",
-          error: message,
-          staleSession: stale || undefined,
-        });
+        this.pushEvent({ type: "failed", error: message });
       }
     } finally {
       this.activeTurnId = "";
@@ -255,42 +273,80 @@ export class CodexPersistentSession implements AgentSessionHandle {
     }
   }
 
-  private async handleServerRequest(msg: JsonRpcMessage): Promise<void> {
+  private isForeignMessage(msg: JsonRpcMessage): boolean {
+    const params = msg.params ?? {};
+    const msgThreadId = strField(params, "threadId") || strField(params, "conversationId");
+    if (msgThreadId && this.threadId && msgThreadId !== this.threadId) {
+      return true;
+    }
+    const turnObj = params.turn as Record<string, unknown> | undefined;
+    const msgTurnId = strField(params, "turnId") || strField(turnObj, "id");
+    if (msgTurnId && this.activeTurnId && msgTurnId !== this.activeTurnId) {
+      return true;
+    }
+    return false;
+  }
+
+  private async handleServerRequest(msg: JsonRpcMessage, foreign: boolean): Promise<void> {
     if (msg.id === undefined || !msg.method) return;
-    if (AUTO_APPROVE_METHODS.has(msg.method)) {
-      try {
-        await this.rpc.respond(msg.id, { decision: "accept" });
-      } catch {
-        // ignore if process exited
-      }
+    if (ACCEPT_APPROVAL_METHODS.has(msg.method)) {
+      await this.safeRespond(msg.id, { decision: "accept" });
+      return;
+    }
+    if (REVIEW_APPROVAL_METHODS.has(msg.method)) {
+      await this.safeRespond(msg.id, { decision: "approved" });
+      return;
+    }
+    if (msg.method === "item/permissions/requestApproval") {
+      const requested = (msg.params?.permissions as Record<string, unknown> | undefined) ?? {};
+      await this.safeRespond(msg.id, { permissions: requested, scope: "turn" });
       return;
     }
     if (msg.method === "item/tool/requestUserInput") {
-      const qid = `codex_q_${Date.now()}_${++questionSeq}`;
-      const { request, questionRefId } = parseUserInputRequest(msg.params ?? {}, qid);
-      this.pendingInputs.set(qid, { rpcId: msg.id, questionRefId });
-      this.pushEvent({ type: "input_request", request });
+      if (foreign) {
+        // Never leak sub-agent / foreign-thread user input requests to the main conversation.
+        await this.safeRespond(msg.id, { answers: {} });
+        return;
+      }
+      const parsed = parseUserInputRequests(
+        msg.params ?? {},
+        () => `codex_q_${Date.now()}_${++questionSeq}`,
+      );
+      const batch: PendingQuestionBatch = {
+        rpcId: msg.id,
+        remainingCount: parsed.length,
+        answers: {},
+      };
+      for (const item of parsed) {
+        this.pendingInputs.set(item.request.questionId, {
+          batch,
+          questionRefId: item.questionRefId,
+        });
+        this.pushEvent({ type: "input_request", request: item.request });
+      }
       return;
     }
+    await this.safeRespond(msg.id, {});
+  }
+
+  private async safeRespond(id: string | number, result: Record<string, unknown>): Promise<void> {
     try {
-      await this.rpc.respond(msg.id, {});
+      await this.rpc.respond(id, result);
     } catch {
       // ignore if process exited
     }
   }
 
   /**
-   * Sends `turn/interrupt`, drains notifications until `turn/completed` / `error` / `thread/closed`
-   * confirms the turn boundary, and recycles the process if unresponsive within `interruptTimeoutMs`.
-   * Must complete BEFORE releasing the Turn lock so stale output never leaks into a queued turn.
+   * Sends `turn/interrupt`, drains notifications until `turn/completed`, non-retrying `error`,
+   * or `thread/closed` confirms the turn boundary for our active turn, and recycles the process
+   * if unresponsive within `interruptTimeoutMs`. Must complete BEFORE releasing the Turn lock.
    */
   private async cancelActiveTurnAndSynchronize(turnStartSent: boolean): Promise<void> {
     if (this.activeTurnId) {
       await this.interrupt();
     }
     const deadline = Date.now() + this.interruptTimeoutMs;
-    // If turn/start was never sent, no server-side turn exists. If turn/start WAS sent
-    // without receiving a turnId, we cannot safely interrupt and must recycle the process.
     let boundaryConfirmed = this.rpc.isClosed || !turnStartSent;
 
     while (!boundaryConfirmed && this.activeTurnId) {
@@ -305,15 +361,12 @@ export class CodexPersistentSession implements AgentSessionHandle {
       if (read.kind === "timeout") break;
       if (read.kind === "message") {
         const msg = read.msg;
-        const msgThreadId = strField(msg.params, "threadId");
-        if (msgThreadId && this.threadId && msgThreadId !== this.threadId) {
-          continue;
+        if (this.isForeignMessage(msg)) continue;
+        if (msg.method === "turn/completed" || msg.method === "thread/closed") {
+          boundaryConfirmed = true;
+          break;
         }
-        if (
-          msg.method === "turn/completed" ||
-          msg.method === "error" ||
-          msg.method === "thread/closed"
-        ) {
+        if (msg.method === "error" && msg.params?.willRetry !== true) {
           boundaryConfirmed = true;
           break;
         }
@@ -372,11 +425,16 @@ export class CodexPersistentSession implements AgentSessionHandle {
     if (this.rpc.isClosed) {
       throw new Error("Codex app-server process is no longer alive");
     }
-    await this.rpc.respond(pending.rpcId, {
-      answers: {
-        [pending.questionRefId]: { answers: [answer] },
-      },
+    pending.batch.answers[pending.questionRefId] = { answers: [answer] };
+    if (pending.batch.remainingCount > 1) {
+      pending.batch.remainingCount--;
+      this.pendingInputs.delete(questionId);
+      return;
+    }
+    await this.rpc.respond(pending.batch.rpcId, {
+      answers: pending.batch.answers,
     });
+    pending.batch.remainingCount = 0;
     this.pendingInputs.delete(questionId);
   }
 }

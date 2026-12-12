@@ -56,6 +56,9 @@ export class CodexRpcClient {
   private initialized = false;
   private initPromise: Promise<void> | null = null;
   private stderrBuf = "";
+  readonly loadedThreads = new Set<string>();
+  private readonly threadModels = new Map<string, string>();
+  private defaultModel = "";
 
   constructor(managed: ManagedProcess) {
     this.managed = managed;
@@ -68,6 +71,24 @@ export class CodexRpcClient {
 
   get stderrText(): string {
     return this.stderrBuf.trim();
+  }
+
+  recordLoadedThread(threadId: string, model?: string): void {
+    if (!threadId) return;
+    this.loadedThreads.add(threadId);
+    const trimmed = model?.trim();
+    if (trimmed) {
+      this.threadModels.set(threadId, trimmed);
+      this.defaultModel = trimmed;
+    }
+  }
+
+  getThreadModel(threadId?: string): string {
+    if (threadId) {
+      const m = this.threadModels.get(threadId);
+      if (m) return m;
+    }
+    return this.defaultModel;
   }
 
   ensureInitialized(signal?: AbortSignal, timeoutMs = 10_000): Promise<void> {
@@ -307,6 +328,7 @@ export class CodexRpcClient {
   private markClosed(): void {
     if (this.closed) return;
     this.closed = true;
+    this.loadedThreads.clear();
     const err = new Error(
       this.stderrText ? `codex app-server exited: ${this.stderrText}` : "codex app-server exited",
     );

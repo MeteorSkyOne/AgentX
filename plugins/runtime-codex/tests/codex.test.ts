@@ -376,6 +376,13 @@ for await (const chunk of Bun.stdin.stream()) {
       send({ id: msg.id, result: {} });
     } else if (msg.method === "thread/start") {
       send({ id: msg.id, result: { thread: { id: "thr_ok" } } });
+    } else if (msg.method === "thread/resume") {
+      const tid = msg.params?.threadId;
+      if (tid === "thr_stale_expired") {
+        send({ id: msg.id, error: { code: -32602, message: "no rollout found for thread id " + tid } });
+      } else {
+        send({ id: msg.id, result: { thread: { id: tid } } });
+      }
     } else if (msg.method === "turn/interrupt") {
       const turnId = msg.params?.turnId;
       send({ id: msg.id, result: {} });
@@ -531,6 +538,306 @@ for await (const chunk of Bun.stdin.stream()) {
         unlinkSync(mockScript);
       } catch {
         // ignore
+      }
+    }
+  });
+
+  test("M2 Batch 1 R1 fixes: willRetry, turnId isolation, turn/completed failed, thread/resume, default model persistence, multi-question/permissions/foreign request, and thread/tokenUsage/updated", async () => {
+    const mockScript = join(tmpdir(), `mock-codex-r1-${Date.now()}.ts`);
+    const capturedLog = join(tmpdir(), `mock-codex-r1-${Date.now()}.log`);
+    await Bun.write(
+      mockScript,
+      `
+import { appendFileSync } from "node:fs";
+const logFile = ${JSON.stringify(capturedLog)};
+const decoder = new TextDecoder();
+let buf = "";
+let turnSeq = 0;
+let pendingMultiId = null;
+let pendingMultiTurn = null;
+const knownThreads = new Set(["thr_persisted_1"]);
+const loadedThreads = new Set();
+
+function send(obj) {
+  console.log(JSON.stringify({ jsonrpc: "2.0", ...obj }));
+}
+
+for await (const chunk of Bun.stdin.stream()) {
+  buf += decoder.decode(chunk);
+  let idx;
+  while ((idx = buf.indexOf("\\n")) >= 0) {
+    const line = buf.slice(0, idx).trim();
+    buf = buf.slice(idx + 1);
+    if (!line) continue;
+    const msg = JSON.parse(line);
+
+    if (msg.id !== undefined && !msg.method) {
+      appendFileSync(logFile, JSON.stringify({ clientResp: msg }) + "\\n");
+      if (msg.id === pendingMultiId && pendingMultiTurn) {
+        pendingMultiId = null;
+        const answers = msg.result?.answers ?? {};
+        const summary = Object.keys(answers).sort().map((k) => k + "=" + (answers[k]?.answers?.[0] ?? "")).join(",");
+        send({ method: "item/completed", params: { threadId: "thr_persisted_1", turnId: pendingMultiTurn, item: { type: "agentMessage", id: "m_multi", text: "MULTI:" + summary } } });
+        send({ method: "turn/completed", params: { threadId: "thr_persisted_1", turn: { id: pendingMultiTurn, status: "completed" } } });
+        pendingMultiTurn = null;
+      }
+      continue;
+    }
+
+    if (msg.method === "initialize") {
+      send({ id: msg.id, result: {} });
+    } else if (msg.method === "thread/start") {
+      loadedThreads.add("thr_persisted_1");
+      send({ id: msg.id, result: { thread: { id: "thr_persisted_1" }, model: "gpt-5.4" } });
+    } else if (msg.method === "thread/resume") {
+      const tid = msg.params?.threadId;
+      appendFileSync(logFile, JSON.stringify({ resume: tid }) + "\\n");
+      if (!knownThreads.has(tid)) {
+        send({ id: msg.id, error: { code: -32602, message: "no rollout found for thread id " + tid } });
+        continue;
+      }
+      loadedThreads.add(tid);
+      send({ id: msg.id, result: { thread: { id: tid }, model: "gpt-5.4" } });
+    } else if (msg.method === "turn/start") {
+      const tid = msg.params?.threadId;
+      const cmModel = msg.params?.collaborationMode?.settings?.model;
+      appendFileSync(logFile, JSON.stringify({ turnStart: { tid, cmModel, prompt: msg.params?.input?.[0]?.text } }) + "\\n");
+      if (!loadedThreads.has(tid)) {
+        send({ id: msg.id, error: { code: -32602, message: "thread not found" } });
+        continue;
+      }
+      if (cmModel === "") {
+        send({ id: msg.id, error: { code: -32602, message: "model must not be empty" } });
+        continue;
+      }
+      turnSeq++;
+      const turnId = "turn_" + turnSeq;
+      const prompt = msg.params?.input?.[0]?.text ?? "";
+      send({ id: msg.id, result: { turn: { id: turnId } } });
+      send({ method: "turn/started", params: { threadId: tid, turn: { id: turnId } } });
+
+      if (prompt === "WILL_RETRY_THEN_OK") {
+        // Emit retryable error first, then stale-turnId noise, then actual usage & completion
+        send({ method: "error", params: { threadId: tid, turnId, error: { message: "Reconnecting... 1/5" }, willRetry: true } });
+        send({ method: "item/agentMessage/delta", params: { threadId: tid, turnId: "turn_old_mismatch", itemId: "x", delta: "WRONG_TURN" } });
+        setTimeout(() => {
+          send({
+            method: "thread/tokenUsage/updated",
+            params: {
+              threadId: tid,
+              turnId,
+              tokenUsage: {
+                last: { inputTokens: 42, outputTokens: 5, totalTokens: 47 },
+                total: { inputTokens: 42, outputTokens: 5, totalTokens: 47 },
+                modelContextWindow: 258400,
+              },
+            },
+          });
+          send({ method: "item/agentMessage/delta", params: { threadId: tid, turnId, itemId: "m1", delta: "RETRY_OK" } });
+          send({ method: "item/completed", params: { threadId: tid, turnId, item: { type: "agentMessage", id: "m1", text: "RETRY_OK" } } });
+          send({ method: "turn/completed", params: { threadId: tid, turn: { id: turnId, status: "completed" } } });
+        }, 30);
+      } else if (prompt === "TURN_FAILED_STATUS") {
+        send({ method: "turn/completed", params: { threadId: tid, turn: { id: turnId, status: "failed", error: { message: "MCP upstream: thread not found" } } } });
+      } else if (prompt === "MULTI_Q_AND_PERMS") {
+        pendingMultiTurn = turnId;
+        pendingMultiId = "multi_q_" + turnSeq;
+        // 1. Foreign thread user input request MUST NOT surface to main session!
+        send({
+          id: "foreign_q_" + turnSeq,
+          method: "item/tool/requestUserInput",
+          params: { threadId: "thr_subagent_99", turnId: "sub_turn", questions: [{ id: "fq", question: "FOREIGN_Q?", options: [{ label: "x" }] }] },
+        });
+        // 2. Permissions approval request MUST receive { permissions, scope }
+        send({
+          id: "perm_req_" + turnSeq,
+          method: "item/permissions/requestApproval",
+          params: { threadId: tid, turnId, itemId: "p1", cwd: "/tmp", permissions: { network: { enabled: true } } },
+        });
+        // 3. Legacy execCommandApproval MUST receive { decision: "approved" }
+        send({
+          id: "exec_req_" + turnSeq,
+          method: "execCommandApproval",
+          params: { conversationId: tid, callId: "c1", command: ["ls"] },
+        });
+        // 4. Multi-question user input request on OUR thread
+        send({
+          id: pendingMultiId,
+          method: "item/tool/requestUserInput",
+          params: {
+            threadId: tid,
+            turnId,
+            itemId: "u1",
+            isBlocking: true,
+            questions: [
+              { id: "q1", header: "H1", question: "First?", options: [{ label: "a", description: "A" }] },
+              { id: "q2", header: "H2", question: "Second?", options: [{ label: "b", description: "B" }] },
+            ],
+          },
+        });
+      } else {
+        send({ method: "item/completed", params: { threadId: tid, turnId, item: { type: "agentMessage", id: "m", text: "ECHO:" + prompt } } });
+        send({ method: "turn/completed", params: { threadId: tid, turn: { id: turnId, status: "completed" } } });
+      }
+    }
+  }
+}
+`,
+    );
+
+    const host = createTestHost();
+    const runtimes = new Map<string, AgentRuntimeProvider>();
+    host.engine.provideHostService("runtimes", {
+      register(provider: AgentRuntimeProvider) {
+        runtimes.set(provider.kind, provider);
+        return () => {
+          runtimes.delete(provider.kind);
+        };
+      },
+      get: (k: string) => runtimes.get(k),
+      list: () => [],
+    });
+
+    host.engine.register(
+      createCodexRuntimePlugin({
+        command: process.execPath,
+        prefixArgs: ["run", mockScript],
+        interruptTimeoutMs: 120,
+      }),
+    );
+
+    try {
+      await host.start();
+      const provider = runtimes.get("codex");
+      if (!provider) throw new Error("codex provider not registered");
+
+      // 1. Turn 1 with empty agent model ("") + willRetry: true + wrong turnId + thread/tokenUsage/updated
+      const s1 = await provider.startSession(makeBaseReq({ model: "", sessionKey: "r1-key" }));
+      const ev1: RuntimeEvent[] = [];
+      const p1 = s1.send({ prompt: "WILL_RETRY_THEN_OK", attachments: [] });
+      for await (const ev of s1.events()) ev1.push(ev);
+      await p1;
+
+      const comp1 = ev1.find((e) => e.type === "completed");
+      expect(comp1?.type).toBe("completed");
+      if (comp1?.type === "completed") {
+        expect(comp1.text).toBe("RETRY_OK");
+        expect(comp1.text).not.toContain("WRONG_TURN");
+        expect(comp1.usage?.inputTokens).toBe(42);
+        expect(comp1.usage?.outputTokens).toBe(5);
+        expect(comp1.usage?.totalTokens).toBe(47);
+        expect(comp1.usage?.context?.contextWindowTokens).toBe(258400);
+      }
+
+      // 2. Turn 2 on SAME process with empty agent model ("") MUST still send "gpt-5.4" (NOT "")
+      const s2 = await provider.startSession(
+        makeBaseReq({ model: "", sessionKey: "r1-key", previousSessionId: s1.currentSessionId() }),
+      );
+      const ev2: RuntimeEvent[] = [];
+      const p2 = s2.send({ prompt: "SECOND_EMPTY_MODEL", attachments: [] });
+      for await (const ev of s2.events()) ev2.push(ev);
+      await p2;
+      const comp2 = ev2.find((e) => e.type === "completed");
+      expect(comp2?.type === "completed" && comp2.text).toBe("ECHO:SECOND_EMPTY_MODEL");
+
+      // 3. turn/completed with status: "failed" and error containing "thread not found" -> failed (NOT completed, NOT staleSession!)
+      const s3 = await provider.startSession(
+        makeBaseReq({ model: "", sessionKey: "r1-key", previousSessionId: s2.currentSessionId() }),
+      );
+      const ev3: RuntimeEvent[] = [];
+      const p3 = s3.send({ prompt: "TURN_FAILED_STATUS", attachments: [] });
+      for await (const ev of s3.events()) ev3.push(ev);
+      await p3;
+      const fail3 = ev3.find((e) => e.type === "failed");
+      expect(ev3.some((e) => e.type === "completed")).toBe(false);
+      expect(fail3?.type).toBe("failed");
+      if (fail3?.type === "failed") {
+        expect(fail3.error).toContain("MCP upstream: thread not found");
+        expect(fail3.staleSession).toBeFalsy();
+      }
+
+      // 4. Multi-question aggregation + foreign request filtering + permissions/exec approval schemas
+      const s4 = await provider.startSession(
+        makeBaseReq({ model: "", sessionKey: "r1-key", previousSessionId: s2.currentSessionId() }),
+      );
+      const ev4: RuntimeEvent[] = [];
+      const askedQuestions: Array<{ questionId: string; question: string }> = [];
+      const p4 = s4.send({ prompt: "MULTI_Q_AND_PERMS", attachments: [] });
+      for await (const ev of s4.events()) {
+        ev4.push(ev);
+        if (ev.type === "input_request") {
+          askedQuestions.push({ questionId: ev.request.questionId, question: ev.request.question });
+          if (askedQuestions.length === 2) {
+            await s4.respondToInputRequest(askedQuestions[0]?.questionId ?? "", "a");
+            await s4.respondToInputRequest(askedQuestions[1]?.questionId ?? "", "b");
+          }
+        }
+      }
+      await p4;
+      expect(askedQuestions.map((q) => q.question)).toEqual(["First?", "Second?"]);
+      const comp4 = ev4.find((e) => e.type === "completed");
+      expect(comp4?.type === "completed" && comp4.text).toBe("MULTI:q1=a,q2=b");
+
+      // 5. Fresh process with existing previousSessionId MUST call thread/resume and succeed!
+      const sResume = await provider.startSession(
+        makeBaseReq({
+          model: "",
+          sessionKey: "r1-rebuilt-process",
+          previousSessionId: "thr_persisted_1",
+        }),
+      );
+      const evResume: RuntimeEvent[] = [];
+      const pResume = sResume.send({ prompt: "AFTER_REBUILD", attachments: [] });
+      for await (const ev of sResume.events()) evResume.push(ev);
+      await pResume;
+      const compResume = evResume.find((e) => e.type === "completed");
+      expect(compResume?.type === "completed" && compResume.text).toBe("ECHO:AFTER_REBUILD");
+
+      // 6. Fresh process with non-existent thread ID -> thread/resume returns "no rollout found" -> staleSession: true!
+      const sMissing = await provider.startSession(
+        makeBaseReq({
+          model: "",
+          sessionKey: "r1-missing-rollout",
+          previousSessionId: "thr_missing_999",
+        }),
+      );
+      const evMissing: RuntimeEvent[] = [];
+      const pMissing = sMissing.send({ prompt: "HI", attachments: [] });
+      for await (const ev of sMissing.events()) evMissing.push(ev);
+      await pMissing;
+      const failMissing = evMissing.find((e) => e.type === "failed");
+      expect(failMissing?.type === "failed" && failMissing.staleSession).toBe(true);
+
+      // Verify exact approval response payloads logged by mock app-server
+      const logEntries = (await Bun.file(capturedLog).text())
+        .trim()
+        .split("\n")
+        .map((l) => JSON.parse(l) as Record<string, unknown>);
+      const permResp = logEntries.find((e) =>
+        (e.clientResp as { id?: string } | undefined)?.id?.startsWith("perm_req_"),
+      )?.clientResp as { result?: Record<string, unknown> } | undefined;
+      expect(permResp?.result?.permissions).toEqual({ network: { enabled: true } });
+      expect(permResp?.result?.scope).toBe("turn");
+
+      const execResp = logEntries.find((e) =>
+        (e.clientResp as { id?: string } | undefined)?.id?.startsWith("exec_req_"),
+      )?.clientResp as { result?: Record<string, unknown> } | undefined;
+      expect(execResp?.result?.decision).toBe("approved");
+
+      // Verify every turn/start used resolved "gpt-5.4" and NEVER empty ""
+      const turnStarts = logEntries
+        .map((e) => e.turnStart as { cmModel?: unknown } | undefined)
+        .filter((t): t is { cmModel?: unknown } => Boolean(t));
+      expect(turnStarts.length).toBeGreaterThanOrEqual(5);
+      expect(turnStarts.every((t) => t.cmModel === "gpt-5.4")).toBe(true);
+    } finally {
+      await host.close();
+      for (const p of [mockScript, capturedLog]) {
+        try {
+          unlinkSync(p);
+        } catch {
+          // ignore
+        }
       }
     }
   });
