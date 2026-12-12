@@ -340,4 +340,108 @@ describe("Kernel Orchestrator & Hono RPC HTTP API (TDD)", () => {
       await kernel.shutdown();
     }
   });
+
+  test("isolates both synchronous throws and async rejections from onMessageCreated callbacks", async () => {
+    const kernel = createKernel({ dbPath: ":memory:", setupToken: "cb-tok" });
+    kernel.engine.register(
+      definePlugin({
+        manifest: {
+          id: "@agentx/test-cb-stub",
+          name: "Test CB Stub",
+          version: "1.0.0",
+          inject: { required: ["runtimes"], optional: [] },
+          permissions: ["runtime:register"],
+        },
+        async setup(ctx) {
+          const runtimes = ctx.service("runtimes") as RuntimeRegistry;
+          await ctx.effect(() => runtimes.register(makeStubRuntime()));
+        },
+      }),
+    );
+    await kernel.start();
+
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on("unhandledRejection", onUnhandled);
+
+    try {
+      const { org, user } = await kernel.auth.setupAdmin({
+        setupToken: "cb-tok",
+        username: "cbuser",
+        displayName: "CB User",
+        password: "password123",
+      });
+      const ws = kernel.chat.createWorkspace({
+        orgId: org.id,
+        name: "W",
+        path: "/tmp",
+        createdBy: user.id,
+      });
+      const prj = kernel.chat.createProject({
+        orgId: org.id,
+        name: "P",
+        workspaceId: ws.id,
+        createdBy: user.id,
+      });
+      const ch = kernel.chat.createChannel({
+        orgId: org.id,
+        projectId: prj.id,
+        type: "text",
+        name: "cb-isolation",
+      });
+      const agent = kernel.chat.createAgent({
+        orgId: org.id,
+        kind: "stub",
+        name: "Echo",
+        handle: "echo",
+        configWorkspaceId: ws.id,
+      });
+      kernel.chat.setConversationMembers("channel", ch.id, [{ agentId: agent.id }]);
+
+      const createdEvents: string[] = [];
+      kernel.engine.events.subscribe("message.created", "stub-runtime", (payload) => {
+        const rec = payload as { message?: { id?: string; senderType?: string } };
+        if (rec.message?.senderType === "user" && rec.message.id) {
+          createdEvents.push(rec.message.id);
+        }
+      });
+
+      const h1 = await kernel.orchestrator.dispatchMessage({
+        orgId: org.id,
+        conversationType: "channel",
+        conversationId: ch.id,
+        senderId: user.id,
+        body: "sync throw callback",
+        onMessageCreated: () => {
+          throw new Error("sync callback error");
+        },
+      });
+      await h1.completion;
+
+      const h2 = await kernel.orchestrator.dispatchMessage({
+        orgId: org.id,
+        conversationType: "channel",
+        conversationId: ch.id,
+        senderId: user.id,
+        body: "async reject callback",
+        onMessageCreated: async () => {
+          await Promise.resolve();
+          throw new Error("async callback error");
+        },
+      });
+      await h2.completion;
+      await Bun.sleep(20);
+
+      expect(createdEvents).toEqual([h1.message.id, h2.message.id]);
+      const msgs = kernel.chat.listMessages("channel", ch.id);
+      expect(msgs.some((m) => m.body === "Echo: sync throw callback")).toBe(true);
+      expect(msgs.some((m) => m.body === "Echo: async reject callback")).toBe(true);
+      expect(unhandled).toHaveLength(0);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+      await kernel.shutdown();
+    }
+  });
 });

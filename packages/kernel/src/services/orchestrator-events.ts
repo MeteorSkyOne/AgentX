@@ -261,7 +261,7 @@ export async function dispatchIncomingMessage(params: {
     metadata: input.metadata,
   });
   try {
-    input.onMessageCreated?.(message);
+    void Promise.resolve(input.onMessageCreated?.(message)).catch(() => {});
   } catch {
     // Never allow a caller notification callback to disrupt message event emission
   }
