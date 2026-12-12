@@ -1,11 +1,29 @@
 import type { Database, SQLQueryBindings } from "bun:sqlite";
+import { types } from "node:util";
+import { assertSafeQuerySql, validatePluginMigrationSql } from "./plugin-db-validator.ts";
+
+export { validatePluginMigrationSql } from "./plugin-db-validator.ts";
 
 export type PluginSqlParam = SQLQueryBindings;
+export type SyncTransactionResult<T> = T extends PromiseLike<unknown> ? never : T;
 
 export interface PluginSqlMigration {
   version: number;
   name: string;
   upSql: string;
+}
+
+export interface PluginSqlTxHandle {
+  readonly pluginId: string;
+  readonly tablePrefix: string;
+  readonly isActive: boolean;
+  run(
+    sql: string,
+    ...params: PluginSqlParam[]
+  ): { changes: number; lastInsertRowid: number | bigint };
+  get<T = Record<string, unknown>>(sql: string, ...params: PluginSqlParam[]): T | null;
+  all<T = Record<string, unknown>>(sql: string, ...params: PluginSqlParam[]): T[];
+  transaction<T>(fn: (tx: PluginSqlTxHandle) => SyncTransactionResult<T>): T;
 }
 
 export interface PluginSqlHandle {
@@ -19,7 +37,7 @@ export interface PluginSqlHandle {
   ): { changes: number; lastInsertRowid: number | bigint };
   get<T = Record<string, unknown>>(sql: string, ...params: PluginSqlParam[]): T | null;
   all<T = Record<string, unknown>>(sql: string, ...params: PluginSqlParam[]): T[];
-  transaction<T>(fn: () => T): T;
+  transaction<T>(fn: (tx: PluginSqlTxHandle) => SyncTransactionResult<T>): T;
 }
 
 export interface PluginDatabaseContract {
@@ -28,7 +46,6 @@ export interface PluginDatabaseContract {
 }
 
 const VALID_PREFIX_RE = /^p_[a-z][a-z0-9_]*_$/;
-const VALID_IDENT_RE = /^p_[a-z][a-z0-9_]*$/;
 
 export const PLUGIN_MIGRATIONS_DDL = `
 CREATE TABLE IF NOT EXISTS plugin_migrations (
@@ -37,6 +54,12 @@ CREATE TABLE IF NOT EXISTS plugin_migrations (
   name TEXT NOT NULL,
   applied_at INTEGER NOT NULL,
   PRIMARY KEY (plugin_id, version)
+);
+
+CREATE TABLE IF NOT EXISTS plugin_sql_namespaces (
+  plugin_id TEXT PRIMARY KEY,
+  table_prefix TEXT NOT NULL UNIQUE,
+  created_at INTEGER NOT NULL
 );
 `;
 
@@ -52,131 +75,12 @@ export function normalizePluginTablePrefix(pluginId: string): string {
   return `p_${cleaned}_`;
 }
 
-function stripSqlCommentsAndStrings(sql: string): string {
-  let out = "";
-  let i = 0;
-  while (i < sql.length) {
-    const ch = sql[i];
-    const next = sql[i + 1];
-    if (ch === "-" && next === "-") {
-      while (i < sql.length && sql[i] !== "\n") i += 1;
-      out += " ";
-      continue;
-    }
-    if (ch === "/" && next === "*") {
-      i += 2;
-      while (i < sql.length && !(sql[i] === "*" && sql[i + 1] === "/")) i += 1;
-      i += 2;
-      out += " ";
-      continue;
-    }
-    if (ch === "'") {
-      i += 1;
-      while (i < sql.length) {
-        if (sql[i] === "'" && sql[i + 1] === "'") {
-          i += 2;
-          continue;
-        }
-        if (sql[i] === "'") {
-          i += 1;
-          break;
-        }
-        i += 1;
-      }
-      out += "''";
-      continue;
-    }
-    out += ch ?? "";
-    i += 1;
-  }
-  return out;
-}
-
-function unquoteSqlIdent(raw: string): string {
-  const trimmed = raw.trim();
-  if (
-    (trimmed.startsWith('"') && trimmed.endsWith('"')) ||
-    (trimmed.startsWith("`") && trimmed.endsWith("`")) ||
-    (trimmed.startsWith("[") && trimmed.endsWith("]"))
-  ) {
-    return trimmed.slice(1, -1);
-  }
-  return trimmed;
-}
-
-function assertPluginIdent(rawIdent: string, tablePrefix: string, context: string): void {
-  if (rawIdent.includes(".")) {
-    throw new Error(
-      `Plugin migration cannot use schema-qualified identifier "${rawIdent}" in ${context}`,
-    );
-  }
-  const ident = unquoteSqlIdent(rawIdent);
-  if (!VALID_IDENT_RE.test(ident) || !ident.startsWith(tablePrefix)) {
-    throw new Error(
-      `Plugin migration identifier "${ident}" in ${context} must start with "${tablePrefix}"`,
-    );
-  }
-}
-
-export function validatePluginMigrationSql(sql: string, tablePrefix: string): void {
-  const stripped = stripSqlCommentsAndStrings(sql);
-  const statements = stripped
-    .split(";")
-    .map((s) => s.trim())
-    .filter((s) => s.length > 0);
-
-  if (statements.length === 0) {
-    throw new Error("Plugin migration SQL must contain at least one statement");
-  }
-
-  for (const stmt of statements) {
-    if (/^(?:PRAGMA|ATTACH|DETACH|VACUUM)\b/i.test(stmt)) {
-      throw new Error(
-        `Disallowed SQL control statement in plugin migration: "${stmt.slice(0, 48)}"`,
-      );
-    }
-
-    const createTable = stmt.match(
-      /^CREATE\s+(?:(?:TEMP|TEMPORARY)\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?([^\s(]+)/i,
-    );
-    if (createTable?.[1]) {
-      assertPluginIdent(createTable[1], tablePrefix, "CREATE TABLE");
-      continue;
-    }
-
-    const createIndex = stmt.match(
-      /^CREATE\s+(?:UNIQUE\s+)?INDEX\s+(?:IF\s+NOT\s+EXISTS\s+)?([^\s]+)\s+ON\s+([^\s(]+)/i,
-    );
-    if (createIndex?.[1] && createIndex[2]) {
-      assertPluginIdent(createIndex[1], tablePrefix, "CREATE INDEX");
-      assertPluginIdent(createIndex[2], tablePrefix, "CREATE INDEX ON");
-      continue;
-    }
-
-    const createViewOrTrigger = stmt.match(
-      /^CREATE\s+(?:(?:TEMP|TEMPORARY)\s+)?(VIEW|TRIGGER)\s+(?:IF\s+NOT\s+EXISTS\s+)?([^\s(]+)/i,
-    );
-    if (createViewOrTrigger?.[1] && createViewOrTrigger[2]) {
-      assertPluginIdent(createViewOrTrigger[2], tablePrefix, `CREATE ${createViewOrTrigger[1]}`);
-      continue;
-    }
-
-    const alterTable = stmt.match(/^ALTER\s+TABLE\s+([^\s]+)/i);
-    if (alterTable?.[1]) {
-      assertPluginIdent(alterTable[1], tablePrefix, "ALTER TABLE");
-      continue;
-    }
-
-    const dropObj = stmt.match(/^DROP\s+(TABLE|INDEX|VIEW|TRIGGER)\s+(?:IF\s+EXISTS\s+)?([^\s]+)/i);
-    if (dropObj?.[1] && dropObj[2]) {
-      assertPluginIdent(dropObj[2], tablePrefix, `DROP ${dropObj[1]}`);
-      continue;
-    }
-
-    if (/^(?:CREATE|ALTER|DROP)\b/i.test(stmt)) {
-      throw new Error(`Unsupported DDL statement in plugin migration: "${stmt.slice(0, 64)}"`);
-    }
-  }
+function isThenable(value: unknown): value is PromiseLike<unknown> {
+  return (
+    value !== null &&
+    (typeof value === "object" || typeof value === "function") &&
+    typeof (value as { then?: unknown }).then === "function"
+  );
 }
 
 export class SqlitePluginDatabase implements PluginDatabaseContract {
@@ -203,32 +107,140 @@ export class SqlitePluginDatabase implements PluginDatabaseContract {
     }
   }
 
-  private runInSavepoint<T>(fn: () => T): T {
+  private runInSavepoint<T>(
+    pluginId: string,
+    tablePrefix: string,
+    fn: (tx: PluginSqlTxHandle) => SyncTransactionResult<T>,
+  ): T {
     this.assertOpen();
+    if (types.isAsyncFunction(fn)) {
+      throw new TypeError(
+        "Plugin database transaction() only supports synchronous callbacks; async functions are not allowed",
+      );
+    }
+
     const sp = `ax_sp_${++this.savepointSeq}`;
     this.sqlite.exec(`SAVEPOINT ${sp}`);
-    try {
-      const value = fn();
-      this.sqlite.exec(`RELEASE SAVEPOINT ${sp}`);
-      return value;
-    } catch (err) {
+    let txActive = true;
+    let rolledBack = false;
+
+    const assertTxActive = () => {
+      this.assertOpen();
+      if (!txActive) {
+        throw new Error("Plugin database transaction handle is no longer active");
+      }
+    };
+
+    const txHandle: PluginSqlTxHandle = {
+      pluginId,
+      tablePrefix,
+      get isActive() {
+        return txActive && !db.isClosed;
+      },
+      run: (sql, ...params) => {
+        assertTxActive();
+        assertSafeQuerySql(sql);
+        return this.sqlite.query(sql).run(...params);
+      },
+      get: <R = Record<string, unknown>>(sql: string, ...params: PluginSqlParam[]) => {
+        assertTxActive();
+        assertSafeQuerySql(sql);
+        const row = this.sqlite.query(sql).get(...params);
+        return (row ?? null) as R | null;
+      },
+      all: <R = Record<string, unknown>>(sql: string, ...params: PluginSqlParam[]) => {
+        assertTxActive();
+        assertSafeQuerySql(sql);
+        return this.sqlite.query(sql).all(...params) as R[];
+      },
+      transaction: <R>(nestedFn: (nestedTx: PluginSqlTxHandle) => SyncTransactionResult<R>) => {
+        assertTxActive();
+        return this.runInSavepoint(pluginId, tablePrefix, nestedFn);
+      },
+    };
+    const db = this;
+
+    const rollback = () => {
+      txActive = false;
+      if (rolledBack) return;
+      rolledBack = true;
       try {
         this.sqlite.exec(`ROLLBACK TO SAVEPOINT ${sp}`);
         this.sqlite.exec(`RELEASE SAVEPOINT ${sp}`);
       } catch {
         // Ignore rollback errors if connection is already closing.
       }
+    };
+
+    try {
+      const value = fn(txHandle);
+      if (isThenable(value)) {
+        // Absorb rejection from the illicit thenable to prevent unhandledRejection noise.
+        void Promise.resolve(value).catch(() => {});
+        rollback();
+        throw new TypeError(
+          "Plugin database transaction() only supports synchronous callbacks; Promises are not allowed",
+        );
+      }
+      txActive = false;
+      this.sqlite.exec(`RELEASE SAVEPOINT ${sp}`);
+      return value as T;
+    } catch (err) {
+      rollback();
       throw err;
+    } finally {
+      txActive = false;
     }
   }
 
+  private claimOrVerifyNamespace(pluginId: string, tablePrefix: string): void {
+    this.runInSavepoint(pluginId, tablePrefix, () => {
+      const byPlugin = this.sqlite
+        .query<{ table_prefix: string }, [string]>(
+          "SELECT table_prefix FROM plugin_sql_namespaces WHERE plugin_id = ?",
+        )
+        .get(pluginId);
+      if (byPlugin) {
+        if (byPlugin.table_prefix !== tablePrefix) {
+          throw new Error(
+            `Plugin "${pluginId}" is already bound to SQL table prefix "${byPlugin.table_prefix}" and cannot rebind to "${tablePrefix}"`,
+          );
+        }
+        return;
+      }
+
+      const byPrefix = this.sqlite
+        .query<{ plugin_id: string }, [string]>(
+          "SELECT plugin_id FROM plugin_sql_namespaces WHERE table_prefix = ?",
+        )
+        .get(tablePrefix);
+      if (byPrefix && byPrefix.plugin_id !== pluginId) {
+        throw new Error(
+          `SQL table prefix "${tablePrefix}" is already owned by plugin "${byPrefix.plugin_id}" and cannot be claimed by "${pluginId}"`,
+        );
+      }
+
+      this.sqlite
+        .query(
+          "INSERT INTO plugin_sql_namespaces (plugin_id, table_prefix, created_at) VALUES (?, ?, ?)",
+        )
+        .run(pluginId, tablePrefix, Date.now());
+    });
+  }
+
   forPlugin(pluginId: string, options: { tablePrefix?: string } = {}): PluginSqlHandle {
+    this.assertOpen();
+    if (!pluginId.trim()) {
+      throw new Error("Plugin ID cannot be empty");
+    }
     const tablePrefix = options.tablePrefix ?? normalizePluginTablePrefix(pluginId);
     if (!VALID_PREFIX_RE.test(tablePrefix)) {
       throw new Error(
         `Invalid plugin SQL tablePrefix "${tablePrefix}" (expected pattern /^p_[a-z][a-z0-9_]*_$/)`,
       );
     }
+
+    this.claimOrVerifyNamespace(pluginId, tablePrefix);
 
     const db = this;
     return {
@@ -264,7 +276,7 @@ export class SqlitePluginDatabase implements PluginDatabaseContract {
 
         for (const m of sorted) {
           if (applied.has(m.version)) continue;
-          db.runInSavepoint(() => {
+          db.runInSavepoint(pluginId, tablePrefix, () => {
             db.sqlite.exec(m.upSql);
             db.sqlite
               .query(
@@ -276,19 +288,22 @@ export class SqlitePluginDatabase implements PluginDatabaseContract {
       },
       run(sql: string, ...params: PluginSqlParam[]) {
         db.assertOpen();
+        assertSafeQuerySql(sql);
         return db.sqlite.query(sql).run(...params);
       },
       get<T = Record<string, unknown>>(sql: string, ...params: PluginSqlParam[]): T | null {
         db.assertOpen();
+        assertSafeQuerySql(sql);
         const row = db.sqlite.query(sql).get(...params);
         return (row ?? null) as T | null;
       },
       all<T = Record<string, unknown>>(sql: string, ...params: PluginSqlParam[]): T[] {
         db.assertOpen();
+        assertSafeQuerySql(sql);
         return db.sqlite.query(sql).all(...params) as T[];
       },
-      transaction<T>(fn: () => T): T {
-        return db.runInSavepoint(fn);
+      transaction<T>(fn: (tx: PluginSqlTxHandle) => SyncTransactionResult<T>): T {
+        return db.runInSavepoint(pluginId, tablePrefix, fn);
       },
     };
   }

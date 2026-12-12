@@ -719,4 +719,175 @@ describe("@agentx/plugin-sdk ProcessPool", () => {
       await host.close();
     }
   });
+
+  test("M3 Batch 1 R1 DB P1 regressions: persistent prefix ownership, ALTER RENAME guard, migration tx rejection, and sync-only transaction", async () => {
+    const { Database } = await import("bun:sqlite");
+    const { SqlitePluginDatabase } = await import("../src/plugin-db.ts");
+    const base = mkdtempSync(join(tmpdir(), "agentx-sdk-db-r1-"));
+    const dbPath = join(base, "plugins.db");
+
+    try {
+      // 1. P1 #1: Persistent namespace ownership prevents @demo/notes vs demo-notes collision & survives restart
+      const sqlite1 = new Database(dbPath, { create: true });
+      sqlite1.exec("PRAGMA foreign_keys = ON;");
+      const db1 = new SqlitePluginDatabase(sqlite1);
+
+      const scoped = db1.forPlugin("@demo/notes");
+      expect(scoped.tablePrefix).toBe("p_demo_notes_");
+      scoped.migrate([
+        {
+          version: 1,
+          name: "init",
+          upSql:
+            "CREATE TABLE IF NOT EXISTS p_demo_notes_entries (id TEXT PRIMARY KEY, value TEXT NOT NULL);",
+        },
+      ]);
+      scoped.run("INSERT INTO p_demo_notes_entries (id, value) VALUES (?, ?)", "1", "@demo/notes");
+
+      // Different plugin ID normalizing to same prefix MUST be rejected!
+      expect(() => db1.forPlugin("demo-notes")).toThrow(/already owned/);
+      // Custom tablePrefix colliding with another plugin MUST be rejected!
+      expect(() => db1.forPlugin("other-plugin", { tablePrefix: "p_demo_notes_" })).toThrow(
+        /already owned/,
+      );
+      // Same plugin trying to rebind to a different prefix MUST be rejected!
+      expect(() => db1.forPlugin("@demo/notes", { tablePrefix: "p_other_" })).toThrow(
+        /already bound/,
+      );
+
+      // ALTER TABLE ... RENAME TO outside namespace MUST be rejected!
+      expect(() =>
+        scoped.migrate([
+          {
+            version: 2,
+            name: "escape-rename",
+            upSql: "ALTER TABLE p_demo_notes_entries RENAME TO archived_notes;",
+          },
+        ]),
+      ).toThrow(/must start with "p_demo_notes_"/);
+
+      // Valid trigger with BEGIN ... END targeting own table MUST be allowed!
+      scoped.migrate([
+        {
+          version: 2,
+          name: "valid-trigger",
+          upSql: `
+            CREATE TABLE p_demo_notes_audit (entry_id TEXT NOT NULL);
+            CREATE TRIGGER p_demo_notes_audit_trg AFTER INSERT ON p_demo_notes_entries
+            BEGIN
+              INSERT INTO p_demo_notes_audit (entry_id) VALUES (NEW.id);
+            END;
+          `,
+        },
+      ]);
+      scoped.run("INSERT INTO p_demo_notes_entries (id, value) VALUES (?, ?)", "2", "audited");
+      expect(scoped.all("SELECT entry_id FROM p_demo_notes_audit")).toEqual([{ entry_id: "2" }]);
+
+      // 2. P1 #2: Transaction control statements (COMMIT / END / BEGIN / ROLLBACK / SAVEPOINT / RELEASE) in migrate() MUST fail BEFORE executing any DDL
+      const sample = db1.forPlugin("sample");
+      expect(() =>
+        sample.migrate([
+          {
+            version: 1,
+            name: "sneaky-commit",
+            upSql: "CREATE TABLE p_sample_notes (id TEXT PRIMARY KEY); COMMIT;",
+          },
+        ]),
+      ).toThrow(/transaction control/i);
+      expect(
+        sample.get("SELECT name FROM sqlite_master WHERE type='table' AND name='p_sample_notes'"),
+      ).toBeNull();
+      expect(
+        sample.all("SELECT version FROM plugin_migrations WHERE plugin_id = 'sample'"),
+      ).toEqual([]);
+
+      expect(() =>
+        sample.migrate([
+          {
+            version: 1,
+            name: "commit-then-fail",
+            upSql:
+              "CREATE TABLE p_sample_docs (id TEXT PRIMARY KEY); END TRANSACTION; SELECT missing_col FROM p_sample_docs;",
+          },
+        ]),
+      ).toThrow(/transaction control/i);
+      expect(
+        sample.get("SELECT name FROM sqlite_master WHERE type='table' AND name='p_sample_docs'"),
+      ).toBeNull();
+      expect(
+        sample.all("SELECT version FROM plugin_migrations WHERE plugin_id = 'sample'"),
+      ).toEqual([]);
+
+      // 3. P1 #3: transaction() MUST reject async callbacks & thenables and leave ZERO rows committed!
+      sample.migrate([
+        {
+          version: 1,
+          name: "create-log",
+          upSql: "CREATE TABLE p_sample_log (v TEXT NOT NULL);",
+        },
+      ]);
+      const unsafeTx = sample.transaction as unknown as (fn: () => unknown) => unknown;
+      expect(() =>
+        unsafeTx(async () => {
+          sample.run("INSERT INTO p_sample_log (v) VALUES (?)", "early");
+          await Promise.resolve();
+          sample.run("INSERT INTO p_sample_log (v) VALUES (?)", "late");
+          throw new Error("rejected work");
+        }),
+      ).toThrow(/synchronous/i);
+      await Bun.sleep(20);
+      expect(sample.all("SELECT v FROM p_sample_log")).toEqual([]);
+
+      // Compile-time check: async transaction callbacks must be rejected by TypeScript!
+      const _typecheckAsyncRejected = () => {
+        // @ts-expect-error SyncTransactionResult rejects Promise return types
+        sample.transaction(async () => "nope");
+      };
+      void _typecheckAsyncRejected;
+
+      // Wrapped non-async function returning a Promise MUST also rollback synchronous writes & reject!
+      const txHolder: {
+        tx: { run: (sql: string, ...params: string[]) => unknown; isActive: boolean } | null;
+      } = { tx: null };
+      expect(() =>
+        unsafeTx(((tx: {
+          run: (sql: string, ...params: string[]) => unknown;
+          isActive: boolean;
+        }) => {
+          txHolder.tx = tx;
+          tx.run("INSERT INTO p_sample_log (v) VALUES (?)", "wrapped-early");
+          return Promise.reject(new Error("wrapped reject"));
+        }) as unknown as () => unknown),
+      ).toThrow(/synchronous/i);
+      await Bun.sleep(20);
+      expect(sample.all("SELECT v FROM p_sample_log")).toEqual([]);
+      // Captured tx handle MUST be invalidated after transaction rollback/exit!
+      expect(txHolder.tx).not.toBeNull();
+      expect(txHolder.tx?.isActive).toBe(false);
+      expect(() =>
+        txHolder.tx?.run("INSERT INTO p_sample_log (v) VALUES (?)", "post-exit"),
+      ).toThrow(/no longer active/i);
+      expect(sample.all("SELECT v FROM p_sample_log")).toEqual([]);
+
+      db1.markClosed();
+      sqlite1.close();
+
+      // Restart with fresh SQLite handle -> prefix ownership MUST still be enforced persistently!
+      const sqlite2 = new Database(dbPath, { create: true });
+      const db2 = new SqlitePluginDatabase(sqlite2);
+      try {
+        expect(() => db2.forPlugin("demo-notes")).toThrow(/already owned/);
+        const reopened = db2.forPlugin("@demo/notes");
+        expect(reopened.all("SELECT id FROM p_demo_notes_entries ORDER BY id")).toEqual([
+          { id: "1" },
+          { id: "2" },
+        ]);
+      } finally {
+        db2.markClosed();
+        sqlite2.close();
+      }
+    } finally {
+      rmSync(base, { recursive: true, force: true });
+    }
+  });
 });
