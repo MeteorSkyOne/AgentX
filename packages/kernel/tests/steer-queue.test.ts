@@ -1388,6 +1388,115 @@ describe("M2 Batch 3a: Orchestrator Steer & Queue Management (TDD)", () => {
       slow3.resolveTurn("completed", "third-done");
       expect(await kernel.orchestrator.waitForIdle(2_000)).toBe(true);
       uCross();
+
+      // 4. P2 (R3): Steer resolving inside post-abort grace window MUST be treated as uncertain (504 + recycle/cancel)
+      // instead of succeeding with recycledForSteerRecovery=true and corrupting later ordinary run.failed!
+      // Also verify control: normal steer success followed by ordinary run.failed still clears NEXT.
+      const chGrace = kernel.chat.createChannel({
+        orgId: org.id,
+        projectId: prj.id,
+        type: "text",
+        name: "grace-resolve",
+      });
+      kernel.chat.setConversationMembers("channel", chGrace.id, [{ agentId: botA.id }]);
+
+      const graceEvents: string[] = [];
+      const uGraceF = kernel.engine.events.subscribe("run.failed", "r3-grace-f", (p) => {
+        if ((p as { conversationId?: string }).conversationId === chGrace.id) {
+          graceEvents.push("run.failed");
+        }
+      });
+      const uGraceC = kernel.engine.events.subscribe("run.canceled", "r3-grace-c", (p) => {
+        if ((p as { conversationId?: string }).conversationId === chGrace.id) {
+          graceEvents.push("run.canceled");
+        }
+      });
+
+      const rtAStart = rtA.turns.length;
+      await kernel.orchestrator.sendMessage({
+        orgId: org.id,
+        conversationType: "channel",
+        conversationId: chGrace.id,
+        senderId: user.id,
+        body: "grace-base",
+      });
+      const graceBase = await rtA.waitForTurn(rtAStart);
+      graceBase.setSteerGate(
+        (_input, signal) =>
+          new Promise<void>((resolve) => {
+            signal?.addEventListener(
+              "abort",
+              () => {
+                // Resolves 20ms AFTER hard timeout abort (inside settleGraceMs window!)
+                setTimeout(resolve, 20);
+              },
+              { once: true },
+            );
+          }),
+      );
+      await kernel.orchestrator.sendMessage({
+        orgId: org.id,
+        conversationType: "channel",
+        conversationId: chGrace.id,
+        senderId: user.id,
+        body: "GRACE_STEER",
+      });
+      await kernel.orchestrator.sendMessage({
+        orgId: org.id,
+        conversationType: "channel",
+        conversationId: chGrace.id,
+        senderId: user.id,
+        body: "GRACE_NEXT",
+      });
+      const gq = kernel.orchestrator.listQueuedPrompts("channel", chGrace.id);
+      const resGrace = await kernel.httpApp.request(
+        `/api/core/conversations/channel/${chGrace.id}/queue/${gq[0]?.queueId}/steer`,
+        { method: "POST", headers: authHdr },
+      );
+      expect(resGrace.status).toBe(504);
+      // Old run was canceled due to uncertain steer recovery, and GRACE_NEXT starts cleanly.
+      const graceNext = await rtA.waitForTurn(rtAStart + 1);
+      expect(graceNext.prompt).toBe("GRACE_NEXT");
+      graceNext.resolveTurn("completed", "grace-next-done");
+      expect(await kernel.orchestrator.waitForIdle(2_000)).toBe(true);
+      expect(graceEvents).toEqual(["run.canceled"]);
+
+      // Control: normal steer success (before timeout) + subsequent ordinary run.failed MUST clear NEXT!
+      const ctrlStart = rtA.turns.length;
+      await kernel.orchestrator.sendMessage({
+        orgId: org.id,
+        conversationType: "channel",
+        conversationId: chGrace.id,
+        senderId: user.id,
+        body: "ctrl-base",
+      });
+      const ctrlBase = await rtA.waitForTurn(ctrlStart);
+      await kernel.orchestrator.sendMessage({
+        orgId: org.id,
+        conversationType: "channel",
+        conversationId: chGrace.id,
+        senderId: user.id,
+        body: "CTRL_STEER",
+      });
+      await kernel.orchestrator.sendMessage({
+        orgId: org.id,
+        conversationType: "channel",
+        conversationId: chGrace.id,
+        senderId: user.id,
+        body: "CTRL_NEXT",
+      });
+      const cq = kernel.orchestrator.listQueuedPrompts("channel", chGrace.id);
+      const resCtrl = await kernel.httpApp.request(
+        `/api/core/conversations/channel/${chGrace.id}/queue/${cq[0]?.queueId}/steer`,
+        { method: "POST", headers: authHdr },
+      );
+      expect(resCtrl.status).toBe(200);
+      ctrlBase.resolveTurn("failed", "ordinary business failure");
+      expect(await kernel.orchestrator.waitForIdle(2_000)).toBe(true);
+      expect(rtA.turns).toHaveLength(ctrlStart + 1);
+      expect(kernel.orchestrator.listQueuedPrompts("channel", chGrace.id)).toEqual([]);
+      uGraceF();
+      uGraceC();
     } finally {
       await kernel.shutdown();
       rmSync(wsDir, { recursive: true, force: true });

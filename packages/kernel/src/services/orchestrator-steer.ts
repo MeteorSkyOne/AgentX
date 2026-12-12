@@ -159,6 +159,9 @@ export async function performSteerQueuedPrompt(params: {
       steerAbort.signal,
       settleGraceMs,
     );
+    if (steerAbort.signal.aborted) {
+      throw new RuntimeSteerUncertainError("Steer acknowledgment arrived after abort");
+    }
 
     queue.recordDeliveredMessage(item.message.id);
     queue.completeSteer(item.queueId);
