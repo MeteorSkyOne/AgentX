@@ -386,11 +386,32 @@ describe("M2 Batch 3b R1 regressions (TDD)", () => {
     expect(parsedRawTask).toHaveLength(1);
     expect(parsedRawTask[0]?.prompt).toBe(rawTaskText);
 
-    // Sentinel collision safety
+    // Sentinel collision safety (raw text AND HTML-entity-decoded predictable token)
     const withSentinelText = ["AXHANDOFF0L0E", "@dev real after sentinel text"].join("\n");
     const parsedSentinelCollision = parseTeamHandoffs(roster, "agt_lead", "m20", withSentinelText);
     expect(parsedSentinelCollision).toHaveLength(1);
     expect(parsedSentinelCollision[0]?.prompt).toBe("real after sentinel text");
+
+    const entityDecodedSentinel = ["```text", "@dev example only", "```", "&#65;XHANDOFF0L1E"].join(
+      "\n",
+    );
+    expect(parseTeamHandoffs(roster, "agt_lead", "m21", entityDecodedSentinel)).toHaveLength(0);
+
+    const entityDecodedThenReal = [
+      "```text",
+      "@dev example only",
+      "```",
+      "&#65;XHANDOFF0L1E",
+      "@dev real job",
+    ].join("\n");
+    const parsedEntityThenReal = parseTeamHandoffs(
+      roster,
+      "agt_lead",
+      "m22",
+      entityDecodedThenReal,
+    );
+    expect(parsedEntityThenReal).toHaveLength(1);
+    expect(parsedEntityThenReal[0]?.prompt).toBe("real job");
 
     // R2 P2 #2: /discuss targets only on command first line; next-line @decorator & leading code fence preserved
     const decoratorNextLine = ["/discuss @lead @dev", "@decorator", "def f():", "    pass"].join(

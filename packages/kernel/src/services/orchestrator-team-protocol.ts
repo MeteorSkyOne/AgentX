@@ -231,11 +231,9 @@ const CANDIDATE_HANDOFF_LINE_RE = /^( {0,3})(@.*)$/;
  */
 function extractSurvivingHandoffLines(body: string): string[] {
   const lines = body.split(/\r?\n/);
-  let token = "AXHANDOFF0";
-  let suffix = 1;
+  let token = `AXHANDOFF${crypto.randomUUID().replaceAll("-", "")}`;
   while (body.includes(token)) {
-    token = `AXHANDOFF${suffix}`;
-    suffix += 1;
+    token = `AXHANDOFF${crypto.randomUUID().replaceAll("-", "")}`;
   }
 
   let candidateCount = 0;
