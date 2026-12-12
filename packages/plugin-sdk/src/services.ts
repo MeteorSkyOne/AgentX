@@ -1,9 +1,11 @@
 import type { Disposer } from "@agentx/core";
 import type {
+  Agent,
   AgentRuntimeProvider,
   Channel,
   ConversationType,
   McpToolDescriptor,
+  Message,
   Organization,
   PluginConfigScope,
   PluginConfigScopeType,
@@ -80,6 +82,11 @@ export interface AuthServiceContract {
   listOrganizationsForUser(userId: string): Organization[];
 }
 
+export interface ResolvedConversationMemberContract {
+  agent: Agent;
+  runWorkspaceId: string | null;
+}
+
 export interface ChatServiceContract {
   getWorkspace(id: string): Workspace | null;
   listWorkspaces(orgId: string): Workspace[];
@@ -97,6 +104,46 @@ export interface ChatServiceContract {
     conversationType: ConversationType,
     conversationId: string,
   ): Project | null;
+  createThread?(input: {
+    orgId: string;
+    projectId: string;
+    channelId: string;
+    title: string;
+    createdBy: string;
+  }): Thread;
+  getAgent?(agentId: string): Agent | null;
+  listAgents?(orgId: string): Agent[];
+  resolveConversationMembers?(
+    conversationType: ConversationType,
+    conversationId: string,
+  ): ResolvedConversationMemberContract[];
+  setConversationMembers?(
+    conversationType: ConversationType,
+    conversationId: string,
+    members: Array<{ agentId: string; runWorkspaceId?: string | null }>,
+  ): void;
+  upsertAgentSession?(input: {
+    agentId: string;
+    conversationType: ConversationType;
+    conversationId: string;
+    providerSessionId: string;
+    status: string;
+  }): void;
+  updateMessage?(id: string, patch: { body?: string; metadata?: Record<string, unknown> }): Message;
+}
+
+export interface OrchestratorSendMessageInputContract {
+  orgId: string;
+  conversationType: ConversationType;
+  conversationId: string;
+  senderId: string;
+  body: string;
+  replyToId?: string | null;
+}
+
+export interface OrchestratorServiceContract {
+  sendMessage(input: OrchestratorSendMessageInputContract): Promise<Message>;
+  waitForIdle(timeoutMs?: number): Promise<boolean>;
 }
 
 declare module "@agentx/core" {
@@ -104,6 +151,7 @@ declare module "@agentx/core" {
     auth: AuthServiceContract;
     chat: ChatServiceContract;
     db: PluginDatabaseContract;
+    orchestrator: OrchestratorServiceContract;
     runtimes: RuntimeRegistryContract;
     commands: CommandRegistryContract;
     mcp: McpRegistryContract;

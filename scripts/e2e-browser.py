@@ -1385,6 +1385,69 @@ def main() -> None:
 
             print("[e2e] M3 Batch 1 PASSED: Roadmap plugin SQLite persistence, stale GET guard, atomic consecutive moves, remount async sync (+ failed write guard), split write/refresh errors, task toggle, network failure recovery, and cascade delete")
 
+            # M3 Batch 2: @agentx/plugin-scheduled-tasks (SQLite p_scheduler_* persistence, shell Run Now, run history stdout, pause/enable toggle, remount persistence, delete)
+            page.get_by_role("button", name="Schedules", exact=True).click()
+            page.get_by_test_id("scheduled-tasks-view").wait_for(timeout=5000)
+            page.get_by_label("Task name").fill("E2E Shell Check")
+            page.get_by_label("Task kind").select_option("shell_command")
+            page.get_by_label("Cron schedule").fill("0 9 * * *")
+            page.get_by_label("Timezone").fill("America/New_York")
+            page.get_by_label("Shell command").fill("echo SCHED_E2E_OK")
+            page.get_by_role("button", name="Add schedule", exact=True).click()
+            page.wait_for_function(
+                "() => (document.querySelector('[data-testid=\"scheduled-tasks-view\"]')?.textContent || '').includes('E2E Shell Check')",
+                timeout=5000,
+            )
+
+            # Run now and verify persisted run history stdout
+            page.get_by_role("button", name="Run E2E Shell Check now", exact=True).click()
+            page.wait_for_function(
+                """
+                () => {
+                  const view = document.querySelector('[data-testid="scheduled-tasks-view"]');
+                  if (!view) return false;
+                  const txt = view.textContent || '';
+                  return txt.includes('Run History') && txt.includes('completed') && txt.includes('SCHED_E2E_OK');
+                }
+                """,
+                timeout=5000,
+            )
+            # Refresh runs explicitly if first instant poll caught 'running' before shell completed
+            if "SCHED_E2E_OK" not in page.get_by_test_id("scheduled-tasks-view").inner_text():
+                page.get_by_role("button", name="Refresh runs", exact=True).click()
+                page.wait_for_function(
+                    "() => (document.querySelector('[data-testid=\"scheduled-tasks-view\"]')?.textContent || '').includes('SCHED_E2E_OK')",
+                    timeout=5000,
+                )
+
+            # Pause & verify unmount/remount persistence
+            page.get_by_role("button", name="Toggle E2E Shell Check", exact=True).click()
+            page.wait_for_function(
+                "() => (document.querySelector('[data-testid=\"schedules-summary\"]')?.textContent || '').includes('1 task(s) · 0 enabled')",
+                timeout=5000,
+            )
+            page.get_by_role("button", name="# alice-secret").click()
+            page.get_by_test_id("scheduled-tasks-view").wait_for(state="detached", timeout=5000)
+            page.get_by_role("button", name="Schedules", exact=True).click()
+            page.get_by_test_id("scheduled-tasks-view").wait_for(timeout=5000)
+            page.wait_for_function(
+                "() => (document.querySelector('[data-testid=\"schedules-summary\"]')?.textContent || '').includes('1 task(s) · 0 enabled')",
+                timeout=5000,
+            )
+            page.get_by_role("button", name="History for E2E Shell Check", exact=True).click()
+            page.wait_for_function(
+                "() => (document.querySelector('[data-testid=\"scheduled-tasks-view\"]')?.textContent || '').includes('SCHED_E2E_OK')",
+                timeout=5000,
+            )
+
+            # Delete scheduled task cleanly
+            page.get_by_role("button", name="Delete E2E Shell Check", exact=True).click()
+            page.wait_for_function(
+                "() => (document.querySelector('[data-testid=\"schedules-summary\"]')?.textContent || '').includes('0 task(s) · 0 enabled')",
+                timeout=5000,
+            )
+            print("[e2e] M3 Batch 2 PASSED: Scheduled Tasks plugin SQLite persistence, shell Run Now, persisted run history stdout, pause toggle, remount persistence, and delete")
+
             browser.close()
 
         assert not page_errors, f"Page errors: {page_errors}"

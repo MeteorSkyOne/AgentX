@@ -22,6 +22,7 @@
         "@agentx/plugin-runtime-codex": "workspace:*",
         "@agentx/plugin-runtime-fake": "workspace:*",
         "@agentx/plugin-runtime-pi": "workspace:*",
+        "@agentx/plugin-scheduled-tasks": "workspace:*",
         "@agentx/plugin-sdk": "workspace:*",
         "@agentx/plugin-terminal": "workspace:*",
         "@agentx/plugin-workspace-files": "workspace:*",
@@ -171,6 +172,23 @@
         "zod": "^3.24.4",
       },
     },
+    "plugins/scheduled-tasks": {
+      "name": "@agentx/plugin-scheduled-tasks",
+      "version": "2.0.0",
+      "dependencies": {
+        "@agentx/plugin-sdk": "workspace:*",
+        "@agentx/protocol": "workspace:*",
+        "hono": "^4.7.10",
+        "zod": "^3.24.4",
+      },
+      "devDependencies": {
+        "@types/react": "^19.1.0",
+        "react": "^19.1.0",
+      },
+      "peerDependencies": {
+        "react": "^19.1.0",
+      },
+    },
     "plugins/terminal": {
       "name": "@agentx/plugin-terminal",
       "version": "2.0.0",
@@ -226,6 +244,8 @@
     "@agentx/plugin-runtime-fake": ["@agentx/plugin-runtime-fake@workspace:plugins/runtime-fake"],
 
     "@agentx/plugin-runtime-pi": ["@agentx/plugin-runtime-pi@workspace:plugins/runtime-pi"],
+
+    "@agentx/plugin-scheduled-tasks": ["@agentx/plugin-scheduled-tasks@workspace:plugins/scheduled-tasks"],
 
     "@agentx/plugin-sdk": ["@agentx/plugin-sdk@workspace:packages/plugin-sdk"],
 
