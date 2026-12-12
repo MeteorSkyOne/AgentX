@@ -266,10 +266,14 @@ export class TerminalSession {
 
   private handleOutput(rawBytes: Uint8Array): void {
     if (rawBytes.byteLength === 0) return;
-    for (let offset = 0; offset < rawBytes.byteLength; offset += this.maxReplayBytes) {
+    // Cap each ring entry to at most 1/4 of maxReplayBytes so evicting the oldest
+    // frame always retains >= 75% of the replay window instead of dropping nearly
+    // the entire window when a single write slightly exceeds maxReplayBytes.
+    const maxChunkBytes = Math.max(64, Math.floor(this.maxReplayBytes / 4));
+    for (let offset = 0; offset < rawBytes.byteLength; offset += maxChunkBytes) {
       const slice = rawBytes.subarray(
         offset,
-        Math.min(offset + this.maxReplayBytes, rawBytes.byteLength),
+        Math.min(offset + maxChunkBytes, rawBytes.byteLength),
       );
       this.appendChunk(slice);
     }

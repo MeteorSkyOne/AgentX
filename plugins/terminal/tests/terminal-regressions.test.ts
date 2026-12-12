@@ -198,7 +198,56 @@ describe("@agentx/plugin-terminal R1 regressions (server)", () => {
         0,
       );
       expect(replayBytes).toBeLessThanOrEqual(512);
-      expect(replayBytes).toBeGreaterThan(0);
+      expect(replayBytes).toBeGreaterThanOrEqual(384);
+
+      reattach.unsubscribe();
+      sub.unsubscribe();
+    } finally {
+      await manager.drain();
+      rmSync(base, { recursive: true, force: true });
+    }
+  });
+
+  test("R3 polish: single 522-byte PTY write in 512-byte window retains >= 384 bytes and complete tail marker", async () => {
+    const base = mkdtempSync(join(tmpdir(), "agentx-term-r3-522-"));
+    const ws = makeWorkspace(base, "ws_ring_522");
+    const manager = new TerminalManager({
+      shell: "/bin/sh",
+      maxReplayBytes: 512,
+      idleTimeoutMs: 60_000,
+      reaperIntervalMs: 60_000,
+    });
+
+    try {
+      const s = manager.createSession(ws, { title: "Ring522" });
+      let liveText = "";
+      const sub = manager.subscribeSession(ws, s.id, 0, (frame: TerminalFrame) => {
+        if (frame.type === "output") {
+          liveText += Buffer.from(frame.data, "base64").toString("utf8");
+        }
+      });
+
+      // Single 522-byte write: "HEAD522_" (8B) + 505 'Z' + "_TAIL_END" (9B) = 522B
+      manager.writeInput(
+        ws,
+        s.id,
+        "python3 -c \"import os; os.write(1, b'HE'+b'AD522_' + b'Z'*505 + b'_TAIL'+b'_END\\n')\"\n",
+      );
+      await waitUntil(() => liveText.includes("_TAIL_END"), 2_000);
+      expect(liveText).toContain("HEAD522_");
+
+      const reattach = manager.subscribeSession(ws, s.id, 0, () => {});
+      expect(reattach.snapshot.historyTruncated).toBe(true);
+      const replayText = reattach.snapshot.history
+        .map((e) => Buffer.from(e.data, "base64").toString("utf8"))
+        .join("");
+      const replayBytes = reattach.snapshot.history.reduce(
+        (sum, e) => sum + Buffer.from(e.data, "base64").byteLength,
+        0,
+      );
+      expect(replayBytes).toBeGreaterThanOrEqual(384);
+      expect(replayBytes).toBeLessThanOrEqual(512);
+      expect(replayText).toContain("_TAIL_END");
 
       reattach.unsubscribe();
       sub.unsubscribe();
