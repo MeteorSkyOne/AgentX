@@ -23,6 +23,10 @@ interface RegisteredPlugin {
   opQueue: Promise<void>;
   /** Shared in-flight stop promise so concurrent stopPlugin() calls coalesce cleanly. */
   activeStop?: Promise<void>;
+  /** True once an active stop request has passed dependency checks (or mid-start cancel). */
+  stopAccepted: boolean;
+  /** Earlier deadline queued while activeStop is awaiting dependency checks. */
+  pendingStopDeadlineAt?: number;
   /** Set when stopPlugin() is requested while setup() is still running. */
   stopRequestedDuringStart: boolean;
 }
@@ -93,6 +97,7 @@ export class PluginEngine {
       scope: new PluginScope(manifest.id, this.logger),
       permissions: new Set(manifest.permissions),
       opQueue: Promise.resolve(),
+      stopAccepted: false,
       stopRequestedDuringStart: false,
     });
   }
@@ -131,16 +136,24 @@ export class PluginEngine {
   stopPlugin(pluginId: string, options: StopPluginOptions = {}): Promise<void> {
     const record = this.requirePlugin(pluginId);
     const deadlineAt = resolveDeadlineAt(options);
-    // Tighten any in-flight stop/rollback immediately even when coalescing onto activeStop.
-    record.scope.tightenShutdownDeadline(deadlineAt);
 
     if (record.activeStop) {
+      if (record.stopAccepted) {
+        record.scope.tightenShutdownDeadline(deadlineAt);
+      } else if (
+        deadlineAt !== undefined &&
+        (record.pendingStopDeadlineAt === undefined || deadlineAt < record.pendingStopDeadlineAt)
+      ) {
+        record.pendingStopDeadlineAt = deadlineAt;
+      }
       return record.activeStop;
     }
 
     // Signal cooperative cancellation if setup() is currently in flight.
     if (record.scope.getState() === "starting") {
       record.stopRequestedDuringStart = true;
+      record.stopAccepted = true;
+      record.scope.tightenShutdownDeadline(deadlineAt);
       void record.scope.quiesce({ timeoutMs: options.quiesceTimeoutMs, deadlineAt });
     }
 
@@ -150,6 +163,8 @@ export class PluginEngine {
     ).finally(() => {
       if (record.activeStop === stopPromise) {
         record.activeStop = undefined;
+        record.stopAccepted = false;
+        record.pendingStopDeadlineAt = undefined;
       }
     });
     record.activeStop = stopPromise;
@@ -314,7 +329,6 @@ export class PluginEngine {
     if (state === "stopped" || state === "registered") return;
 
     const deadlineAt = resolveDeadlineAt(options);
-    record.scope.tightenShutdownDeadline(deadlineAt);
 
     const activeDependents = this.findActiveDependents(pluginId);
     if (activeDependents.length > 0) {
@@ -334,6 +348,11 @@ export class PluginEngine {
         });
       }
     }
+
+    // Stop request is now accepted: apply any own and coalesced deadlines to this scope.
+    record.stopAccepted = true;
+    record.scope.tightenShutdownDeadline(deadlineAt);
+    record.scope.tightenShutdownDeadline(record.pendingStopDeadlineAt);
 
     // Three-phase shutdown: Quiesce (reject new work) -> Drain (finish in-flight) -> Dispose (LIFO).
     await this.transitionState(record, "draining");

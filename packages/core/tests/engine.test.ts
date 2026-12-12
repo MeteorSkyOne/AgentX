@@ -483,4 +483,41 @@ describe("PluginEngine lifecycle & topology", () => {
     expect(Date.now() - t1).toBeLessThan(250);
     expect(engine.getSnapshot("already-stopping").state).toBe("stopped");
   });
+
+  test("P2 (M1 R7): rejected stopPlugin with short timeout does NOT pollute provider's subsequent shutdown budget", async () => {
+    const engine = new PluginEngine({ logger: silentLogger });
+    let providerCleanupFinished = false;
+
+    engine.register(
+      makePlugin({ id: "provider", provides: ["svc"] }, async (ctx) => {
+        ctx.provide("svc", { ok: true });
+        await ctx.effect(() => async () => {
+          await Bun.sleep(50);
+          providerCleanupFinished = true;
+        });
+      }),
+    );
+    engine.register(
+      makePlugin({ id: "consumer", inject: { required: ["svc"], optional: [] } }, async () => {}),
+    );
+
+    await engine.startAll();
+
+    // Rejected stop with tiny 20ms timeout must NOT poison provider's shutdownDeadline!
+    await expect(engine.stopPlugin("provider", { totalTimeoutMs: 20 })).rejects.toThrow(
+      /active dependents/,
+    );
+
+    // Wait past the rejected 20ms deadline
+    await Bun.sleep(40);
+
+    // Subsequent clean shutdown with 500ms budget must allow provider's 50ms async cleanup to succeed!
+    const t0 = Date.now();
+    await engine.shutdownAll({ totalTimeoutMs: 500 });
+    const elapsed = Date.now() - t0;
+
+    expect(providerCleanupFinished).toBe(true);
+    expect(elapsed).toBeGreaterThanOrEqual(40);
+    expect(elapsed).toBeLessThan(300);
+  });
 });
