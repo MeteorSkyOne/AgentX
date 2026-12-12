@@ -47,6 +47,16 @@
         "zod": "^3.24.4",
       },
     },
+    "plugins/example-notes": {
+      "name": "@agentx/plugin-example-notes",
+      "version": "2.0.0",
+      "dependencies": {
+        "@agentx/plugin-sdk": "workspace:*",
+        "@agentx/protocol": "workspace:*",
+        "hono": "^4.7.10",
+        "zod": "^3.24.4",
+      },
+    },
     "plugins/runtime-claude": {
       "name": "@agentx/plugin-runtime-claude",
       "version": "2.0.0",
@@ -69,6 +79,8 @@
     "@agentx/core": ["@agentx/core@workspace:packages/core"],
 
     "@agentx/kernel": ["@agentx/kernel@workspace:packages/kernel"],
+
+    "@agentx/plugin-example-notes": ["@agentx/plugin-example-notes@workspace:plugins/example-notes"],
 
     "@agentx/plugin-runtime-claude": ["@agentx/plugin-runtime-claude@workspace:plugins/runtime-claude"],
 
