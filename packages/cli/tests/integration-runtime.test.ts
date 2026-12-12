@@ -6,6 +6,7 @@ import { createKernel } from "@agentx/kernel";
 import { createClaudeRuntimePlugin } from "@agentx/plugin-runtime-claude";
 import { createCodexRuntimePlugin } from "@agentx/plugin-runtime-codex";
 import { createFakeRuntimePlugin } from "@agentx/plugin-runtime-fake";
+import { createPiRuntimePlugin } from "@agentx/plugin-runtime-pi";
 import { definePlugin } from "@agentx/plugin-sdk";
 
 describe("Kernel + Real Runtimes Integration (M1 Review TDD)", () => {
@@ -1384,6 +1385,280 @@ for await (const chunk of Bun.stdin.stream()) {
       expect(entries.some((e) => e.result?.decision === "accept")).toBe(false);
     } finally {
       await kernel.shutdown();
+      for (const p of [mockScript, logFile]) {
+        try {
+          unlinkSync(p);
+        } catch {
+          // ignore
+        }
+      }
+    }
+  });
+
+  test("M2 Batch 2a: Pi runtime end-to-end with Kernel (hook abort turn-lock release, same-batch cancel declines queued dialog, and shutdown force-kill)", async () => {
+    const mockScript = join(tmpdir(), `mock-pi-kernel-${Date.now()}.ts`);
+    const logFile = join(tmpdir(), `mock-pi-kernel-${Date.now()}.log`);
+    await Bun.write(
+      mockScript,
+      `
+import { appendFileSync } from "node:fs";
+const logPath = ${JSON.stringify(logFile)};
+const decoder = new TextDecoder();
+let buf = "";
+let settleTimer = null;
+function send(o) {
+  process.stdout.write(JSON.stringify(o) + "\\n");
+}
+for await (const chunk of Bun.stdin.stream()) {
+  buf += decoder.decode(chunk);
+  let i;
+  while ((i = buf.indexOf("\\n")) >= 0) {
+    const line = buf.slice(0, i).trim();
+    buf = buf.slice(i + 1);
+    if (!line) continue;
+    const msg = JSON.parse(line);
+    if (msg.type === "extension_ui_response") {
+      appendFileSync(logPath, JSON.stringify({ kind: "ui_resp", id: msg.id, cancelled: msg.cancelled, confirmed: msg.confirmed }) + "\\n");
+      if (msg.id === "ask_abort_dialog") {
+        send({ type: "agent_settled", aborted: true });
+      }
+      continue;
+    }
+    const id = msg.id;
+    if (msg.type === "get_state") {
+      send({ id, type: "response", command: "get_state", success: true, data: { sessionId: "agentx-pi-k1", model: { provider: "openai", id: "gpt-5.4" }, thinkingLevel: "low" } });
+    } else if (msg.type === "new_session") {
+      send({ id, type: "response", command: "new_session", success: true, data: { cancelled: false } });
+    } else if (msg.type === "get_session_stats") {
+      send({ id, type: "response", command: "get_session_stats", success: true, data: {} });
+    } else if (msg.type === "abort") {
+      appendFileSync(logPath, JSON.stringify({ kind: "abort" }) + "\\n");
+      send({ id, type: "response", command: "abort", success: true, data: {} });
+      if (settleTimer) {
+        clearTimeout(settleTimer);
+        settleTimer = null;
+        send({ type: "agent_settled", aborted: true });
+      }
+    } else if (msg.type === "prompt") {
+      const prompt = msg.message ?? "";
+      send({ id, type: "response", command: "prompt", success: true, data: { disposition: "started" } });
+      if (prompt === "ASK_ABORT") {
+        send({ type: "extension_ui_request", id: "ask_abort_dialog", method: "confirm", title: "Abort me?" });
+      } else if (prompt === "BATCH_CANCEL") {
+        const batch = [
+          { type: "message_start", message: { role: "assistant" } },
+          { type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "a" } },
+          { type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "b" } },
+          { type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "c" } },
+          { type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "d" } },
+          { type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "e" } },
+          { type: "extension_ui_request", id: "queued_pi_dialog", method: "confirm", title: "Run dangerous cmd?" },
+        ];
+        settleTimer = setTimeout(() => {
+          settleTimer = null;
+          send({ type: "agent_settled", aborted: false });
+        }, 2000);
+        process.stdout.write(batch.map((m) => JSON.stringify(m)).join("\\n") + "\\n");
+      } else if (prompt === "HANG_SHUTDOWN") {
+        send({ type: "message_start", message: { role: "assistant" } });
+        send({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "PID=" + process.pid } });
+        // Ignore abort so shutdown must force-kill
+      } else {
+        const reply = "PI_OK:" + prompt;
+        send({ type: "message_start", message: { role: "assistant" } });
+        send({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: reply } });
+        send({ type: "message_end", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: reply }] } });
+        send({ type: "agent_settled", aborted: false });
+      }
+    }
+  }
+}
+`,
+    );
+
+    const kernel = createKernel({
+      dbPath: ":memory:",
+      setupToken: "tok-pi-k",
+      shutdownDrainTimeoutMs: 100,
+    });
+    kernel.engine.register(
+      createPiRuntimePlugin({
+        command: process.execPath,
+        prefixArgs: ["run", mockScript],
+        interruptTimeoutMs: 150,
+      }),
+    );
+    kernel.engine.register(
+      definePlugin({
+        manifest: {
+          id: "test-abort-pi-ask",
+          name: "Abort Pi Ask",
+          version: "1.0.0",
+          permissions: ["orchestrator:intercept"],
+        },
+        setup(ctx) {
+          ctx.hooks.use("inputRequest.beforeAsk", (payload, control) => {
+            const p = payload as { request?: { question?: string } };
+            if (p.request?.question?.includes("Abort me?")) {
+              control.abort("blocked by hook");
+            }
+          });
+        },
+      }),
+    );
+
+    let hangPid = 0;
+    const isPidAlive = (pid: number): boolean => {
+      try {
+        process.kill(pid, 0);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    try {
+      await kernel.start();
+      const { org, user } = await kernel.auth.setupAdmin({
+        setupToken: "tok-pi-k",
+        username: "admin",
+        displayName: "Admin",
+        password: "password123",
+      });
+      const ws = kernel.chat.createWorkspace({
+        orgId: org.id,
+        name: "PiKWS",
+        path: tmpdir(),
+        createdBy: user.id,
+      });
+      const prj = kernel.chat.createProject({
+        orgId: org.id,
+        name: "PiKPrj",
+        workspaceId: ws.id,
+        createdBy: user.id,
+      });
+      const ch = kernel.chat.createChannel({
+        orgId: org.id,
+        projectId: prj.id,
+        type: "text",
+        name: "pi-k",
+      });
+      const agent = kernel.chat.createAgent({
+        orgId: org.id,
+        kind: "pi",
+        name: "PiKernel",
+        handle: "pikernel",
+        configWorkspaceId: ws.id,
+      });
+      kernel.chat.setConversationMembers("channel", ch.id, [{ agentId: agent.id }]);
+
+      // 1. Hook aborting inputRequest must cancel pending dialog & release turn lock
+      await kernel.orchestrator.sendMessage({
+        orgId: org.id,
+        conversationType: "channel",
+        conversationId: ch.id,
+        senderId: user.id,
+        body: "ASK_ABORT",
+      });
+      expect(await kernel.orchestrator.waitForIdle(2_000)).toBe(true);
+
+      await kernel.orchestrator.sendMessage({
+        orgId: org.id,
+        conversationType: "channel",
+        conversationId: ch.id,
+        senderId: user.id,
+        body: "after-pi-hook-abort",
+      });
+      expect(await kernel.orchestrator.waitForIdle(2_000)).toBe(true);
+      expect(
+        kernel.chat
+          .listMessages("channel", ch.id)
+          .some((m) => m.body.includes("PI_OK:after-pi-hook-abort")),
+      ).toBe(true);
+
+      // 2. Kernel cancelRun on 1st delta in same stdout batch declines queued dialog with zero confirm
+      let canceledBatch = false;
+      const batchTerminals: string[] = [];
+      const unsubBatch = kernel.engine.events.subscribe("run.delta", "test-pi-batch", () => {
+        if (!canceledBatch) {
+          canceledBatch = true;
+          void kernel.orchestrator.cancelRun("channel", ch.id, agent.id);
+        }
+      });
+      const unsubBatchTerms = (["run.completed", "run.canceled", "run.failed"] as const).map(
+        (evt) =>
+          kernel.engine.events.subscribe(evt, "test-pi-batch", () => {
+            batchTerminals.push(evt);
+          }),
+      );
+      await kernel.orchestrator.sendMessage({
+        orgId: org.id,
+        conversationType: "channel",
+        conversationId: ch.id,
+        senderId: user.id,
+        body: "BATCH_CANCEL",
+      });
+      expect(await kernel.orchestrator.waitForIdle(3_000)).toBe(true);
+      unsubBatch();
+      for (const u of unsubBatchTerms) u();
+      await Bun.sleep(40);
+
+      expect(batchTerminals).toEqual(["run.canceled"]);
+      const logEntries = (await Bun.file(logFile).text())
+        .trim()
+        .split("\n")
+        .filter(Boolean)
+        .map(
+          (l) =>
+            JSON.parse(l) as {
+              kind: string;
+              id?: string;
+              cancelled?: boolean;
+              confirmed?: boolean;
+            },
+        );
+      expect(logEntries.find((e) => e.id === "queued_pi_dialog")?.cancelled).toBe(true);
+      expect(logEntries.some((e) => e.confirmed === true)).toBe(false);
+
+      // 3. Unresponsive pi subprocess force-killed on shutdown BEFORE DB close with single run.canceled
+      let resolveDelta!: () => void;
+      const gotDelta = new Promise<void>((r) => {
+        resolveDelta = r;
+      });
+      const sdTerminals: string[] = [];
+      kernel.engine.events.subscribe("run.delta", "test-pi-sd", (raw) => {
+        const m = (raw as { text?: string }).text?.match(/PID=(\d+)/);
+        if (m?.[1]) {
+          hangPid = Number(m[1]);
+          resolveDelta();
+        }
+      });
+      for (const evt of ["run.completed", "run.canceled", "run.failed"] as const) {
+        kernel.engine.events.subscribe(evt, "test-pi-sd", () => {
+          sdTerminals.push(evt);
+        });
+      }
+      await kernel.orchestrator.sendMessage({
+        orgId: org.id,
+        conversationType: "channel",
+        conversationId: ch.id,
+        senderId: user.id,
+        body: "HANG_SHUTDOWN",
+      });
+      await gotDelta;
+      expect(hangPid).toBeGreaterThan(0);
+
+      await kernel.shutdown();
+      expect(isPidAlive(hangPid)).toBe(false);
+      expect(kernel.orchestrator.listActiveRuns("channel", ch.id)).toEqual([]);
+      expect(sdTerminals).toEqual(["run.canceled"]);
+    } finally {
+      if (hangPid > 0) {
+        try {
+          process.kill(-hangPid, "SIGKILL");
+        } catch {
+          // ignore
+        }
+      }
       for (const p of [mockScript, logFile]) {
         try {
           unlinkSync(p);

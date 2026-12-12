@@ -15,6 +15,7 @@
     "@agentx/plugin-runtime-claude": "workspace:*",
     "@agentx/plugin-runtime-codex": "workspace:*",
     "@agentx/plugin-runtime-fake": "workspace:*",
+    "@agentx/plugin-runtime-pi": "workspace:*",
     "@agentx/plugin-sdk": "workspace:*",
     "@agentx/web-core": "workspace:*"
   },

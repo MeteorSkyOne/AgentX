@@ -19,6 +19,7 @@
         "@agentx/plugin-runtime-claude": "workspace:*",
         "@agentx/plugin-runtime-codex": "workspace:*",
         "@agentx/plugin-runtime-fake": "workspace:*",
+        "@agentx/plugin-runtime-pi": "workspace:*",
         "@agentx/plugin-sdk": "workspace:*",
         "@agentx/web-core": "workspace:*",
       },
@@ -132,6 +133,15 @@
         "@agentx/protocol": "workspace:*",
       },
     },
+    "plugins/runtime-pi": {
+      "name": "@agentx/plugin-runtime-pi",
+      "version": "2.0.0",
+      "dependencies": {
+        "@agentx/plugin-sdk": "workspace:*",
+        "@agentx/protocol": "workspace:*",
+        "zod": "^3.24.4",
+      },
+    },
   },
   "packages": {
     "@agentx/cli": ["@agentx/cli@workspace:packages/cli"],
@@ -147,6 +157,8 @@
     "@agentx/plugin-runtime-codex": ["@agentx/plugin-runtime-codex@workspace:plugins/runtime-codex"],
 
     "@agentx/plugin-runtime-fake": ["@agentx/plugin-runtime-fake@workspace:plugins/runtime-fake"],
+
+    "@agentx/plugin-runtime-pi": ["@agentx/plugin-runtime-pi@workspace:plugins/runtime-pi"],
 
     "@agentx/plugin-sdk": ["@agentx/plugin-sdk@workspace:packages/plugin-sdk"],
 
