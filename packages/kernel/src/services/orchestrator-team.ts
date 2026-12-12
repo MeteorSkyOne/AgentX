@@ -14,7 +14,7 @@ import {
 } from "./orchestrator-team-protocol.ts";
 
 export interface TeamTurnResult {
-  status: "completed" | "canceled" | "failed" | "skipped_removed";
+  status: "completed" | "canceled" | "failed" | "skipped_removed" | "skipped_leader_removed";
   messageId?: string;
   body: string;
 }
@@ -23,6 +23,7 @@ export interface TeamStepRequest {
   rootMessage: Message;
   member: ResolvedConversationMember;
   resolveMember: () => ResolvedConversationMember | null;
+  isLeaderActive?: () => boolean;
   prompt: string;
   runtimeContext: string;
   team?: TeamMetadata;
@@ -129,18 +130,18 @@ export async function runTeamCollaborationSession(
       break;
     }
 
-    const batchItems: Array<{
-      target: ResolvedConversationMember;
-      prompt: string;
-      sourceMessageId: string;
-    }> = [];
+    const batchNumber = batchesUsed + 1;
+    let batchStarted = false;
+    let executedInBatch = 0;
     let vetoedCount = 0;
     let skippedRemovedCount = 0;
+    let hitRunBudget = false;
 
     for (const handoff of handoffs) {
       if (signal.aborted || isShuttingDown()) return;
+      if (!resolveMember(leader.agent.id)) return;
       if (runsUsed >= budget.maxRuns) {
-        stopReason = "team run budget reached";
+        hitRunBudget = true;
         break;
       }
 
@@ -163,7 +164,7 @@ export async function runTeamCollaborationSession(
           toAgentId: activeTarget.agent.id,
           toHandle: activeTarget.agent.handle,
           prompt: handoff.prompt,
-          turn: batchesUsed + 1,
+          turn: batchNumber,
           batchesUsed,
           runsUsed,
           maxBatches: budget.maxBatches,
@@ -178,57 +179,62 @@ export async function runTeamCollaborationSession(
         throw err;
       }
 
-      batchItems.push({
-        target: activeTarget,
-        prompt: effectivePrompt,
-        sourceMessageId: handoff.sourceMessageId,
-      });
-      runsUsed += 1;
-    }
-
-    if (signal.aborted || isShuttingDown()) return;
-    if (batchItems.length === 0) {
-      if (vetoedCount > 0) stopReason = "handoffs vetoed by plugin";
-      else if (skippedRemovedCount > 0) {
-        stopReason = "requested team members are no longer in this conversation";
-      }
-      break;
-    }
-
-    batchesUsed += 1;
-    for (const item of batchItems) {
       if (signal.aborted || isShuttingDown()) return;
       if (!resolveMember(leader.agent.id)) return;
+
       const workerTeam = makeTeamMetadata({
         sessionId,
         rootMessageId: rootMessage.id,
         leaderAgentId: leader.agent.id,
         phase: "discussion",
-        turn: batchesUsed,
-        sourceMessageId: item.sourceMessageId,
+        turn: batchNumber,
+        sourceMessageId: handoff.sourceMessageId,
       });
       const workerResult = await executeStep({
         rootMessage,
-        member: item.target,
-        resolveMember: () => resolveMember(item.target.agent.id),
-        prompt: item.prompt,
+        member: activeTarget,
+        resolveMember: () => resolveMember(activeTarget.agent.id),
+        isLeaderActive: () => Boolean(resolveMember(leader.agent.id)),
+        prompt: effectivePrompt,
         runtimeContext: buildTeamProtocolContext({
           rootMessage,
           roster,
           leader,
-          speaker: item.target,
+          speaker: activeTarget,
           budget,
-          runsUsed,
-          batchesUsed,
+          runsUsed: runsUsed + 1,
+          batchesUsed: batchNumber,
         }),
         team: workerTeam,
         signal,
       });
+
+      if (workerResult.status === "skipped_leader_removed") {
+        return;
+      }
       if (workerResult.status === "skipped_removed") {
-        runsUsed = Math.max(0, runsUsed - 1);
+        skippedRemovedCount += 1;
         continue;
       }
-      appendTranscript(item.target, workerResult);
+      if (!batchStarted) {
+        batchStarted = true;
+        batchesUsed = batchNumber;
+      }
+      runsUsed += 1;
+      executedInBatch += 1;
+      appendTranscript(activeTarget, workerResult);
+    }
+
+    if (signal.aborted || isShuttingDown()) return;
+    if (!resolveMember(leader.agent.id)) return;
+    if (executedInBatch === 0) {
+      if (vetoedCount > 0) stopReason = "handoffs vetoed by plugin";
+      else if (skippedRemovedCount > 0) {
+        stopReason = "requested team members are no longer in this conversation";
+      } else if (hitRunBudget) {
+        stopReason = "team run budget reached";
+      }
+      break;
     }
 
     if (signal.aborted || isShuttingDown()) return;

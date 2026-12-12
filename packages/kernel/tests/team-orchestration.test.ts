@@ -189,6 +189,7 @@ describe("M2 Batch 3b: Orchestrator Team Collaboration (TDD)", () => {
       "@qa inside tilde fence must be ignored",
       "~~~",
       "> @dev inside blockquote must be ignored",
+      "",
       "@lead self-handoff must be ignored",
       "@unknown unknown handle must be ignored",
       "@dev: Implement the feature",

@@ -177,6 +177,7 @@ export async function launchDiscussTeam(deps: {
   input: SendMessageInput;
   targetHandles: string[];
   prompt: string;
+  startsOnNewLine?: boolean;
 }): Promise<Message> {
   const {
     engine,
@@ -189,6 +190,7 @@ export async function launchDiscussTeam(deps: {
     input,
     targetHandles,
     prompt,
+    startsOnNewLine,
   } = deps;
 
   const members = chat
@@ -204,7 +206,7 @@ export async function launchDiscussTeam(deps: {
     conversationId: input.conversationId,
     senderType: "user",
     senderId: input.senderId,
-    body: formatDiscussMessageBody(roster, prompt),
+    body: formatDiscussMessageBody(roster, prompt, startsOnNewLine),
     replyToId: input.replyToId ?? null,
   });
   await engine.events.emit("message.created", {
@@ -277,6 +279,9 @@ export async function executeSerializedTeamStep(deps: {
   try {
     if (isShuttingDown() || req.signal.aborted) {
       return { status: "canceled", body: "" };
+    }
+    if (req.isLeaderActive && !req.isLeaderActive()) {
+      return { status: "skipped_leader_removed", body: "" };
     }
     const freshMember = req.resolveMember();
     if (!freshMember) {

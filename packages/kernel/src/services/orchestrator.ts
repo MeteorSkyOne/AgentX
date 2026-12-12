@@ -147,6 +147,7 @@ export class OrchestratorService {
         input,
         targetHandles: discuss.targetHandles,
         prompt: discuss.prompt,
+        startsOnNewLine: discuss.startsOnNewLine,
       });
     }
     if (trimmed.startsWith("/")) {

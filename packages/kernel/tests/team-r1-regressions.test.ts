@@ -322,6 +322,66 @@ describe("M2 Batch 3b R1 regressions (TDD)", () => {
     expect(parsedInline).toHaveLength(1);
     expect(parsedInline[0]?.prompt).toBe("real task");
 
+    // R2 P1 #2: CommonMark block-level code filtering (4-space fake close, list fence, 4-space code block)
+    const fourSpaceFakeClose = ["```text", "    ```", "@dev example only", "```"].join("\n");
+    expect(parseTeamHandoffs(roster, "agt_lead", "m7", fourSpaceFakeClose)).toHaveLength(0);
+
+    const threeSpaceValidClose = ["```text", "   ```", "@dev real after 3-space close"].join("\n");
+    const parsedThreeSpace = parseTeamHandoffs(roster, "agt_lead", "m8", threeSpaceValidClose);
+    expect(parsedThreeSpace).toHaveLength(1);
+    expect(parsedThreeSpace[0]?.prompt).toBe("real after 3-space close");
+
+    const listFencedBlock = ["- ```text", "  @dev example inside list fence", "  ```"].join("\n");
+    expect(parseTeamHandoffs(roster, "agt_lead", "m9", listFencedBlock)).toHaveLength(0);
+
+    const orderedListFenced = ["1. ```text", "   @dev ordered list fence", "   ```"].join("\n");
+    expect(parseTeamHandoffs(roster, "agt_lead", "m10", orderedListFenced)).toHaveLength(0);
+
+    const fourSpaceIndentedCode = ["Intro paragraph.", "", "    @dev indented code block"].join(
+      "\n",
+    );
+    expect(parseTeamHandoffs(roster, "agt_lead", "m11", fourSpaceIndentedCode)).toHaveLength(0);
+
+    const twoSpaceRealHandoff = ["  @dev two-space real handoff"].join("\n");
+    const parsedTwoSpace = parseTeamHandoffs(roster, "agt_lead", "m12", twoSpaceRealHandoff);
+    expect(parsedTwoSpace).toHaveLength(1);
+    expect(parsedTwoSpace[0]?.prompt).toBe("two-space real handoff");
+
+    const listFenceThenReal = [
+      "- ```text",
+      "  @dev example inside list fence",
+      "  ```",
+      "@dev real after list fence",
+    ].join("\n");
+    const parsedListThenReal = parseTeamHandoffs(roster, "agt_lead", "m13", listFenceThenReal);
+    expect(parsedListThenReal).toHaveLength(1);
+    expect(parsedListThenReal[0]?.prompt).toBe("real after list fence");
+
+    // R2 P2 #2: /discuss targets only on command first line; next-line @decorator & leading code fence preserved
+    const decoratorNextLine = ["/discuss @lead @dev", "@decorator", "def f():", "    pass"].join(
+      "\n",
+    );
+    const parsedDec = parseDiscussCommand(decoratorNextLine);
+    expect(parsedDec.isDiscuss).toBe(true);
+    expect(parsedDec.targetHandles).toEqual(["lead", "dev"]);
+    expect(parsedDec.prompt).toBe(["@decorator", "def f():", "    pass"].join("\n"));
+    expect(formatDiscussMessageBody(roster, parsedDec.prompt, parsedDec.startsOnNewLine)).toBe(
+      ["@lead @dev", "@decorator", "def f():", "    pass"].join("\n"),
+    );
+
+    const fenceNextLine = [
+      "/discuss @lead @dev",
+      "```python",
+      "if foo:",
+      "    print(1)",
+      "```",
+    ].join("\n");
+    const parsedFence = parseDiscussCommand(fenceNextLine);
+    expect(parsedFence.targetHandles).toEqual(["lead", "dev"]);
+    expect(formatDiscussMessageBody(roster, parsedFence.prompt, parsedFence.startsOnNewLine)).toBe(
+      ["@lead @dev", "```python", "if foo:", "    print(1)", "```"].join("\n"),
+    );
+
     // P2 #2: multiline /discuss preserves newlines, Python indentation, and @decorators in body
     const multilineInput = [
       "/discuss @lead @dev review this code:",
@@ -659,6 +719,141 @@ describe("M2 Batch 3b R1 regressions (TDD)", () => {
       expect(((await cancelWhole.json()) as { canceled: number }).canceled).toBe(1);
       expect(await env.kernel.orchestrator.waitForIdle(2_000)).toBe(true);
       expect(env.rtLead.getInterruptCalls()).toBe(1);
+
+      // R2 P2 #2 via HTTP: /discuss with next-line @decorator and next-line code fence
+      const decHttp = await env.kernel.httpApp.request(
+        `/api/core/conversations/channel/${channel.id}/messages`,
+        {
+          method: "POST",
+          headers,
+          body: JSON.stringify({
+            body: ["/discuss @lead @dev", "@decorator", "def f():", "    pass"].join("\n"),
+          }),
+        },
+      );
+      expect(decHttp.status).toBe(201);
+      const decSaved = (await decHttp.json()) as { body: string };
+      expect(decSaved.body).toBe(["@lead @dev", "@decorator", "def f():", "    pass"].join("\n"));
+      const decTurn = await env.rtLead.waitForTurn(2);
+      expect(decTurn.prompt).toBe(["@lead @dev", "@decorator", "def f():", "    pass"].join("\n"));
+      decTurn.resolveTurn("completed", "Reviewed decorator");
+      expect(await env.kernel.orchestrator.waitForIdle(2_000)).toBe(true);
+    } finally {
+      await env.cleanup();
+    }
+  });
+
+  test("R2 P1 #1 & P2 #1: leader removal while worker waits stops dispatch, and removed worker reclaims budget for next handoff", async () => {
+    const env = setupTeamEnv();
+    try {
+      const { channel, lead, dev, extra, wsOld, headers } = await env.authReady;
+
+      // Part 1 (R2 P1 #1): Leader removed WHILE worker (dev) is waiting for its busy slot -> dev must NOT run Team step
+      await env.kernel.httpApp.request(`/api/core/conversations/channel/${channel.id}/messages`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ body: "@dev busy before leader removed" }),
+      });
+      const devBusy = await env.rtDev.waitForTurn(0);
+
+      const discuss1 = await env.kernel.httpApp.request(
+        `/api/core/conversations/channel/${channel.id}/messages`,
+        {
+          method: "POST",
+          headers,
+          body: JSON.stringify({ body: "/discuss @lead @dev Team task leader removed" }),
+        },
+      );
+      expect(discuss1.status).toBe(201);
+      const lead1 = await env.rtLead.waitForTurn(0);
+      lead1.resolveTurn("completed", "@dev delegated while busy");
+      await Bun.sleep(25);
+
+      // Remove Leader while dev is still waiting for its busy slot
+      const rmLead = await env.kernel.httpApp.request(`/api/core/channels/${channel.id}/members`, {
+        method: "PUT",
+        headers,
+        body: JSON.stringify({
+          members: [{ agentId: dev.id, runWorkspaceId: wsOld.id }],
+        }),
+      });
+      expect(rmLead.status).toBe(200);
+
+      devBusy.resolveTurn("completed", "ordinary finished");
+      expect(await env.kernel.orchestrator.waitForIdle(2_000)).toBe(true);
+      // Dev ONLY ran ordinary turn #0; Team Worker turn NEVER started, nor Leader Decision!
+      expect(env.rtDev.turns).toHaveLength(1);
+      expect(env.rtLead.turns).toHaveLength(1);
+
+      // Part 2 (R2 P2 #1): teamMaxBatches=2, teamMaxRuns=2; Leader delegates to @dev and @extra.
+      // Dev is removed WHILE waiting for its busy slot -> reclaimed run budget MUST run @extra (then forced summary)!
+      await env.kernel.httpApp.request(`/api/core/channels/${channel.id}/members`, {
+        method: "PUT",
+        headers,
+        body: JSON.stringify({
+          members: [
+            { agentId: lead.id, runWorkspaceId: wsOld.id },
+            { agentId: dev.id, runWorkspaceId: wsOld.id },
+            { agentId: extra.id, runWorkspaceId: wsOld.id },
+          ],
+        }),
+      });
+      const patchBudget = await env.kernel.httpApp.request(
+        `/api/core/channels/${channel.id}/settings`,
+        {
+          method: "PATCH",
+          headers,
+          body: JSON.stringify({ teamMaxBatches: 2, teamMaxRuns: 2 }),
+        },
+      );
+      expect(patchBudget.status).toBe(200);
+
+      await env.kernel.httpApp.request(`/api/core/conversations/channel/${channel.id}/messages`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ body: "@dev busy before reclaim" }),
+      });
+      const devBusy2 = await env.rtDev.waitForTurn(1);
+
+      const discuss2 = await env.kernel.httpApp.request(
+        `/api/core/conversations/channel/${channel.id}/messages`,
+        {
+          method: "POST",
+          headers,
+          body: JSON.stringify({ body: "/discuss @lead @dev @extra Reclaim budget test" }),
+        },
+      );
+      expect(discuss2.status).toBe(201);
+      const lead2 = await env.rtLead.waitForTurn(1);
+      lead2.resolveTurn("completed", "@dev task A\n@extra task B");
+      await Bun.sleep(25);
+
+      // Remove dev while waiting for its slot
+      const rmDev = await env.kernel.httpApp.request(`/api/core/channels/${channel.id}/members`, {
+        method: "PUT",
+        headers,
+        body: JSON.stringify({
+          members: [
+            { agentId: lead.id, runWorkspaceId: wsOld.id },
+            { agentId: extra.id, runWorkspaceId: wsOld.id },
+          ],
+        }),
+      });
+      expect(rmDev.status).toBe(200);
+
+      devBusy2.resolveTurn("completed", "ordinary 2 finished");
+      // Reclaimed budget must dispatch @extra for task B!
+      const extraTurn = await env.rtExtra.waitForTurn(0);
+      expect(extraTurn.prompt).toBe("task B");
+      extraTurn.resolveTurn("completed", "extra completed task B");
+
+      // Now runsUsed === 2 === teamMaxRuns -> Forced Summary on Leader (NOT Decision!)
+      const leadForcedSummary = await env.rtLead.waitForTurn(2);
+      expect(leadForcedSummary.prompt).toContain("Stop reason: team run budget reached");
+      leadForcedSummary.resolveTurn("completed", "Forced summary with extra result");
+      expect(await env.kernel.orchestrator.waitForIdle(2_000)).toBe(true);
+      expect(env.rtDev.turns).toHaveLength(2);
+      expect(env.rtExtra.turns).toHaveLength(1);
     } finally {
       await env.cleanup();
     }

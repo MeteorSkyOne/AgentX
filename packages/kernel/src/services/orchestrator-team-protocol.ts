@@ -29,6 +29,7 @@ export interface ParsedDiscussCommand {
   isDiscuss: boolean;
   targetHandles: string[];
   prompt: string;
+  startsOnNewLine?: boolean;
 }
 
 export interface TeamBeforeHandoffPayload {
@@ -85,8 +86,8 @@ export function normalizeTeamBudget(
   return { maxBatches, maxRuns: Math.max(maxBatches, rawMaxRuns) };
 }
 
-const DISCUSS_CMD_RE = /^[ \t\r\n]*\/discuss(?=$|\s)/i;
-const LEADING_HANDLE_RE = /^[ \t\r\n]+@([a-zA-Z0-9][a-zA-Z0-9_-]*)(?=$|\s)/;
+const DISCUSS_CMD_RE = /^[ \t\r\n]*\/discuss(?=$|[ \t\r\n])/i;
+const SAME_LINE_HANDLE_RE = /^[ \t]+@([a-zA-Z0-9][a-zA-Z0-9_-]*)(?=$|[ \t\r\n])/;
 
 export function parseDiscussCommand(body: string): ParsedDiscussCommand {
   const cmdMatch = DISCUSS_CMD_RE.exec(body);
@@ -97,19 +98,23 @@ export function parseDiscussCommand(body: string): ParsedDiscussCommand {
   let cursor = cmdMatch[0].length;
   const targetHandles: string[] = [];
   while (cursor < body.length) {
-    const m = LEADING_HANDLE_RE.exec(body.slice(cursor));
+    const m = SAME_LINE_HANDLE_RE.exec(body.slice(cursor));
     if (!m?.[1]) break;
     targetHandles.push(m[1].toLowerCase());
     cursor += m[0].length;
   }
 
   let rest = body.slice(cursor).trimEnd();
+  let startsOnNewLine = false;
   if (/^[ \t]*\r?\n/.test(rest)) {
-    rest = rest.replace(/^[ \t]*(?:\r?\n)+/, "");
+    startsOnNewLine = true;
+    rest = rest.replace(/^[ \t]*\r?\n/, "");
   } else {
     rest = rest.replace(/^[ \t]+/, "");
   }
-  return { isDiscuss: true, targetHandles, prompt: rest };
+  return startsOnNewLine
+    ? { isDiscuss: true, targetHandles, prompt: rest, startsOnNewLine: true }
+    : { isDiscuss: true, targetHandles, prompt: rest };
 }
 
 export function resolveDiscussTargets(
@@ -150,13 +155,16 @@ export function resolveDiscussTargets(
   return targets;
 }
 
+const NEWLINE_BODY_START_RE = /^[ \t]|^(?:`{3,}|~{3,})|^@/;
+
 export function formatDiscussMessageBody(
   targets: ResolvedConversationMember[],
   prompt: string,
+  startsOnNewLine = false,
 ): string {
   const handles = targets.map((t) => `@${t.agent.handle}`);
   const trimmedEnd = prompt.trimEnd();
-  const sep = /^[ \t]/.test(trimmedEnd) ? "\n" : " ";
+  const sep = startsOnNewLine || NEWLINE_BODY_START_RE.test(trimmedEnd) ? "\n" : " ";
   return `${handles.join(" ")}${sep}${trimmedEnd}`;
 }
 
@@ -213,15 +221,32 @@ function parseHandoffLine(line: string): { handle: string; task: string } | null
   return { handle, task };
 }
 
-const FENCE_OPEN_RE = /^(`{3,}|~{3,})(.*)$/;
+const BLOCK_HTML_START_RE = /^<(?:pre|code|script|style|!--)/i;
 
-function isFenceClose(trimmed: string, fenceChar: "`" | "~", fenceLen: number): boolean {
-  if (!trimmed.startsWith(fenceChar)) return false;
-  let count = 0;
-  while (count < trimmed.length && trimmed[count] === fenceChar) {
-    count += 1;
-  }
-  return count >= fenceLen && trimmed.slice(count).trim().length === 0;
+/**
+ * Strips CommonMark code blocks (fenced, nested, list-embedded, and 4-space/tab indented),
+ * blockquotes, tables, and block HTML while preserving top-level prose lines for handoff parsing.
+ */
+function stripMarkdownNonHandoffBlocks(body: string): string {
+  return Bun.markdown.render(body, {
+    code: () => "\n",
+    blockquote: () => "\n",
+    heading: (children) => `# ${children}\n`,
+    html: (children) =>
+      children.includes("\n") || BLOCK_HTML_START_RE.test(children.trim()) ? "\n" : children,
+    hr: () => "\n",
+    table: () => "\n",
+    list: (children) => `${children}\n`,
+    listItem: (children) => `- ${children}\n`,
+    paragraph: (children) => `${children}\n`,
+    text: (children) => children,
+    codespan: (children) => `\`${children}\``,
+    strong: (children) => `**${children}**`,
+    emphasis: (children) => `*${children}*`,
+    strikethrough: (children) => `~~${children}~~`,
+    link: (children, { href }) => (children === href ? children : `[${children}](${href})`),
+    image: (children, { src }) => `![${children}](${src})`,
+  });
 }
 
 export function parseTeamHandoffs(
@@ -238,29 +263,8 @@ export function parseTeamHandoffs(
   }
 
   const raw: TeamHandoff[] = [];
-  let fenceChar: "`" | "~" | null = null;
-  let fenceLen = 0;
-  for (const originalLine of body.split(/\r?\n/)) {
-    const trimmed = originalLine.trim();
-    if (fenceChar !== null) {
-      if (isFenceClose(trimmed, fenceChar, fenceLen)) {
-        fenceChar = null;
-        fenceLen = 0;
-      }
-      continue;
-    }
-    const open = FENCE_OPEN_RE.exec(trimmed);
-    if (open?.[1]) {
-      const ch = open[1][0] === "~" ? "~" : "`";
-      const info = open[2] ?? "";
-      // CommonMark: backtick fence info strings cannot contain backticks (inline code span).
-      if (ch === "~" || !info.includes("`")) {
-        fenceChar = ch;
-        fenceLen = open[1].length;
-        continue;
-      }
-    }
-    if (trimmed.startsWith(">")) continue;
+  const prose = stripMarkdownNonHandoffBlocks(body);
+  for (const originalLine of prose.split(/\r?\n/)) {
     const leftTrimmed = originalLine.replace(/^[ \t]+/, "");
     if (!leftTrimmed.startsWith("@")) continue;
 
