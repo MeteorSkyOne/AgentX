@@ -285,13 +285,13 @@ export class ScheduledTaskStore {
       finishedAt: number;
     },
     nextRunAt: number | null,
-  ): void {
-    this.sql.transaction((tx) => {
-      tx.run(
+  ): boolean {
+    return this.sql.transaction((tx) => {
+      const updated = tx.run(
         `UPDATE p_scheduler_runs
          SET status = ?, error = ?, exit_code = ?, stdout = ?, stderr = ?,
              output_truncated = ?, message_id = ?, thread_id = ?, finished_at = ?
-         WHERE id = ?`,
+         WHERE id = ? AND status = 'running'`,
         run.status,
         run.error,
         run.exitCode,
@@ -303,6 +303,9 @@ export class ScheduledTaskStore {
         run.finishedAt,
         run.id,
       );
+      if (updated.changes === 0) {
+        return false;
+      }
       tx.run(
         `UPDATE p_scheduler_tasks
          SET last_run_status = CASE WHEN last_run_id = ? THEN ? ELSE last_run_status END,
@@ -318,6 +321,7 @@ export class ScheduledTaskStore {
         Date.now(),
         run.taskId,
       );
+      return true;
     });
   }
 

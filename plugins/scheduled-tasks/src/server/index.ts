@@ -20,9 +20,8 @@ export interface ScheduledTasksPluginOptions {
 }
 
 function resolveDefaultShellEnabled(): boolean {
-  const envVal = process.env.AGENTX_SCHEDULED_SHELL_ENABLED?.trim().toLowerCase();
-  if (envVal === "0" || envVal === "false" || envVal === "no") return false;
-  return true;
+  const value = process.env.AGENTX_SCHEDULED_SHELL_ENABLED?.trim().toLowerCase();
+  return value === "1" || value === "true" || value === "yes";
 }
 
 export function createScheduledTasksPlugin(options: ScheduledTasksPluginOptions = {}) {

@@ -51,9 +51,12 @@ def main() -> None:
     os.makedirs(ws_e2e_dir, exist_ok=True)
     db_path = os.path.join(tmp_dir, "agentx.db")
 
+    e2e_env = os.environ.copy()
+    e2e_env["AGENTX_SCHEDULED_SHELL_ENABLED"] = "true"
     proc = subprocess.Popen(
         [BINARY, "start", "--port", str(port), "--host", "127.0.0.1", "--db", db_path],
         cwd="/tmp",
+        env=e2e_env,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,

@@ -19,7 +19,67 @@ async function waitFor<T>(fn: () => T | Promise<T>, pred: (v: T) => boolean, tim
 }
 
 describe("M3 Batch 2: Kernel + @agentx/plugin-scheduled-tasks full-stack integration (TDD)", () => {
+  test("blocks shell tasks by default when AGENTX_SCHEDULED_SHELL_ENABLED is unset in real Kernel", async () => {
+    const base = mkdtempSync(join(tmpdir(), "agentx-sched-default-off-"));
+    const dbPath = join(base, "agentx.db");
+    const wsDir = join(base, "ws");
+    const { mkdirSync } = await import("node:fs");
+    mkdirSync(wsDir, { recursive: true });
+    const prevEnv = process.env.AGENTX_SCHEDULED_SHELL_ENABLED;
+    delete process.env.AGENTX_SCHEDULED_SHELL_ENABLED;
+    const kernel = await assembleAgentX({ dbPath, setupToken: "sched-off" });
+    await kernel.start();
+    try {
+      const setup = await kernel.auth.setupAdmin({
+        setupToken: "sched-off",
+        username: "alice",
+        displayName: "Alice",
+        password: "password123",
+        orgName: "Org Off",
+      });
+      const ws = kernel.chat.createWorkspace({
+        orgId: setup.org.id,
+        name: "WS",
+        path: wsDir,
+        createdBy: setup.user.id,
+      });
+      const project = kernel.chat.createProject({
+        orgId: setup.org.id,
+        name: "OffProj",
+        workspaceId: ws.id,
+        createdBy: setup.user.id,
+      });
+      const res = await kernel.httpApp.request(
+        `/api/plugins/scheduled-tasks/projects/${project.id}/tasks`,
+        {
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${setup.token}`,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({
+            name: "Should Reject Default Off",
+            kind: "shell_command",
+            schedule: "@daily",
+            command: "echo no",
+          }),
+        },
+      );
+      expect(res.status).toBe(403);
+    } finally {
+      await kernel.shutdown();
+      if (prevEnv === undefined) {
+        delete process.env.AGENTX_SCHEDULED_SHELL_ENABLED;
+      } else {
+        process.env.AGENTX_SCHEDULED_SHELL_ENABLED = prevEnv;
+      }
+      rmSync(base, { recursive: true, force: true });
+    }
+  });
+
   test("executes real agent_prompt, forum_post, and admin-scoped shell tasks with SQLite persistence across restarts and UI slot registration", async () => {
+    const prevShellEnv = process.env.AGENTX_SCHEDULED_SHELL_ENABLED;
+    process.env.AGENTX_SCHEDULED_SHELL_ENABLED = "true";
     const base = mkdtempSync(join(tmpdir(), "agentx-sched-int-"));
     const dbPath = join(base, "agentx.db");
     const wsDir = join(base, "ws");
@@ -288,6 +348,11 @@ describe("M3 Batch 2: Kernel + @agentx/plugin-scheduled-tasks full-stack integra
         ).toBe(false);
       } finally {
         await kernel2.shutdown();
+        if (prevShellEnv === undefined) {
+          delete process.env.AGENTX_SCHEDULED_SHELL_ENABLED;
+        } else {
+          process.env.AGENTX_SCHEDULED_SHELL_ENABLED = prevShellEnv;
+        }
         rmSync(base, { recursive: true, force: true });
       }
     }

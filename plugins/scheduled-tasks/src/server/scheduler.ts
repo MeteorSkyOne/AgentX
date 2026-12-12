@@ -361,7 +361,7 @@ export class ScheduledTaskScheduler {
       error = err instanceof Error ? err.message : String(err);
     }
 
-    if (this.store.isClosed) return;
+    if (this.stopped || this.store.isClosed) return;
     try {
       const latestTask = this.store.getTask(task.id);
       if (!latestTask) return;

@@ -119,6 +119,83 @@ function decodeBoundedUtf8Tail(
   };
 }
 
+/**
+ * Streaming collector that retains at most `limitBytes` of valid final UTF-8 bytes from the
+ * head of an arbitrary byte stream in O(limitBytes) memory and linear time.
+ * Handles invalid byte sequences (whose U+FFFD replacement expands 1 byte -> 3 UTF-8 bytes)
+ * without ever exceeding `limitBytes` or splitting a UTF-8 codepoint.
+ */
+export class BoundedUtf8HeadCollector {
+  private readonly limitBytes: number;
+  private readonly decoder = new TextDecoder("utf-8", { fatal: false, ignoreBOM: true });
+  private readonly chunks: Buffer[] = [];
+  private collectedBytes = 0;
+  private finished = false;
+  truncated = false;
+
+  constructor(limitBytes: number) {
+    this.limitBytes = Math.max(1, Math.floor(limitBytes));
+  }
+
+  append(chunk: Uint8Array): void {
+    if (chunk.byteLength === 0) return;
+    if (this.truncated) return;
+
+    const remaining = this.limitBytes - this.collectedBytes;
+    if (remaining <= 0) {
+      this.truncated = true;
+      return;
+    }
+
+    // Because every valid or invalid byte sequence decodes to >= 1 UTF-8 byte per consumed byte
+    // (with at most 3 trailing bytes held in TextDecoder's stream buffer), slicing to
+    // `remaining + 8` bounds per-chunk work to O(limitBytes) while still guaranteeing overflow
+    // detection if the chunk is larger than our remaining budget.
+    const rawLimit = remaining + 8;
+    const rawDropped = chunk.byteLength > rawLimit;
+    const slice = rawDropped ? chunk.subarray(0, rawLimit) : chunk;
+    const decoded = this.decoder.decode(slice, { stream: true });
+    this.appendDecoded(decoded, rawDropped);
+  }
+
+  toString(): string {
+    if (!this.finished) {
+      this.finished = true;
+      if (!this.truncated) {
+        const tail = this.decoder.decode();
+        this.appendDecoded(tail, false);
+      }
+    }
+    if (this.chunks.length === 0) return "";
+    return Buffer.concat(this.chunks).toString("utf8");
+  }
+
+  private appendDecoded(decoded: string, rawDropped: boolean): void {
+    if (decoded.length > 0) {
+      const encoded = Buffer.from(decoded, "utf8");
+      const remaining = this.limitBytes - this.collectedBytes;
+      if (encoded.length <= remaining) {
+        this.chunks.push(encoded);
+        this.collectedBytes += encoded.length;
+      } else {
+        let end = remaining;
+        while (end > 0 && ((encoded[end] ?? 0) & 0xc0) === 0x80) {
+          end -= 1;
+        }
+        if (end > 0) {
+          this.chunks.push(Buffer.from(encoded.subarray(0, end)));
+          this.collectedBytes += end;
+        }
+        this.truncated = true;
+        return;
+      }
+    }
+    if (rawDropped) {
+      this.truncated = true;
+    }
+  }
+}
+
 function isEnoent(err: unknown): boolean {
   return (
     typeof err === "object" &&
