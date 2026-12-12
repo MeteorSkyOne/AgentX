@@ -11,6 +11,8 @@ export interface FakeRuntimeOptions {
   chunkDelayMs?: number;
 }
 
+let fakeQuestionSeq = 0;
+
 class FakeSession implements AgentSessionHandle {
   private readonly sessionId: string;
   private readonly chunkDelayMs: number;
@@ -18,7 +20,8 @@ class FakeSession implements AgentSessionHandle {
   private waiter: (() => void) | null = null;
   private closed = false;
   private done = false;
-  private pendingAnswer: ((answer: string) => void) | null = null;
+  private pendingQuestionId: string | null = null;
+  private pendingAnswer: ((answer: string | null) => void) | null = null;
 
   constructor(sessionKey: string, chunkDelayMs: number) {
     this.sessionId = `fake:${sessionKey}`;
@@ -26,83 +29,116 @@ class FakeSession implements AgentSessionHandle {
   }
 
   private push(ev: RuntimeEvent): void {
+    if (this.done) return;
     this.queue.push(ev);
     if (ev.type === "completed" || ev.type === "failed" || ev.type === "canceled") {
       this.done = true;
     }
-    this.waiter?.();
+    const w = this.waiter;
     this.waiter = null;
+    w?.();
   }
 
   async send(input: RuntimeInput, signal?: AbortSignal): Promise<void> {
-    if (this.closed) throw new Error("FakeSession is closed");
-    this.done = false;
-
-    const prompt = input.prompt.trim();
-    if (prompt.startsWith("[ask]")) {
-      const question = prompt.slice(5).trim() || "Proceed?";
-      const qid = `q_${Date.now()}`;
-      this.push({
-        type: "input_request",
-        request: {
-          questionId: qid,
-          question,
-          options: [{ label: "proceed" }, { label: "cancel" }],
-        },
-      });
-      const answer = await new Promise<string>((resolve, reject) => {
-        if (signal?.aborted) {
-          reject(new Error("Canceled"));
-          return;
-        }
-        const onAbort = () => reject(new Error("Canceled"));
-        signal?.addEventListener("abort", onAbort, { once: true });
-        this.pendingAnswer = (ans) => {
-          signal?.removeEventListener("abort", onAbort);
-          resolve(ans);
-        };
-      });
-      const reply = `Fake received answer: ${answer}`;
-      this.push({ type: "delta", text: reply });
-      this.push({ type: "completed", text: reply });
+    if (this.closed) {
+      this.push({ type: "failed", error: "FakeSession is closed" });
       return;
     }
+    this.done = false;
 
-    this.push({
-      type: "delta",
-      text: "",
-      plan: {
-        explanation: "Fake runtime step plan",
-        steps: [
-          { step: "Analyze prompt", status: "completed" },
-          { step: "Generate reply", status: "in_progress" },
-        ],
-      },
-    });
+    try {
+      if (signal?.aborted) {
+        this.push({ type: "canceled" });
+        return;
+      }
 
-    const reply = `Fake reply: ${prompt}`;
-    const chunks = reply.match(/.{1,12}/g) ?? [reply];
-    for (const chunk of chunks) {
+      const prompt = input.prompt.trim();
+      if (prompt.startsWith("[ask]")) {
+        const question = prompt.slice(5).trim() || "Proceed?";
+        const qid = `q_${Date.now()}_${++fakeQuestionSeq}`;
+        this.pendingQuestionId = qid;
+        this.push({
+          type: "input_request",
+          request: {
+            questionId: qid,
+            question,
+            options: [{ label: "proceed" }, { label: "cancel" }],
+          },
+        });
+
+        const answer = await new Promise<string | null>((resolve) => {
+          if (signal?.aborted || this.closed) {
+            resolve(null);
+            return;
+          }
+          const finish = (val: string | null) => {
+            signal?.removeEventListener("abort", onAbort);
+            this.pendingAnswer = null;
+            this.pendingQuestionId = null;
+            resolve(val);
+          };
+          const onAbort = () => finish(null);
+          signal?.addEventListener("abort", onAbort, { once: true });
+          this.pendingAnswer = finish;
+        });
+
+        if (answer === null || signal?.aborted || this.closed) {
+          this.push({ type: "canceled" });
+          return;
+        }
+
+        const reply = `Fake received answer: ${answer}`;
+        this.push({ type: "delta", text: reply });
+        this.push({ type: "completed", text: reply });
+        return;
+      }
+
+      this.push({
+        type: "delta",
+        text: "",
+        plan: {
+          explanation: "Fake runtime step plan",
+          steps: [
+            { step: "Analyze prompt", status: "completed" },
+            { step: "Generate reply", status: "in_progress" },
+          ],
+        },
+      });
+
+      const reply = `Fake reply: ${prompt}`;
+      const chunks = reply.match(/.{1,12}/g) ?? [reply];
+      for (const chunk of chunks) {
+        if (signal?.aborted || this.closed) {
+          this.push({ type: "canceled" });
+          return;
+        }
+        this.push({ type: "delta", text: chunk });
+        if (this.chunkDelayMs > 0) {
+          await sleepAbortable(this.chunkDelayMs, signal);
+        }
+      }
+
       if (signal?.aborted || this.closed) {
         this.push({ type: "canceled" });
         return;
       }
-      this.push({ type: "delta", text: chunk });
-      if (this.chunkDelayMs > 0) {
-        await Bun.sleep(this.chunkDelayMs);
-      }
-    }
 
-    this.push({
-      type: "completed",
-      text: reply,
-      plan: {
-        steps: [
-          { step: "Analyze prompt", status: "completed" },
-          { step: "Generate reply", status: "completed" },
-        ],
-      },
-    });
+      this.push({
+        type: "completed",
+        text: reply,
+        plan: {
+          steps: [
+            { step: "Analyze prompt", status: "completed" },
+            { step: "Generate reply", status: "completed" },
+          ],
+        },
+      });
+    } catch (err) {
+      this.push({
+        type: "failed",
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
   }
 
   async *events(): AsyncIterable<RuntimeEvent> {
@@ -129,14 +165,40 @@ class FakeSession implements AgentSessionHandle {
 
   async close(): Promise<void> {
     this.closed = true;
+    const pending = this.pendingAnswer;
+    this.pendingAnswer = null;
+    this.pendingQuestionId = null;
+    pending?.(null);
     this.done = true;
-    this.waiter?.();
+    const w = this.waiter;
+    this.waiter = null;
+    w?.();
   }
 
-  async respondToInputRequest(_questionId: string, answer: string): Promise<void> {
-    this.pendingAnswer?.(answer);
+  async respondToInputRequest(questionId: string, answer: string): Promise<void> {
+    if (!this.pendingAnswer || this.pendingQuestionId !== questionId) {
+      throw new Error(`No pending fake input request "${questionId}"`);
+    }
+    const resolve = this.pendingAnswer;
     this.pendingAnswer = null;
+    this.pendingQuestionId = null;
+    resolve(answer);
   }
+}
+
+function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) return Promise.resolve();
+  return new Promise<void>((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
 }
 
 export function createFakeRuntimePlugin(options: FakeRuntimeOptions = {}) {

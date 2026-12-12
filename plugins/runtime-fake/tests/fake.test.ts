@@ -83,4 +83,63 @@ describe("plugins/runtime-fake (TDD)", () => {
     expect(runtimes.has("fake")).toBe(false);
     await host.close();
   });
+
+  test("aborting during interactive input_request emits canceled cleanly without hanging or rejecting", async () => {
+    const host = createTestHost();
+    const runtimes = new Map<string, AgentRuntimeProvider>();
+    host.engine.provideHostService("runtimes", {
+      register(provider) {
+        runtimes.set(provider.kind, provider);
+        return () => {
+          runtimes.delete(provider.kind);
+        };
+      },
+      get: (kind) => runtimes.get(kind),
+      list: () => [],
+    });
+
+    host.register(createFakeRuntimePlugin({ chunkDelayMs: 5 }));
+    await host.start();
+    const rt = runtimes.get("fake");
+    if (!rt) throw new Error("missing fake runtime");
+
+    const session = await rt.startSession({
+      agentId: "agt_1",
+      workspacePath: "/tmp",
+      model: "fake-1",
+      effort: "",
+      systemPrompt: "",
+      systemPromptMode: "append",
+      permissionMode: "acceptEdits",
+      fastMode: false,
+      yoloMode: false,
+      env: {},
+      sessionKey: "cancel-ask",
+      runtimeConfig: {},
+    });
+
+    const ac = new AbortController();
+    const events: RuntimeEvent[] = [];
+    const sendPromise = session.send({ prompt: "[ask] proceed?", attachments: [] }, ac.signal);
+    const consumePromise = (async () => {
+      for await (const ev of session.events()) {
+        events.push(ev);
+        if (ev.type === "input_request") {
+          ac.abort();
+        }
+      }
+    })();
+
+    const race = await Promise.race([
+      Promise.all([sendPromise, consumePromise]).then(() => "done"),
+      Bun.sleep(500).then(() => "timeout"),
+    ]);
+    expect(race).toBe("done");
+    const terminals = events.filter(
+      (e) => e.type === "completed" || e.type === "failed" || e.type === "canceled",
+    );
+    expect(terminals).toEqual([{ type: "canceled" }]);
+    await session.close();
+    await host.close();
+  });
 });

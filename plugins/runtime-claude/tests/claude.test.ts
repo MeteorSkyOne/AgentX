@@ -234,4 +234,157 @@ for await (const chunk of Bun.stdin.stream()) {
       }
     }
   });
+
+  test("cancel mid-turn interrupts or recycles Claude process so stale output never leaks into queued turn", async () => {
+    const mockScript = join(tmpdir(), `mock-claude-cancel-${Date.now()}.ts`);
+    await Bun.write(
+      mockScript,
+      `
+const decoder = new TextDecoder();
+let buf = "";
+let activeTimer = null;
+const resumeIdx = process.argv.indexOf("--resume");
+const resumedFrom = resumeIdx >= 0 ? process.argv[resumeIdx + 1] : "";
+console.log(JSON.stringify({ type: "system", subtype: "init", session_id: resumedFrom || "sess_cancel_1" }));
+for await (const chunk of Bun.stdin.stream()) {
+  buf += decoder.decode(chunk);
+  let idx;
+  while ((idx = buf.indexOf("\\n")) >= 0) {
+    const line = buf.slice(0, idx).trim();
+    buf = buf.slice(idx + 1);
+    if (!line) continue;
+    const msg = JSON.parse(line);
+    if (msg.type === "user") {
+      const text = msg.message?.content ?? "";
+      if (text.includes("SLOW_INTERRUPTIBLE")) {
+        console.log(JSON.stringify({ type: "assistant", message: { content: [{ type: "text", text: "partial-one" }] } }));
+        activeTimer = setTimeout(() => {
+          console.log(JSON.stringify({ type: "result", subtype: "success", result: "one result" }));
+          activeTimer = null;
+        }, 400);
+      } else if (text.includes("SLOW_IGNORE_INTERRUPT")) {
+        console.log(JSON.stringify({ type: "assistant", message: { content: [{ type: "text", text: "stuck-one" }] } }));
+        activeTimer = setTimeout(() => {
+          console.log(JSON.stringify({ type: "result", subtype: "success", result: "stale stuck result" }));
+          activeTimer = null;
+        }, 600);
+      } else {
+        console.log(JSON.stringify({ type: "result", subtype: "success", result: "PID=" + process.pid + " RESUME=" + resumedFrom + " OK=" + text }));
+      }
+    } else if (msg.type === "control_request" && msg.request?.subtype === "interrupt") {
+      if (activeTimer && !process.env.IGNORE_INTERRUPT) {
+        clearTimeout(activeTimer);
+        activeTimer = null;
+        console.log(JSON.stringify({ type: "result", subtype: "error", is_error: true, result: "Interrupted" }));
+      }
+    }
+  }
+}
+`,
+    );
+
+    const host = createTestHost();
+    const runtimes = new Map<string, AgentRuntimeProvider>();
+    host.engine.provideHostService("runtimes", {
+      register(provider) {
+        runtimes.set(provider.kind, provider);
+        return () => {
+          runtimes.delete(provider.kind);
+        };
+      },
+      get: (kind) => runtimes.get(kind),
+      list: () => [],
+    });
+
+    host.register(
+      createClaudeRuntimePlugin({
+        command: process.execPath,
+        prefixArgs: ["run", mockScript],
+        interruptTimeoutMs: 120,
+      }),
+    );
+
+    try {
+      await host.start();
+      const rt = runtimes.get("claude");
+      if (!rt) throw new Error("claude runtime not registered");
+
+      // Case A: CLI honors interrupt control_request -> drains turn boundary before releasing lock
+      const s1 = await rt.startSession({ ...baseReq, sessionKey: "cancel:interruptible" });
+      const ac1 = new AbortController();
+      const ev1: RuntimeEvent[] = [];
+      const send1 = s1.send({ prompt: "SLOW_INTERRUPTIBLE", attachments: [] }, ac1.signal);
+      const consume1 = (async () => {
+        for await (const ev of s1.events()) {
+          ev1.push(ev);
+          if (ev.type === "delta") {
+            ac1.abort();
+          }
+        }
+      })();
+      await Promise.all([send1, consume1]);
+
+      const terminal1 = ev1.filter(
+        (e) => e.type === "completed" || e.type === "failed" || e.type === "canceled",
+      );
+      expect(terminal1).toEqual([{ type: "canceled" }]);
+
+      // Turn 2 on same session must NEVER receive "one result"
+      const s2 = await rt.startSession({ ...baseReq, sessionKey: "cancel:interruptible" });
+      const ev2: RuntimeEvent[] = [];
+      const send2 = s2.send({ prompt: "two", attachments: [] });
+      for await (const ev of s2.events()) ev2.push(ev);
+      await send2;
+      const done2 = ev2.find((e) => e.type === "completed");
+      expect(done2?.type === "completed" && done2.text).toContain("OK=two");
+      expect(done2?.type === "completed" && done2.text).not.toContain("one result");
+
+      // Case B: CLI ignores interrupt -> must recycle/kill process before releasing lock
+      const ignoreReq = {
+        ...baseReq,
+        sessionKey: "cancel:unresponsive",
+        env: { IGNORE_INTERRUPT: "1" },
+      };
+      const s3 = await rt.startSession(ignoreReq);
+      const ac3 = new AbortController();
+      const ev3: RuntimeEvent[] = [];
+      const send3 = s3.send({ prompt: "SLOW_IGNORE_INTERRUPT", attachments: [] }, ac3.signal);
+      const consume3 = (async () => {
+        for await (const ev of s3.events()) {
+          ev3.push(ev);
+          if (ev.type === "delta") {
+            ac3.abort();
+          }
+        }
+      })();
+      await Promise.all([send3, consume3]);
+
+      const terminal3 = ev3.filter(
+        (e) => e.type === "completed" || e.type === "failed" || e.type === "canceled",
+      );
+      expect(terminal3).toEqual([{ type: "canceled" }]);
+      expect(s3.isAlive()).toBe(false);
+
+      // Next turn spawns clean replacement process and gets its own result
+      const s4 = await rt.startSession({
+        ...ignoreReq,
+        previousSessionId: s3.currentSessionId(),
+      });
+      const ev4: RuntimeEvent[] = [];
+      const send4 = s4.send({ prompt: "fresh-two", attachments: [] });
+      for await (const ev of s4.events()) ev4.push(ev);
+      await send4;
+      const done4 = ev4.find((e) => e.type === "completed");
+      expect(done4?.type === "completed" && done4.text).toContain("OK=fresh-two");
+      expect(done4?.type === "completed" && done4.text).toContain("RESUME=sess_cancel_1");
+      expect(done4?.type === "completed" && done4.text).not.toContain("stale stuck");
+    } finally {
+      await host.close();
+      try {
+        unlinkSync(mockScript);
+      } catch {
+        // ignore
+      }
+    }
+  });
 });

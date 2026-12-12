@@ -1,44 +1,21 @@
 import type { PluginEngine } from "@agentx/core";
-import {
-  type Agent,
-  type AgentSessionHandle,
-  type ConversationType,
-  IdPrefix,
-  type Message,
-  newId,
-} from "@agentx/protocol";
+import { type ConversationType, IdPrefix, type Message, newId } from "@agentx/protocol";
 import type { ChatService } from "./chat.ts";
+import type { ResolvedConversationMember } from "./chat-records.ts";
+import {
+  type ActiveRun,
+  isAgentEnabled,
+  type PendingInputRequestView,
+  type PendingQuestion,
+  type QueuedPrompt,
+  runKey,
+  type SendMessageInput,
+  selectTargetMembers,
+} from "./orchestrator-helpers.ts";
+import { runAgentTurn } from "./orchestrator-runner.ts";
 import type { CommandRegistry, RuntimeRegistry } from "./registries.ts";
 
-export interface SendMessageInput {
-  orgId: string;
-  conversationType: ConversationType;
-  conversationId: string;
-  senderId: string;
-  body: string;
-  replyToId?: string | null;
-}
-
-interface PendingQuestion {
-  session: AgentSessionHandle;
-  agentId: string;
-  runId: string;
-}
-
-interface QueuedPrompt {
-  queueId: string;
-  message: Message;
-  agent: Agent;
-}
-
-interface ActiveRun {
-  runId: string;
-  agentId: string;
-  abortController: AbortController;
-  session?: AgentSessionHandle;
-}
-
-const MENTION_RE = /(?:^|\s)@([a-z0-9][a-z0-9_-]*)/gi;
+export type { PendingInputRequestView, SendMessageInput };
 
 export class OrchestratorService {
   private readonly engine: PluginEngine;
@@ -50,6 +27,7 @@ export class OrchestratorService {
   private readonly queues = new Map<string, QueuedPrompt[]>();
   private readonly pendingQuestions = new Map<string, PendingQuestion>();
   private readonly inFlightPromises = new Set<Promise<void>>();
+  private shuttingDown = false;
 
   constructor(deps: {
     engine: PluginEngine;
@@ -63,7 +41,43 @@ export class OrchestratorService {
     this.commands = deps.commands;
   }
 
+  /** Stops accepting new runs and cancels queued prompts while letting active runs drain. */
+  quiesce(): void {
+    this.shuttingDown = true;
+    for (const [key, queued] of Array.from(this.queues.entries())) {
+      this.queues.delete(key);
+      for (const item of queued) {
+        void this.engine.events.emit("queue.removed", {
+          orgId: item.message.orgId,
+          conversationType: item.message.conversationType,
+          conversationId: item.message.conversationId,
+          queueId: item.queueId,
+          status: "canceled",
+        });
+      }
+    }
+  }
+
+  async cancelAllRuns(): Promise<number> {
+    this.quiesce();
+    let canceled = 0;
+    const interrupts: Promise<void>[] = [];
+    for (const run of this.activeRuns.values()) {
+      run.abortController.abort(new Error("Kernel shutting down"));
+      if (run.session?.interrupt) {
+        interrupts.push(run.session.interrupt().catch(() => {}));
+      }
+      canceled++;
+    }
+    await Promise.allSettled(interrupts);
+    return canceled;
+  }
+
   async sendMessage(input: SendMessageInput): Promise<Message> {
+    if (this.shuttingDown) {
+      throw new Error("Orchestrator is shutting down; refusing new message");
+    }
+
     const beforeSend = await this.engine.hooks.run("message.beforeSend", {
       orgId: input.orgId,
       conversationType: input.conversationType,
@@ -88,18 +102,48 @@ export class OrchestratorService {
       replyToId: input.replyToId ?? null,
     });
 
-    await this.engine.events.emit("message.created", { message });
+    await this.engine.events.emit("message.created", {
+      orgId: message.orgId,
+      conversationType: message.conversationType,
+      conversationId: message.conversationId,
+      message,
+    });
 
     const members = this.chat
-      .resolveConversationAgents(input.conversationType, input.conversationId)
-      .filter((a) => a.flags.enabled);
+      .resolveConversationMembers(input.conversationType, input.conversationId)
+      .filter((m) => isAgentEnabled(m.agent));
 
-    const targets = selectTargetAgents(members, beforeSend.body);
-    for (const agent of targets) {
-      this.enqueueOrDispatch(message, agent);
+    const targets = selectTargetMembers(members, beforeSend.body);
+    for (const member of targets) {
+      this.enqueueOrDispatch(message, member);
     }
 
     return message;
+  }
+
+  listPendingInputRequests(
+    conversationType: ConversationType,
+    conversationId: string,
+  ): PendingInputRequestView[] {
+    const result: PendingInputRequestView[] = [];
+    for (const pending of this.pendingQuestions.values()) {
+      if (
+        pending.conversationType === conversationType &&
+        pending.conversationId === conversationId
+      ) {
+        result.push({
+          questionId: pending.questionId,
+          runId: pending.runId,
+          agentId: pending.agentId,
+          conversationType: pending.conversationType,
+          conversationId: pending.conversationId,
+          question: pending.question,
+          options: pending.options,
+          createdAt: pending.createdAt,
+        });
+      }
+    }
+    return result;
   }
 
   async respondToInputRequest(
@@ -108,13 +152,26 @@ export class OrchestratorService {
     questionId: string,
     answer: string,
   ): Promise<void> {
-    const key = questionKey(conversationType, conversationId, questionId);
-    const pending = this.pendingQuestions.get(key);
-    if (!pending) {
+    const pending = this.pendingQuestions.get(questionId);
+    if (
+      !pending ||
+      pending.conversationType !== conversationType ||
+      pending.conversationId !== conversationId
+    ) {
       throw new Error(`No pending input request "${questionId}"`);
     }
-    this.pendingQuestions.delete(key);
-    await pending.session.respondToInputRequest(questionId, answer);
+    if (pending.submitting) {
+      throw new Error(`Input request "${questionId}" is already being submitted`);
+    }
+
+    pending.submitting = true;
+    try {
+      await pending.session.respondToInputRequest(pending.runtimeQuestionId, answer);
+      this.pendingQuestions.delete(questionId);
+    } catch (err) {
+      pending.submitting = false;
+      throw err;
+    }
   }
 
   async cancelRun(
@@ -128,18 +185,22 @@ export class OrchestratorService {
       if (agentId && run.agentId !== agentId) continue;
       run.abortController.abort(new Error("Canceled by user"));
       if (run.session?.interrupt) {
-        await run.session.interrupt();
+        await run.session.interrupt().catch(() => {});
       }
       canceled++;
     }
     return canceled;
   }
 
-  async waitForIdle(timeoutMs = 5_000): Promise<void> {
+  async waitForIdle(timeoutMs = 5_000): Promise<boolean> {
     const deadline = Date.now() + timeoutMs;
-    while (this.inFlightPromises.size > 0 && Date.now() < deadline) {
-      await Promise.allSettled(Array.from(this.inFlightPromises));
+    while (this.inFlightPromises.size > 0) {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) return false;
+      const snapshot = Array.from(this.inFlightPromises);
+      await Promise.race([Promise.allSettled(snapshot), Bun.sleep(remaining)]);
     }
+    return true;
   }
 
   private async tryDispatchCommand(
@@ -182,18 +243,27 @@ export class OrchestratorService {
       body: result.body,
       metadata: { command: name, ...(result.metadata ?? {}) },
     });
-    await this.engine.events.emit("message.created", { message: reply });
+    await this.engine.events.emit("message.created", {
+      orgId: reply.orgId,
+      conversationType: reply.conversationType,
+      conversationId: reply.conversationId,
+      message: reply,
+    });
     return reply;
   }
 
-  private enqueueOrDispatch(message: Message, agent: Agent): void {
+  private enqueueOrDispatch(message: Message, member: ResolvedConversationMember): void {
+    const agent = member.agent;
     const key = runKey(message.conversationType, message.conversationId, agent.id);
     if (this.activeRuns.has(key)) {
       const queueId = newId(IdPrefix.queue);
       const list = this.queues.get(key) ?? [];
-      list.push({ queueId, message, agent });
+      list.push({ queueId, message, member });
       this.queues.set(key, list);
       void this.engine.events.emit("queue.added", {
+        orgId: message.orgId,
+        conversationType: message.conversationType,
+        conversationId: message.conversationId,
         queueId,
         messageId: message.id,
         agentId: agent.id,
@@ -204,200 +274,64 @@ export class OrchestratorService {
       return;
     }
 
-    const task = this.executeAgentRun(key, message, agent).finally(() => {
+    const task = this.executeAgentRun(key, message, member).finally(() => {
       this.inFlightPromises.delete(task);
+      if (this.shuttingDown) return;
       const queued = this.queues.get(key);
       if (queued && queued.length > 0) {
         const next = queued.shift();
         if (queued.length === 0) this.queues.delete(key);
         if (next) {
           void this.engine.events.emit("queue.removed", {
+            orgId: next.message.orgId,
+            conversationType: next.message.conversationType,
+            conversationId: next.message.conversationId,
             queueId: next.queueId,
             status: "dispatched",
           });
-          this.enqueueOrDispatch(next.message, next.agent);
+          this.enqueueOrDispatch(next.message, next.member);
         }
       }
     });
     this.inFlightPromises.add(task);
   }
 
-  private async executeAgentRun(key: string, message: Message, agent: Agent): Promise<void> {
+  private async executeAgentRun(
+    key: string,
+    message: Message,
+    member: ResolvedConversationMember,
+  ): Promise<void> {
     const runId = newId(IdPrefix.run);
-    const abortController = new AbortController();
-    const activeRun: ActiveRun = { runId, agentId: agent.id, abortController };
+    const activeRun: ActiveRun = {
+      runId,
+      agentId: member.agent.id,
+      orgId: message.orgId,
+      conversationType: message.conversationType,
+      conversationId: message.conversationId,
+      abortController: new AbortController(),
+    };
     this.activeRuns.set(key, activeRun);
 
     try {
-      const runtime = this.runtimes.get(agent.kind);
-      if (!runtime) {
-        throw new Error(`No runtime registered for agent kind "${agent.kind}"`);
-      }
-
-      const workspace = this.chat.getWorkspace(agent.defaultWorkspaceId ?? agent.configWorkspaceId);
-      const promptCtx = await this.engine.hooks.run("prompt.beforeBuild", {
-        orgId: message.orgId,
-        conversationType: message.conversationType,
-        conversationId: message.conversationId,
-        agentId: agent.id,
-        prompt: message.body,
-        systemPrompt: agent.systemPrompt,
-      });
-
-      await this.engine.hooks.run("run.beforeStart", {
-        runId,
-        agentId: agent.id,
-        kind: agent.kind,
-        model: agent.model,
-      });
-
-      await this.engine.events.emit("run.started", { runId, agentId: agent.id });
-
-      const session = await runtime.startSession(
+      await runAgentTurn(
         {
-          agentId: agent.id,
-          workspacePath: workspace?.path ?? process.cwd(),
-          model: agent.model,
-          effort: agent.effort,
-          systemPrompt: promptCtx.systemPrompt,
-          systemPromptMode: agent.systemPromptMode,
-          permissionMode: agent.flags.yoloMode ? "bypassPermissions" : "acceptEdits",
-          fastMode: agent.flags.fastMode,
-          yoloMode: agent.flags.yoloMode,
-          env: agent.env,
-          sessionKey: key,
-          runtimeConfig: agent.runtimeConfig,
+          engine: this.engine,
+          chat: this.chat,
+          runtimes: this.runtimes,
+          pendingQuestions: this.pendingQuestions,
         },
-        abortController.signal,
+        key,
+        message,
+        member,
+        activeRun,
       );
-      activeRun.session = session;
-
-      let accumulated = "";
-      let lastGoal: unknown;
-      let lastPlan: unknown;
-
-      const sendPromise = session.send(
-        { prompt: promptCtx.prompt, attachments: [] },
-        abortController.signal,
-      );
-
-      for await (const ev of session.events()) {
-        if (ev.type === "delta") {
-          if (ev.clearText) accumulated = "";
-          accumulated += ev.text;
-          await this.engine.events.emit("run.delta", {
-            runId,
-            agentId: agent.id,
-            text: ev.text,
-            thinking: ev.thinking,
-            process: ev.process,
-            clearText: ev.clearText,
-          });
-          if (ev.goal || ev.plan) {
-            if (ev.goal) lastGoal = ev.goal;
-            if (ev.plan) lastPlan = ev.plan;
-            await this.engine.events.emit("run.progress", {
-              runId,
-              agentId: agent.id,
-              goal: ev.goal,
-              plan: ev.plan,
-            });
-          }
-        } else if (ev.type === "input_request") {
-          const hookOut = await this.engine.hooks.run("inputRequest.beforeAsk", {
-            runId,
-            agentId: agent.id,
-            request: ev.request,
-            autoAnswer: undefined as string | undefined,
-          });
-          if (hookOut.autoAnswer !== undefined) {
-            await session.respondToInputRequest(ev.request.questionId, hookOut.autoAnswer);
-          } else {
-            const qKey = questionKey(
-              message.conversationType,
-              message.conversationId,
-              ev.request.questionId,
-            );
-            this.pendingQuestions.set(qKey, { session, agentId: agent.id, runId });
-            await this.engine.events.emit("run.input_request", {
-              runId,
-              agentId: agent.id,
-              questionId: ev.request.questionId,
-              question: ev.request.question,
-              options: ev.request.options,
-            });
-          }
-        } else if (ev.type === "completed") {
-          const finalBody = ev.text ?? accumulated;
-          const reply = this.chat.createMessage({
-            orgId: message.orgId,
-            conversationType: message.conversationType,
-            conversationId: message.conversationId,
-            senderType: "agent",
-            senderId: agent.id,
-            body: finalBody,
-            replyToId: message.id,
-            metadata: {
-              runId,
-              usage: ev.usage,
-              goal: ev.goal ?? lastGoal,
-              plan: ev.plan ?? lastPlan,
-            },
-          });
-          await this.engine.events.emit("message.created", { message: reply });
-          await this.engine.events.emit("run.completed", {
-            runId,
-            agentId: agent.id,
-            messageId: reply.id,
-          });
-        } else if (ev.type === "canceled") {
-          await this.engine.events.emit("run.canceled", { runId, agentId: agent.id });
-        } else if (ev.type === "failed") {
-          await this.engine.events.emit("run.failed", {
-            runId,
-            agentId: agent.id,
-            error: ev.error,
-            persisted: false,
-          });
-        }
-      }
-
-      await sendPromise;
-    } catch (err) {
-      const errorMsg = err instanceof Error ? err.message : String(err);
-      await this.engine.events.emit("run.failed", {
-        runId,
-        agentId: agent.id,
-        error: errorMsg,
-        persisted: false,
-      });
     } finally {
       this.activeRuns.delete(key);
-      for (const [qKey, pending] of Array.from(this.pendingQuestions.entries())) {
+      for (const [qId, pending] of Array.from(this.pendingQuestions.entries())) {
         if (pending.runId === runId) {
-          this.pendingQuestions.delete(qKey);
+          this.pendingQuestions.delete(qId);
         }
       }
     }
   }
-}
-
-function selectTargetAgents(members: Agent[], body: string): Agent[] {
-  if (members.length === 0) return [];
-  const mentioned = new Set<string>();
-  for (const match of body.matchAll(MENTION_RE)) {
-    const handle = match[1]?.toLowerCase();
-    if (handle) mentioned.add(handle);
-  }
-  if (mentioned.size === 0) return members;
-  const matched = members.filter((a) => mentioned.has(a.handle.toLowerCase()));
-  return matched.length > 0 ? matched : members;
-}
-
-function runKey(type: ConversationType, id: string, agentId: string): string {
-  return `${type}:${id}:${agentId}`;
-}
-
-function questionKey(type: ConversationType, id: string, questionId: string): string {
-  return `${type}:${id}:${questionId}`;
 }

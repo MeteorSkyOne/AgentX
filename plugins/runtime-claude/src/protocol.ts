@@ -11,6 +11,7 @@ export interface ClaudeRuntimeOptions {
   thinkingDisplay?: string;
   extraArgs?: string[];
   idleTimeoutMs?: number;
+  interruptTimeoutMs?: number;
 }
 
 export interface ParsedClaudeLine {
@@ -106,6 +107,14 @@ export function encodeClaudeUserMessage(prompt: string): string {
   return `${JSON.stringify({
     type: "user",
     message: { role: "user", content: prompt },
+  })}\n`;
+}
+
+export function encodeClaudeInterruptRequest(requestId: string): string {
+  return `${JSON.stringify({
+    type: "control_request",
+    request_id: requestId,
+    request: { subtype: "interrupt" },
   })}\n`;
 }
 

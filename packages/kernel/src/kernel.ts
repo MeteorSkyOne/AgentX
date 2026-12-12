@@ -12,6 +12,7 @@ export interface CreateKernelOptions {
   dbPath: string;
   setupToken?: string;
   logger?: Logger;
+  shutdownDrainTimeoutMs?: number;
 }
 
 export interface AgentXKernel {
@@ -74,6 +75,8 @@ export function createKernel(options: CreateKernelOptions): AgentXKernel {
 
   let activeServer: ReturnType<typeof Bun.serve> | undefined;
   let wsDisposers: Array<() => void> = [];
+  let shutdownPromise: Promise<void> | undefined;
+  const shutdownDrainTimeoutMs = options.shutdownDrainTimeoutMs ?? 2_000;
 
   return {
     db,
@@ -148,16 +151,30 @@ export function createKernel(options: CreateKernelOptions): AgentXKernel {
       activeServer = server;
       return server;
     },
-    async shutdown() {
-      for (const dispose of wsDisposers) dispose();
-      wsDisposers = [];
-      if (activeServer) {
-        activeServer.stop(true);
-        activeServer = undefined;
-      }
-      await orchestrator.waitForIdle(2_000);
-      await engine.shutdownAll();
-      db.close();
+    shutdown() {
+      if (shutdownPromise) return shutdownPromise;
+      shutdownPromise = (async () => {
+        // 1. Quiesce: stop accepting new runs while keeping HTTP/WS open for in-flight answers/cancels.
+        orchestrator.quiesce();
+        // 2. Bounded drain wait for active runs to finish naturally.
+        const drained = await orchestrator.waitForIdle(shutdownDrainTimeoutMs);
+        // 3. Actively cancel remaining runs if drain window elapsed.
+        if (!drained) {
+          await orchestrator.cancelAllRuns();
+          await orchestrator.waitForIdle(500);
+        }
+        // 4. Shutdown runtimes and plugins in reverse dependency order.
+        await engine.shutdownAll();
+        // 5. Close WebSocket listeners, HTTP server, and SQLite.
+        for (const dispose of wsDisposers) dispose();
+        wsDisposers = [];
+        if (activeServer) {
+          activeServer.stop(true);
+          activeServer = undefined;
+        }
+        db.close();
+      })();
+      return shutdownPromise;
     },
   };
 }

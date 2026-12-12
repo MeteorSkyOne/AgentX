@@ -217,12 +217,14 @@ describe("Kernel Orchestrator & Hono RPC HTTP API (TDD)", () => {
       await askPromise;
       await Bun.sleep(25);
 
+      const pendingQs = kernel.orchestrator.listPendingInputRequests("channel", channel.id);
+      expect(pendingQs).toHaveLength(1);
       const answerRes = await authed(
         `/api/core/conversations/channel/${channel.id}/input-response`,
         {
           method: "POST",
           headers: { "content-type": "application/json" },
-          body: JSON.stringify({ questionId: "q_1", answer: "yes" }),
+          body: JSON.stringify({ questionId: pendingQs[0]?.questionId, answer: "yes" }),
         },
       );
       expect(answerRes.status).toBe(200);

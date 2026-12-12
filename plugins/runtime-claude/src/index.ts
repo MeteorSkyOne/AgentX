@@ -45,11 +45,15 @@ export function createClaudeRuntimePlugin(options: ClaudeRuntimeOptions = {}) {
           const signature = computeClaudeSignature(req);
           const managed = await pool.getOrCreate(req.sessionKey, {
             cmd: [command, ...args],
-            cwd: req.workspacePath || process.cwd(),
+            cwd: req.workspacePath,
             env: req.env,
             signature,
           });
-          return new ClaudePersistentSession(managed, req.sessionKey);
+          return new ClaudePersistentSession(managed, {
+            fallbackSessionId: req.previousSessionId?.trim() || `claude:${req.sessionKey}`,
+            interruptTimeoutMs: options.interruptTimeoutMs ?? 1_500,
+            onRecycle: () => pool.remove(req.sessionKey),
+          });
         },
         async shutdown() {
           await pool.shutdown();

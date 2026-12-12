@@ -17,14 +17,18 @@ import { and, asc, eq, isNull } from "drizzle-orm";
 import type { KernelDatabase } from "../db/database.ts";
 import { agents, channels, messages, projects, threads, workspaces } from "../db/schema.ts";
 import {
+  type AgentSessionRecord,
   createAgentRecord,
   createMessageRecord,
-  listDirectConversationAgents,
+  getAgentSessionRecord,
+  listDirectConversationMembers,
   listMessageRecords,
   mapAgentRow,
   parseJson,
+  type ResolvedConversationMember,
   setConversationMemberRecords,
   updateMessageRecord,
+  upsertAgentSessionRecord,
 } from "./chat-records.ts";
 
 export class ChatService {
@@ -82,6 +86,46 @@ export class ChatService {
       path: r.path,
       config: parseJson(r.configJson, {}),
       createdBy: r.createdBy,
+      createdAt: r.createdAt,
+      updatedAt: r.updatedAt,
+    };
+  }
+
+  listWorkspaces(orgId: string): Workspace[] {
+    return this.kdb.db
+      .select()
+      .from(workspaces)
+      .where(eq(workspaces.orgId, orgId))
+      .orderBy(asc(workspaces.createdAt))
+      .all()
+      .map((r) => ({
+        id: r.id,
+        orgId: r.orgId,
+        type: r.type,
+        name: r.name,
+        path: r.path,
+        config: parseJson(r.configJson, {}),
+        createdBy: r.createdBy,
+        createdAt: r.createdAt,
+        updatedAt: r.updatedAt,
+      }));
+  }
+
+  getProject(projectId: string): Project | null {
+    return this.kdb.db.select().from(projects).where(eq(projects.id, projectId)).get() ?? null;
+  }
+
+  getChannel(channelId: string): Channel | null {
+    const r = this.kdb.db.select().from(channels).where(eq(channels.id, channelId)).get();
+    if (!r) return null;
+    return {
+      id: r.id,
+      orgId: r.orgId,
+      projectId: r.projectId,
+      type: r.type as ChannelType,
+      name: r.name,
+      settings: ChannelSettingsSchema.parse(parseJson(r.settingsJson, {})),
+      archivedAt: r.archivedAt ?? null,
       createdAt: r.createdAt,
       updatedAt: r.updatedAt,
     };
@@ -293,12 +337,41 @@ export class ChatService {
     setConversationMemberRecords(this.kdb, conversationType, conversationId, members);
   }
 
-  resolveConversationAgents(conversationType: ConversationType, conversationId: string): Agent[] {
-    const direct = listDirectConversationAgents(this.kdb, conversationType, conversationId);
+  resolveConversationMembers(
+    conversationType: ConversationType,
+    conversationId: string,
+  ): ResolvedConversationMember[] {
+    const direct = listDirectConversationMembers(this.kdb, conversationType, conversationId);
     if (direct.length > 0 || conversationType !== "thread") return direct;
     const thread = this.getThread(conversationId);
     if (!thread) return [];
-    return listDirectConversationAgents(this.kdb, "channel", thread.channelId);
+    return listDirectConversationMembers(this.kdb, "channel", thread.channelId);
+  }
+
+  resolveConversationAgents(conversationType: ConversationType, conversationId: string): Agent[] {
+    return this.resolveConversationMembers(conversationType, conversationId).map((m) => m.agent);
+  }
+
+  resolveConversationProject(
+    conversationType: ConversationType,
+    conversationId: string,
+  ): Project | null {
+    if (conversationType === "channel") {
+      const ch = this.getChannel(conversationId);
+      return ch ? this.getProject(ch.projectId) : null;
+    }
+    const thr = this.getThread(conversationId);
+    return thr ? this.getProject(thr.projectId) : null;
+  }
+
+  resolveConversationOrgId(
+    conversationType: ConversationType,
+    conversationId: string,
+  ): string | null {
+    if (conversationType === "channel") {
+      return this.getChannel(conversationId)?.orgId ?? null;
+    }
+    return this.getThread(conversationId)?.orgId ?? null;
   }
 
   createMessage(input: {
@@ -326,5 +399,23 @@ export class ChatService {
 
   deleteMessage(id: string): void {
     this.kdb.db.delete(messages).where(eq(messages.id, id)).run();
+  }
+
+  getAgentSession(
+    agentId: string,
+    conversationType: ConversationType,
+    conversationId: string,
+  ): AgentSessionRecord | null {
+    return getAgentSessionRecord(this.kdb, agentId, conversationType, conversationId);
+  }
+
+  upsertAgentSession(input: {
+    agentId: string;
+    conversationType: ConversationType;
+    conversationId: string;
+    providerSessionId: string;
+    status: string;
+  }): void {
+    upsertAgentSessionRecord(this.kdb, input);
   }
 }

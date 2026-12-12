@@ -11,7 +11,7 @@ import {
 } from "@agentx/protocol";
 import { and, asc, eq } from "drizzle-orm";
 import type { KernelDatabase } from "../db/database.ts";
-import { agents, conversationMembers, messages } from "../db/schema.ts";
+import { agentSessions, agents, conversationMembers, messages } from "../db/schema.ts";
 
 export function createAgentRecord(
   kdb: KernelDatabase,
@@ -140,13 +140,18 @@ export function setConversationMemberRecords(
   })();
 }
 
-export function listDirectConversationAgents(
+export interface ResolvedConversationMember {
+  agent: Agent;
+  runWorkspaceId: string | null;
+}
+
+export function listDirectConversationMembers(
   kdb: KernelDatabase,
   conversationType: ConversationType,
   conversationId: string,
-): Agent[] {
+): ResolvedConversationMember[] {
   return kdb.db
-    .select({ agent: agents })
+    .select({ agent: agents, runWorkspaceId: conversationMembers.runWorkspaceId })
     .from(conversationMembers)
     .innerJoin(agents, eq(conversationMembers.agentId, agents.id))
     .where(
@@ -156,7 +161,18 @@ export function listDirectConversationAgents(
       ),
     )
     .all()
-    .map((r) => mapAgentRow(r.agent));
+    .map((r) => ({
+      agent: mapAgentRow(r.agent),
+      runWorkspaceId: r.runWorkspaceId ?? null,
+    }));
+}
+
+export function listDirectConversationAgents(
+  kdb: KernelDatabase,
+  conversationType: ConversationType,
+  conversationId: string,
+): Agent[] {
+  return listDirectConversationMembers(kdb, conversationType, conversationId).map((m) => m.agent);
 }
 
 export function createMessageRecord(
@@ -279,6 +295,75 @@ export function mapMessageRow(r: typeof messages.$inferSelect): Message {
     createdAt: r.createdAt,
     updatedAt: r.updatedAt,
   };
+}
+
+export interface AgentSessionRecord {
+  agentId: string;
+  conversationType: ConversationType;
+  conversationId: string;
+  providerSessionId: string;
+  status: string;
+  updatedAt: number;
+}
+
+export function getAgentSessionRecord(
+  kdb: KernelDatabase,
+  agentId: string,
+  conversationType: ConversationType,
+  conversationId: string,
+): AgentSessionRecord | null {
+  const row = kdb.db
+    .select()
+    .from(agentSessions)
+    .where(
+      and(
+        eq(agentSessions.agentId, agentId),
+        eq(agentSessions.conversationType, conversationType),
+        eq(agentSessions.conversationId, conversationId),
+      ),
+    )
+    .get();
+  if (!row) return null;
+  return {
+    agentId: row.agentId,
+    conversationType: row.conversationType as ConversationType,
+    conversationId: row.conversationId,
+    providerSessionId: row.providerSessionId,
+    status: row.status,
+    updatedAt: row.updatedAt,
+  };
+}
+
+export function upsertAgentSessionRecord(
+  kdb: KernelDatabase,
+  input: {
+    agentId: string;
+    conversationType: ConversationType;
+    conversationId: string;
+    providerSessionId: string;
+    status: string;
+  },
+): void {
+  const now = Date.now();
+  kdb.db
+    .insert(agentSessions)
+    .values({
+      agentId: input.agentId,
+      conversationType: input.conversationType,
+      conversationId: input.conversationId,
+      providerSessionId: input.providerSessionId,
+      status: input.status,
+      updatedAt: now,
+    })
+    .onConflictDoUpdate({
+      target: [agentSessions.agentId, agentSessions.conversationType, agentSessions.conversationId],
+      set: {
+        providerSessionId: input.providerSessionId,
+        status: input.status,
+        updatedAt: now,
+      },
+    })
+    .run();
 }
 
 export function parseJson<T>(raw: string, fallback: T): T {

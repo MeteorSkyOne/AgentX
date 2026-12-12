@@ -6,6 +6,7 @@ import type {
 } from "@agentx/plugin-sdk";
 import {
   encodeClaudeControlResponse,
+  encodeClaudeInterruptRequest,
   encodeClaudeUserMessage,
   parseClaudeStreamLine,
 } from "./protocol.ts";
@@ -17,6 +18,18 @@ interface SharedLineStream {
   sessionId: string;
 }
 
+export interface ClaudeSessionOptions {
+  fallbackSessionId: string;
+  interruptTimeoutMs: number;
+  onRecycle: () => Promise<void>;
+}
+
+type LineReadResult =
+  | { kind: "line"; line: string }
+  | { kind: "eof" }
+  | { kind: "aborted" }
+  | { kind: "timeout" };
+
 const STREAM_KEY = "claude.stdoutStream";
 
 function getOrStartLineStream(
@@ -24,7 +37,12 @@ function getOrStartLineStream(
   fallbackSessionId: string,
 ): SharedLineStream {
   const existing = managed.userData.get(STREAM_KEY) as SharedLineStream | undefined;
-  if (existing) return existing;
+  if (existing) {
+    if (existing.sessionId.startsWith("claude:") && !fallbackSessionId.startsWith("claude:")) {
+      existing.sessionId = fallbackSessionId;
+    }
+    return existing;
+  }
 
   const stream: SharedLineStream = {
     lines: [],
@@ -50,8 +68,9 @@ function getOrStartLineStream(
           buffer = buffer.slice(nl + 1);
           if (line) {
             stream.lines.push(line);
-            stream.waiter?.();
+            const w = stream.waiter;
             stream.waiter = null;
+            w?.();
           }
           nl = buffer.indexOf("\n");
         }
@@ -63,8 +82,9 @@ function getOrStartLineStream(
     } finally {
       reader.releaseLock();
       stream.ended = true;
-      stream.waiter?.();
+      const w = stream.waiter;
       stream.waiter = null;
+      w?.();
     }
   })();
 
@@ -74,30 +94,75 @@ function getOrStartLineStream(
 export class ClaudePersistentSession implements AgentSessionHandle {
   private readonly managed: ManagedProcess;
   private readonly stream: SharedLineStream;
+  private readonly interruptTimeoutMs: number;
+  private readonly onRecycle: () => Promise<void>;
   private readonly eventQueue: RuntimeEvent[] = [];
   private eventWaiter: (() => void) | null = null;
   private turnDone = false;
+  private interruptSent = false;
   private readonly pendingControls = new Map<string, Record<string, unknown>>();
 
-  constructor(managed: ManagedProcess, sessionKey: string) {
+  constructor(managed: ManagedProcess, options: ClaudeSessionOptions) {
     this.managed = managed;
-    this.stream = getOrStartLineStream(managed, `claude:${sessionKey}`);
+    this.interruptTimeoutMs = options.interruptTimeoutMs;
+    this.onRecycle = options.onRecycle;
+    this.stream = getOrStartLineStream(managed, options.fallbackSessionId);
   }
 
   private pushEvent(ev: RuntimeEvent): void {
+    if (this.turnDone) return;
     this.eventQueue.push(ev);
     if (ev.type === "completed" || ev.type === "failed" || ev.type === "canceled") {
       this.turnDone = true;
     }
-    this.eventWaiter?.();
+    const w = this.eventWaiter;
     this.eventWaiter = null;
+    w?.();
+  }
+
+  async interrupt(): Promise<void> {
+    if (this.interruptSent || !this.managed.isAlive) return;
+    this.interruptSent = true;
+    try {
+      this.managed.proc.stdin.write(
+        encodeClaudeInterruptRequest(`int_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`),
+      );
+      await this.managed.proc.stdin.flush();
+    } catch {
+      // Process may already have closed stdin; drain/recycle will handle cleanup.
+    }
   }
 
   async send(input: RuntimeInput, signal?: AbortSignal): Promise<void> {
-    const releaseTurn = await this.managed.acquireTurn(signal);
+    if (signal?.aborted) {
+      this.pushEvent({ type: "canceled" });
+      return;
+    }
+
+    let releaseTurn: (() => void) | undefined;
+    try {
+      releaseTurn = await this.managed.acquireTurn(signal);
+    } catch (err) {
+      if (signal?.aborted) {
+        this.pushEvent({ type: "canceled" });
+      } else {
+        this.pushEvent({
+          type: "failed",
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+      return;
+    }
+
     this.turnDone = false;
+    this.interruptSent = false;
 
     try {
+      if (signal?.aborted) {
+        this.pushEvent({ type: "canceled" });
+        return;
+      }
+
       const prompt = input.context
         ? `${input.context}\n\nCurrent user message:\n${input.prompt}`
         : input.prompt;
@@ -105,13 +170,15 @@ export class ClaudePersistentSession implements AgentSessionHandle {
       await this.managed.proc.stdin.flush();
 
       while (!this.turnDone) {
-        if (signal?.aborted) {
-          this.pushEvent({ type: "canceled" });
+        const read = await this.nextLine(signal);
+        if (read.kind === "aborted") {
+          await this.cancelActiveTurnAndSynchronize();
           return;
         }
-        const line = await this.nextLine(signal);
-        if (line === null) {
-          if (!this.turnDone) {
+        if (read.kind === "eof") {
+          if (signal?.aborted) {
+            this.pushEvent({ type: "canceled" });
+          } else {
             this.pushEvent({
               type: "failed",
               error: "Claude process exited before completing turn",
@@ -119,8 +186,11 @@ export class ClaudePersistentSession implements AgentSessionHandle {
           }
           return;
         }
+        if (read.kind === "timeout") {
+          continue;
+        }
 
-        const parsed = parseClaudeStreamLine(line);
+        const parsed = parseClaudeStreamLine(read.line);
         if (!parsed) continue;
         if (parsed.sessionId) {
           this.stream.sessionId = parsed.sessionId;
@@ -133,7 +203,9 @@ export class ClaudePersistentSession implements AgentSessionHandle {
         }
       }
     } catch (err) {
-      if (!this.turnDone) {
+      if (signal?.aborted) {
+        await this.cancelActiveTurnAndSynchronize();
+      } else {
         this.pushEvent({
           type: "failed",
           error: err instanceof Error ? err.message : String(err),
@@ -143,6 +215,47 @@ export class ClaudePersistentSession implements AgentSessionHandle {
       this.pendingControls.clear();
       releaseTurn();
     }
+  }
+
+  /**
+   * Sends protocol interrupt, drains stdout until a turn-ending `result` line confirms
+   * the turn boundary, and recycles (kills) the process if it fails to settle within
+   * `interruptTimeoutMs`. Must complete BEFORE releasing the turn lock so stale output
+   * can never leak into a queued turn.
+   */
+  private async cancelActiveTurnAndSynchronize(): Promise<void> {
+    await this.interrupt();
+    const deadline = Date.now() + this.interruptTimeoutMs;
+    let boundaryConfirmed = this.stream.ended || !this.managed.isAlive;
+
+    while (!boundaryConfirmed) {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) break;
+
+      const read = await this.nextLine(undefined, remaining);
+      if (read.kind === "eof") {
+        boundaryConfirmed = true;
+        break;
+      }
+      if (read.kind === "timeout") {
+        break;
+      }
+      if (read.kind === "line") {
+        const parsed = parseClaudeStreamLine(read.line);
+        if (parsed?.sessionId) {
+          this.stream.sessionId = parsed.sessionId;
+        }
+        if (parsed?.event && isTerminalEvent(parsed.event)) {
+          boundaryConfirmed = true;
+          break;
+        }
+      }
+    }
+
+    if (!boundaryConfirmed) {
+      await this.onRecycle();
+    }
+    this.pushEvent({ type: "canceled" });
   }
 
   async *events(): AsyncIterable<RuntimeEvent> {
@@ -169,28 +282,63 @@ export class ClaudePersistentSession implements AgentSessionHandle {
 
   async close(): Promise<void> {
     this.turnDone = true;
-    this.eventWaiter?.();
+    const w = this.eventWaiter;
+    this.eventWaiter = null;
+    w?.();
   }
 
   async respondToInputRequest(questionId: string, answer: string): Promise<void> {
-    const toolInput = this.pendingControls.get(questionId) ?? {};
-    this.pendingControls.delete(questionId);
+    const toolInput = this.pendingControls.get(questionId);
+    if (!toolInput) {
+      throw new Error(`No pending Claude control request "${questionId}"`);
+    }
+    if (!this.managed.isAlive) {
+      throw new Error("Claude process is no longer alive");
+    }
     this.managed.proc.stdin.write(encodeClaudeControlResponse(questionId, answer, toolInput));
     await this.managed.proc.stdin.flush();
+    this.pendingControls.delete(questionId);
   }
 
-  private async nextLine(signal?: AbortSignal): Promise<string | null> {
+  private async nextLine(signal?: AbortSignal, timeoutMs?: number): Promise<LineReadResult> {
     while (this.stream.lines.length === 0) {
-      if (this.stream.ended || signal?.aborted) return null;
-      await new Promise<void>((resolve) => {
-        const onAbort = () => resolve();
-        signal?.addEventListener("abort", onAbort, { once: true });
-        this.stream.waiter = () => {
+      if (signal?.aborted) return { kind: "aborted" };
+      if (this.stream.ended) return { kind: "eof" };
+
+      const outcome = await new Promise<"wake" | "aborted" | "timeout">((resolve) => {
+        let settled = false;
+        let timer: ReturnType<typeof setTimeout> | undefined;
+
+        const finish = (result: "wake" | "aborted" | "timeout") => {
+          if (settled) return;
+          settled = true;
+          if (timer !== undefined) clearTimeout(timer);
           signal?.removeEventListener("abort", onAbort);
-          resolve();
+          if (this.stream.waiter === onWake) {
+            this.stream.waiter = null;
+          }
+          resolve(result);
         };
+
+        const onAbort = () => finish("aborted");
+        const onWake = () => finish("wake");
+
+        this.stream.waiter = onWake;
+        signal?.addEventListener("abort", onAbort, { once: true });
+        if (timeoutMs !== undefined) {
+          timer = setTimeout(() => finish("timeout"), Math.max(0, timeoutMs));
+        }
       });
+
+      if (outcome === "aborted") return { kind: "aborted" };
+      if (outcome === "timeout") return { kind: "timeout" };
     }
-    return this.stream.lines.shift() ?? null;
+
+    const line = this.stream.lines.shift();
+    return line !== undefined ? { kind: "line", line } : { kind: "eof" };
   }
+}
+
+function isTerminalEvent(ev: RuntimeEvent): boolean {
+  return ev.type === "completed" || ev.type === "failed" || ev.type === "canceled";
 }

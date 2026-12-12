@@ -13,6 +13,7 @@ export const IdPrefix = {
   agent: "agt",
   run: "run",
   queue: "que",
+  inputRequest: "ir",
   event: "evt",
   team: "team",
   plugin: "plg",
