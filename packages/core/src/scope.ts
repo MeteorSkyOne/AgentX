@@ -194,9 +194,12 @@ async function runDisposerWithTimeout(disposer: Disposer, timeoutMs: number): Pr
     return;
   }
   let timer: ReturnType<typeof setTimeout> | undefined;
+  const disposerPromise = Promise.resolve().then(() => disposer());
+  // Prevent unhandled rejection if a runaway disposer settles with an error after timing out.
+  disposerPromise.catch(() => {});
   try {
     await Promise.race([
-      Promise.resolve(disposer()),
+      disposerPromise,
       new Promise<never>((_, reject) => {
         timer = setTimeout(() => {
           reject(new Error(`Effect disposer timed out after ${timeoutMs}ms`));

@@ -290,4 +290,181 @@ describe("@agentx/web-core Zustand stores & UI Slot Registry (TDD)", () => {
       Array.from({ length: 106 }, (_, i) => `msg-${i + 1}`),
     );
   });
+
+  test("P1 #2 (R4): multi-agent WS reconnect merges snapshots by runId/questionId without dropping or retaining stale questions", () => {
+    const scope = { conversationType: "channel" as const, conversationId: "chn_multi" };
+
+    // Scenario A: old question canceled offline + new question arrives live while delayed snapshot is in flight
+    useStreamStore.getState().reset();
+    useStreamStore
+      .getState()
+      .applyEvent("run.started", { runId: "run_old", agentId: "agt_1" }, scope);
+    useStreamStore.getState().applyEvent(
+      "run.input_request",
+      {
+        runId: "run_old",
+        agentId: "agt_1",
+        questionId: "q_old",
+        question: "Old question?",
+        options: [{ label: "proceed" }],
+      },
+      scope,
+    );
+
+    // WS reconnects -> snapshot fetch starts at seqA (server returns empty because old was canceled offline)
+    const seqA = useStreamStore.getState().getConversationSeq("channel", "chn_multi");
+    // While snapshot HTTP response is delayed, live WS delivers a brand-new run + question
+    useStreamStore
+      .getState()
+      .applyEvent("run.started", { runId: "run_new", agentId: "agt_1" }, scope);
+    useStreamStore.getState().applyEvent(
+      "run.input_request",
+      {
+        runId: "run_new",
+        agentId: "agt_1",
+        questionId: "q_new",
+        question: "New question?",
+        options: [{ label: "proceed" }],
+      },
+      scope,
+    );
+
+    // Delayed empty snapshot arrives -> MUST remove stale run_old/q_old AND keep live run_new/q_new!
+    useStreamStore.getState().hydrateActiveRuns("channel", "chn_multi", [], seqA);
+    useStreamStore.getState().hydratePendingQuestions("channel", "chn_multi", [], seqA);
+    expect(
+      selectRunsForConversation(useStreamStore.getState().runs, "channel", "chn_multi").map(
+        (r) => r.runId,
+      ),
+    ).toEqual(["run_new"]);
+    expect(
+      selectQuestionsForConversation(
+        useStreamStore.getState().pendingQuestions,
+        "channel",
+        "chn_multi",
+      ).map((q) => q.questionId),
+    ).toEqual(["q_new"]);
+
+    // Scenario B: bot1 asked q1 while offline; while reconnect snapshot is in flight, bot2 asks q2 via live WS
+    useStreamStore.getState().reset();
+    const seqB = useStreamStore.getState().getConversationSeq("channel", "chn_multi");
+    // Live WS delivers bot2 before delayed snapshot returns bot1
+    useStreamStore
+      .getState()
+      .applyEvent("run.started", { runId: "run_b2", agentId: "agt_2" }, scope);
+    useStreamStore.getState().applyEvent(
+      "run.input_request",
+      {
+        runId: "run_b2",
+        agentId: "agt_2",
+        questionId: "q_b2",
+        question: "Bot2 question?",
+        options: [{ label: "proceed" }],
+      },
+      scope,
+    );
+
+    // Delayed snapshot returns bot1's missed run & question -> MUST preserve BOTH bot1 AND bot2!
+    useStreamStore.getState().hydrateActiveRuns(
+      "channel",
+      "chn_multi",
+      [
+        {
+          runId: "run_b1",
+          agentId: "agt_1",
+          conversationType: "channel",
+          conversationId: "chn_multi",
+          text: "bot1 waiting",
+          thinking: "",
+          process: [],
+        },
+      ],
+      seqB,
+    );
+    useStreamStore.getState().hydratePendingQuestions(
+      "channel",
+      "chn_multi",
+      [
+        {
+          runId: "run_b1",
+          agentId: "agt_1",
+          questionId: "q_b1",
+          question: "Bot1 offline question?",
+          options: [{ label: "proceed" }],
+        },
+      ],
+      seqB,
+    );
+
+    expect(
+      selectRunsForConversation(useStreamStore.getState().runs, "channel", "chn_multi")
+        .map((r) => r.runId)
+        .sort(),
+    ).toEqual(["run_b1", "run_b2"]);
+    expect(
+      selectQuestionsForConversation(
+        useStreamStore.getState().pendingQuestions,
+        "channel",
+        "chn_multi",
+      )
+        .map((q) => q.questionId)
+        .sort(),
+    ).toEqual(["q_b1", "q_b2"]);
+
+    // Scenario C: bot1's q_b1 is answered OR canceled via live WS while a stale snapshot still containing q_b1 is in flight
+    const seqC = useStreamStore.getState().getConversationSeq("channel", "chn_multi");
+    useStreamStore.getState().resolveQuestion("q_b1");
+    useStreamStore
+      .getState()
+      .applyEvent("run.canceled", { runId: "run_b2", agentId: "agt_2" }, scope);
+
+    useStreamStore.getState().hydrateActiveRuns(
+      "channel",
+      "chn_multi",
+      [
+        {
+          runId: "run_b2",
+          agentId: "agt_2",
+          conversationType: "channel",
+          conversationId: "chn_multi",
+          text: "",
+          thinking: "",
+          process: [],
+        },
+      ],
+      seqC,
+    );
+    useStreamStore.getState().hydratePendingQuestions(
+      "channel",
+      "chn_multi",
+      [
+        {
+          runId: "run_b1",
+          agentId: "agt_1",
+          questionId: "q_b1",
+          question: "Bot1 offline question?",
+          options: [{ label: "proceed" }],
+        },
+        {
+          runId: "run_b2",
+          agentId: "agt_2",
+          questionId: "q_b2",
+          question: "Bot2 question?",
+          options: [{ label: "proceed" }],
+        },
+      ],
+      seqC,
+    );
+
+    expect(
+      selectRunsForConversation(useStreamStore.getState().runs, "channel", "chn_multi"),
+    ).toEqual([]);
+    expect(
+      selectQuestionsForConversation(
+        useStreamStore.getState().pendingQuestions,
+        "channel",
+        "chn_multi",
+      ),
+    ).toEqual([]);
+  });
 });

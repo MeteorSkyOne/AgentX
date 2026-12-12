@@ -5,9 +5,24 @@ import { pluginConfigs, pluginKv } from "../db/schema.ts";
 
 export class PluginStorageService {
   private readonly kdb: KernelDatabase;
+  private closed = false;
 
   constructor(kdb: KernelDatabase) {
     this.kdb = kdb;
+  }
+
+  markClosed(): void {
+    this.closed = true;
+  }
+
+  isClosed(): boolean {
+    return this.closed;
+  }
+
+  private assertOpen(): void {
+    if (this.closed) {
+      throw new Error("Plugin storage is closed: kernel shutdown has completed");
+    }
   }
 
   setKv(
@@ -17,6 +32,7 @@ export class PluginStorageService {
     value: unknown,
     options: { ttlMs?: number } = {},
   ): void {
+    this.assertOpen();
     const now = Date.now();
     const expiresAt = options.ttlMs !== undefined ? now + options.ttlMs : null;
     const valueJson = JSON.stringify(value);
@@ -32,6 +48,7 @@ export class PluginStorageService {
   }
 
   getKv<T = unknown>(pluginId: string, scopeKey: string, key: string): T | undefined {
+    this.assertOpen();
     const row = this.kdb.db
       .select()
       .from(pluginKv)
@@ -53,6 +70,7 @@ export class PluginStorageService {
   }
 
   deleteKv(pluginId: string, scopeKey: string, key: string): void {
+    this.assertOpen();
     this.kdb.db
       .delete(pluginKv)
       .where(
@@ -70,6 +88,7 @@ export class PluginStorageService {
     scopeKey: string,
     prefix = "",
   ): Array<{ key: string; value: T }> {
+    this.assertOpen();
     const now = Date.now();
     const rows = this.kdb.db
       .select()
@@ -100,6 +119,7 @@ export class PluginStorageService {
     scopeId: string,
     config: Record<string, unknown>,
   ): void {
+    this.assertOpen();
     const now = Date.now();
     const configJson = JSON.stringify(config);
     this.kdb.db
@@ -113,6 +133,7 @@ export class PluginStorageService {
   }
 
   getMergedConfig(pluginId: string, scope?: PluginConfigScope): Record<string, unknown> {
+    this.assertOpen();
     const layers: Array<[PluginConfigScopeType, string]> = [["global", ""]];
     if (scope?.orgId) layers.push(["org", scope.orgId]);
     if (scope?.projectId) layers.push(["project", scope.projectId]);

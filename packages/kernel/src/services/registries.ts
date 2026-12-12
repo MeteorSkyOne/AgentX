@@ -51,6 +51,38 @@ export class RuntimeRegistry {
       .map((r) => ({ kind: r.kind, displayName: r.displayName }))
       .sort((a, b) => a.kind.localeCompare(b.kind));
   }
+
+  /**
+   * Reclaims all registered runtime providers in parallel within a bounded timeout,
+   * decoupled from serial business plugin cleanup during kernel shutdown.
+   * Returns true if at least one provider exposed a shutdown hook.
+   */
+  async shutdownAll(timeoutMs = 1_000): Promise<boolean> {
+    const providers = Array.from(this.runtimes.values()).filter(
+      (provider): provider is AgentRuntimeProvider & { shutdown: () => Promise<void> } =>
+        typeof provider.shutdown === "function",
+    );
+    if (providers.length === 0) return false;
+
+    const all = Promise.allSettled(providers.map((provider) => provider.shutdown()));
+    if (timeoutMs <= 0) {
+      await all;
+      return true;
+    }
+
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        all,
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, timeoutMs);
+        }),
+      ]);
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
+    return true;
+  }
 }
 
 export class CommandRegistry {

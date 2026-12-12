@@ -17,6 +17,7 @@ import socket
 import sqlite3
 import subprocess
 import tempfile
+import threading
 import time
 import urllib.request
 from playwright.sync_api import sync_playwright
@@ -298,6 +299,138 @@ def main() -> None:
             )
             assert page.get_by_role("button", name="proceed").count() == 0
             print("[e2e] P1 #8b PASSED: WS auto-reconnect cleared offline-canceled run & InputRequest")
+
+            # P1 #2 (R4): Multi-agent WS reconnect with 250ms delayed snapshot (Scenario A & Scenario B)
+            multi_ch = api_req(
+                base_url,
+                f"/api/core/projects/{project_id}/channels",
+                alice_token,
+                method="POST",
+                body={"name": "ws-multi-reconnect", "type": "text"},
+            )
+            api_req(
+                base_url,
+                f"/api/core/channels/{multi_ch['id']}/members",
+                alice_token,
+                method="PUT",
+                body={"members": [{"agentId": bot1["id"]}, {"agentId": bot2["id"]}]},
+            )
+            page.reload(wait_until="networkidle")
+            page.get_by_role("button", name="# ws-multi-reconnect").wait_for(timeout=5000)
+            page.get_by_role("button", name="# ws-multi-reconnect").click()
+            page.wait_for_timeout(200)
+
+            snapshot_ctrl: dict[str, object] = {
+                "delay": False,
+                "on_first_hit": None,
+                "triggered": False,
+            }
+
+            def handle_delayed_snapshot(route):
+                if not snapshot_ctrl["delay"]:
+                    route.continue_()
+                    return
+                fetched = route.fetch()
+                if not snapshot_ctrl["triggered"]:
+                    snapshot_ctrl["triggered"] = True
+                    cb = snapshot_ctrl["on_first_hit"]
+                    if callable(cb):
+                        threading.Thread(target=cb, daemon=True).start()
+                time.sleep(0.25)
+                route.fulfill(response=fetched)
+
+            page.route(
+                f"**/api/core/conversations/channel/{multi_ch['id']}/active-runs",
+                handle_delayed_snapshot,
+            )
+            page.route(
+                f"**/api/core/conversations/channel/{multi_ch['id']}/input-requests",
+                handle_delayed_snapshot,
+            )
+
+            # Scenario A: offline cancel old question + live new question arrives during 250ms delayed reconnect snapshot
+            api_req(
+                base_url,
+                f"/api/core/conversations/channel/{multi_ch['id']}/messages",
+                alice_token,
+                method="POST",
+                body={"body": "[ask] @bot1 old-q-a"},
+            )
+            page.get_by_text("@bot1 old-q-a", exact=True).wait_for(timeout=5000)
+            page.locator(f'button[aria-label="Cancel {bot1["id"]}"]').wait_for(timeout=5000)
+
+            # Arm delayed snapshot + concurrent live bot2 question, then drop WS and cancel bot1 offline
+            snapshot_ctrl["delay"] = True
+            snapshot_ctrl["triggered"] = False
+            snapshot_ctrl["on_first_hit"] = lambda: api_req(
+                base_url,
+                f"/api/core/conversations/channel/{multi_ch['id']}/messages",
+                alice_token,
+                method="POST",
+                body={"body": "[ask] @bot2 new-q-a"},
+            )
+            page.evaluate("() => { for (const s of window.__testSockets) { try { s.close(4000, 'sim_drop_a'); } catch {} } }")
+            api_req(
+                base_url,
+                f"/api/core/conversations/channel/{multi_ch['id']}/cancel",
+                alice_token,
+                method="POST",
+                body={"agentId": bot1["id"]},
+            )
+            # Wait for live new-q-a AND delayed snapshot completion -> old-q-a MUST be gone, new-q-a MUST remain!
+            page.get_by_text("@bot2 new-q-a", exact=True).wait_for(timeout=5000)
+            page.get_by_text("@bot1 old-q-a", exact=True).wait_for(state="detached", timeout=5000)
+            page.locator(f'button[aria-label="Cancel {bot1["id"]}"]').wait_for(
+                state="detached", timeout=5000
+            )
+            page.wait_for_timeout(350)
+            assert page.get_by_text("@bot1 old-q-a", exact=True).count() == 0, "Scenario A: stale old-q-a remained!"
+            assert page.get_by_text("@bot2 new-q-a", exact=True).count() == 1, "Scenario A: live new-q-a missing!"
+            assert page.get_by_role("button", name="proceed").count() == 1, "Scenario A: expected exactly 1 pending question!"
+            assert page.locator(f'button[aria-label="Cancel {bot2["id"]}"]').count() == 1
+            snapshot_ctrl["delay"] = False
+            page.get_by_role("button", name="proceed").click()
+            page.get_by_text("Fake received answer: proceed").wait_for(timeout=5000)
+            print("[e2e] P1 #2A (R4) PASSED: Offline cancel + live new question during 250ms delayed snapshot -> 1 run, 1 question")
+
+            # Scenario B: offline bot1 asks question + while 250ms reconnect snapshot is in flight, bot2 asks via live WS
+            snapshot_ctrl["delay"] = True
+            snapshot_ctrl["triggered"] = False
+            snapshot_ctrl["on_first_hit"] = lambda: api_req(
+                base_url,
+                f"/api/core/conversations/channel/{multi_ch['id']}/messages",
+                alice_token,
+                method="POST",
+                body={"body": "[ask] @bot2 live-bot2-b"},
+            )
+            page.evaluate("() => { for (const s of window.__testSockets) { try { s.close(4000, 'sim_drop_b'); } catch {} } }")
+            api_req(
+                base_url,
+                f"/api/core/conversations/channel/{multi_ch['id']}/messages",
+                alice_token,
+                method="POST",
+                body={"body": "[ask] @bot1 offline-bot1-b"},
+            )
+            # Wait for BOTH offline bot1 AND live bot2 questions to be rendered simultaneously!
+            page.get_by_text("@bot1 offline-bot1-b", exact=True).wait_for(timeout=5000)
+            page.get_by_text("@bot2 live-bot2-b", exact=True).wait_for(timeout=5000)
+            page.locator(f'button[aria-label="Cancel {bot1["id"]}"]').wait_for(timeout=5000)
+            page.locator(f'button[aria-label="Cancel {bot2["id"]}"]').wait_for(timeout=5000)
+            page.wait_for_timeout(350)
+            assert page.get_by_text("@bot1 offline-bot1-b", exact=True).count() == 1, "Scenario B: bot1 question dropped!"
+            assert page.get_by_text("@bot2 live-bot2-b", exact=True).count() == 1, "Scenario B: bot2 question dropped!"
+            assert page.get_by_role("button", name="proceed").count() == 2, "Scenario B: expected exactly 2 pending questions!"
+            snapshot_ctrl["delay"] = False
+            api_req(
+                base_url,
+                f"/api/core/conversations/channel/{multi_ch['id']}/cancel",
+                alice_token,
+                method="POST",
+                body={},
+            )
+            page.get_by_text("@bot1 offline-bot1-b", exact=True).wait_for(state="detached", timeout=5000)
+            page.get_by_text("@bot2 live-bot2-b", exact=True).wait_for(state="detached", timeout=5000)
+            print("[e2e] P1 #2B (R4) PASSED: Offline bot1 + live bot2 during 250ms delayed snapshot -> 2 runs, 2 questions")
 
             # P1 #9: 105 messages -> Load earlier -> send 106th -> ZERO gap (msg-1, msg-6, msg-106 all present!)
             pag_ch = api_req(

@@ -15,6 +15,7 @@ export interface CreateKernelOptions {
   setupToken?: string;
   logger?: Logger;
   shutdownDrainTimeoutMs?: number;
+  shutdownPluginTimeoutMs?: number;
   staticHandler?: (req: Request) => Promise<Response | null> | Response | null;
 }
 
@@ -119,6 +120,7 @@ export function createKernel(options: CreateKernelOptions): AgentXKernel {
   const expiryTimers = new Map<ServerWebSocket<WsClientData>, ReturnType<typeof setTimeout>>();
   let shutdownPromise: Promise<void> | undefined;
   const shutdownDrainTimeoutMs = options.shutdownDrainTimeoutMs ?? 2_000;
+  const shutdownPluginTimeoutMs = options.shutdownPluginTimeoutMs ?? 5_000;
 
   const untrackSocket = (ws: ServerWebSocket<WsClientData>) => {
     activeSockets.delete(ws);
@@ -305,23 +307,34 @@ export function createKernel(options: CreateKernelOptions): AgentXKernel {
         // 2. If runs remain after drain window, cancel & attempt brief graceful unwind.
         if (!idle) {
           await orchestrator.cancelAllRuns(150);
-          idle = await orchestrator.waitForIdle(150);
+          idle = await orchestrator.waitForIdle(100);
         }
 
-        // 3. Shutdown plugins/runtimes: force-kill ProcessPools if runs are still active!
-        const forcePlugins = !idle;
-        await Promise.race([
-          engine.shutdownAll({ force: forcePlugins, drainTimeoutMs: 250 }).catch(() => {}),
-          Bun.sleep(forcePlugins ? 1_000 : 500),
-        ]);
-
-        // 4. Wait for cancelled/killed runs to finish unwinding cleanly BEFORE closing SQLite.
+        // 3. Reclaim all Runtime providers in parallel BEFORE serial business plugin cleanup.
+        const hadRuntimeShutdown = await runtimes.shutdownAll(1_000);
         if (!idle) {
-          await orchestrator.waitForIdle(300);
+          idle = await orchestrator.waitForIdle(hadRuntimeShutdown ? 300 : 150);
         }
 
-        // 5. Seal late DB writes, close WS/HTTP, then close SQLite.
+        // 4. Shut down all plugins with unified deadline budget, awaited BEFORE closing SQLite.
+        const forcePlugins = !idle;
+        await engine
+          .shutdownAll({
+            force: forcePlugins,
+            drainTimeoutMs: 250,
+            disposeTimeoutMs: shutdownPluginTimeoutMs,
+            totalTimeoutMs: shutdownPluginTimeoutMs,
+          })
+          .catch(() => {});
+
+        // 5. Final brief unwind if a plugin disposer closed a custom runtime session.
+        if (!idle) {
+          await orchestrator.waitForIdle(100);
+        }
+
+        // 6. Seal late DB writes, close WS/HTTP, then close SQLite.
         orchestrator.markDatabaseClosed();
+        storage.markClosed();
         logoutDisposer?.();
         logoutDisposer = undefined;
         for (const dispose of wsDisposers) dispose();

@@ -616,22 +616,29 @@ for await (const chunk of Bun.stdin.stream()) {
       expect(childPid).toBeGreaterThan(0);
 
       await kernel.shutdown();
-      // Wait briefly to ensure no late post-shutdown DB errors or duplicate terminal events occur
-      await Bun.sleep(100);
 
-      // 1. Child process MUST already be dead when shutdown() returns!
-      let childAlive = true;
-      try {
-        process.kill(childPid, 0);
-      } catch {
-        childAlive = false;
-      }
-      expect(childAlive).toBe(false);
+      // 1. IMMEDIATELY upon shutdown() returning: child process MUST already be dead!
+      const isPidAlive = (pid: number): boolean => {
+        try {
+          process.kill(pid, 0);
+          return true;
+        } catch {
+          return false;
+        }
+      };
+      expect(isPidAlive(childPid)).toBe(false);
 
-      // 2. Active runs must be empty
+      // 2. Active runs must already be empty immediately upon shutdown() returning
       expect(kernel.orchestrator.listActiveRuns("channel", ch.id)).toEqual([]);
 
       // 3. Exactly ONE terminal event (run.canceled), NEVER duplicate run.failed or closed-DB error!
+      expect(terminals).toHaveLength(1);
+      expect(terminals[0]?.type).toBe("run.canceled");
+      expect(terminals.some((t) => t.error?.includes("closed database"))).toBe(false);
+
+      // Wait briefly and re-verify no late post-shutdown DB errors or duplicate terminal events occur
+      await Bun.sleep(100);
+      expect(isPidAlive(childPid)).toBe(false);
       expect(terminals).toHaveLength(1);
       expect(terminals[0]?.type).toBe("run.canceled");
       expect(terminals.some((t) => t.error?.includes("closed database"))).toBe(false);
@@ -816,6 +823,185 @@ for await (const chunk of Bun.stdin.stream()) {
     } finally {
       await kernel.shutdown();
       for (const p of [mockScript, logFile]) {
+        try {
+          unlinkSync(p);
+        } catch {
+          // ignore
+        }
+      }
+    }
+  });
+
+  test("P1 #1 (R4): slow business plugin (1450ms setKv checkpoint) + unresponsive Claude Runtime both clean up before DB close", async () => {
+    const mockScript = join(tmpdir(), `mock-claude-slow-plugin-${Date.now()}.ts`);
+    const dbFile = join(tmpdir(), `agentx-slow-plugin-${Date.now()}.db`);
+    await Bun.write(
+      mockScript,
+      `
+const decoder = new TextDecoder();
+let buf = "";
+console.log(JSON.stringify({ type: "system", subtype: "init", session_id: "sess_slow_mix" }));
+for await (const chunk of Bun.stdin.stream()) {
+  buf += decoder.decode(chunk);
+  let idx;
+  while ((idx = buf.indexOf("\\n")) >= 0) {
+    const line = buf.slice(0, idx).trim();
+    buf = buf.slice(idx + 1);
+    if (!line) continue;
+    const msg = JSON.parse(line);
+    if (msg.type === "user") {
+      console.log(JSON.stringify({ type: "assistant", message: { content: [{ type: "text", text: "PID=" + process.pid }] } }));
+    }
+  }
+}
+`,
+    );
+
+    const kernel = createKernel({
+      dbPath: dbFile,
+      setupToken: "tok-slow-mix",
+      shutdownDrainTimeoutMs: 120,
+    });
+    kernel.engine.register(
+      createClaudeRuntimePlugin({
+        command: process.execPath,
+        prefixArgs: ["run", mockScript],
+        interruptTimeoutMs: 1_500,
+      }),
+    );
+
+    let cleanupError: unknown;
+    let cleanupFinished = false;
+    kernel.engine.register(
+      definePlugin({
+        manifest: {
+          id: "@agentx/test-slow-cleanup",
+          name: "Slow Cleanup",
+          version: "1.0.0",
+          inject: { required: ["storage"], optional: [] },
+          permissions: ["storage:kv"],
+        },
+        async setup(ctx) {
+          const storage = ctx.service("storage");
+          await ctx.effect(() => async () => {
+            try {
+              await Bun.sleep(1450);
+              storage.setKv(ctx.pluginId, "global", "checkpoint", 1);
+              cleanupFinished = true;
+            } catch (err) {
+              cleanupError = err;
+              throw err;
+            }
+          });
+        },
+      }),
+    );
+
+    let childPid = 0;
+    const terminals: Array<{ type: string; runId: string; error?: string }> = [];
+    const isPidAlive = (pid: number): boolean => {
+      try {
+        process.kill(pid, 0);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+
+    try {
+      await kernel.start();
+      const { org, user } = await kernel.auth.setupAdmin({
+        setupToken: "tok-slow-mix",
+        username: "admin",
+        displayName: "Admin",
+        password: "password123",
+      });
+      const ws = kernel.chat.createWorkspace({
+        orgId: org.id,
+        name: "Repo",
+        path: tmpdir(),
+        createdBy: user.id,
+      });
+      const prj = kernel.chat.createProject({
+        orgId: org.id,
+        name: "App",
+        workspaceId: ws.id,
+        createdBy: user.id,
+      });
+      const ch = kernel.chat.createChannel({
+        orgId: org.id,
+        projectId: prj.id,
+        type: "text",
+        name: "general",
+      });
+      const agent = kernel.chat.createAgent({
+        orgId: org.id,
+        kind: "claude",
+        name: "Claude",
+        handle: "claude",
+        configWorkspaceId: ws.id,
+      });
+      kernel.chat.setConversationMembers("channel", ch.id, [{ agentId: agent.id }]);
+
+      let resolveDelta!: () => void;
+      const gotDelta = new Promise<void>((r) => {
+        resolveDelta = r;
+      });
+      kernel.engine.events.subscribe("run.delta", "test-slow", (raw) => {
+        const ev = raw as { text?: string };
+        const m = ev.text?.match(/PID=(\d+)/);
+        if (m?.[1]) {
+          childPid = Number(m[1]);
+          resolveDelta();
+        }
+      });
+      for (const evt of ["run.completed", "run.canceled", "run.failed"] as const) {
+        kernel.engine.events.subscribe(evt, "test-slow", (raw) => {
+          const ev = raw as { runId: string; error?: string };
+          terminals.push({ type: evt, runId: ev.runId, error: ev.error });
+        });
+      }
+
+      await kernel.orchestrator.sendMessage({
+        orgId: org.id,
+        conversationType: "channel",
+        conversationId: ch.id,
+        senderId: user.id,
+        body: "hang-with-slow-plugin",
+      });
+      await gotDelta;
+      expect(childPid).toBeGreaterThan(0);
+
+      await kernel.shutdown();
+
+      // Immediately upon shutdown() returning:
+      expect(isPidAlive(childPid)).toBe(false);
+      expect(kernel.orchestrator.listActiveRuns("channel", ch.id)).toEqual([]);
+      expect(terminals).toHaveLength(1);
+      expect(terminals[0]?.type).toBe("run.canceled");
+      expect(cleanupFinished).toBe(true);
+      expect(cleanupError).toBeUndefined();
+
+      // Reopen DB file to verify the slow plugin's checkpoint was genuinely persisted!
+      const reopened = createKernel({ dbPath: dbFile, setupToken: "tok-reopen" });
+      try {
+        expect(reopened.storage.getKv("@agentx/test-slow-cleanup", "global", "checkpoint")).toBe(1);
+      } finally {
+        await reopened.shutdown();
+      }
+
+      await Bun.sleep(100);
+      expect(isPidAlive(childPid)).toBe(false);
+      expect(terminals).toHaveLength(1);
+    } finally {
+      if (childPid > 0) {
+        try {
+          process.kill(-childPid, "SIGKILL");
+        } catch {
+          // ignore
+        }
+      }
+      for (const p of [mockScript, dbFile, `${dbFile}-wal`, `${dbFile}-shm`]) {
         try {
           unlinkSync(p);
         } catch {

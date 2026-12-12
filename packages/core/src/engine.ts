@@ -186,8 +186,30 @@ export class PluginEngine {
       orderedIds = Array.from(this.plugins.keys()).reverse();
     }
 
+    const deadline =
+      options.totalTimeoutMs !== undefined && options.totalTimeoutMs > 0
+        ? Date.now() + options.totalTimeoutMs
+        : undefined;
+
     for (const id of orderedIds) {
-      await this.stopPlugin(id, { ...options, force: options.force ?? false, cascade: false });
+      let drainTimeoutMs = options.drainTimeoutMs;
+      let disposeTimeoutMs = options.disposeTimeoutMs;
+      if (deadline !== undefined) {
+        const remaining = deadline - Date.now();
+        const drainCap = Math.max(1, remaining);
+        const disposeCap = Math.max(50, remaining);
+        drainTimeoutMs =
+          drainTimeoutMs !== undefined ? Math.min(drainTimeoutMs, drainCap) : drainCap;
+        disposeTimeoutMs =
+          disposeTimeoutMs !== undefined ? Math.min(disposeTimeoutMs, disposeCap) : disposeCap;
+      }
+      await this.stopPlugin(id, {
+        ...options,
+        force: options.force ?? false,
+        cascade: false,
+        drainTimeoutMs,
+        disposeTimeoutMs,
+      });
     }
   }
 

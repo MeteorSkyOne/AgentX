@@ -727,4 +727,56 @@ describe("Kernel Workspace Resolution, Graceful Shutdown, and InputRequest Isola
     releaseStuckInterrupt?.();
     expect(elapsed).toBeLessThan(800);
   });
+
+  test("P1 #1 (R4): runaway plugin disposer exceeding shutdownPluginTimeoutMs gets controlled storage-closed error without unhandled rejection", async () => {
+    const kernel = createKernel({
+      dbPath: ":memory:",
+      setupToken: "tok-runaway",
+      shutdownPluginTimeoutMs: 80,
+    });
+    let lateError: unknown;
+    let resolveLateAttempt!: () => void;
+    const lateAttemptDone = new Promise<void>((r) => {
+      resolveLateAttempt = r;
+    });
+
+    kernel.engine.register(
+      definePlugin({
+        manifest: {
+          id: "@agentx/test-runaway-disposer",
+          name: "Runaway Disposer",
+          version: "1.0.0",
+          inject: { required: ["storage"], optional: [] },
+          permissions: ["storage:kv"],
+        },
+        async setup(ctx) {
+          const storage = ctx.service("storage") as typeof kernel.storage;
+          await ctx.effect(() => async () => {
+            await Bun.sleep(160);
+            try {
+              storage.setKv(ctx.pluginId, "global", "late", true);
+            } catch (err) {
+              lateError = err;
+            } finally {
+              resolveLateAttempt();
+            }
+          });
+        },
+      }),
+    );
+
+    await kernel.start();
+    const t0 = Date.now();
+    await kernel.shutdown();
+    const elapsed = Date.now() - t0;
+
+    // Shutdown completed bounded by shutdownPluginTimeoutMs instead of waiting forever
+    expect(elapsed).toBeLessThan(400);
+    expect(kernel.storage.isClosed()).toBe(true);
+
+    // When runaway disposer wakes up later, storage explicitly rejects with controlled error (not raw SQLite crash)
+    await lateAttemptDone;
+    expect(lateError).toBeInstanceOf(Error);
+    expect((lateError as Error).message).toContain("Plugin storage is closed");
+  });
 });

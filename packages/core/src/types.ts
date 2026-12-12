@@ -138,4 +138,6 @@ export interface StopPluginOptions {
   cascade?: boolean;
   drainTimeoutMs?: number;
   disposeTimeoutMs?: number;
+  /** Overall deadline budget (ms) for shutdownAll across all plugins. */
+  totalTimeoutMs?: number;
 }
