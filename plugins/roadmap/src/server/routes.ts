@@ -5,6 +5,7 @@ import { validator } from "hono/validator";
 import {
   CreateStageInputSchema,
   CreateTaskInputSchema,
+  MoveItemInputSchema,
   ReorderIdsInputSchema,
   type RoadmapStage,
   type RoadmapTask,
@@ -147,6 +148,26 @@ export function createRoadmapRouter(
       return c.json({ ok: true, id: stage.id });
     })
     .post(
+      "/stages/:stageId/move",
+      validator("json", (value) => {
+        const parsed = MoveItemInputSchema.safeParse(value);
+        if (!parsed.success) {
+          throw new RoadmapError(400, "validation_error", "Invalid stage move payload");
+        }
+        return parsed.data;
+      }),
+      (c) => {
+        const stage = resolveAuthorizedStage(c.env, c.req.param("stageId"));
+        const stages = store.moveStage(
+          stage.orgId,
+          stage.projectId,
+          stage.id,
+          c.req.valid("json").direction,
+        );
+        return c.json({ stages });
+      },
+    )
+    .post(
       "/stages/:stageId/tasks",
       validator("json", (value) => {
         const parsed = CreateTaskInputSchema.safeParse(value);
@@ -195,7 +216,22 @@ export function createRoadmapRouter(
       const task = resolveAuthorizedTask(c.env, c.req.param("taskId"));
       store.deleteTask(task.id);
       return c.json({ ok: true, id: task.id });
-    });
+    })
+    .post(
+      "/tasks/:taskId/move",
+      validator("json", (value) => {
+        const parsed = MoveItemInputSchema.safeParse(value);
+        if (!parsed.success) {
+          throw new RoadmapError(400, "validation_error", "Invalid task move payload");
+        }
+        return parsed.data;
+      }),
+      (c) => {
+        const task = resolveAuthorizedTask(c.env, c.req.param("taskId"));
+        const tasks = store.moveTask(task.stageId, task.id, c.req.valid("json").direction);
+        return c.json({ tasks });
+      },
+    );
 }
 
 export type RoadmapRoutes = ReturnType<typeof createRoadmapRouter>;

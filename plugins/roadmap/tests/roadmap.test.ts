@@ -315,4 +315,340 @@ describe("@agentx/plugin-roadmap (North Star #1 TDD)", () => {
       await host.close();
     }
   });
+
+  test("supports atomic single-item move API for stages and tasks with consecutive independent moves and org isolation", async () => {
+    const now = Date.now();
+    const alice: User = {
+      id: "usr_a",
+      username: "alice",
+      displayName: "Alice",
+      createdAt: now,
+      updatedAt: now,
+    };
+    const bob: User = {
+      id: "usr_b",
+      username: "bob",
+      displayName: "Bob",
+      createdAt: now,
+      updatedAt: now,
+    };
+    const projA: Project = {
+      id: "prj_a",
+      orgId: "org_a",
+      name: "Alpha",
+      workspaceId: "ws_a",
+      createdBy: alice.id,
+      createdAt: now,
+      updatedAt: now,
+    };
+    const activeUser: { current: User | null } = { current: alice };
+    const { host, app } = createHarness({
+      projects: [projA],
+      memberships: { usr_a: ["org_a"], usr_b: ["org_b"] },
+      activeUser,
+    });
+    const jsonHeaders = { "content-type": "application/json" };
+
+    try {
+      await host.start();
+
+      // Create 4 stages: A, B, C, D
+      const createdStages: RoadmapStage[] = [];
+      for (const name of ["A", "B", "C", "D"]) {
+        const res = await app.request("/api/plugins/roadmap/projects/prj_a/stages", {
+          method: "POST",
+          headers: jsonHeaders,
+          body: JSON.stringify({ name }),
+        });
+        expect(res.status).toBe(201);
+        createdStages.push(((await res.json()) as { stage: RoadmapStage }).stage);
+      }
+      const [sA, sB, sC, sD] = createdStages as [
+        RoadmapStage,
+        RoadmapStage,
+        RoadmapStage,
+        RoadmapStage,
+      ];
+
+      // Consecutive independent moves: B up, then D up -> B, A, D, C
+      const moveB = await app.request(`/api/plugins/roadmap/stages/${sB.id}/move`, {
+        method: "POST",
+        headers: jsonHeaders,
+        body: JSON.stringify({ direction: "up" }),
+      });
+      expect(moveB.status).toBe(200);
+      expect(
+        ((await moveB.json()) as { stages: RoadmapStage[] }).stages.map((s) => s.name),
+      ).toEqual(["B", "A", "C", "D"]);
+
+      const moveD = await app.request(`/api/plugins/roadmap/stages/${sD.id}/move`, {
+        method: "POST",
+        headers: jsonHeaders,
+        body: JSON.stringify({ direction: "up" }),
+      });
+      expect(moveD.status).toBe(200);
+      expect(
+        ((await moveD.json()) as { stages: RoadmapStage[] }).stages.map((s) => s.name),
+      ).toEqual(["B", "A", "D", "C"]);
+
+      // Boundary no-ops keep order stable
+      const topNoop = await app.request(`/api/plugins/roadmap/stages/${sB.id}/move`, {
+        method: "POST",
+        headers: jsonHeaders,
+        body: JSON.stringify({ direction: "up" }),
+      });
+      expect(topNoop.status).toBe(200);
+      expect(
+        ((await topNoop.json()) as { stages: RoadmapStage[] }).stages.map((s) => s.name),
+      ).toEqual(["B", "A", "D", "C"]);
+
+      const bottomNoop = await app.request(`/api/plugins/roadmap/stages/${sC.id}/move`, {
+        method: "POST",
+        headers: jsonHeaders,
+        body: JSON.stringify({ direction: "down" }),
+      });
+      expect(bottomNoop.status).toBe(200);
+      expect(
+        ((await bottomNoop.json()) as { stages: RoadmapStage[] }).stages.map((s) => s.name),
+      ).toEqual(["B", "A", "D", "C"]);
+
+      // Tasks T1..T4 in stage A: T2 up, T4 up -> T2, T1, T4, T3
+      const createdTasks: RoadmapTask[] = [];
+      for (const title of ["T1", "T2", "T3", "T4"]) {
+        const res = await app.request(`/api/plugins/roadmap/stages/${sA.id}/tasks`, {
+          method: "POST",
+          headers: jsonHeaders,
+          body: JSON.stringify({ title }),
+        });
+        expect(res.status).toBe(201);
+        createdTasks.push(((await res.json()) as { task: RoadmapTask }).task);
+      }
+      const [, t2, , t4] = createdTasks as [RoadmapTask, RoadmapTask, RoadmapTask, RoadmapTask];
+
+      expect(
+        (
+          await app.request(`/api/plugins/roadmap/tasks/${t2.id}/move`, {
+            method: "POST",
+            headers: jsonHeaders,
+            body: JSON.stringify({ direction: "up" }),
+          })
+        ).status,
+      ).toBe(200);
+
+      const moveT4 = await app.request(`/api/plugins/roadmap/tasks/${t4.id}/move`, {
+        method: "POST",
+        headers: jsonHeaders,
+        body: JSON.stringify({ direction: "up" }),
+      });
+      expect(moveT4.status).toBe(200);
+      expect(((await moveT4.json()) as { tasks: RoadmapTask[] }).tasks.map((t) => t.title)).toEqual(
+        ["T2", "T1", "T4", "T3"],
+      );
+
+      // Invalid direction -> 400; cross-org -> 403; unknown -> 404
+      expect(
+        (
+          await app.request(`/api/plugins/roadmap/stages/${sA.id}/move`, {
+            method: "POST",
+            headers: jsonHeaders,
+            body: JSON.stringify({ direction: "left" }),
+          })
+        ).status,
+      ).toBe(400);
+
+      activeUser.current = bob;
+      expect(
+        (
+          await app.request(`/api/plugins/roadmap/stages/${sA.id}/move`, {
+            method: "POST",
+            headers: jsonHeaders,
+            body: JSON.stringify({ direction: "down" }),
+          })
+        ).status,
+      ).toBe(403);
+      expect(
+        (
+          await app.request(`/api/plugins/roadmap/tasks/${t2.id}/move`, {
+            method: "POST",
+            headers: jsonHeaders,
+            body: JSON.stringify({ direction: "down" }),
+          })
+        ).status,
+      ).toBe(403);
+
+      activeUser.current = alice;
+      expect(
+        (
+          await app.request("/api/plugins/roadmap/stages/rms_missing/move", {
+            method: "POST",
+            headers: jsonHeaders,
+            body: JSON.stringify({ direction: "up" }),
+          })
+        ).status,
+      ).toBe(404);
+    } finally {
+      await host.close();
+    }
+  });
+
+  test("enforces unified 500-item stage/task capacity caps aligned with bulk reorder while keeping single-item move unbounded", async () => {
+    const now = Date.now();
+    const alice: User = {
+      id: "usr_a",
+      username: "alice",
+      displayName: "Alice",
+      createdAt: now,
+      updatedAt: now,
+    };
+    const projA: Project = {
+      id: "prj_cap",
+      orgId: "org_a",
+      name: "Cap",
+      workspaceId: "ws_a",
+      createdBy: alice.id,
+      createdAt: now,
+      updatedAt: now,
+    };
+    const activeUser: { current: User | null } = { current: alice };
+    const { host, app } = createHarness({
+      projects: [projA],
+      memberships: { usr_a: ["org_a"] },
+      activeUser,
+    });
+    const jsonHeaders = { "content-type": "application/json" };
+
+    try {
+      await host.start();
+      const sql = host.db.forPlugin("roadmap");
+
+      // Seed 499 stages directly, then create 500th via API (201)
+      const stageIds: string[] = [];
+      sql.transaction((tx) => {
+        for (let i = 0; i < 499; i++) {
+          const id = `rms_seed_${String(i).padStart(4, "0")}`;
+          stageIds.push(id);
+          tx.run(
+            `INSERT INTO p_roadmap_stages (id, org_id, project_id, name, description, status, position, created_at, updated_at)
+             VALUES (?, ?, ?, ?, '', 'active', ?, ?, ?)`,
+            id,
+            "org_a",
+            "prj_cap",
+            `Stage ${i}`,
+            i,
+            now,
+            now,
+          );
+        }
+      });
+
+      const s500Res = await app.request("/api/plugins/roadmap/projects/prj_cap/stages", {
+        method: "POST",
+        headers: jsonHeaders,
+        body: JSON.stringify({ name: "Stage 499" }),
+      });
+      expect(s500Res.status).toBe(201);
+      const s500 = ((await s500Res.json()) as { stage: RoadmapStage }).stage;
+      stageIds.push(s500.id);
+
+      // 501st stage is rejected with 409 stage_limit_reached
+      const s501Res = await app.request("/api/plugins/roadmap/projects/prj_cap/stages", {
+        method: "POST",
+        headers: jsonHeaders,
+        body: JSON.stringify({ name: "Stage 500 Overflow" }),
+      });
+      expect(s501Res.status).toBe(409);
+
+      // Bulk reorder of all 500 stages succeeds (200)
+      const reorder500 = await app.request("/api/plugins/roadmap/projects/prj_cap/stages/reorder", {
+        method: "PUT",
+        headers: jsonHeaders,
+        body: JSON.stringify({ ids: [...stageIds].reverse() }),
+      });
+      expect(reorder500.status).toBe(200);
+
+      // Seed 499 tasks in stage 0, create 500th via API (201), 501st rejected (409)
+      const firstStageId = stageIds[0] ?? "";
+      const secondStageId = stageIds[1] ?? "";
+      const taskIds: string[] = [];
+      sql.transaction((tx) => {
+        for (let i = 0; i < 499; i++) {
+          const id = `rmt_seed_${String(i).padStart(4, "0")}`;
+          taskIds.push(id);
+          tx.run(
+            `INSERT INTO p_roadmap_tasks (id, org_id, stage_id, title, description, completed, position, created_at, updated_at)
+             VALUES (?, ?, ?, ?, '', 0, ?, ?, ?)`,
+            id,
+            "org_a",
+            firstStageId,
+            `Task ${i}`,
+            i,
+            now,
+            now,
+          );
+        }
+      });
+
+      const t500Res = await app.request(`/api/plugins/roadmap/stages/${firstStageId}/tasks`, {
+        method: "POST",
+        headers: jsonHeaders,
+        body: JSON.stringify({ title: "Task 499" }),
+      });
+      expect(t500Res.status).toBe(201);
+      const t500 = ((await t500Res.json()) as { task: RoadmapTask }).task;
+      taskIds.push(t500.id);
+
+      const t501Res = await app.request(`/api/plugins/roadmap/stages/${firstStageId}/tasks`, {
+        method: "POST",
+        headers: jsonHeaders,
+        body: JSON.stringify({ title: "Task Overflow" }),
+      });
+      expect(t501Res.status).toBe(409);
+
+      // Bulk reorder of all 500 tasks succeeds (200)
+      const reorderTasks500 = await app.request(
+        `/api/plugins/roadmap/stages/${firstStageId}/tasks/reorder`,
+        {
+          method: "PUT",
+          headers: jsonHeaders,
+          body: JSON.stringify({ ids: [...taskIds].reverse() }),
+        },
+      );
+      expect(reorderTasks500.status).toBe(200);
+
+      // Cross-stage move into a full 500-task stage is rejected with 409
+      const otherTaskRes = await app.request(`/api/plugins/roadmap/stages/${secondStageId}/tasks`, {
+        method: "POST",
+        headers: jsonHeaders,
+        body: JSON.stringify({ title: "Task in stage 2" }),
+      });
+      expect(otherTaskRes.status).toBe(201);
+      const otherTask = ((await otherTaskRes.json()) as { task: RoadmapTask }).task;
+
+      const moveIntoFull = await app.request(`/api/plugins/roadmap/tasks/${otherTask.id}`, {
+        method: "PATCH",
+        headers: jsonHeaders,
+        body: JSON.stringify({ stageId: firstStageId }),
+      });
+      expect(moveIntoFull.status).toBe(409);
+
+      // Even if a migrated DB has >500 stages, single-item atomic move still succeeds (200)
+      sql.run(
+        `INSERT INTO p_roadmap_stages (id, org_id, project_id, name, description, status, position, created_at, updated_at)
+         VALUES ('rms_legacy_501', 'org_a', 'prj_cap', 'Legacy 501', '', 'active', 500, ?, ?)`,
+        now,
+        now,
+      );
+      const legacyMove = await app.request("/api/plugins/roadmap/stages/rms_legacy_501/move", {
+        method: "POST",
+        headers: jsonHeaders,
+        body: JSON.stringify({ direction: "up" }),
+      });
+      expect(legacyMove.status).toBe(200);
+      const movedLegacy = ((await legacyMove.json()) as { stages: RoadmapStage[] }).stages;
+      expect(movedLegacy.length).toBe(501);
+      expect(movedLegacy[499]?.id).toBe("rms_legacy_501");
+    } finally {
+      await host.close();
+    }
+  });
 });

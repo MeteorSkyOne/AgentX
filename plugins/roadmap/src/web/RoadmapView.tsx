@@ -1,7 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { RoadmapStage, RoadmapStageWithTasks, RoadmapTask } from "../schema.ts";
 import { createRoadmapClient } from "./client.ts";
-import { enqueueRoadmapMutation, syncRoadmapAuthScope } from "./queue.ts";
+import {
+  allocateRoadmapMountToken,
+  enqueueRoadmapMutation,
+  notifyRoadmapMutationSettled,
+  subscribeRoadmapMutationSettled,
+  syncRoadmapAuthScope,
+} from "./queue.ts";
 import { RoadmapStageCard } from "./RoadmapStageCard.tsx";
 
 export interface RoadmapViewProps {
@@ -12,17 +18,7 @@ export interface RoadmapViewProps {
 
 const ROADMAP_API_BASE = "/api/plugins/roadmap";
 
-function swapIds(ids: string[], index: number, direction: -1 | 1): string[] | null {
-  const target = index + direction;
-  if (index < 0 || target < 0 || target >= ids.length) return null;
-  const next = [...ids];
-  const a = next[index];
-  const b = next[target];
-  if (!a || !b) return null;
-  next[index] = b;
-  next[target] = a;
-  return next;
-}
+type RefreshResult = { ok: true } | { ok: false; reason: string };
 
 export function RoadmapView({ token, projectId }: RoadmapViewProps) {
   syncRoadmapAuthScope(token);
@@ -35,27 +31,49 @@ export function RoadmapView({ token, projectId }: RoadmapViewProps) {
   const [taskDrafts, setTaskDrafts] = useState<Record<string, string>>({});
 
   const projectSeqRef = useRef(0);
+  const fetchSeqRef = useRef(0);
   const mutationGenRef = useRef(0);
+  const mountTokenRef = useRef(0);
 
   const fetchRoadmapNow = useCallback(
-    async (pid: string, expectedSeq: number, expectedMutationGen: number | null) => {
+    async (
+      pid: string,
+      expectedSeq: number,
+      expectedMutationGen: number | null,
+      options?: { reportError?: boolean },
+    ): Promise<RefreshResult> => {
+      const fetchSeq = ++fetchSeqRef.current;
+      const reportError = options?.reportError ?? true;
       const res = await client.projects[":projectId"].$get({ param: { projectId: pid } });
-      if (projectSeqRef.current !== expectedSeq) return;
-      if (expectedMutationGen !== null && mutationGenRef.current !== expectedMutationGen) return;
+      if (projectSeqRef.current !== expectedSeq || fetchSeqRef.current !== fetchSeq) {
+        return { ok: true };
+      }
+      if (expectedMutationGen !== null && mutationGenRef.current !== expectedMutationGen) {
+        return { ok: true };
+      }
       if (!res.ok) {
-        setErrorMessage(`Failed to load roadmap (${res.status})`);
-        return;
+        if (reportError) {
+          setErrorMessage(`Failed to load roadmap (${res.status})`);
+        }
+        return { ok: false, reason: `HTTP ${res.status}` };
       }
       const data = await res.json();
-      if (projectSeqRef.current !== expectedSeq) return;
-      if (expectedMutationGen !== null && mutationGenRef.current !== expectedMutationGen) return;
+      if (projectSeqRef.current !== expectedSeq || fetchSeqRef.current !== fetchSeq) {
+        return { ok: true };
+      }
+      if (expectedMutationGen !== null && mutationGenRef.current !== expectedMutationGen) {
+        return { ok: true };
+      }
       setStages(data.stages);
+      return { ok: true };
     },
     [client],
   );
 
   useEffect(() => {
     const seq = ++projectSeqRef.current;
+    const mountToken = allocateRoadmapMountToken();
+    mountTokenRef.current = mountToken;
     const gen = mutationGenRef.current;
     setStages([]);
     setErrorMessage(null);
@@ -66,6 +84,17 @@ export function RoadmapView({ token, projectId }: RoadmapViewProps) {
       setLoading(false);
       return;
     }
+
+    const unsubscribe = subscribeRoadmapMutationSettled(token, projectId, mountToken, () => {
+      if (projectSeqRef.current !== seq) return;
+      const currentGen = mutationGenRef.current;
+      void fetchRoadmapNow(projectId, seq, currentGen).catch((err) => {
+        if (projectSeqRef.current !== seq) return;
+        setErrorMessage(
+          `Failed to load roadmap (${err instanceof Error ? err.message : String(err)})`,
+        );
+      });
+    });
 
     setLoading(true);
     void (async () => {
@@ -82,6 +111,7 @@ export function RoadmapView({ token, projectId }: RoadmapViewProps) {
     })();
 
     return () => {
+      unsubscribe();
       projectSeqRef.current += 1;
     };
   }, [token, projectId, fetchRoadmapNow]);
@@ -95,27 +125,53 @@ export function RoadmapView({ token, projectId }: RoadmapViewProps) {
       if (!token || !projectId) return;
       const pid = projectId;
       const expectedSeq = projectSeqRef.current;
+      const originMountToken = mountTokenRef.current;
       mutationGenRef.current += 1;
       setErrorMessage(null);
 
-      try {
-        await enqueueRoadmapMutation(token, pid, async () => {
-          const res = await op(pid);
+      await enqueueRoadmapMutation(token, pid, async () => {
+        let res: { ok: boolean; status: number };
+        try {
+          res = await op(pid);
+        } catch (err) {
+          notifyRoadmapMutationSettled(token, pid, originMountToken);
           if (projectSeqRef.current !== expectedSeq) return;
-          if (!res.ok) {
-            onFailure?.();
-            setErrorMessage(`${actionLabel} failed (${res.status})`);
-            return;
-          }
-          await fetchRoadmapNow(pid, expectedSeq, null);
-        });
-      } catch (err) {
+          onFailure?.();
+          const reason = err instanceof Error ? err.message : String(err);
+          setErrorMessage(
+            `${actionLabel} failed (${reason}). Delivery status is unknown; reload Roadmap before retrying if needed.`,
+          );
+          return;
+        }
+
+        if (!res.ok) {
+          if (projectSeqRef.current !== expectedSeq) return;
+          onFailure?.();
+          setErrorMessage(`${actionLabel} failed (${res.status})`);
+          return;
+        }
+
+        notifyRoadmapMutationSettled(token, pid, originMountToken);
         if (projectSeqRef.current !== expectedSeq) return;
-        onFailure?.();
-        setErrorMessage(
-          `${actionLabel} failed (${err instanceof Error ? err.message : String(err)})`,
-        );
-      }
+
+        try {
+          const refreshed = await fetchRoadmapNow(pid, expectedSeq, null, {
+            reportError: false,
+          });
+          if (projectSeqRef.current !== expectedSeq) return;
+          if (!refreshed.ok) {
+            setErrorMessage(
+              `${actionLabel} succeeded, but refreshing the roadmap failed (${refreshed.reason}). Reload or reopen Roadmap to view the latest state.`,
+            );
+          }
+        } catch (err) {
+          if (projectSeqRef.current !== expectedSeq) return;
+          const reason = err instanceof Error ? err.message : String(err);
+          setErrorMessage(
+            `${actionLabel} succeeded, but refreshing the roadmap failed (${reason}). Reload or reopen Roadmap to view the latest state.`,
+          );
+        }
+      });
     },
     [token, projectId, fetchRoadmapNow],
   );
@@ -166,19 +222,16 @@ export function RoadmapView({ token, projectId }: RoadmapViewProps) {
 
   const handleMoveStage = useCallback(
     (stageId: string, direction: -1 | 1) => {
-      const ids = stages.map((e) => e.stage.id);
-      const nextIds = swapIds(ids, ids.indexOf(stageId), direction);
-      if (!nextIds) return;
       void runMutation(
-        (pid) =>
-          client.projects[":projectId"].stages.reorder.$put({
-            param: { projectId: pid },
-            json: { ids: nextIds },
+        () =>
+          client.stages[":stageId"].move.$post({
+            param: { stageId },
+            json: { direction: direction === -1 ? "up" : "down" },
           }),
         "Reorder stages",
       );
     },
-    [client, stages, runMutation],
+    [client, runMutation],
   );
 
   const handleDeleteStage = useCallback(
@@ -236,22 +289,17 @@ export function RoadmapView({ token, projectId }: RoadmapViewProps) {
   );
 
   const handleMoveTask = useCallback(
-    (stageId: string, taskId: string, direction: -1 | 1) => {
-      const entry = stages.find((e) => e.stage.id === stageId);
-      if (!entry) return;
-      const ids = entry.tasks.map((t) => t.id);
-      const nextIds = swapIds(ids, ids.indexOf(taskId), direction);
-      if (!nextIds) return;
+    (_stageId: string, taskId: string, direction: -1 | 1) => {
       void runMutation(
         () =>
-          client.stages[":stageId"].tasks.reorder.$put({
-            param: { stageId },
-            json: { ids: nextIds },
+          client.tasks[":taskId"].move.$post({
+            param: { taskId },
+            json: { direction: direction === -1 ? "up" : "down" },
           }),
         "Reorder tasks",
       );
     },
-    [client, stages, runMutation],
+    [client, runMutation],
   );
 
   const handleDeleteTask = useCallback(

@@ -1193,7 +1193,129 @@ def main() -> None:
                 "() => (document.querySelector('[data-testid=\"roadmap-summary\"]')?.textContent || '').includes('1 stage(s) · 0/0 tasks completed')",
                 timeout=5000,
             )
-            print("[e2e] M3 Batch 1 PASSED: Roadmap plugin SQLite persistence, stale GET guard, reorder, task toggle, network failure recovery, remount, and cascade delete")
+            page.get_by_role("button", name="Delete M3 Polish", exact=True).click()
+            page.wait_for_function(
+                "() => (document.querySelector('[data-testid=\"roadmap-summary\"]')?.textContent || '').includes('0 stage(s) · 0/0 tasks completed')",
+                timeout=5000,
+            )
+
+            # M3 Batch 1 R1 P2 #1: Consecutive independent stage moves (B up, then D up) while 1st move is paused -> MUST produce B, A, D, C!
+            for sname in ["Stage A", "Stage B", "Stage C", "Stage D"]:
+                page.get_by_label("New stage name").fill(sname)
+                page.get_by_role("button", name="Add stage", exact=True).click()
+                page.wait_for_function(
+                    f"() => (document.querySelector('[data-testid=\"roadmap-view\"]')?.textContent || '').includes('{sname}')",
+                    timeout=5000,
+                )
+
+            page.evaluate(
+                """
+                () => {
+                  const origFetch = window.fetch.bind(window);
+                  window.__rmHoldNextMove = true;
+                  window.__rmMoveHoldResolve = null;
+                  window.__rmHoldNextCreatePost = false;
+                  window.__rmCreatePostHoldResolve = null;
+                  window.__rmFailNextGetAfterPost = false;
+                  window.__rmSawPostForRefreshFail = false;
+                  window.__restoreRmR1Fetch = () => { window.fetch = origFetch; };
+                  window.fetch = async (input, init) => {
+                    const url = typeof input === 'string' ? input : input.url;
+                    const method = (init?.method || (typeof input !== 'string' ? input.method : 'GET') || 'GET').toUpperCase();
+                    if (method === 'POST' && url.includes('/api/plugins/roadmap/stages/') && url.endsWith('/move') && window.__rmHoldNextMove) {
+                      window.__rmHoldNextMove = false;
+                      await new Promise((resolve) => { window.__rmMoveHoldResolve = resolve; });
+                      return origFetch(input, init);
+                    }
+                    if (method === 'POST' && url.includes('/api/plugins/roadmap/projects/') && url.endsWith('/stages') && window.__rmHoldNextCreatePost) {
+                      window.__rmHoldNextCreatePost = false;
+                      await new Promise((resolve) => { window.__rmCreatePostHoldResolve = resolve; });
+                      return origFetch(input, init);
+                    }
+                    if (method === 'POST' && url.includes('/api/plugins/roadmap/projects/') && url.endsWith('/stages') && window.__rmFailNextGetAfterPost) {
+                      const res = await origFetch(input, init);
+                      window.__rmSawPostForRefreshFail = true;
+                      return res;
+                    }
+                    if (method === 'GET' && url.includes('/api/plugins/roadmap/projects/') && window.__rmFailNextGetAfterPost && window.__rmSawPostForRefreshFail) {
+                      window.__rmFailNextGetAfterPost = false;
+                      window.__rmSawPostForRefreshFail = false;
+                      throw new TypeError('Failed to fetch');
+                    }
+                    return origFetch(input, init);
+                  };
+                }
+                """
+            )
+
+            page.get_by_role("button", name="Move stage Stage B up", exact=True).click()
+            page.wait_for_function("() => window.__rmMoveHoldResolve !== null", timeout=5000)
+            # Click second independent move (Stage D up) BEFORE first move resolves!
+            page.get_by_role("button", name="Move stage Stage D up", exact=True).click()
+            page.evaluate("() => { window.__rmMoveHoldResolve(); }")
+            page.wait_for_function(
+                """
+                () => {
+                  const names = Array.from(document.querySelectorAll('[data-testid^="roadmap-stage-name-"]')).map((el) => el.textContent);
+                  return JSON.stringify(names) === JSON.stringify(['Stage B', 'Stage A', 'Stage D', 'Stage C']);
+                }
+                """,
+                timeout=5000,
+            )
+            server_stages_after_moves = [
+                e["stage"]["name"]
+                for e in api_req(base_url, f"/api/plugins/roadmap/projects/{project_id}", alice_token)["stages"]
+            ]
+            assert server_stages_after_moves == ["Stage B", "Stage A", "Stage D", "Stage C"], (
+                f"Consecutive independent moves produced wrong order: {server_stages_after_moves!r}"
+            )
+
+            # M3 Batch 1 R1 P2 #2: Remount Roadmap while pre-unmount POST /stages is still paused -> initial GET finishes without stage, then releasing POST auto-refreshes remounted view!
+            page.evaluate("() => { window.__rmHoldNextCreatePost = true; window.__rmCreatePostHoldResolve = null; }")
+            page.get_by_label("New stage name").fill("Remount Sync Stage")
+            page.get_by_role("button", name="Add stage", exact=True).click()
+            page.wait_for_function("() => window.__rmCreatePostHoldResolve !== null", timeout=5000)
+            # Unmount Roadmap -> Chat -> Remount Roadmap while POST is still paused
+            page.get_by_role("button", name="# alice-secret").click()
+            page.get_by_test_id("roadmap-view").wait_for(state="detached", timeout=5000)
+            page.get_by_role("button", name="Roadmap", exact=True).click()
+            page.get_by_test_id("roadmap-view").wait_for(timeout=5000)
+            page.wait_for_function(
+                "() => document.querySelectorAll('[data-testid^=\"roadmap-stage-name-\"]').length === 4",
+                timeout=5000,
+            )
+            assert "Remount Sync Stage" not in page.get_by_test_id("roadmap-view").inner_text()
+            # Release paused pre-unmount POST -> remounted view MUST auto-refresh to 5 stages!
+            page.evaluate("() => { window.__rmCreatePostHoldResolve(); }")
+            page.wait_for_function(
+                "() => (document.querySelector('[data-testid=\"roadmap-view\"]')?.textContent || '').includes('Remount Sync Stage')",
+                timeout=5000,
+            )
+
+            # M3 Batch 1 R1 P2 #3: Write succeeds (201) + post-write refresh GET throws network error -> MUST NOT restore draft & MUST state write succeeded!
+            page.evaluate("() => { window.__rmFailNextGetAfterPost = true; window.__rmSawPostForRefreshFail = false; }")
+            stage_input = page.get_by_label("New stage name")
+            stage_input.fill("Refresh Fail Stage")
+            page.get_by_role("button", name="Add stage", exact=True).click()
+            alert_el = page.locator('[data-testid="roadmap-view"] [role="alert"]')
+            alert_el.wait_for(timeout=5000)
+            alert_text = alert_el.inner_text()
+            assert "succeeded" in alert_text and "refreshing the roadmap failed" in alert_text, (
+                f"Expected split write-succeeded / refresh-failed alert, got: {alert_text!r}"
+            )
+            assert stage_input.input_value() == "", (
+                f"Draft was wrongly restored after successful write + failed refresh: {stage_input.input_value()!r}"
+            )
+            page.evaluate("() => { window.__restoreRmR1Fetch(); }")
+            server_stages_after_refresh_fail = [
+                e["stage"]["name"]
+                for e in api_req(base_url, f"/api/plugins/roadmap/projects/{project_id}", alice_token)["stages"]
+            ]
+            assert server_stages_after_refresh_fail.count("Refresh Fail Stage") == 1, (
+                f"Expected exactly one 'Refresh Fail Stage' on server, got: {server_stages_after_refresh_fail!r}"
+            )
+
+            print("[e2e] M3 Batch 1 PASSED: Roadmap plugin SQLite persistence, stale GET guard, atomic consecutive moves, remount async sync, split write/refresh errors, task toggle, network failure recovery, and cascade delete")
 
             browser.close()
 
