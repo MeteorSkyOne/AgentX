@@ -77,14 +77,11 @@ function runMigrateV1(
   const v1Path = args[0];
   let toPath = "";
   let dryRun = false;
-  let force = false;
 
   for (let i = 1; i < args.length; i++) {
     const a = args[i];
     if (a === "--dry-run") {
       dryRun = true;
-    } else if (a === "--force") {
-      force = true;
     } else if (a === "--to" && args[i + 1]) {
       toPath = args[i + 1] ?? "";
       i++;
@@ -92,12 +89,12 @@ function runMigrateV1(
   }
 
   if (!v1Path || (!dryRun && !toPath)) {
-    writeErr("Usage: agentx migrate-v1 <v1.db> --to <v2.db> [--dry-run] [--force]\n");
+    writeErr("Usage: agentx migrate-v1 <v1.db> --to <v2.db> [--dry-run]\n");
     return 2;
   }
 
   try {
-    const report = migrateV1DatabaseFile({ v1Path, toPath: toPath || undefined, dryRun, force });
+    const report = migrateV1DatabaseFile({ v1Path, toPath: toPath || undefined, dryRun });
     writeOut(`${JSON.stringify(report, null, 2)}\n`);
     return 0;
   } catch (err) {

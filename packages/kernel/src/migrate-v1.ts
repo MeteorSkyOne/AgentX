@@ -158,14 +158,17 @@ export function migrateV1Core(
     }
 
     const memberSet = new Set<string>();
+    const conversationsWithMembers = new Set<string>();
     const conversationMembers: PreparedV1Data["conversationMembers"] = [];
     for (const ca of v1ChannelAgents) {
-      const key = `channel:${String(ca.channel_id)}:${String(ca.agent_id)}`;
+      const convId = String(ca.channel_id);
+      const key = `channel:${convId}:${String(ca.agent_id)}`;
+      conversationsWithMembers.add(`channel:${convId}`);
       if (memberSet.has(key)) continue;
       memberSet.add(key);
       conversationMembers.push({
         conversationType: "channel",
-        conversationId: String(ca.channel_id),
+        conversationId: convId,
         agentId: String(ca.agent_id),
         runWorkspaceId: ca.run_workspace_id ? String(ca.run_workspace_id) : null,
         createdAt: parseTs(ca.created_at, warnings, key),
@@ -173,13 +176,15 @@ export function migrateV1Core(
       });
     }
     for (const ta of v1ThreadAgents) {
-      const key = `thread:${String(ta.thread_id)}:${String(ta.agent_id)}`;
+      const convId = String(ta.thread_id);
+      const key = `thread:${convId}:${String(ta.agent_id)}`;
+      conversationsWithMembers.add(`thread:${convId}`);
       if (memberSet.has(key)) continue;
       memberSet.add(key);
       const ts = parseTs(ta.created_at, warnings, key);
       conversationMembers.push({
         conversationType: "thread",
-        conversationId: String(ta.thread_id),
+        conversationId: convId,
         agentId: String(ta.agent_id),
         runWorkspaceId: null,
         createdAt: ts,
@@ -190,6 +195,8 @@ export function migrateV1Core(
       const convType = String(cb.conversation_type ?? "");
       if (convType !== "channel" && convType !== "thread") continue;
       const convId = String(cb.conversation_id);
+      // RFC-002: conversation_bindings is strictly a fallback ONLY when the conversation has no explicit members.
+      if (conversationsWithMembers.has(`${convType}:${convId}`)) continue;
       const agentId = String(cb.agent_id);
       const key = `${convType}:${convId}:${agentId}`;
       if (memberSet.has(key)) continue;

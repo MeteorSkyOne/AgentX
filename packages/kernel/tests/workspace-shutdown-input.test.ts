@@ -170,6 +170,20 @@ describe("Kernel Workspace Resolution, Graceful Shutdown, and InputRequest Isola
       await kernel.orchestrator.waitForIdle();
       expect(captured[1]?.workspacePath).toBe("/tmp/ws-bound");
 
+      // P0 #2: Thread with EXPLICIT member (runWorkspaceId: null) still inherits parent channel's bound workspace!
+      kernel.chat.setConversationMembers("thread", thrA.id, [
+        { agentId: agent.id, runWorkspaceId: null },
+      ]);
+      await kernel.orchestrator.sendMessage({
+        orgId: org.id,
+        conversationType: "thread",
+        conversationId: thrA.id,
+        senderId: user.id,
+        body: "in-thrA-explicit-member",
+      });
+      await kernel.orchestrator.waitForIdle();
+      expect(captured[2]?.workspacePath).toBe("/tmp/ws-bound");
+
       // Channel B uses Project B's workspace
       await kernel.orchestrator.sendMessage({
         orgId: org.id,
@@ -179,8 +193,8 @@ describe("Kernel Workspace Resolution, Graceful Shutdown, and InputRequest Isola
         body: "in-chB",
       });
       await kernel.orchestrator.waitForIdle();
-      expect(captured[2]?.workspacePath).toBe("/tmp/ws-proj-b");
-      expect(captured[2]?.instructionWorkspacePath).toBe("/tmp/ws-config");
+      expect(captured[3]?.workspacePath).toBe("/tmp/ws-proj-b");
+      expect(captured[3]?.instructionWorkspacePath).toBe("/tmp/ws-config");
 
       // Missing/invalid workspace must fail explicitly and NEVER fall back to process.cwd()
       const failedErrors: string[] = [];

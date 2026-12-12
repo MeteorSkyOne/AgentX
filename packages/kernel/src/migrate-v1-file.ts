@@ -8,7 +8,6 @@ export interface MigrateV1FileOptions {
   v1Path: string;
   toPath?: string;
   dryRun?: boolean;
-  force?: boolean;
 }
 
 function pointsToSameFile(aPath: string, bPath: string): boolean {
@@ -39,13 +38,14 @@ function safeUnlink(path: string): void {
 /**
  * Safe file-level v1 -> v2 migrator:
  * 1. Verifies source exists and matches v1 schema (read-only) BEFORE touching target.
- * 2. Refuses source/target aliasing (same path, symlink, or hardlink).
- * 3. Refuses overwriting an existing target unless `force: true`.
- * 4. Writes into a temporary file and atomically renames on full success.
+ * 2. Refuses source conflicts with target or any SQLite auxiliary file (-wal/-shm/-journal),
+ *    including symlinks and hardlinks.
+ * 3. Refuses writing to an existing target database or target with pre-existing auxiliary files.
+ * 4. Writes into an isolated temporary file and atomically renames on full success.
  * 5. In `dryRun` mode, executes full constraint-checked writes into `:memory:` and discards.
  */
 export function migrateV1DatabaseFile(options: MigrateV1FileOptions): MigrateV1Report {
-  const { v1Path, toPath, dryRun = false, force = false } = options;
+  const { v1Path, toPath, dryRun = false } = options;
 
   if (!existsSync(v1Path)) {
     throw new Error(`Source v1 database does not exist: ${v1Path}`);
@@ -76,14 +76,20 @@ export function migrateV1DatabaseFile(options: MigrateV1FileOptions): MigrateV1R
     throw new Error("Target database path (--to) is required when not using --dry-run");
   }
 
-  if (pointsToSameFile(v1Path, toPath)) {
-    throw new Error(
-      `Refusing to migrate: source "${v1Path}" and target "${toPath}" point to the same file`,
-    );
+  const targetPaths = [toPath, `${toPath}-wal`, `${toPath}-shm`, `${toPath}-journal`];
+  for (const candidate of targetPaths) {
+    if (pointsToSameFile(v1Path, candidate)) {
+      throw new Error(
+        `Refusing to migrate: source "${v1Path}" points to the same file as target or SQLite auxiliary path "${candidate}"`,
+      );
+    }
   }
-
-  if (existsSync(toPath) && !force) {
-    throw new Error(`Target database "${toPath}" already exists (pass --force to overwrite)`);
+  for (const candidate of targetPaths) {
+    if (existsSync(candidate)) {
+      throw new Error(
+        `Target database or SQLite auxiliary file "${candidate}" already exists; choose a fresh output path`,
+      );
+    }
   }
 
   const targetDir = dirname(resolve(toPath));
@@ -98,8 +104,6 @@ export function migrateV1DatabaseFile(options: MigrateV1FileOptions): MigrateV1R
 
     safeUnlink(`${tempPath}-wal`);
     safeUnlink(`${tempPath}-shm`);
-    safeUnlink(`${toPath}-wal`);
-    safeUnlink(`${toPath}-shm`);
     renameSync(tempPath, toPath);
     return report;
   } catch (err) {

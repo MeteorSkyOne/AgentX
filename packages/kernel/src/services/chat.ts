@@ -343,10 +343,19 @@ export class ChatService {
     conversationId: string,
   ): ResolvedConversationMember[] {
     const direct = listDirectConversationMembers(this.kdb, conversationType, conversationId);
-    if (direct.length > 0 || conversationType !== "thread") return direct;
+    if (conversationType !== "thread") return direct;
     const thread = this.getThread(conversationId);
-    if (!thread) return [];
-    return listDirectConversationMembers(this.kdb, "channel", thread.channelId);
+    if (!thread) return direct;
+    const channelMembers = listDirectConversationMembers(this.kdb, "channel", thread.channelId);
+    if (direct.length === 0) return channelMembers;
+
+    const channelWsByAgent = new Map(
+      channelMembers.map((m) => [m.agent.id, m.runWorkspaceId] as const),
+    );
+    return direct.map((m) => ({
+      ...m,
+      runWorkspaceId: m.runWorkspaceId ?? channelWsByAgent.get(m.agent.id) ?? null,
+    }));
   }
 
   resolveConversationAgents(conversationType: ConversationType, conversationId: string): Agent[] {

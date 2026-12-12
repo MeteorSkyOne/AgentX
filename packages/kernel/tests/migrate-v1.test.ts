@@ -151,6 +151,21 @@ describe("migrateV1Core (RFC-002 TDD)", () => {
         /already exists/i,
       );
 
+      // P0 #3: Source DB whose path collides with target's -wal or -shm auxiliary file MUST be rejected and NEVER deleted!
+      const walBaseTarget = join(tmpdir(), `agentx-v2-walbase-${suffix}.db`);
+      const v1NamedAsWal = `${walBaseTarget}-wal`;
+      createV1FixtureDb(v1NamedAsWal);
+      try {
+        expect(() => migrateV1DatabaseFile({ v1Path: v1NamedAsWal, toPath: walBaseTarget })).toThrow(
+          /conflict|same file|auxiliary/i,
+        );
+        expect(existsSync(v1NamedAsWal)).toBe(true);
+      } finally {
+        for (const p of [v1NamedAsWal, walBaseTarget, `${walBaseTarget}-shm`]) {
+          if (existsSync(p)) unlinkSync(p);
+        }
+      }
+
       // --dry-run must execute writes against :memory: and catch FK constraint violations
       createV1FixtureDb(brokenFkPath);
       const badDb = new Database(brokenFkPath);
@@ -215,12 +230,24 @@ describe("migrateV1Core (RFC-002 TDD)", () => {
         VALUES ('chn_r', 'org_r', 'prj_r', 'thread', 'forum', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
       INSERT INTO threads (id, org_id, project_id, channel_id, title, created_by, created_at, updated_at)
         VALUES ('thr_r', 'org_r', 'prj_r', 'chn_r', 'Legacy Thread', 'usr_real', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+      INSERT INTO threads (id, org_id, project_id, channel_id, title, created_by, created_at, updated_at)
+        VALUES ('thr_explicit', 'org_r', 'prj_r', 'chn_r', 'Explicit Thread', 'usr_real', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
       INSERT INTO bot_users (id, org_id, display_name, created_at)
         VALUES ('bot_r', 'org_r', 'Legacy Claude', '2026-01-01T00:00:00Z');
+      INSERT INTO bot_users (id, org_id, display_name, created_at)
+        VALUES ('bot_other', 'org_r', 'Other Bot', '2026-01-01T00:00:00Z');
       INSERT INTO agents (id, org_id, bot_user_id, kind, name, handle, model, config_workspace_id, default_workspace_id, created_at, updated_at)
         VALUES ('agt_r', 'org_r', 'bot_r', 'claude-persistent', 'Claude', 'claude', 'claude-sonnet-4-6', 'wks_r', 'wks_r', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+      INSERT INTO agents (id, org_id, bot_user_id, kind, name, handle, model, config_workspace_id, default_workspace_id, created_at, updated_at)
+        VALUES ('agt_other', 'org_r', 'bot_other', 'fake', 'Other', 'other', '', 'wks_r', 'wks_r', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+      INSERT INTO channel_agents (channel_id, agent_id, run_workspace_id, created_at, updated_at)
+        VALUES ('chn_r', 'agt_r', 'wks_bound', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+      INSERT INTO thread_agents (thread_id, agent_id, created_at)
+        VALUES ('thr_explicit', 'agt_r', '2026-01-01T00:00:00Z');
       INSERT INTO conversation_bindings (id, org_id, conversation_type, conversation_id, agent_id, workspace_id, created_at, updated_at)
         VALUES ('cb_1', 'org_r', 'thread', 'thr_r', 'agt_r', 'wks_bound', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+      INSERT INTO conversation_bindings (id, org_id, conversation_type, conversation_id, agent_id, workspace_id, created_at, updated_at)
+        VALUES ('cb_conflict', 'org_r', 'thread', 'thr_explicit', 'agt_other', 'wks_r', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
       INSERT INTO messages (id, org_id, conversation_type, conversation_id, sender_type, sender_id, kind, body, metadata_json, created_at)
         VALUES ('msg_r1', 'org_r', 'thread', 'thr_r', 'user', 'usr_real', 'text', 'See attached', '{}', '2026-01-01T00:05:00Z');
       INSERT INTO message_attachments (id, message_id, org_id, conversation_type, conversation_id, filename, content_type, kind, size_bytes, storage_path, created_at)
@@ -232,7 +259,8 @@ describe("migrateV1Core (RFC-002 TDD)", () => {
 
     try {
       const report = migrateV1DatabaseFile({ v1Path, toPath: v2Path });
-      expect(report.counts.conversationMembers).toBe(1);
+      // chn_r(agt_r) + thr_explicit(agt_r) + thr_r(agt_r from fallback); cb_conflict on thr_explicit MUST be skipped!
+      expect(report.counts.conversationMembers).toBe(3);
       expect(report.counts.attachments).toBe(1);
       expect(report.warnings.some((w) => w.includes("scheduled_tasks"))).toBe(true);
 
@@ -247,6 +275,11 @@ describe("migrateV1Core (RFC-002 TDD)", () => {
         expect(members).toHaveLength(1);
         expect(members[0]?.agent.id).toBe("agt_r");
         expect(members[0]?.runWorkspaceId).toBe("wks_bound");
+
+        // P0 #2 & P2 #11: thr_explicit keeps ONLY agt_r (not agt_other from cb_conflict) AND inherits wks_bound from chn_r!
+        const explicitMembers = chat.resolveConversationMembers("thread", "thr_explicit");
+        expect(explicitMembers.map((m) => m.agent.id)).toEqual(["agt_r"]);
+        expect(explicitMembers[0]?.runWorkspaceId).toBe("wks_bound");
 
         const msgs = chat.listMessages("thread", "thr_r");
         expect(msgs).toHaveLength(1);
