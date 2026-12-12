@@ -21,12 +21,19 @@ export interface TurnRunnerDeps {
   chat: ChatService;
   runtimes: RuntimeRegistry;
   pendingQuestions: Map<string, PendingQuestion>;
+  isDbClosed: () => boolean;
 }
 
-interface AttemptResult {
-  terminalEmitted: boolean;
-  retryFreshSession: boolean;
+interface RunScope {
+  orgId: string;
+  conversationType: Message["conversationType"];
+  conversationId: string;
 }
+
+type TerminalEmitter = (
+  eventType: "run.completed" | "run.canceled" | "run.failed",
+  extra?: Record<string, unknown>,
+) => Promise<boolean>;
 
 export async function runAgentTurn(
   deps: TurnRunnerDeps,
@@ -35,16 +42,28 @@ export async function runAgentTurn(
   member: ResolvedConversationMember,
   activeRun: ActiveRun,
 ): Promise<void> {
-  const { engine, chat, runtimes } = deps;
+  const { engine, chat, runtimes, isDbClosed } = deps;
   const agent = member.agent;
   const { runId, abortController } = activeRun;
-  const scope = {
+  const scope: RunScope = {
     orgId: message.orgId,
     conversationType: message.conversationType,
     conversationId: message.conversationId,
   };
 
-  let terminalEmitted = false;
+  /** Enforces strict Run-level exactly-once terminal event emission. */
+  const emitTerminalOnce: TerminalEmitter = async (eventType, extra = {}) => {
+    if (activeRun.terminalEmitted) return false;
+    activeRun.terminalEmitted = true;
+    await engine.events.emit(eventType, {
+      ...scope,
+      runId,
+      agentId: agent.id,
+      ...extra,
+    });
+    return true;
+  };
+
   try {
     const runtime = runtimes.get(agent.kind);
     if (!runtime) {
@@ -74,15 +93,13 @@ export async function runAgentTurn(
 
     await engine.events.emit("run.started", { ...scope, runId, agentId: agent.id });
 
-    const savedSession = chat.getAgentSession(
-      agent.id,
-      message.conversationType,
-      message.conversationId,
-    );
+    const savedSession = isDbClosed()
+      ? null
+      : chat.getAgentSession(agent.id, message.conversationType, message.conversationId);
     let previousSessionId = savedSession?.providerSessionId || undefined;
 
     for (let attempt = 0; attempt < 2; attempt++) {
-      const attemptRes = await executeSessionAttempt({
+      const retryFreshSession = await executeSessionAttempt({
         deps,
         runtime,
         key,
@@ -96,35 +113,46 @@ export async function runAgentTurn(
         systemPrompt: promptCtx.systemPrompt,
         previousSessionId,
         allowStaleRetry: attempt === 0 && Boolean(previousSessionId),
+        emitTerminalOnce,
       });
 
-      terminalEmitted = attemptRes.terminalEmitted;
-      if (!attemptRes.retryFreshSession) break;
+      if (!retryFreshSession) break;
 
-      // Clear stale provider session and retry once with a fresh session.
-      chat.upsertAgentSession({
-        agentId: agent.id,
-        conversationType: message.conversationType,
-        conversationId: message.conversationId,
-        providerSessionId: "",
-        status: "idle",
-      });
+      if (!isDbClosed()) {
+        chat.upsertAgentSession({
+          agentId: agent.id,
+          conversationType: message.conversationType,
+          conversationId: message.conversationId,
+          providerSessionId: "",
+          status: "idle",
+        });
+      }
       previousSessionId = undefined;
       if (abortController.signal.aborted) break;
+    }
+
+    // Guarantee every started run emits exactly one terminal event (e.g. if canceled mid-recovery).
+    if (!activeRun.terminalEmitted) {
+      if (abortController.signal.aborted) {
+        await emitTerminalOnce("run.canceled");
+      } else {
+        await emitTerminalOnce("run.failed", {
+          error: "Agent run terminated without a terminal event",
+          persisted: false,
+        });
+      }
     }
   } catch (err) {
     if (!abortController.signal.aborted) {
       abortController.abort(err instanceof Error ? err : new Error(String(err)));
     }
-    if (!terminalEmitted) {
-      const errorMsg = err instanceof Error ? err.message : String(err);
-      await engine.events.emit("run.failed", {
-        ...scope,
-        runId,
-        agentId: agent.id,
-        error: errorMsg,
-        persisted: false,
-      });
+    if (!activeRun.terminalEmitted) {
+      if (abortController.signal.aborted && isDbClosed()) {
+        await emitTerminalOnce("run.canceled");
+      } else {
+        const errorMsg = err instanceof Error ? err.message : String(err);
+        await emitTerminalOnce("run.failed", { error: errorMsg, persisted: false });
+      }
     }
   } finally {
     if (activeRun.session) {
@@ -141,20 +169,17 @@ async function executeSessionAttempt(params: {
   message: Message;
   member: ResolvedConversationMember;
   activeRun: ActiveRun;
-  scope: {
-    orgId: string;
-    conversationType: Message["conversationType"];
-    conversationId: string;
-  };
+  scope: RunScope;
   workspacePath: string;
   instructionWorkspacePath?: string;
   prompt: string;
   systemPrompt: string;
   previousSessionId?: string;
   allowStaleRetry: boolean;
-}): Promise<AttemptResult> {
+  emitTerminalOnce: TerminalEmitter;
+}): Promise<boolean> {
   const {
-    deps: { engine, chat, pendingQuestions },
+    deps: { engine, chat, pendingQuestions, isDbClosed },
     runtime,
     key,
     message,
@@ -167,6 +192,7 @@ async function executeSessionAttempt(params: {
     systemPrompt,
     previousSessionId,
     allowStaleRetry,
+    emitTerminalOnce,
   } = params;
   const agent = member.agent;
   const { runId, abortController } = activeRun;
@@ -197,7 +223,7 @@ async function executeSessionAttempt(params: {
   const accumulatedProcess: ProcessItem[] = [];
   let lastGoal: unknown;
   let lastPlan: unknown;
-  let terminalEmitted = false;
+  let sawAssistantOutput = false;
   let clearPersistedSession = false;
   let retryFreshSession = false;
 
@@ -212,6 +238,7 @@ async function executeSessionAttempt(params: {
   try {
     for await (const ev of session.events()) {
       if (ev.type === "delta") {
+        if (ev.text || ev.thinking || ev.process?.length) sawAssistantOutput = true;
         if (ev.clearText) accumulated = "";
         accumulated += ev.text;
         if (ev.thinking) accumulatedThinking += ev.thinking;
@@ -246,6 +273,7 @@ async function executeSessionAttempt(params: {
           });
         }
       } else if (ev.type === "input_request") {
+        sawAssistantOutput = true;
         const hookOut = await engine.hooks.run("inputRequest.beforeAsk", {
           runId,
           agentId: agent.id,
@@ -278,8 +306,11 @@ async function executeSessionAttempt(params: {
           });
         }
       } else if (ev.type === "completed") {
-        if (terminalEmitted) continue;
-        terminalEmitted = true;
+        if (activeRun.terminalEmitted) continue;
+        if (isDbClosed()) {
+          await emitTerminalOnce("run.canceled");
+          continue;
+        }
         const finalBody = ev.text ?? accumulated;
         const reply = chat.createMessage({
           ...scope,
@@ -295,57 +326,36 @@ async function executeSessionAttempt(params: {
           },
         });
         await engine.events.emit("message.created", { ...scope, message: reply });
-        await engine.events.emit("run.completed", {
-          ...scope,
-          runId,
-          agentId: agent.id,
-          messageId: reply.id,
-        });
+        await emitTerminalOnce("run.completed", { messageId: reply.id });
       } else if (ev.type === "canceled") {
-        if (terminalEmitted) continue;
-        terminalEmitted = true;
-        await engine.events.emit("run.canceled", { ...scope, runId, agentId: agent.id });
+        await emitTerminalOnce("run.canceled");
       } else if (ev.type === "failed") {
-        if (terminalEmitted) continue;
-        if (ev.staleSession && allowStaleRetry) {
+        if (activeRun.terminalEmitted) continue;
+        if (ev.staleSession && allowStaleRetry && !sawAssistantOutput) {
           clearPersistedSession = true;
           retryFreshSession = true;
           break;
         }
-        terminalEmitted = true;
         if (ev.staleSession) clearPersistedSession = true;
-        await engine.events.emit("run.failed", {
-          ...scope,
-          runId,
-          agentId: agent.id,
-          error: ev.error,
-          persisted: false,
-        });
+        await emitTerminalOnce("run.failed", { error: ev.error, persisted: false });
       }
     }
 
     const sendRes = await sendOutcome;
-    if (!terminalEmitted && !retryFreshSession) {
-      terminalEmitted = true;
+    if (!activeRun.terminalEmitted && !retryFreshSession) {
       if (abortController.signal.aborted) {
-        await engine.events.emit("run.canceled", { ...scope, runId, agentId: agent.id });
+        await emitTerminalOnce("run.canceled");
       } else {
         const errorMsg = !sendRes.ok
           ? sendRes.error instanceof Error
             ? sendRes.error.message
             : String(sendRes.error)
           : "Runtime event stream ended without a terminal event";
-        await engine.events.emit("run.failed", {
-          ...scope,
-          runId,
-          agentId: agent.id,
-          error: errorMsg,
-          persisted: false,
-        });
+        await emitTerminalOnce("run.failed", { error: errorMsg, persisted: false });
       }
     }
 
-    if (!retryFreshSession) {
+    if (!retryFreshSession && !isDbClosed()) {
       const observedSessionId = session.currentSessionId().trim();
       const nextSessionId = clearPersistedSession
         ? ""
@@ -359,9 +369,8 @@ async function executeSessionAttempt(params: {
       });
     }
 
-    return { terminalEmitted, retryFreshSession };
+    return retryFreshSession;
   } catch (err) {
-    // Ensure underlying turn is aborted and settled BEFORE exiting so turn locks never stay wedged!
     if (!abortController.signal.aborted) {
       abortController.abort(err instanceof Error ? err : new Error(String(err)));
     }

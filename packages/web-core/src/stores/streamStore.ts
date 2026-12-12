@@ -31,9 +31,15 @@ export interface ScopedPendingQuestion extends InputRequestPayload {
   conversationId?: string;
 }
 
+function convKey(conversationType: ConversationType, conversationId: string): string {
+  return `${conversationType}:${conversationId}`;
+}
+
 export interface StreamState {
   runs: Record<string, ActiveStreamRun>;
   pendingQuestions: Record<string, ScopedPendingQuestion>;
+  convSeq: Record<string, number>;
+  getConversationSeq(conversationType: ConversationType, conversationId: string): number;
   applyEvent<K extends KernelEventType>(
     type: K,
     payload: KernelEventPayloads[K],
@@ -43,11 +49,13 @@ export interface StreamState {
     conversationType: ConversationType,
     conversationId: string,
     items: ActiveStreamRun[],
+    expectedSeq?: number,
   ): void;
   hydratePendingQuestions(
     conversationType: ConversationType,
     conversationId: string,
     items: ScopedPendingQuestion[],
+    expectedSeq?: number,
   ): void;
   resolveQuestion(questionId: string): void;
   reset(): void;
@@ -73,14 +81,28 @@ export function selectQuestionsForConversation(
   );
 }
 
-export const useStreamStore = create<StreamState>((set) => ({
+export const useStreamStore = create<StreamState>((set, get) => ({
   runs: {},
   pendingQuestions: {},
+  convSeq: {},
+  getConversationSeq(conversationType, conversationId) {
+    return get().convSeq[convKey(conversationType, conversationId)] ?? 0;
+  },
   applyEvent(type, payload, scope) {
     set((state) => {
+      const nextSeq =
+        scope?.conversationType && scope.conversationId
+          ? {
+              ...state.convSeq,
+              [convKey(scope.conversationType, scope.conversationId)]:
+                (state.convSeq[convKey(scope.conversationType, scope.conversationId)] ?? 0) + 1,
+            }
+          : state.convSeq;
+
       if (type === "run.started") {
         const p = payload as KernelEventPayloads["run.started"];
         return {
+          convSeq: nextSeq,
           runs: {
             ...state.runs,
             [p.runId]: {
@@ -107,6 +129,7 @@ export const useStreamStore = create<StreamState>((set) => ({
           process: [],
         };
         return {
+          convSeq: nextSeq,
           runs: {
             ...state.runs,
             [p.runId]: {
@@ -123,8 +146,9 @@ export const useStreamStore = create<StreamState>((set) => ({
       if (type === "run.progress") {
         const p = payload as KernelEventPayloads["run.progress"];
         const prev = state.runs[p.runId];
-        if (!prev) return state;
+        if (!prev) return { convSeq: nextSeq };
         return {
+          convSeq: nextSeq,
           runs: {
             ...state.runs,
             [p.runId]: {
@@ -138,6 +162,7 @@ export const useStreamStore = create<StreamState>((set) => ({
       if (type === "run.input_request") {
         const p = payload as KernelEventPayloads["run.input_request"];
         return {
+          convSeq: nextSeq,
           pendingQuestions: {
             ...state.pendingQuestions,
             [p.questionId]: {
@@ -156,13 +181,17 @@ export const useStreamStore = create<StreamState>((set) => ({
         for (const [qid, q] of Object.entries(state.pendingQuestions)) {
           if (q.runId !== p.runId) nextQuestions[qid] = q;
         }
-        return { runs: nextRuns, pendingQuestions: nextQuestions };
+        return { convSeq: nextSeq, runs: nextRuns, pendingQuestions: nextQuestions };
       }
       return state;
     });
   },
-  hydrateActiveRuns(conversationType, conversationId, items) {
+  hydrateActiveRuns(conversationType, conversationId, items, expectedSeq) {
     set((state) => {
+      const currentSeq = state.convSeq[convKey(conversationType, conversationId)] ?? 0;
+      if (expectedSeq !== undefined && currentSeq !== expectedSeq) {
+        return state;
+      }
       const next: Record<string, ActiveStreamRun> = {};
       for (const [rid, run] of Object.entries(state.runs)) {
         if (run.conversationType !== conversationType || run.conversationId !== conversationId) {
@@ -179,8 +208,12 @@ export const useStreamStore = create<StreamState>((set) => ({
       return { runs: next };
     });
   },
-  hydratePendingQuestions(conversationType, conversationId, items) {
+  hydratePendingQuestions(conversationType, conversationId, items, expectedSeq) {
     set((state) => {
+      const currentSeq = state.convSeq[convKey(conversationType, conversationId)] ?? 0;
+      if (expectedSeq !== undefined && currentSeq !== expectedSeq) {
+        return state;
+      }
       const next: Record<string, ScopedPendingQuestion> = {};
       for (const [qid, q] of Object.entries(state.pendingQuestions)) {
         if (q.conversationType !== conversationType || q.conversationId !== conversationId) {
@@ -204,5 +237,5 @@ export const useStreamStore = create<StreamState>((set) => ({
       return { pendingQuestions: next };
     });
   },
-  reset: () => set({ runs: {}, pendingQuestions: {} }),
+  reset: () => set({ runs: {}, pendingQuestions: {}, convSeq: {} }),
 }));

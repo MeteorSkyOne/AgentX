@@ -59,6 +59,7 @@ export interface ActiveRunView {
 export interface ActiveRun extends ActiveRunView {
   orgId: string;
   abortController: AbortController;
+  terminalEmitted: boolean;
   session?: AgentSessionHandle;
 }
 

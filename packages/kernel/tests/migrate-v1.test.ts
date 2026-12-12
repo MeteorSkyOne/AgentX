@@ -166,6 +166,33 @@ describe("migrateV1Core (RFC-002 TDD)", () => {
         }
       }
 
+      // P1 #5 (R3): Concurrent creation of target DB during migration MUST fail atomically (EEXIST) without overwriting target!
+      const raceTarget = join(tmpdir(), `agentx-v2-race-${suffix}.db`);
+      try {
+        expect(() =>
+          migrateV1DatabaseFile({
+            v1Path,
+            toPath: raceTarget,
+            onBeforePublish: () => {
+              const concurrent = new Database(raceTarget, { create: true });
+              concurrent.exec(
+                "CREATE TABLE important (k TEXT PRIMARY KEY); INSERT INTO important VALUES ('keep');",
+              );
+              concurrent.close();
+            },
+          }),
+        ).toThrow(/already exists|EEXIST/i);
+
+        const checkRace = new Database(raceTarget, { readonly: true });
+        const row = checkRace.query("SELECT k FROM important").get() as { k: string } | null;
+        checkRace.close();
+        expect(row).toEqual({ k: "keep" });
+      } finally {
+        for (const p of [raceTarget, `${raceTarget}-wal`, `${raceTarget}-shm`]) {
+          if (existsSync(p)) unlinkSync(p);
+        }
+      }
+
       // --dry-run must execute writes against :memory: and catch FK constraint violations
       createV1FixtureDb(brokenFkPath);
       const badDb = new Database(brokenFkPath);

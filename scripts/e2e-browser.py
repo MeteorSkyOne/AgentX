@@ -273,7 +273,31 @@ def main() -> None:
             page.get_by_text("missed-while-offline", exact=True).wait_for(timeout=5000)
             page.get_by_role("button", name="proceed").click()
             page.get_by_text("Fake received answer: proceed").wait_for(timeout=5000)
-            print("[e2e] P1 #8 PASSED: WS auto-reconnect recovered missed InputRequest without reload")
+            print("[e2e] P1 #8a PASSED: WS auto-reconnect recovered missed InputRequest without reload")
+
+            # P1 #4 (R3) Reverse reconnect: question visible -> disconnect WS -> cancel via HTTP -> auto-reconnect clears both buttons!
+            composer = page.get_by_placeholder("Message or /command...")
+            composer.fill("[ask] cancel-while-offline")
+            page.get_by_role("button", name="Send").click()
+            page.get_by_text("cancel-while-offline", exact=True).wait_for(timeout=5000)
+            page.locator(f'button[aria-label="Cancel {bot1["id"]}"]').wait_for(timeout=5000)
+
+            page.evaluate("() => { for (const s of window.__testSockets) { try { s.close(4000, 'sim_drop_2'); } catch {} } }")
+            api_req(
+                base_url,
+                f"/api/core/conversations/channel/{ws_ch['id']}/cancel",
+                alice_token,
+                method="POST",
+                body={},
+            )
+            page.get_by_text("cancel-while-offline", exact=True).wait_for(
+                state="detached", timeout=5000
+            )
+            page.locator(f'button[aria-label="Cancel {bot1["id"]}"]').wait_for(
+                state="detached", timeout=5000
+            )
+            assert page.get_by_role("button", name="proceed").count() == 0
+            print("[e2e] P1 #8b PASSED: WS auto-reconnect cleared offline-canceled run & InputRequest")
 
             # P1 #9: 105 messages -> Load earlier -> send 106th -> ZERO gap (msg-1, msg-6, msg-106 all present!)
             pag_ch = api_req(
@@ -321,6 +345,7 @@ def main() -> None:
         try:
             code = proc.wait(timeout=5)
             print(f"[e2e] single binary exited cleanly with code {code}")
+            assert code == 0, f"Single binary exited with unexpected code {code}"
         except subprocess.TimeoutExpired:
             proc.kill()
             raise RuntimeError("Single binary did not exit cleanly on SIGTERM")

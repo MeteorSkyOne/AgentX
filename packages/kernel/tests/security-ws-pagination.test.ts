@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { definePlugin } from "@agentx/plugin-sdk";
 import { type AgentRuntimeProvider, IdPrefix, newId, type RuntimeEvent } from "@agentx/protocol";
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { apiSessions, attachments, organizations, orgMembers, users } from "../src/db/schema.ts";
 import { createKernel } from "../src/kernel.ts";
 import type { RuntimeRegistry } from "../src/services/registries.ts";
@@ -395,6 +395,72 @@ describe("Kernel Org Isolation, WS Scoping, Auth Concurrency, and Pagination (TD
 
       expect(received).toEqual([]);
       expect(closeCode).toBe(4002);
+
+      // P2 #1 (R3): Multi-org user removed from Org A stops receiving Org A events while WS remains OPEN for Org B
+      const { token: freshTok } = await kernel.auth.login("alice", "password123");
+      const now = Date.now();
+      const orgBId = newId(IdPrefix.org);
+      kernel.db.db
+        .insert(organizations)
+        .values({ id: orgBId, name: "Org B", createdAt: now, updatedAt: now })
+        .run();
+      kernel.db.db
+        .insert(orgMembers)
+        .values({ orgId: orgBId, userId: user.id, role: "member", createdAt: now })
+        .run();
+      const wsB = kernel.chat.createWorkspace({
+        orgId: orgBId,
+        name: "WB",
+        path: "/tmp",
+        createdBy: user.id,
+      });
+      const prjB = kernel.chat.createProject({
+        orgId: orgBId,
+        name: "PB",
+        workspaceId: wsB.id,
+        createdBy: user.id,
+      });
+      const chB = kernel.chat.createChannel({
+        orgId: orgBId,
+        projectId: prjB.id,
+        type: "text",
+        name: "chan-b",
+      });
+
+      const multiEvents: Array<{ orgId?: string; type: string }> = [];
+      const multiSock = new WebSocket(`ws://127.0.0.1:${server.port}/api/ws?token=${freshTok}`);
+      await new Promise<void>((r) => {
+        multiSock.onopen = () => r();
+      });
+      multiSock.onmessage = (e) =>
+        multiEvents.push(JSON.parse(String(e.data)) as { orgId?: string; type: string });
+
+      // Revoke Alice's membership from Org A only
+      kernel.db.db
+        .delete(orgMembers)
+        .where(and(eq(orgMembers.orgId, org.id), eq(orgMembers.userId, user.id)))
+        .run();
+
+      await kernel.orchestrator.sendMessage({
+        orgId: org.id,
+        conversationType: "channel",
+        conversationId: ch.id,
+        senderId: user.id,
+        body: "revoked-org-a",
+      });
+      await kernel.orchestrator.sendMessage({
+        orgId: orgBId,
+        conversationType: "channel",
+        conversationId: chB.id,
+        senderId: user.id,
+        body: "still-in-org-b",
+      });
+      await Bun.sleep(50);
+
+      expect(multiSock.readyState).toBe(WebSocket.OPEN);
+      expect(multiEvents.some((e) => e.orgId === org.id)).toBe(false);
+      expect(multiEvents.some((e) => e.orgId === orgBId)).toBe(true);
+      multiSock.close();
     } finally {
       await kernel.shutdown();
     }

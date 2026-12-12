@@ -20,6 +20,7 @@ interface SharedLineStream {
 
 export interface ClaudeSessionOptions {
   fallbackSessionId: string;
+  resumedSessionId?: string;
   interruptTimeoutMs: number;
   onRecycle: () => Promise<void>;
 }
@@ -31,6 +32,7 @@ type LineReadResult =
   | { kind: "timeout" };
 
 const STREAM_KEY = "claude.stdoutStream";
+const TURN_COUNT_KEY = "claude.turnCount";
 
 function getOrStartLineStream(
   managed: ManagedProcess,
@@ -94,6 +96,7 @@ function getOrStartLineStream(
 export class ClaudePersistentSession implements AgentSessionHandle {
   private readonly managed: ManagedProcess;
   private readonly stream: SharedLineStream;
+  private readonly resumedSessionId?: string;
   private readonly interruptTimeoutMs: number;
   private readonly onRecycle: () => Promise<void>;
   private readonly eventQueue: RuntimeEvent[] = [];
@@ -106,6 +109,7 @@ export class ClaudePersistentSession implements AgentSessionHandle {
 
   constructor(managed: ManagedProcess, options: ClaudeSessionOptions) {
     this.managed = managed;
+    this.resumedSessionId = options.resumedSessionId;
     this.interruptTimeoutMs = options.interruptTimeoutMs;
     this.onRecycle = options.onRecycle;
     this.stream = getOrStartLineStream(managed, options.fallbackSessionId);
@@ -171,6 +175,10 @@ export class ClaudePersistentSession implements AgentSessionHandle {
 
     this.turnDone = false;
     this.interruptSent = false;
+    const turnNumber = ((this.managed.userData.get(TURN_COUNT_KEY) as number | undefined) ?? 0) + 1;
+    this.managed.userData.set(TURN_COUNT_KEY, turnNumber);
+    const isFreshResumeTurn = turnNumber === 1 && Boolean(this.resumedSessionId);
+    let sawAssistantOutput = false;
 
     try {
       if (signal.aborted) {
@@ -214,10 +222,24 @@ export class ClaudePersistentSession implements AgentSessionHandle {
           this.pendingControls.set(parsed.controlRequestId, parsed.controlToolInput ?? {});
         }
         if (parsed.event) {
-          if (parsed.event.type === "failed" && parsed.event.staleSession) {
-            await this.onRecycle();
+          if (
+            (parsed.event.type === "delta" &&
+              (parsed.event.text || parsed.event.thinking || parsed.event.process?.length)) ||
+            parsed.event.type === "input_request"
+          ) {
+            sawAssistantOutput = true;
           }
-          this.pushEvent(parsed.event);
+          if (parsed.event.type === "failed" && parsed.event.staleSession) {
+            if (isFreshResumeTurn && !sawAssistantOutput) {
+              await this.onRecycle();
+              this.pushEvent(parsed.event);
+            } else {
+              // Do not flag staleSession on an already-running process or after assistant output started.
+              this.pushEvent({ type: "failed", error: parsed.event.error });
+            }
+          } else {
+            this.pushEvent(parsed.event);
+          }
         }
       }
     } catch (err) {

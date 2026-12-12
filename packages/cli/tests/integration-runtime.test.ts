@@ -510,4 +510,318 @@ for await (const chunk of Bun.stdin.stream()) {
       }
     }
   });
+
+  test("P1 #1 (R3): shutdown force-kills unresponsive Claude subprocess BEFORE closing SQLite with exactly 1 terminal event", async () => {
+    const mockScript = join(tmpdir(), `mock-claude-shutdown-${Date.now()}.ts`);
+    await Bun.write(
+      mockScript,
+      `
+const decoder = new TextDecoder();
+let buf = "";
+console.log(JSON.stringify({ type: "system", subtype: "init", session_id: "sess_sd_1" }));
+for await (const chunk of Bun.stdin.stream()) {
+  buf += decoder.decode(chunk);
+  let idx;
+  while ((idx = buf.indexOf("\\n")) >= 0) {
+    const line = buf.slice(0, idx).trim();
+    buf = buf.slice(idx + 1);
+    if (!line) continue;
+    const msg = JSON.parse(line);
+    if (msg.type === "user") {
+      // Emit PID so test can check child liveness, then ignore interrupt & hang forever
+      console.log(JSON.stringify({ type: "assistant", message: { content: [{ type: "text", text: "PID=" + process.pid }] } }));
+    }
+  }
+}
+`,
+    );
+
+    const kernel = createKernel({
+      dbPath: ":memory:",
+      setupToken: "tok-sd",
+      shutdownDrainTimeoutMs: 120,
+    });
+    kernel.engine.register(
+      createClaudeRuntimePlugin({
+        command: process.execPath,
+        prefixArgs: ["run", mockScript],
+        interruptTimeoutMs: 1_500,
+      }),
+    );
+
+    let childPid = 0;
+    const terminals: Array<{ type: string; runId: string; error?: string }> = [];
+    try {
+      await kernel.start();
+      const { org, user } = await kernel.auth.setupAdmin({
+        setupToken: "tok-sd",
+        username: "admin",
+        displayName: "Admin",
+        password: "password123",
+      });
+      const ws = kernel.chat.createWorkspace({
+        orgId: org.id,
+        name: "Repo",
+        path: tmpdir(),
+        createdBy: user.id,
+      });
+      const prj = kernel.chat.createProject({
+        orgId: org.id,
+        name: "App",
+        workspaceId: ws.id,
+        createdBy: user.id,
+      });
+      const ch = kernel.chat.createChannel({
+        orgId: org.id,
+        projectId: prj.id,
+        type: "text",
+        name: "general",
+      });
+      const agent = kernel.chat.createAgent({
+        orgId: org.id,
+        kind: "claude",
+        name: "Claude",
+        handle: "claude",
+        configWorkspaceId: ws.id,
+      });
+      kernel.chat.setConversationMembers("channel", ch.id, [{ agentId: agent.id }]);
+
+      let resolveDelta!: () => void;
+      const gotDelta = new Promise<void>((r) => {
+        resolveDelta = r;
+      });
+      kernel.engine.events.subscribe("run.delta", "test", (raw) => {
+        const ev = raw as { text?: string };
+        const m = ev.text?.match(/PID=(\d+)/);
+        if (m?.[1]) {
+          childPid = Number(m[1]);
+          resolveDelta();
+        }
+      });
+      for (const evt of ["run.completed", "run.canceled", "run.failed"] as const) {
+        kernel.engine.events.subscribe(evt, "test", (raw) => {
+          const ev = raw as { runId: string; error?: string };
+          terminals.push({ type: evt, runId: ev.runId, error: ev.error });
+        });
+      }
+
+      await kernel.orchestrator.sendMessage({
+        orgId: org.id,
+        conversationType: "channel",
+        conversationId: ch.id,
+        senderId: user.id,
+        body: "hang-forever",
+      });
+      await gotDelta;
+      expect(childPid).toBeGreaterThan(0);
+
+      await kernel.shutdown();
+      // Wait briefly to ensure no late post-shutdown DB errors or duplicate terminal events occur
+      await Bun.sleep(100);
+
+      // 1. Child process MUST already be dead when shutdown() returns!
+      let childAlive = true;
+      try {
+        process.kill(childPid, 0);
+      } catch {
+        childAlive = false;
+      }
+      expect(childAlive).toBe(false);
+
+      // 2. Active runs must be empty
+      expect(kernel.orchestrator.listActiveRuns("channel", ch.id)).toEqual([]);
+
+      // 3. Exactly ONE terminal event (run.canceled), NEVER duplicate run.failed or closed-DB error!
+      expect(terminals).toHaveLength(1);
+      expect(terminals[0]?.type).toBe("run.canceled");
+      expect(terminals.some((t) => t.error?.includes("closed database"))).toBe(false);
+    } finally {
+      if (childPid > 0) {
+        try {
+          process.kill(-childPid, "SIGKILL");
+        } catch {
+          // ignore
+        }
+      }
+      try {
+        unlinkSync(mockScript);
+      } catch {
+        // ignore
+      }
+    }
+  });
+
+  test("P1 #2 & #3 (R3): non-Claude invalid session errors do NOT auto-retry/wipe session, AND canceling during stale-session recovery still emits run.canceled", async () => {
+    const mockScript = join(tmpdir(), `mock-claude-narrow-${Date.now()}.ts`);
+    const logFile = join(tmpdir(), `mock-claude-narrow-${Date.now()}.log`);
+    await Bun.write(
+      mockScript,
+      `
+import { appendFileSync } from "node:fs";
+const decoder = new TextDecoder();
+let buf = "";
+const resumeIdx = process.argv.indexOf("--resume");
+const resumed = resumeIdx >= 0 ? process.argv[resumeIdx + 1] : "";
+if (resumed !== "stale-cancel-id") {
+  console.log(JSON.stringify({ type: "system", subtype: "init", session_id: resumed || "valid_sess_1" }));
+}
+if (resumed === "stale-cancel-id") {
+  // Ignore SIGTERM briefly so recycle takes ~150ms, giving test a clean window to cancel mid-recycle
+  process.on("SIGTERM", () => {
+    setTimeout(() => process.exit(0), 150);
+  });
+}
+for await (const chunk of Bun.stdin.stream()) {
+  buf += decoder.decode(chunk);
+  let idx;
+  while ((idx = buf.indexOf("\\n")) >= 0) {
+    const line = buf.slice(0, idx).trim();
+    buf = buf.slice(idx + 1);
+    if (!line) continue;
+    const msg = JSON.parse(line);
+    if (msg.type === "user") {
+      const text = msg.message?.content ?? "";
+      appendFileSync(${JSON.stringify(logFile)}, process.pid + ":" + resumed + ":" + text + "\\n");
+      if (resumed === "stale-cancel-id") {
+        console.log(JSON.stringify({
+          type: "result",
+          subtype: "error",
+          is_error: true,
+          result: "No conversation found with session ID stale-cancel-id"
+        }));
+      } else if (text === "MCP_ERR") {
+        console.log(JSON.stringify({
+          type: "result",
+          subtype: "error",
+          is_error: true,
+          result: "MCP server returned invalid session token"
+        }));
+      } else {
+        console.log(JSON.stringify({ type: "result", subtype: "success", result: "OK:" + text }));
+      }
+    }
+  }
+}
+`,
+    );
+
+    const kernel = createKernel({ dbPath: ":memory:", setupToken: "tok-nr" });
+    kernel.engine.register(
+      createClaudeRuntimePlugin({
+        command: process.execPath,
+        prefixArgs: ["run", mockScript],
+      }),
+    );
+
+    try {
+      await kernel.start();
+      const { org, user } = await kernel.auth.setupAdmin({
+        setupToken: "tok-nr",
+        username: "admin",
+        displayName: "Admin",
+        password: "password123",
+      });
+      const ws = kernel.chat.createWorkspace({
+        orgId: org.id,
+        name: "Repo",
+        path: tmpdir(),
+        createdBy: user.id,
+      });
+      const prj = kernel.chat.createProject({
+        orgId: org.id,
+        name: "App",
+        workspaceId: ws.id,
+        createdBy: user.id,
+      });
+      const ch1 = kernel.chat.createChannel({
+        orgId: org.id,
+        projectId: prj.id,
+        type: "text",
+        name: "ch1",
+      });
+      const ch2 = kernel.chat.createChannel({
+        orgId: org.id,
+        projectId: prj.id,
+        type: "text",
+        name: "ch2",
+      });
+      const agent = kernel.chat.createAgent({
+        orgId: org.id,
+        kind: "claude",
+        name: "Claude",
+        handle: "claude",
+        configWorkspaceId: ws.id,
+      });
+      kernel.chat.setConversationMembers("channel", ch1.id, [{ agentId: agent.id }]);
+      kernel.chat.setConversationMembers("channel", ch2.id, [{ agentId: agent.id }]);
+
+      // P1 #2: Turn 1 establishes valid_sess_1; Turn 2 gets MCP invalid session token -> MUST NOT retry or clear session!
+      await kernel.orchestrator.sendMessage({
+        orgId: org.id,
+        conversationType: "channel",
+        conversationId: ch1.id,
+        senderId: user.id,
+        body: "first",
+      });
+      expect(await kernel.orchestrator.waitForIdle(2_000)).toBe(true);
+      expect(kernel.chat.getAgentSession(agent.id, "channel", ch1.id)?.providerSessionId).toBe(
+        "valid_sess_1",
+      );
+
+      await kernel.orchestrator.sendMessage({
+        orgId: org.id,
+        conversationType: "channel",
+        conversationId: ch1.id,
+        senderId: user.id,
+        body: "MCP_ERR",
+      });
+      expect(await kernel.orchestrator.waitForIdle(2_000)).toBe(true);
+
+      const logLines = (await Bun.file(logFile).text()).trim().split("\n");
+      const mcpCalls = logLines.filter((l) => l.endsWith(":MCP_ERR"));
+      expect(mcpCalls).toHaveLength(1); // Executed ONCE, never duplicated!
+      expect(kernel.chat.getAgentSession(agent.id, "channel", ch1.id)?.providerSessionId).toBe(
+        "valid_sess_1",
+      );
+
+      // P1 #3: Stale session triggers recycle -> cancel during recycle -> MUST still emit run.canceled!
+      kernel.chat.upsertAgentSession({
+        agentId: agent.id,
+        conversationType: "channel",
+        conversationId: ch2.id,
+        providerSessionId: "stale-cancel-id",
+        status: "idle",
+      });
+
+      const ch2Terminals: string[] = [];
+      for (const evt of ["run.completed", "run.canceled", "run.failed"] as const) {
+        kernel.engine.events.subscribe(evt, "test-ch2", (raw) => {
+          const ev = raw as { conversationId?: string };
+          if (ev.conversationId === ch2.id) ch2Terminals.push(evt);
+        });
+      }
+
+      await kernel.orchestrator.sendMessage({
+        orgId: org.id,
+        conversationType: "channel",
+        conversationId: ch2.id,
+        senderId: user.id,
+        body: "recover-me",
+      });
+      await Bun.sleep(60);
+      await kernel.orchestrator.cancelRun("channel", ch2.id);
+      expect(await kernel.orchestrator.waitForIdle(2_000)).toBe(true);
+
+      expect(ch2Terminals).toEqual(["run.canceled"]);
+    } finally {
+      await kernel.shutdown();
+      for (const p of [mockScript, logFile]) {
+        try {
+          unlinkSync(p);
+        } catch {
+          // ignore
+        }
+      }
+    }
+  });
 });

@@ -243,6 +243,29 @@ describe("@agentx/web-core Zustand stores & UI Slot Registry (TDD)", () => {
     expect(ch1Runs.map((r) => r.runId)).toEqual(["run_new"]);
     expect(ch2Runs.map((r) => r.runId)).toEqual(["run_other"]);
 
+    // P1 #4 (R3): Stale snapshot fetched BEFORE a newer live WS event must NOT clobber the newer run!
+    const seqBeforeNewEvent = useStreamStore.getState().getConversationSeq("channel", "chn_1");
+    useStreamStore
+      .getState()
+      .applyEvent(
+        "run.started",
+        { runId: "run_live_newer", agentId: "agt_1" },
+        { conversationType: "channel", conversationId: "chn_1" },
+      );
+    useStreamStore.getState().hydrateActiveRuns("channel", "chn_1", [], seqBeforeNewEvent);
+    expect(
+      selectRunsForConversation(useStreamStore.getState().runs, "channel", "chn_1").map(
+        (r) => r.runId,
+      ),
+    ).toContain("run_live_newer");
+
+    // Snapshot fetched AFTER (matching seq) with [] DOES clear runs canceled offline!
+    const currentSeq = useStreamStore.getState().getConversationSeq("channel", "chn_1");
+    useStreamStore.getState().hydrateActiveRuns("channel", "chn_1", [], currentSeq);
+    expect(selectRunsForConversation(useStreamStore.getState().runs, "channel", "chn_1")).toEqual(
+      [],
+    );
+
     // Verify gapless infinite query pagination when page 0 shifts from [6..105] to [7..106] and page 1 refetches [1..6]
     const makeMsg = (n: number) => ({
       id: `msg_${n}`,

@@ -262,13 +262,7 @@ export function parseClaudeStreamLine(line: string): ParsedClaudeLine | null {
   return sessionId ? { sessionId } : null;
 }
 
-const STALE_SESSION_PATTERNS = [
-  /no conversation found with session id/i,
-  /session\s+[^\s]+\s+not found/i,
-  /could not find session/i,
-  /invalid session(\s+id)?/i,
-  /unknown session(\s+id)?/i,
-];
+const STALE_SESSION_PATTERNS = [/no conversation found with session id/i];
 
 export function isClaudeStaleSessionError(message: string): boolean {
   return STALE_SESSION_PATTERNS.some((re) => re.test(message));

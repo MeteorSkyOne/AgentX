@@ -298,19 +298,30 @@ export function createKernel(options: CreateKernelOptions): AgentXKernel {
     shutdown() {
       if (shutdownPromise) return shutdownPromise;
       shutdownPromise = (async () => {
-        const totalDeadline = Date.now() + shutdownDrainTimeoutMs + 450;
-        const remaining = () => Math.max(0, totalDeadline - Date.now());
-
+        // 1. Quiesce new work and give active runs bounded drain window (HTTP/WS still open).
         orchestrator.quiesce();
-        const drained = await orchestrator.waitForIdle(shutdownDrainTimeoutMs);
-        if (!drained) {
-          await orchestrator.cancelAllRuns(Math.min(150, Math.max(20, remaining())));
-          await orchestrator.waitForIdle(Math.min(150, Math.max(20, remaining())));
+        let idle = await orchestrator.waitForIdle(shutdownDrainTimeoutMs);
+
+        // 2. If runs remain after drain window, cancel & attempt brief graceful unwind.
+        if (!idle) {
+          await orchestrator.cancelAllRuns(150);
+          idle = await orchestrator.waitForIdle(150);
         }
+
+        // 3. Shutdown plugins/runtimes: force-kill ProcessPools if runs are still active!
+        const forcePlugins = !idle;
         await Promise.race([
-          engine.shutdownAll().catch(() => {}),
-          Bun.sleep(Math.min(250, Math.max(50, remaining()))),
+          engine.shutdownAll({ force: forcePlugins, drainTimeoutMs: 250 }).catch(() => {}),
+          Bun.sleep(forcePlugins ? 1_000 : 500),
         ]);
+
+        // 4. Wait for cancelled/killed runs to finish unwinding cleanly BEFORE closing SQLite.
+        if (!idle) {
+          await orchestrator.waitForIdle(300);
+        }
+
+        // 5. Seal late DB writes, close WS/HTTP, then close SQLite.
+        orchestrator.markDatabaseClosed();
         logoutDisposer?.();
         logoutDisposer = undefined;
         for (const dispose of wsDisposers) dispose();

@@ -49,8 +49,11 @@ export function createClaudeRuntimePlugin(options: ClaudeRuntimeOptions = {}) {
             env: req.env,
             signature,
           });
+          const prev = req.previousSessionId?.trim();
+          const resumedWithId = prev && !prev.startsWith("claude:") ? prev : undefined;
           return new ClaudePersistentSession(managed, {
-            fallbackSessionId: req.previousSessionId?.trim() || `claude:${req.sessionKey}`,
+            fallbackSessionId: resumedWithId || `claude:${req.sessionKey}`,
+            resumedSessionId: resumedWithId,
             interruptTimeoutMs: options.interruptTimeoutMs ?? 1_500,
             onRecycle: () => pool.remove(req.sessionKey),
           });

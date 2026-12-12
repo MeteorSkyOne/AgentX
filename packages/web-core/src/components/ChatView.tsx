@@ -54,36 +54,52 @@ export function ChatView() {
     getNextPageParam: (lastPage) => (lastPage.length >= PAGE_SIZE ? lastPage[0]?.id : undefined),
   });
 
-  // Recover active runs & pending InputRequests on mount, conversation switch, or WS reconnect
+  // Recover active runs & pending InputRequests on mount, conversation switch, or WS reconnect.
+  // Track dataUpdatedAt + conversation sequence number so empty [] -> [] snapshots STILL clear
+  // runs/questions canceled while offline, while never clobbering newer live WS events.
   const activeRunsQuery = useQuery({
     queryKey: ["active-runs", userId, convType, convId],
     enabled: Boolean(convId && token && userId),
-    queryFn: () => {
-      if (!convId) return Promise.resolve([]);
-      return api.activeRuns(convType, convId);
+    queryFn: async () => {
+      if (!convId) return { items: [], fetchedAtSeq: 0 };
+      const fetchedAtSeq = useStreamStore.getState().getConversationSeq(convType, convId);
+      const items = await api.activeRuns(convType, convId);
+      return { items, fetchedAtSeq };
     },
   });
 
   useEffect(() => {
-    if (convId && activeRunsQuery.data) {
-      hydrateActiveRuns(convType, convId, activeRunsQuery.data);
+    if (convId && activeRunsQuery.data && activeRunsQuery.dataUpdatedAt > 0) {
+      hydrateActiveRuns(
+        convType,
+        convId,
+        activeRunsQuery.data.items,
+        activeRunsQuery.data.fetchedAtSeq,
+      );
     }
-  }, [convType, convId, activeRunsQuery.data, hydrateActiveRuns]);
+  }, [convType, convId, activeRunsQuery.data, activeRunsQuery.dataUpdatedAt, hydrateActiveRuns]);
 
   const pendingQuery = useQuery({
     queryKey: ["pending-input-requests", userId, convType, convId],
     enabled: Boolean(convId && token && userId),
-    queryFn: () => {
-      if (!convId) return Promise.resolve([]);
-      return api.pendingInputRequests(convType, convId);
+    queryFn: async () => {
+      if (!convId) return { items: [], fetchedAtSeq: 0 };
+      const fetchedAtSeq = useStreamStore.getState().getConversationSeq(convType, convId);
+      const items = await api.pendingInputRequests(convType, convId);
+      return { items, fetchedAtSeq };
     },
   });
 
   useEffect(() => {
-    if (convId && pendingQuery.data) {
-      hydratePendingQuestions(convType, convId, pendingQuery.data);
+    if (convId && pendingQuery.data && pendingQuery.dataUpdatedAt > 0) {
+      hydratePendingQuestions(
+        convType,
+        convId,
+        pendingQuery.data.items,
+        pendingQuery.data.fetchedAtSeq,
+      );
     }
-  }, [convType, convId, pendingQuery.data, hydratePendingQuestions]);
+  }, [convType, convId, pendingQuery.data, pendingQuery.dataUpdatedAt, hydratePendingQuestions]);
 
   const sendMutation = useMutation({
     mutationFn: (text: string) => {

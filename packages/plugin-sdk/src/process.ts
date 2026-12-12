@@ -219,7 +219,7 @@ export class ProcessPool {
 
   constructor(options: ProcessPoolOptions = {}) {
     this.idleTimeoutMs = options.idleTimeoutMs ?? 30 * 60 * 1000;
-    this.gracefulKillTimeoutMs = options.gracefulKillTimeoutMs ?? 2_000;
+    this.gracefulKillTimeoutMs = options.gracefulKillTimeoutMs ?? 500;
     const reaperIntervalMs = options.reaperIntervalMs ?? 60 * 1000;
     if (reaperIntervalMs > 0) {
       this.reaperTimer = setInterval(() => {

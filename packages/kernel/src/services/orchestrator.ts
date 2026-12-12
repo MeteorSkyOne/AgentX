@@ -29,6 +29,7 @@ export class OrchestratorService {
   private readonly pendingQuestions = new Map<string, PendingQuestion>();
   private readonly inFlightPromises = new Set<Promise<void>>();
   private shuttingDown = false;
+  private dbClosed = false;
 
   constructor(deps: {
     engine: PluginEngine;
@@ -40,6 +41,11 @@ export class OrchestratorService {
     this.chat = deps.chat;
     this.runtimes = deps.runtimes;
     this.commands = deps.commands;
+  }
+
+  /** Marks SQLite closed during shutdown so late-settling tasks never touch a closed DB. */
+  markDatabaseClosed(): void {
+    this.dbClosed = true;
   }
 
   /** Stops accepting new runs and cancels queued prompts while letting active runs drain. */
@@ -335,6 +341,7 @@ export class OrchestratorService {
       thinking: "",
       process: [],
       abortController: new AbortController(),
+      terminalEmitted: false,
     };
     this.activeRuns.set(key, activeRun);
 
@@ -345,6 +352,7 @@ export class OrchestratorService {
           chat: this.chat,
           runtimes: this.runtimes,
           pendingQuestions: this.pendingQuestions,
+          isDbClosed: () => this.dbClosed,
         },
         key,
         message,

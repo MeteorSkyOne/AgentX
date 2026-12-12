@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite";
-import { existsSync, mkdirSync, realpathSync, renameSync, statSync, unlinkSync } from "node:fs";
+import { existsSync, linkSync, mkdirSync, realpathSync, statSync, unlinkSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { openKernelDatabase } from "./db/database.ts";
 import { type MigrateV1Report, migrateV1Core, validateV1SourceSchema } from "./migrate-v1.ts";
@@ -8,6 +8,8 @@ export interface MigrateV1FileOptions {
   v1Path: string;
   toPath?: string;
   dryRun?: boolean;
+  /** Internal test hook invoked immediately before atomic publish to verify concurrent target creation. */
+  onBeforePublish?: () => void;
 }
 
 function pointsToSameFile(aPath: string, bPath: string): boolean {
@@ -35,17 +37,27 @@ function safeUnlink(path: string): void {
   }
 }
 
+function isEexistError(err: unknown): boolean {
+  return (
+    typeof err === "object" &&
+    err !== null &&
+    "code" in err &&
+    (err as { code?: string }).code === "EEXIST"
+  );
+}
+
 /**
  * Safe file-level v1 -> v2 migrator:
  * 1. Verifies source exists and matches v1 schema (read-only) BEFORE touching target.
  * 2. Refuses source conflicts with target or any SQLite auxiliary file (-wal/-shm/-journal),
  *    including symlinks and hardlinks.
  * 3. Refuses writing to an existing target database or target with pre-existing auxiliary files.
- * 4. Writes into an isolated temporary file and atomically renames on full success.
+ * 4. Writes into an isolated temporary file in the target directory and publishes with atomic
+ *    exclusive `linkSync` (fails with EEXIST if another process created `toPath` concurrently).
  * 5. In `dryRun` mode, executes full constraint-checked writes into `:memory:` and discards.
  */
 export function migrateV1DatabaseFile(options: MigrateV1FileOptions): MigrateV1Report {
-  const { v1Path, toPath, dryRun = false } = options;
+  const { v1Path, toPath, dryRun = false, onBeforePublish } = options;
 
   if (!existsSync(v1Path)) {
     throw new Error(`Source v1 database does not exist: ${v1Path}`);
@@ -92,9 +104,10 @@ export function migrateV1DatabaseFile(options: MigrateV1FileOptions): MigrateV1R
     }
   }
 
-  const targetDir = dirname(resolve(toPath));
+  const resolvedTarget = resolve(toPath);
+  const targetDir = dirname(resolvedTarget);
   mkdirSync(targetDir, { recursive: true });
-  const tempPath = `${resolve(toPath)}.migrating-${process.pid}-${Date.now()}.tmp`;
+  const tempPath = `${resolvedTarget}.migrating-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.tmp`;
 
   const tempDb = openKernelDatabase(tempPath);
   try {
@@ -104,7 +117,20 @@ export function migrateV1DatabaseFile(options: MigrateV1FileOptions): MigrateV1R
 
     safeUnlink(`${tempPath}-wal`);
     safeUnlink(`${tempPath}-shm`);
-    renameSync(tempPath, toPath);
+    onBeforePublish?.();
+
+    // Atomic exclusive publish: linkSync fails with EEXIST if target was created concurrently!
+    try {
+      linkSync(tempPath, resolvedTarget);
+    } catch (err) {
+      if (isEexistError(err)) {
+        throw new Error(
+          `Target database "${toPath}" already exists (created concurrently during migration)`,
+        );
+      }
+      throw err;
+    }
+    safeUnlink(tempPath);
     return report;
   } catch (err) {
     try {
