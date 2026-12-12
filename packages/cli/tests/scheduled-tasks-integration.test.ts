@@ -250,6 +250,17 @@ describe("M3 Batch 2: Kernel + @agentx/plugin-scheduled-tasks full-stack integra
           method: "POST",
           headers: ownerHeaders,
         });
+        const agentRuns = await waitFor(
+          async () => {
+            const res = await kernel.httpApp.request(
+              `/api/plugins/scheduled-tasks/tasks/${agentTask.id}/runs`,
+              { headers: ownerHeaders },
+            );
+            return ((await res.json()) as { runs: ScheduledTaskRun[] }).runs;
+          },
+          (runs) => runs[0]?.status === "completed",
+        );
+        expect(agentRuns[0]?.status).toBe("completed");
         await kernel.orchestrator.waitForIdle(5_000);
 
         const textMsgs = kernel.chat.listMessages("channel", textChannelId, 20);

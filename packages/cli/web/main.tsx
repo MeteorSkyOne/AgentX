@@ -1,4 +1,5 @@
 import { registerExampleNotesWebPlugin } from "@agentx/plugin-example-notes/web";
+import { registerMetricsWebPlugin } from "@agentx/plugin-metrics/web";
 import { registerRoadmapWebPlugin } from "@agentx/plugin-roadmap/web";
 import { registerScheduledTasksWebPlugin } from "@agentx/plugin-scheduled-tasks/web";
 import { registerTerminalWebPlugin } from "@agentx/plugin-terminal/web";
@@ -10,6 +11,7 @@ if (el) {
   mountAgentXApp(el, [
     registerRoadmapWebPlugin,
     registerScheduledTasksWebPlugin,
+    registerMetricsWebPlugin,
     registerWorkspaceFilesWebPlugin,
     registerTerminalWebPlugin,
     registerExampleNotesWebPlugin,

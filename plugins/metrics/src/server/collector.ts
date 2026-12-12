@@ -1,0 +1,299 @@
+import type { ChatServiceContract, Logger, PluginContext } from "@agentx/plugin-sdk";
+import type { ConversationType, Message, RuntimeUsage } from "@agentx/protocol";
+import { buildRunMetricRecord, extractRuntimeUsage, normalizeProvider } from "./calculator.ts";
+import type { MetricsStore } from "./store.ts";
+
+const TRACKER_STALE_MS = 6 * 60 * 60 * 1000;
+const TRACKER_SWEEP_THRESHOLD = 512;
+const TRACKER_MAX_ENTRIES = 2048;
+
+interface ActiveRunTracker {
+  runId: string;
+  orgId: string;
+  projectId: string;
+  channelId: string;
+  threadId: string;
+  conversationType: ConversationType;
+  conversationId: string;
+  agentId: string;
+  agentName: string;
+  provider: string;
+  agentModel: string;
+  startedAt: number;
+  firstTokenAt: number | null;
+  missedStart: boolean;
+  messageId: string;
+  responseMessageId: string;
+  usage?: RuntimeUsage;
+}
+
+interface ResolvedEventScope {
+  orgId: string;
+  conversationType: ConversationType;
+  conversationId: string;
+}
+
+export class MetricsCollector {
+  private readonly chat: ChatServiceContract;
+  private readonly store: MetricsStore;
+  private readonly logger: Logger;
+  private readonly now: () => number;
+  private readonly activeTrackers = new Map<string, ActiveRunTracker>();
+  private stopped = false;
+
+  constructor(params: {
+    chat: ChatServiceContract;
+    store: MetricsStore;
+    logger: Logger;
+    now?: () => number;
+  }) {
+    this.chat = params.chat;
+    this.store = params.store;
+    this.logger = params.logger;
+    this.now = params.now ?? Date.now;
+  }
+
+  attach(ctx: PluginContext): () => void {
+    this.stopped = false;
+    ctx.events.on("run.started", (payload) => {
+      this.onRunStarted(payload);
+    });
+    ctx.events.on("run.delta", (payload) => {
+      this.onRunDelta(payload);
+    });
+    ctx.events.on("message.created", (payload) => {
+      this.onMessageCreated(payload);
+    });
+    ctx.events.on("run.completed", (payload) => {
+      this.onRunTerminal("completed", payload);
+    });
+    ctx.events.on("run.failed", (payload) => {
+      this.onRunTerminal("failed", payload);
+    });
+    ctx.events.on("run.canceled", (payload) => {
+      this.onRunTerminal("canceled", payload);
+    });
+
+    return () => {
+      this.stopped = true;
+      this.activeTrackers.clear();
+    };
+  }
+
+  private onRunStarted(payload: unknown): void {
+    if (this.stopped) return;
+    const rec = asRecord(payload);
+    const runId = readString(rec, "runId");
+    const agentId = readString(rec, "agentId");
+    const scope = extractScope(rec);
+    if (!runId || !agentId || !scope) return;
+
+    const tracker = this.createTracker({
+      runId,
+      agentId,
+      scope,
+      startedAt: this.now(),
+      missedStart: false,
+    });
+    this.activeTrackers.set(runId, tracker);
+    this.sweepIfNeeded();
+  }
+
+  private onRunDelta(payload: unknown): void {
+    if (this.stopped) return;
+    const rec = asRecord(payload);
+    const runId = readString(rec, "runId");
+    if (!runId) return;
+    const tracker = this.activeTrackers.get(runId);
+    if (!tracker || tracker.firstTokenAt !== null) return;
+
+    const text = readString(rec, "text");
+    const thinking = readString(rec, "thinking");
+    if (text.length > 0 || thinking.length > 0) {
+      tracker.firstTokenAt = this.now();
+    }
+  }
+
+  private onMessageCreated(payload: unknown): void {
+    if (this.stopped) return;
+    const rec = asRecord(payload);
+    const message = rec?.message as Message | undefined;
+    if (message?.senderType !== "agent") return;
+    const meta = asRecord(message.metadata);
+    const runId = readString(meta, "runId");
+    if (!runId) return;
+
+    let tracker = this.activeTrackers.get(runId);
+    if (!tracker) {
+      tracker = this.createTracker({
+        runId,
+        agentId: message.senderId,
+        scope: {
+          orgId: message.orgId,
+          conversationType: message.conversationType,
+          conversationId: message.conversationId,
+        },
+        startedAt: message.createdAt || this.now(),
+        missedStart: true,
+      });
+      this.activeTrackers.set(runId, tracker);
+      this.sweepIfNeeded();
+    }
+
+    tracker.responseMessageId = message.id;
+    tracker.messageId = message.replyToId ?? "";
+    const usage = extractRuntimeUsage(meta?.usage);
+    if (usage) {
+      tracker.usage = usage;
+    }
+  }
+
+  private onRunTerminal(status: "completed" | "failed" | "canceled", payload: unknown): void {
+    if (this.stopped || this.store.isClosed) return;
+    const rec = asRecord(payload);
+    const runId = readString(rec, "runId");
+    if (!runId) return;
+
+    let tracker = this.activeTrackers.get(runId);
+    this.activeTrackers.delete(runId);
+
+    const completedAt = this.now();
+    if (!tracker) {
+      const agentId = readString(rec, "agentId");
+      const scope = extractScope(rec);
+      if (!agentId || !scope) return;
+      tracker = this.createTracker({
+        runId,
+        agentId,
+        scope,
+        startedAt: completedAt,
+        missedStart: true,
+      });
+    }
+
+    if (status === "completed") {
+      const messageId = readString(rec, "messageId");
+      if (messageId && !tracker.responseMessageId) {
+        tracker.responseMessageId = messageId;
+      }
+    }
+
+    const record = buildRunMetricRecord({
+      runId: tracker.runId,
+      orgId: tracker.orgId,
+      projectId: tracker.projectId,
+      channelId: tracker.channelId,
+      threadId: tracker.threadId,
+      conversationType: tracker.conversationType,
+      conversationId: tracker.conversationId,
+      messageId: tracker.messageId,
+      responseMessageId: tracker.responseMessageId,
+      agentId: tracker.agentId,
+      agentName: tracker.agentName,
+      provider: tracker.provider,
+      agentModel: tracker.agentModel,
+      status,
+      startedAt: tracker.startedAt,
+      firstTokenAt: tracker.firstTokenAt,
+      completedAt,
+      createdAt: completedAt,
+      usage: tracker.usage,
+      missedStart: tracker.missedStart,
+    });
+
+    try {
+      this.store.recordRun(record);
+    } catch (err) {
+      this.logger.warn("Failed to persist agent run metric", {
+        runId,
+        agentId: tracker.agentId,
+        status,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
+  private createTracker(params: {
+    runId: string;
+    agentId: string;
+    scope: ResolvedEventScope;
+    startedAt: number;
+    missedStart: boolean;
+  }): ActiveRunTracker {
+    const { runId, agentId, scope, startedAt, missedStart } = params;
+    let projectId = "";
+    let channelId = "";
+    let threadId = "";
+
+    if (scope.conversationType === "thread") {
+      threadId = scope.conversationId;
+      const thread = this.chat.getThread(scope.conversationId);
+      if (thread) {
+        projectId = thread.projectId;
+        channelId = thread.channelId;
+      }
+    } else {
+      channelId = scope.conversationId;
+      const channel = this.chat.getChannel(scope.conversationId);
+      if (channel) {
+        projectId = channel.projectId;
+      }
+    }
+
+    const agent = this.chat.getAgent?.(agentId) ?? null;
+    return {
+      runId,
+      orgId: scope.orgId,
+      projectId,
+      channelId,
+      threadId,
+      conversationType: scope.conversationType,
+      conversationId: scope.conversationId,
+      agentId,
+      agentName: agent?.name ?? agentId,
+      provider: normalizeProvider(agent?.kind ?? ""),
+      agentModel: agent?.model ?? "",
+      startedAt,
+      firstTokenAt: null,
+      missedStart,
+      messageId: "",
+      responseMessageId: "",
+    };
+  }
+
+  private sweepIfNeeded(): void {
+    if (this.activeTrackers.size < TRACKER_SWEEP_THRESHOLD) return;
+    const cutoff = this.now() - TRACKER_STALE_MS;
+    for (const [id, tracker] of this.activeTrackers.entries()) {
+      if (tracker.startedAt < cutoff) {
+        this.activeTrackers.delete(id);
+      }
+    }
+    while (this.activeTrackers.size > TRACKER_MAX_ENTRIES) {
+      const oldest = this.activeTrackers.keys().next().value;
+      if (oldest === undefined) break;
+      this.activeTrackers.delete(oldest);
+    }
+  }
+}
+
+function asRecord(value: unknown): Record<string, unknown> | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  return value as Record<string, unknown>;
+}
+
+function readString(rec: Record<string, unknown> | null, key: string): string {
+  if (!rec) return "";
+  const val = rec[key];
+  return typeof val === "string" ? val : "";
+}
+
+function extractScope(rec: Record<string, unknown> | null): ResolvedEventScope | null {
+  if (!rec) return null;
+  const orgId = readString(rec, "orgId");
+  const convType = readString(rec, "conversationType");
+  const conversationId = readString(rec, "conversationId");
+  if (!orgId || !conversationId) return null;
+  if (convType !== "channel" && convType !== "thread") return null;
+  return { orgId, conversationType: convType, conversationId };
+}
