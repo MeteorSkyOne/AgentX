@@ -10,10 +10,12 @@ import {
   type Message,
   newId,
   type ProcessItem,
+  type TeamMetadata,
 } from "@agentx/protocol";
 import type { ChatService } from "./chat.ts";
 import type { ResolvedConversationMember } from "./chat-records.ts";
-import type { CommandRegistry } from "./registries.ts";
+import { runAgentTurn, type TurnExecutionOptions } from "./orchestrator-runner.ts";
+import type { CommandRegistry, RuntimeRegistry } from "./registries.ts";
 
 export interface SendMessageInput {
   orgId: string;
@@ -32,6 +34,7 @@ export interface PendingInputRequestView {
   conversationId: string;
   question: string;
   options: InputRequestOption[];
+  team?: TeamMetadata;
   createdAt: number;
 }
 
@@ -52,6 +55,7 @@ export interface ActiveRunView {
   process: ProcessItem[];
   goal?: AgentGoal;
   plan?: AgentPlan;
+  team?: TeamMetadata;
 }
 
 export interface ActiveRun extends ActiveRunView {
@@ -62,6 +66,8 @@ export interface ActiveRun extends ActiveRunView {
   recycledForSteerRecovery?: boolean;
   terminalEmitted: boolean;
   terminalStatus?: "completed" | "canceled" | "failed";
+  completedMessageId?: string;
+  completedBody?: string;
   session?: AgentSessionHandle;
 }
 
@@ -144,7 +150,11 @@ export function isAgentEnabled(agent: Agent): boolean {
   return agent.flags.enabled;
 }
 
-export function createActiveRun(message: Message, member: ResolvedConversationMember): ActiveRun {
+export function createActiveRun(
+  message: Message,
+  member: ResolvedConversationMember,
+  team?: TeamMetadata,
+): ActiveRun {
   return {
     runId: newId(IdPrefix.run),
     agentId: member.agent.id,
@@ -155,6 +165,7 @@ export function createActiveRun(message: Message, member: ResolvedConversationMe
     text: "",
     thinking: "",
     process: [],
+    team,
     abortController: new AbortController(),
     runEndedAbort: new AbortController(),
     terminalEmitted: false,
@@ -197,6 +208,7 @@ export function buildActiveRunViews(
         process: [...run.process],
         goal: run.goal,
         plan: run.plan,
+        team: run.team,
       });
     }
   }
@@ -219,6 +231,7 @@ export function buildPendingInputRequestViews(
         conversationId: q.conversationId,
         question: q.question,
         options: q.options,
+        team: q.team,
         createdAt: q.createdAt,
       });
     }
@@ -277,4 +290,79 @@ export async function dispatchSlashCommand(deps: {
     message: reply,
   });
   return reply;
+}
+
+export async function runTrackedAgentExecution(params: {
+  engine: PluginEngine;
+  chat: ChatService;
+  runtimes: RuntimeRegistry;
+  activeRuns: Map<string, ActiveRun>;
+  pendingQuestions: Map<string, PendingQuestion>;
+  isDbClosed: () => boolean;
+  onSteerReady: (key: string, runId: string) => void;
+  key: string;
+  message: Message;
+  member: ResolvedConversationMember;
+  options?: TurnExecutionOptions;
+  externalAbortSignal?: AbortSignal;
+}): Promise<{ status: "completed" | "canceled" | "failed"; messageId?: string; body: string }> {
+  const {
+    engine,
+    chat,
+    runtimes,
+    activeRuns,
+    pendingQuestions,
+    isDbClosed,
+    onSteerReady,
+    key,
+    message,
+    member,
+    options,
+    externalAbortSignal,
+  } = params;
+  const activeRun = createActiveRun(message, member, options?.team);
+  const { runId } = activeRun;
+  activeRuns.set(key, activeRun);
+  const onExternalAbort = () => {
+    if (!activeRun.abortController.signal.aborted) {
+      activeRun.abortController.abort(new Error("Team canceled"));
+    }
+    if (activeRun.session?.interrupt) {
+      void activeRun.session.interrupt().catch(() => {});
+    }
+  };
+  if (externalAbortSignal) {
+    if (externalAbortSignal.aborted) onExternalAbort();
+    else externalAbortSignal.addEventListener("abort", onExternalAbort, { once: true });
+  }
+
+  try {
+    await runAgentTurn(
+      { engine, chat, runtimes, pendingQuestions, isDbClosed, onSteerReady },
+      key,
+      message,
+      member,
+      activeRun,
+      options,
+    );
+    const status = activeRun.recycledForSteerRecovery
+      ? "canceled"
+      : (activeRun.terminalStatus ?? "failed");
+    return {
+      status,
+      messageId: activeRun.completedMessageId,
+      body: activeRun.completedBody ?? "",
+    };
+  } finally {
+    externalAbortSignal?.removeEventListener("abort", onExternalAbort);
+    if (!activeRun.runEndedAbort.signal.aborted) {
+      activeRun.runEndedAbort.abort(new Error("Active run ended"));
+    }
+    activeRuns.delete(key);
+    for (const [qId, pending] of Array.from(pendingQuestions.entries())) {
+      if (pending.runId === runId) {
+        pendingQuestions.delete(qId);
+      }
+    }
+  }
 }

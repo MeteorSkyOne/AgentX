@@ -581,4 +581,60 @@ describe("@agentx/web-core Zustand stores & UI Slot Registry (TDD)", () => {
     );
     expect(useStreamStore.getState().queuedPrompts.que_offline_kept?.canSteer).toBe(true);
   });
+
+  test("M2 Batch 3b: useStreamStore preserves TeamMetadata across live run/question events and reconnect hydration", () => {
+    useStreamStore.getState().reset();
+    const store = useStreamStore.getState();
+    const team = {
+      sessionId: "team_1",
+      rootMessageId: "msg_root",
+      leaderAgentId: "agt_lead",
+      phase: "discussion",
+      turn: 1,
+      sourceMessageId: "msg_src",
+    };
+
+    store.applyEvent(
+      "run.started",
+      { runId: "run_t1", agentId: "agt_dev", team },
+      { conversationType: "channel", conversationId: "ch_t" },
+    );
+    expect(useStreamStore.getState().runs.run_t1?.team).toEqual(team);
+
+    store.applyEvent(
+      "run.input_request",
+      {
+        runId: "run_t1",
+        agentId: "agt_dev",
+        questionId: "ir_t1",
+        question: "Proceed?",
+        options: [{ label: "yes" }],
+        team,
+      },
+      { conversationType: "channel", conversationId: "ch_t" },
+    );
+    expect(useStreamStore.getState().pendingQuestions.ir_t1?.team).toEqual(team);
+
+    // Reconnect snapshot also hydrates team metadata cleanly
+    const seq = useStreamStore.getState().getConversationSeq("channel", "ch_t");
+    store.hydrateActiveRuns(
+      "channel",
+      "ch_t",
+      [
+        {
+          runId: "run_t2",
+          agentId: "agt_qa",
+          conversationType: "channel",
+          conversationId: "ch_t",
+          text: "working",
+          thinking: "",
+          process: [],
+          team: { ...team, phase: "summary", turn: 2 },
+        },
+      ],
+      seq,
+    );
+    expect(useStreamStore.getState().runs.run_t2?.team?.phase).toBe("summary");
+    expect(useStreamStore.getState().runs.run_t2?.team?.turn).toBe(2);
+  });
 });

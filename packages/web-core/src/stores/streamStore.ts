@@ -133,6 +133,7 @@ export const useStreamStore = create<StreamState>((set, get) => ({
               text: "",
               thinking: "",
               process: [],
+              team: p.team,
             },
           },
         };
@@ -147,6 +148,7 @@ export const useStreamStore = create<StreamState>((set, get) => ({
           text: "",
           thinking: "",
           process: [],
+          team: p.team,
         };
         return {
           convSeq: nextSeq,
@@ -160,6 +162,7 @@ export const useStreamStore = create<StreamState>((set, get) => ({
               text: p.clearText ? p.text : prev.text + p.text,
               thinking: p.thinking ? prev.thinking + p.thinking : prev.thinking,
               process: p.process ? [...prev.process, ...p.process] : prev.process,
+              team: p.team ?? prev.team,
             },
           },
         };
@@ -173,7 +176,12 @@ export const useStreamStore = create<StreamState>((set, get) => ({
           runSeq: scopeKey ? { ...state.runSeq, [p.runId]: seq } : state.runSeq,
           runs: {
             ...state.runs,
-            [p.runId]: { ...prev, goal: p.goal ?? prev.goal, plan: p.plan ?? prev.plan },
+            [p.runId]: {
+              ...prev,
+              goal: p.goal ?? prev.goal,
+              plan: p.plan ?? prev.plan,
+              team: p.team ?? prev.team,
+            },
           },
         };
       }

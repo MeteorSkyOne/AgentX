@@ -79,6 +79,10 @@ const MessageCreateSchema = z.object({
 });
 const InputResponseSchema = z.object({ questionId: z.string().min(1), answer: z.string() });
 const CancelBodySchema = z.object({ agentId: z.string().min(1).optional() });
+const ChannelSettingsPatchSchema = z.object({
+  teamMaxBatches: z.number().int().optional(),
+  teamMaxRuns: z.number().int().optional(),
+});
 
 export function createKernelHttpApp(deps: KernelHttpDeps) {
   const { engine, auth, chat, orchestrator, runtimes, commands, pluginRouters, staticHandler } =
@@ -238,6 +242,13 @@ export function createKernelHttpApp(deps: KernelHttpDeps) {
         createdBy: c.get("user").id,
       });
       return c.json(thr, 201);
+    })
+    .patch("/channels/:channelId/settings", zJson(ChannelSettingsPatchSchema), (c) => {
+      const channel = chat.getChannel(c.req.param("channelId"));
+      if (!channel) throw new HttpError(404, "channel_not_found");
+      requireOrgMember(c.get("user").id, channel.orgId);
+      const body = c.req.valid("json");
+      return c.json(chat.updateChannelSettings(channel.id, body));
     })
     .get("/channels/:channelId/members", (c) => {
       const channel = chat.getChannel(c.req.param("channelId"));

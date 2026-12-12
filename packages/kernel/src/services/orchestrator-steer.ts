@@ -2,6 +2,7 @@ import type { PluginEngine } from "@agentx/core";
 import { type ConversationType, RuntimeSteerUncertainError } from "@agentx/protocol";
 import type { ChatService } from "./chat.ts";
 import type { ActiveRun } from "./orchestrator-helpers.ts";
+import { runKey } from "./orchestrator-helpers.ts";
 import {
   type PromptQueueManager,
   type QueuedPrompt,
@@ -252,6 +253,71 @@ async function awaitSteerBounded(
       },
     );
   });
+}
+
+export async function runTrackedSteerQueuedPrompt(params: {
+  engine: PluginEngine;
+  queue: PromptQueueManager;
+  activeRuns: Map<string, ActiveRun>;
+  inFlightSteers: Map<string, number>;
+  inFlightPromises: Set<Promise<void>>;
+  isShuttingDown: () => boolean;
+  shutdownSignal: AbortSignal;
+  steerTimeoutMs: number;
+  steerGraceAfterRunEndMs: number;
+  onSettleKey: (key: string) => void;
+  conversationType: ConversationType;
+  conversationId: string;
+  queueId: string;
+}): Promise<void> {
+  const {
+    queue,
+    inFlightSteers,
+    inFlightPromises,
+    onSettleKey,
+    conversationType,
+    conversationId,
+    queueId,
+  } = params;
+  const keyHint = queue
+    .list(conversationType, conversationId, () => false)
+    .find((q) => q.queueId === queueId.trim());
+  const trackedKey = keyHint
+    ? runKey(conversationType, conversationId, keyHint.agentId)
+    : undefined;
+  if (trackedKey) {
+    inFlightSteers.set(trackedKey, (inFlightSteers.get(trackedKey) ?? 0) + 1);
+  }
+
+  const steerTask = performSteerQueuedPrompt({
+    engine: params.engine,
+    queue,
+    activeRuns: params.activeRuns,
+    isShuttingDown: params.isShuttingDown,
+    shutdownSignal: params.shutdownSignal,
+    steerTimeoutMs: params.steerTimeoutMs,
+    steerGraceAfterRunEndMs: params.steerGraceAfterRunEndMs,
+    conversationType,
+    conversationId,
+    queueId,
+  });
+
+  const settledTracker = steerTask.then(
+    () => {},
+    () => {},
+  );
+  inFlightPromises.add(settledTracker);
+  try {
+    await steerTask;
+  } finally {
+    if (trackedKey) {
+      const nextCount = (inFlightSteers.get(trackedKey) ?? 1) - 1;
+      if (nextCount <= 0) inFlightSteers.delete(trackedKey);
+      else inFlightSteers.set(trackedKey, nextCount);
+      onSettleKey(trackedKey);
+    }
+    inFlightPromises.delete(settledTracker);
+  }
 }
 
 export async function performDeleteQueuedPrompt(params: {

@@ -4,6 +4,7 @@ import type {
   ConversationType,
   InputRequestPayload,
   ProcessItem,
+  TeamMetadata,
 } from "@agentx/protocol";
 
 export interface ActiveStreamRun {
@@ -16,6 +17,7 @@ export interface ActiveStreamRun {
   process: ProcessItem[];
   goal?: AgentGoal;
   plan?: AgentPlan;
+  team?: TeamMetadata;
 }
 
 export interface ScopedPendingQuestion extends InputRequestPayload {

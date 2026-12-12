@@ -189,31 +189,59 @@ export function ChatView() {
           </button>
         )}
 
-        {messages.map((msg) => (
-          <div key={msg.id} style={{ padding: 10, borderRadius: 8, border: "1px solid #e5e7eb" }}>
-            <div style={{ fontSize: 12, color: "#6b7280", marginBottom: 4 }}>
-              {msg.senderType}: {msg.senderId}
-            </div>
-            <div style={{ whiteSpace: "pre-wrap" }}>{msg.body}</div>
-            {msg.attachments.length > 0 && (
-              <div style={{ display: "flex", gap: 6, marginTop: 6, flexWrap: "wrap" }}>
-                {msg.attachments.map((att) => (
+        {messages.map((msg) => {
+          const teamMeta = msg.metadata?.team as { phase?: string; turn?: number } | undefined;
+          return (
+            <div key={msg.id} style={{ padding: 10, borderRadius: 8, border: "1px solid #e5e7eb" }}>
+              <div
+                style={{
+                  display: "flex",
+                  gap: 8,
+                  alignItems: "center",
+                  fontSize: 12,
+                  color: "#6b7280",
+                  marginBottom: 4,
+                }}
+              >
+                <span>
+                  {msg.senderType}: {msg.senderId}
+                </span>
+                {teamMeta?.phase && (
                   <span
-                    key={att.id}
                     style={{
                       fontSize: 11,
-                      padding: "2px 6px",
+                      padding: "1px 6px",
                       borderRadius: 4,
-                      background: "#f3f4f6",
+                      background: "#eff6ff",
+                      color: "#1d4ed8",
                     }}
                   >
-                    {att.filename} ({att.sizeBytes}B)
+                    Team · {teamMeta.phase}
+                    {teamMeta.turn ? ` #${teamMeta.turn}` : ""}
                   </span>
-                ))}
+                )}
               </div>
-            )}
-          </div>
-        ))}
+              <div style={{ whiteSpace: "pre-wrap" }}>{msg.body}</div>
+              {msg.attachments.length > 0 && (
+                <div style={{ display: "flex", gap: 6, marginTop: 6, flexWrap: "wrap" }}>
+                  {msg.attachments.map((att) => (
+                    <span
+                      key={att.id}
+                      style={{
+                        fontSize: 11,
+                        padding: "2px 6px",
+                        borderRadius: 4,
+                        background: "#f3f4f6",
+                      }}
+                    >
+                      {att.filename} ({att.sizeBytes}B)
+                    </span>
+                  ))}
+                </div>
+              )}
+            </div>
+          );
+        })}
 
         {runs.map((run) => (
           <div
@@ -222,7 +250,10 @@ export function ChatView() {
             style={{ padding: 10, borderRadius: 8, border: "1px dashed #3b82f6" }}
           >
             <div style={{ display: "flex", justifyContent: "space-between", fontSize: 12 }}>
-              <span style={{ color: "#2563eb" }}>Streaming ({run.agentId})...</span>
+              <span style={{ color: "#2563eb" }}>
+                Streaming ({run.agentId})
+                {run.team?.phase ? ` · Team ${run.team.phase} #${run.team.turn}` : ""}...
+              </span>
               <button
                 type="button"
                 aria-label={`Cancel ${run.agentId}`}

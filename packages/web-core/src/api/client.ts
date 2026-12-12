@@ -87,6 +87,16 @@ export function createApiClient(
       unwrapJson(
         await core.projects[":projectId"].channels.$post({ param: { projectId }, json: body }),
       ),
+    updateChannelSettings: async (
+      channelId: string,
+      settings: { teamMaxBatches?: number; teamMaxRuns?: number },
+    ) =>
+      unwrapJson(
+        await core.channels[":channelId"].settings.$patch({
+          param: { channelId },
+          json: settings,
+        }),
+      ),
     threads: async (channelId: string) =>
       unwrapJson(await core.channels[":channelId"].threads.$get({ param: { channelId } })),
     createThread: async (channelId: string, title: string) =>

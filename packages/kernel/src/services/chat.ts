@@ -1,7 +1,6 @@
 import {
   type Agent,
   type Channel,
-  ChannelSettingsSchema,
   type ChannelType,
   type ConversationType,
   IdPrefix,
@@ -16,6 +15,13 @@ import {
 import { and, asc, eq, isNull } from "drizzle-orm";
 import type { KernelDatabase } from "../db/database.ts";
 import { agents, channels, messages, projects, threads, workspaces } from "../db/schema.ts";
+import {
+  createChannelRecord,
+  listChannelRecords,
+  mapChannelRow,
+  resolveConversationChannelRecord,
+  updateChannelSettingsRecord,
+} from "./chat-channels.ts";
 import {
   type AgentSessionRecord,
   createAgentRecord,
@@ -118,18 +124,21 @@ export class ChatService {
 
   getChannel(channelId: string): Channel | null {
     const r = this.kdb.db.select().from(channels).where(eq(channels.id, channelId)).get();
-    if (!r) return null;
-    return {
-      id: r.id,
-      orgId: r.orgId,
-      projectId: r.projectId,
-      type: r.type as ChannelType,
-      name: r.name,
-      settings: ChannelSettingsSchema.parse(parseJson(r.settingsJson, {})),
-      archivedAt: r.archivedAt ?? null,
-      createdAt: r.createdAt,
-      updatedAt: r.updatedAt,
-    };
+    return r ? mapChannelRow(r) : null;
+  }
+
+  updateChannelSettings(
+    channelId: string,
+    patch: { teamMaxBatches?: number; teamMaxRuns?: number },
+  ): Channel {
+    return updateChannelSettingsRecord(this.kdb, channelId, patch);
+  }
+
+  resolveConversationChannel(
+    conversationType: ConversationType,
+    conversationId: string,
+  ): Channel | null {
+    return resolveConversationChannelRecord(this.kdb, conversationType, conversationId);
   }
 
   createProject(input: {
@@ -177,54 +186,14 @@ export class ChatService {
     projectId: string;
     type: ChannelType;
     name: string;
+    teamMaxBatches?: number;
+    teamMaxRuns?: number;
   }): Channel {
-    const now = Date.now();
-    const id = newId(IdPrefix.channel);
-    const settings = ChannelSettingsSchema.parse({});
-    this.kdb.db
-      .insert(channels)
-      .values({
-        id,
-        orgId: input.orgId,
-        projectId: input.projectId,
-        type: input.type,
-        name: input.name.trim(),
-        settingsJson: JSON.stringify(settings),
-        createdAt: now,
-        updatedAt: now,
-      })
-      .run();
-    return {
-      id,
-      orgId: input.orgId,
-      projectId: input.projectId,
-      type: input.type,
-      name: input.name.trim(),
-      settings,
-      archivedAt: null,
-      createdAt: now,
-      updatedAt: now,
-    };
+    return createChannelRecord(this.kdb, input);
   }
 
   listChannels(projectId: string): Channel[] {
-    return this.kdb.db
-      .select()
-      .from(channels)
-      .where(and(eq(channels.projectId, projectId), isNull(channels.archivedAt)))
-      .orderBy(asc(channels.createdAt))
-      .all()
-      .map((r) => ({
-        id: r.id,
-        orgId: r.orgId,
-        projectId: r.projectId,
-        type: r.type as ChannelType,
-        name: r.name,
-        settings: ChannelSettingsSchema.parse(parseJson(r.settingsJson, {})),
-        archivedAt: r.archivedAt ?? null,
-        createdAt: r.createdAt,
-        updatedAt: r.updatedAt,
-      }));
+    return listChannelRecords(this.kdb, projectId);
   }
 
   createThread(input: {

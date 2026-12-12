@@ -8,12 +8,12 @@ import {
   buildActiveRunViews,
   buildPendingInputRequestViews,
   cancelRunTargets,
-  createActiveRun,
   dispatchSlashCommand,
   isAgentEnabled,
   type PendingInputRequestView,
   type PendingQuestion,
   runKey,
+  runTrackedAgentExecution,
   type SendMessageInput,
   selectTargetMembers,
 } from "./orchestrator-helpers.ts";
@@ -23,12 +23,18 @@ import {
   QueuedPromptNotSteerableError,
   type QueuedPromptView,
 } from "./orchestrator-queue.ts";
-import { runAgentTurn } from "./orchestrator-runner.ts";
+import type { TurnExecutionOptions } from "./orchestrator-runner.ts";
 import {
   isQueuedPromptSteerable,
   performDeleteQueuedPrompt,
-  performSteerQueuedPrompt,
+  runTrackedSteerQueuedPrompt,
 } from "./orchestrator-steer.ts";
+import {
+  executeSerializedTeamStep,
+  launchDiscussTeam,
+  TeamCoordinator,
+} from "./orchestrator-team-coordinator.ts";
+import { parseDiscussCommand } from "./orchestrator-team-protocol.ts";
 import type { CommandRegistry, RuntimeRegistry } from "./registries.ts";
 
 export {
@@ -52,6 +58,7 @@ export class OrchestratorService {
   private readonly inFlightSteers = new Map<string, number>();
   private readonly pendingQuestions = new Map<string, PendingQuestion>();
   private readonly inFlightPromises = new Set<Promise<void>>();
+  private readonly teamCoordinator = new TeamCoordinator();
   private readonly shutdownAbort = new AbortController();
   private readonly steerTimeoutMs: number;
   private readonly steerGraceAfterRunEndMs: number;
@@ -87,6 +94,7 @@ export class OrchestratorService {
       this.shutdownAbort.abort(new Error("Orchestrator shutting down"));
     }
     this.lastTerminalStatus.clear();
+    this.teamCoordinator.abortAll();
     this.queue.clearAll("canceled");
   }
 
@@ -113,6 +121,34 @@ export class OrchestratorService {
     });
 
     const trimmed = beforeSend.body.trim();
+    const discuss = parseDiscussCommand(trimmed);
+    if (discuss.isDiscuss) {
+      return launchDiscussTeam({
+        engine: this.engine,
+        chat: this.chat,
+        teamCoordinator: this.teamCoordinator,
+        inFlightPromises: this.inFlightPromises,
+        shutdownSignal: this.shutdownAbort.signal,
+        isShuttingDown: () => this.shuttingDown,
+        executeStep: (req) =>
+          executeSerializedTeamStep({
+            teamCoordinator: this.teamCoordinator,
+            isBusy: (k) => this.activeRuns.has(k) || (this.inFlightSteers.get(k) ?? 0) > 0,
+            isShuttingDown: () => this.shuttingDown,
+            onBeforeStart: (k, msgId) => {
+              this.lastTerminalStatus.delete(k);
+              this.queue.recordDeliveredMessage(msgId);
+            },
+            onReleaseSlot: (k) => this.releaseRunSlot(k),
+            executeRun: (k, msg, member, opts, sig) =>
+              this.executeAgentRun(k, msg, member, opts, sig),
+            req,
+          }),
+        input,
+        targetHandles: discuss.targetHandles,
+        prompt: discuss.prompt,
+      });
+    }
     if (trimmed.startsWith("/")) {
       const cmdResult = await dispatchSlashCommand({
         engine: this.engine,
@@ -184,45 +220,21 @@ export class OrchestratorService {
     conversationId: string,
     queueId: string,
   ): Promise<void> {
-    const keyHint = this.queue
-      .list(conversationType, conversationId, () => false)
-      .find((q) => q.queueId === queueId.trim());
-    const trackedKey = keyHint
-      ? runKey(conversationType, conversationId, keyHint.agentId)
-      : undefined;
-    if (trackedKey) {
-      this.inFlightSteers.set(trackedKey, (this.inFlightSteers.get(trackedKey) ?? 0) + 1);
-    }
-
-    const steerTask = performSteerQueuedPrompt({
+    await runTrackedSteerQueuedPrompt({
       engine: this.engine,
       queue: this.queue,
       activeRuns: this.activeRuns,
+      inFlightSteers: this.inFlightSteers,
+      inFlightPromises: this.inFlightPromises,
       isShuttingDown: () => this.shuttingDown,
       shutdownSignal: this.shutdownAbort.signal,
       steerTimeoutMs: this.steerTimeoutMs,
       steerGraceAfterRunEndMs: this.steerGraceAfterRunEndMs,
+      onSettleKey: (key) => this.settleQueueAfterSteer(key),
       conversationType,
       conversationId,
       queueId,
     });
-
-    const settledTracker = steerTask.then(
-      () => {},
-      () => {},
-    );
-    this.inFlightPromises.add(settledTracker);
-    try {
-      await steerTask;
-    } finally {
-      if (trackedKey) {
-        const nextCount = (this.inFlightSteers.get(trackedKey) ?? 1) - 1;
-        if (nextCount <= 0) this.inFlightSteers.delete(trackedKey);
-        else this.inFlightSteers.set(trackedKey, nextCount);
-        this.settleQueueAfterSteer(trackedKey);
-      }
-      this.inFlightPromises.delete(settledTracker);
-    }
   }
 
   async deleteQueuedPrompt(
@@ -283,6 +295,9 @@ export class OrchestratorService {
         run.conversationId === conversationId &&
         (!agentId || run.agentId === agentId),
     );
+    if (!agentId) {
+      this.teamCoordinator.abortConversation(conversationType, conversationId);
+    }
     return cancelRunTargets(targets, "Canceled by user", 1_000);
   }
 
@@ -303,6 +318,14 @@ export class OrchestratorService {
     );
   }
 
+  private releaseRunSlot(key: string): void {
+    if (this.shuttingDown || this.activeRuns.has(key) || (this.inFlightSteers.get(key) ?? 0) > 0) {
+      return;
+    }
+    if (this.teamCoordinator.tryWakeNextWaiter(key)) return;
+    this.dispatchNextQueued(key);
+  }
+
   private settleQueueAfterSteer(key: string): void {
     if (this.shuttingDown || this.activeRuns.has(key) || (this.inFlightSteers.get(key) ?? 0) > 0) {
       return;
@@ -311,13 +334,19 @@ export class OrchestratorService {
     if (lastStatus === "failed") {
       this.queue.clearKey(key, "canceled");
       if (!this.queue.hasItems(key)) this.lastTerminalStatus.delete(key);
+      this.teamCoordinator.tryWakeNextWaiter(key);
       return;
     }
-    this.dispatchNextQueued(key);
+    this.releaseRunSlot(key);
   }
 
   private dispatchNextQueued(key: string): void {
-    if (this.shuttingDown || this.activeRuns.has(key) || (this.inFlightSteers.get(key) ?? 0) > 0) {
+    if (
+      this.shuttingDown ||
+      this.activeRuns.has(key) ||
+      this.teamCoordinator.isSlotReserved(key) ||
+      (this.inFlightSteers.get(key) ?? 0) > 0
+    ) {
       return;
     }
     const next = this.queue.dequeueNext(key);
@@ -333,6 +362,7 @@ export class OrchestratorService {
     const key = runKey(message.conversationType, message.conversationId, member.agent.id);
     if (
       this.activeRuns.has(key) ||
+      this.teamCoordinator.isSlotReserved(key) ||
       this.queue.hasItems(key) ||
       (this.inFlightSteers.get(key) ?? 0) > 0
     ) {
@@ -363,8 +393,8 @@ export class OrchestratorService {
     this.queue.recordDeliveredMessage(message.id);
     let effectiveStatus: "completed" | "canceled" | "failed" = "failed";
     const task = this.executeAgentRun(key, message, member)
-      .then((status) => {
-        effectiveStatus = status;
+      .then((res) => {
+        effectiveStatus = res.status;
       })
       .finally(() => {
         this.inFlightPromises.delete(task);
@@ -376,51 +406,34 @@ export class OrchestratorService {
         if (effectiveStatus === "failed") {
           this.queue.clearKey(key, "canceled");
           if (!this.queue.hasItems(key)) this.lastTerminalStatus.delete(key);
+          this.teamCoordinator.tryWakeNextWaiter(key);
           return;
         }
-        this.dispatchNextQueued(key);
+        this.releaseRunSlot(key);
       });
     this.inFlightPromises.add(task);
   }
 
-  private async executeAgentRun(
+  private executeAgentRun(
     key: string,
     message: Message,
     member: ResolvedConversationMember,
-  ): Promise<"completed" | "canceled" | "failed"> {
-    const activeRun = createActiveRun(message, member);
-    const { runId } = activeRun;
-    this.activeRuns.set(key, activeRun);
-
-    try {
-      await runAgentTurn(
-        {
-          engine: this.engine,
-          chat: this.chat,
-          runtimes: this.runtimes,
-          pendingQuestions: this.pendingQuestions,
-          isDbClosed: () => this.dbClosed,
-          onSteerReady: (k, id) => this.notifySteerReady(k, id),
-        },
-        key,
-        message,
-        member,
-        activeRun,
-      );
-      if (activeRun.recycledForSteerRecovery) {
-        return "canceled";
-      }
-      return activeRun.terminalStatus ?? "failed";
-    } finally {
-      if (!activeRun.runEndedAbort.signal.aborted) {
-        activeRun.runEndedAbort.abort(new Error("Active run ended"));
-      }
-      this.activeRuns.delete(key);
-      for (const [qId, pending] of Array.from(this.pendingQuestions.entries())) {
-        if (pending.runId === runId) {
-          this.pendingQuestions.delete(qId);
-        }
-      }
-    }
+    options?: TurnExecutionOptions,
+    externalAbortSignal?: AbortSignal,
+  ): Promise<{ status: "completed" | "canceled" | "failed"; messageId?: string; body: string }> {
+    return runTrackedAgentExecution({
+      engine: this.engine,
+      chat: this.chat,
+      runtimes: this.runtimes,
+      activeRuns: this.activeRuns,
+      pendingQuestions: this.pendingQuestions,
+      isDbClosed: () => this.dbClosed,
+      onSteerReady: (k, id) => this.notifySteerReady(k, id),
+      key,
+      message,
+      member,
+      options,
+      externalAbortSignal,
+    });
   }
 }

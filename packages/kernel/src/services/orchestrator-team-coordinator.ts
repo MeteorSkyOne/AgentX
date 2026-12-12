@@ -1,0 +1,295 @@
+import type { PluginEngine } from "@agentx/core";
+import type { ConversationType, Message } from "@agentx/protocol";
+import type { ChatService } from "./chat.ts";
+import type { ResolvedConversationMember } from "./chat-records.ts";
+import { isAgentEnabled, runKey, type SendMessageInput } from "./orchestrator-helpers.ts";
+import type { TurnExecutionOptions } from "./orchestrator-runner.ts";
+import {
+  runTeamCollaborationSession,
+  type TeamStepRequest,
+  type TeamTurnResult,
+} from "./orchestrator-team.ts";
+import {
+  formatDiscussMessageBody,
+  normalizeTeamBudget,
+  resolveDiscussTargets,
+} from "./orchestrator-team-protocol.ts";
+
+/**
+ * Coordinates per-conversation serialized Team sessions and synchronous per-agent run-slot
+ * reservation so Team steps never overwrite active normal runs or collide with in-flight steers.
+ */
+export class TeamCoordinator {
+  private readonly convChains = new Map<string, Promise<void>>();
+  private readonly activeControllers = new Map<string, Set<AbortController>>();
+  private readonly reservedSlots = new Set<string>();
+  private readonly slotWaiters = new Map<string, Array<() => void>>();
+
+  isSlotReserved(key: string): boolean {
+    return this.reservedSlots.has(key);
+  }
+
+  /**
+   * Synchronously reserves `key` for the first waiting Team step and wakes it.
+   * Returns true if a waiter claimed the slot (caller must NOT dispatch queued normal runs).
+   */
+  tryWakeNextWaiter(key: string): boolean {
+    if (this.reservedSlots.has(key)) return true;
+    const list = this.slotWaiters.get(key);
+    if (!list || list.length === 0) return false;
+    const next = list.shift();
+    if (list.length === 0) this.slotWaiters.delete(key);
+    if (!next) return false;
+    this.reservedSlots.add(key);
+    next();
+    return true;
+  }
+
+  async acquireSlot(
+    key: string,
+    isBusy: () => boolean,
+    signal: AbortSignal,
+    onAbandoned: () => void,
+  ): Promise<boolean> {
+    if (signal.aborted) return false;
+    if (!isBusy() && !this.reservedSlots.has(key)) {
+      return true;
+    }
+
+    let claimed = false;
+    await new Promise<void>((resolve) => {
+      let settled = false;
+      const wake = () => {
+        if (settled) return;
+        settled = true;
+        claimed = true;
+        signal.removeEventListener("abort", onAbort);
+        resolve();
+      };
+      const onAbort = () => {
+        if (settled) return;
+        settled = true;
+        const list = this.slotWaiters.get(key);
+        if (list) {
+          const idx = list.indexOf(wake);
+          if (idx >= 0) list.splice(idx, 1);
+          if (list.length === 0) this.slotWaiters.delete(key);
+        }
+        resolve();
+      };
+      const list = this.slotWaiters.get(key) ?? [];
+      list.push(wake);
+      this.slotWaiters.set(key, list);
+      if (signal.aborted) {
+        onAbort();
+      } else {
+        signal.addEventListener("abort", onAbort, { once: true });
+      }
+    });
+
+    if (claimed) {
+      this.reservedSlots.delete(key);
+      if (signal.aborted) {
+        onAbandoned();
+        return false;
+      }
+      return true;
+    }
+    return false;
+  }
+
+  enqueueConversationTeam(
+    conversationType: ConversationType,
+    conversationId: string,
+    shutdownSignal: AbortSignal,
+    run: (teamSignal: AbortSignal) => Promise<void>,
+  ): Promise<void> {
+    const convKey = `${conversationType}:${conversationId}`;
+    const controller = new AbortController();
+    const onShutdown = () => {
+      if (!controller.signal.aborted) {
+        controller.abort(new Error("Orchestrator shutting down"));
+      }
+    };
+    if (shutdownSignal.aborted) {
+      onShutdown();
+    } else {
+      shutdownSignal.addEventListener("abort", onShutdown, { once: true });
+    }
+
+    let set = this.activeControllers.get(convKey);
+    if (!set) {
+      set = new Set<AbortController>();
+      this.activeControllers.set(convKey, set);
+    }
+    set.add(controller);
+
+    const prev = this.convChains.get(convKey) ?? Promise.resolve();
+    const task = prev
+      .catch(() => {})
+      .then(async () => {
+        if (controller.signal.aborted) return;
+        await run(controller.signal);
+      })
+      .finally(() => {
+        shutdownSignal.removeEventListener("abort", onShutdown);
+        const currentSet = this.activeControllers.get(convKey);
+        if (currentSet) {
+          currentSet.delete(controller);
+          if (currentSet.size === 0) this.activeControllers.delete(convKey);
+        }
+        if (this.convChains.get(convKey) === task) {
+          this.convChains.delete(convKey);
+        }
+      });
+
+    this.convChains.set(convKey, task);
+    return task;
+  }
+
+  abortConversation(conversationType: ConversationType, conversationId: string): void {
+    const convKey = `${conversationType}:${conversationId}`;
+    const set = this.activeControllers.get(convKey);
+    if (!set) return;
+    for (const ctrl of set) {
+      if (!ctrl.signal.aborted) {
+        ctrl.abort(new Error("Team canceled by user"));
+      }
+    }
+  }
+
+  abortAll(): void {
+    for (const set of this.activeControllers.values()) {
+      for (const ctrl of set) {
+        if (!ctrl.signal.aborted) {
+          ctrl.abort(new Error("Orchestrator shutting down"));
+        }
+      }
+    }
+  }
+}
+
+export async function launchDiscussTeam(deps: {
+  engine: PluginEngine;
+  chat: ChatService;
+  teamCoordinator: TeamCoordinator;
+  inFlightPromises: Set<Promise<void>>;
+  shutdownSignal: AbortSignal;
+  isShuttingDown: () => boolean;
+  executeStep: (req: TeamStepRequest) => Promise<TeamTurnResult>;
+  input: SendMessageInput;
+  targetHandles: string[];
+  prompt: string;
+}): Promise<Message> {
+  const {
+    engine,
+    chat,
+    teamCoordinator,
+    inFlightPromises,
+    shutdownSignal,
+    isShuttingDown,
+    executeStep,
+    input,
+    targetHandles,
+    prompt,
+  } = deps;
+
+  const members = chat
+    .resolveConversationMembers(input.conversationType, input.conversationId)
+    .filter((m: ResolvedConversationMember) => isAgentEnabled(m.agent));
+  const roster = resolveDiscussTargets(members, targetHandles, prompt);
+  const channel = chat.resolveConversationChannel(input.conversationType, input.conversationId);
+  const budget = normalizeTeamBudget(channel?.settings);
+
+  const message = chat.createMessage({
+    orgId: input.orgId,
+    conversationType: input.conversationType,
+    conversationId: input.conversationId,
+    senderType: "user",
+    senderId: input.senderId,
+    body: formatDiscussMessageBody(roster, prompt),
+    replyToId: input.replyToId ?? null,
+  });
+  await engine.events.emit("message.created", {
+    orgId: message.orgId,
+    conversationType: message.conversationType,
+    conversationId: message.conversationId,
+    message,
+  });
+
+  const teamTask = teamCoordinator
+    .enqueueConversationTeam(
+      input.conversationType,
+      input.conversationId,
+      shutdownSignal,
+      (teamSignal) =>
+        runTeamCollaborationSession(
+          { engine, isShuttingDown, executeStep },
+          { rootMessage: message, roster, budget, signal: teamSignal },
+        ),
+    )
+    .catch((err: unknown) => {
+      console.error("Team collaboration session failed", {
+        conversationType: input.conversationType,
+        conversationId: input.conversationId,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    });
+
+  const tracked = teamTask.finally(() => {
+    inFlightPromises.delete(tracked);
+  });
+  inFlightPromises.add(tracked);
+  return message;
+}
+
+export async function executeSerializedTeamStep(deps: {
+  teamCoordinator: TeamCoordinator;
+  isBusy: (key: string) => boolean;
+  isShuttingDown: () => boolean;
+  onBeforeStart: (key: string, messageId: string) => void;
+  onReleaseSlot: (key: string) => void;
+  executeRun: (
+    key: string,
+    message: Message,
+    member: ResolvedConversationMember,
+    options: TurnExecutionOptions,
+    signal: AbortSignal,
+  ) => Promise<TeamTurnResult>;
+  req: TeamStepRequest;
+}): Promise<TeamTurnResult> {
+  const { teamCoordinator, isBusy, isShuttingDown, onBeforeStart, onReleaseSlot, executeRun, req } =
+    deps;
+  const key = runKey(
+    req.rootMessage.conversationType,
+    req.rootMessage.conversationId,
+    req.member.agent.id,
+  );
+  const acquired = await teamCoordinator.acquireSlot(
+    key,
+    () => isBusy(key),
+    req.signal,
+    () => onReleaseSlot(key),
+  );
+  if (!acquired || isShuttingDown() || req.signal.aborted) {
+    return { status: "canceled", body: "" };
+  }
+
+  onBeforeStart(key, req.rootMessage.id);
+  try {
+    return await executeRun(
+      key,
+      req.rootMessage,
+      req.member,
+      {
+        promptOverride: req.prompt,
+        runtimeContext: req.runtimeContext,
+        team: req.team,
+        resolveCompletionTeam: req.resolveCompletionTeam,
+      },
+      req.signal,
+    );
+  } finally {
+    onReleaseSlot(key);
+  }
+}

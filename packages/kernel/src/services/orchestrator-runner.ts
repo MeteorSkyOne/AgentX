@@ -5,6 +5,7 @@ import {
   type Message,
   newId,
   type ProcessItem,
+  type TeamMetadata,
 } from "@agentx/protocol";
 import type { ChatService } from "./chat.ts";
 import type { ResolvedConversationMember } from "./chat-records.ts";
@@ -36,16 +37,25 @@ type TerminalEmitter = (
   extra?: Record<string, unknown>,
 ) => Promise<boolean>;
 
+export interface TurnExecutionOptions {
+  promptOverride?: string;
+  runtimeContext?: string;
+  team?: TeamMetadata;
+  resolveCompletionTeam?: (body: string) => TeamMetadata | undefined;
+}
+
 export async function runAgentTurn(
   deps: TurnRunnerDeps,
   key: string,
   message: Message,
   member: ResolvedConversationMember,
   activeRun: ActiveRun,
+  options: TurnExecutionOptions = {},
 ): Promise<void> {
   const { engine, chat, runtimes, isDbClosed } = deps;
   const agent = member.agent;
   const { runId, abortController } = activeRun;
+  const runTeam = options.team ?? activeRun.team;
   const scope: RunScope = {
     orgId: message.orgId,
     conversationType: message.conversationType,
@@ -66,6 +76,7 @@ export async function runAgentTurn(
       ...scope,
       runId,
       agentId: agent.id,
+      ...(runTeam ? { team: runTeam } : {}),
       ...extra,
     });
     return true;
@@ -87,7 +98,7 @@ export async function runAgentTurn(
     const promptCtx = await engine.hooks.run("prompt.beforeBuild", {
       ...scope,
       agentId: agent.id,
-      prompt: message.body,
+      prompt: options.promptOverride ?? message.body,
       systemPrompt: agent.systemPrompt,
     });
 
@@ -98,7 +109,12 @@ export async function runAgentTurn(
       model: agent.model,
     });
 
-    await engine.events.emit("run.started", { ...scope, runId, agentId: agent.id });
+    await engine.events.emit("run.started", {
+      ...scope,
+      runId,
+      agentId: agent.id,
+      ...(runTeam ? { team: runTeam } : {}),
+    });
 
     const savedSession = isDbClosed()
       ? null
@@ -117,7 +133,10 @@ export async function runAgentTurn(
         workspacePath,
         instructionWorkspacePath,
         prompt: promptCtx.prompt,
+        runtimeContext: options.runtimeContext,
         systemPrompt: promptCtx.systemPrompt,
+        runTeam,
+        resolveCompletionTeam: options.resolveCompletionTeam,
         previousSessionId,
         allowStaleRetry: attempt === 0 && Boolean(previousSessionId),
         emitTerminalOnce,
@@ -180,7 +199,10 @@ async function executeSessionAttempt(params: {
   workspacePath: string;
   instructionWorkspacePath?: string;
   prompt: string;
+  runtimeContext?: string;
   systemPrompt: string;
+  runTeam?: TeamMetadata;
+  resolveCompletionTeam?: (body: string) => TeamMetadata | undefined;
   previousSessionId?: string;
   allowStaleRetry: boolean;
   emitTerminalOnce: TerminalEmitter;
@@ -196,7 +218,10 @@ async function executeSessionAttempt(params: {
     workspacePath,
     instructionWorkspacePath,
     prompt,
+    runtimeContext,
     systemPrompt,
+    runTeam,
+    resolveCompletionTeam,
     previousSessionId,
     allowStaleRetry,
     emitTerminalOnce,
@@ -243,13 +268,15 @@ async function executeSessionAttempt(params: {
   let clearPersistedSession = false;
   let retryFreshSession = false;
 
-  const sendOutcome = session.send({ prompt, attachments: [] }, abortController.signal).then(
-    () => ({ ok: true as const }),
-    (err: unknown) => {
-      void session.close().catch(() => {});
-      return { ok: false as const, error: err };
-    },
-  );
+  const sendOutcome = session
+    .send({ prompt, context: runtimeContext, attachments: [] }, abortController.signal)
+    .then(
+      () => ({ ok: true as const }),
+      (err: unknown) => {
+        void session.close().catch(() => {});
+        return { ok: false as const, error: err };
+      },
+    );
 
   try {
     for await (const ev of session.events()) {
@@ -275,6 +302,7 @@ async function executeSessionAttempt(params: {
           thinking: ev.thinking,
           process: ev.process,
           clearText: ev.clearText,
+          ...(runTeam ? { team: runTeam } : {}),
         });
         if (ev.goal || ev.plan) {
           if (ev.goal) {
@@ -291,6 +319,7 @@ async function executeSessionAttempt(params: {
             agentId: agent.id,
             goal: ev.goal,
             plan: ev.plan,
+            ...(runTeam ? { team: runTeam } : {}),
           });
         }
       } else if (ev.type === "input_request") {
@@ -315,6 +344,7 @@ async function executeSessionAttempt(params: {
             runId,
             question: ev.request.question,
             options: ev.request.options,
+            team: runTeam,
             createdAt: Date.now(),
             submitting: false,
           });
@@ -325,6 +355,7 @@ async function executeSessionAttempt(params: {
             questionId: hostQuestionId,
             question: ev.request.question,
             options: ev.request.options,
+            ...(runTeam ? { team: runTeam } : {}),
           });
         }
       } else if (ev.type === "completed") {
@@ -334,6 +365,7 @@ async function executeSessionAttempt(params: {
           continue;
         }
         const finalBody = ev.text ?? accumulated;
+        const finalTeam = resolveCompletionTeam ? resolveCompletionTeam(finalBody) : runTeam;
         const reply = chat.createMessage({
           ...scope,
           senderType: "agent",
@@ -345,10 +377,16 @@ async function executeSessionAttempt(params: {
             usage: ev.usage,
             goal: ev.goal ?? lastGoal,
             plan: ev.plan ?? lastPlan,
+            ...(finalTeam ? { team: finalTeam } : {}),
           },
         });
+        activeRun.completedMessageId = reply.id;
+        activeRun.completedBody = reply.body;
         await engine.events.emit("message.created", { ...scope, message: reply });
-        await emitTerminalOnce("run.completed", { messageId: reply.id });
+        await emitTerminalOnce("run.completed", {
+          messageId: reply.id,
+          ...(finalTeam ? { team: finalTeam } : {}),
+        });
       } else if (ev.type === "canceled") {
         await emitTerminalOnce("run.canceled");
       } else if (ev.type === "failed") {
