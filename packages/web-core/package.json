@@ -1,0 +1,28 @@
+{
+  "name": "@agentx/web-core",
+  "version": "2.0.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "build": "vite build"
+  },
+  "dependencies": {
+    "@agentx/plugin-example-notes": "workspace:*",
+    "@agentx/plugin-sdk": "workspace:*",
+    "@agentx/protocol": "workspace:*",
+    "@tanstack/react-query": "^5.74.0",
+    "hono": "^4.7.10",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0",
+    "zustand": "^5.0.4"
+  },
+  "devDependencies": {
+    "@types/react": "^19.1.0",
+    "@types/react-dom": "^19.1.0",
+    "@vitejs/plugin-react": "^4.4.1",
+    "vite": "^6.3.5"
+  }
+}

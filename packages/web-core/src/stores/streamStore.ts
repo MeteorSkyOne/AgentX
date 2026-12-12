@@ -1,0 +1,106 @@
+import type {
+  AgentGoal,
+  AgentPlan,
+  InputRequestPayload,
+  KernelEventPayloads,
+  KernelEventType,
+  ProcessItem,
+} from "@agentx/protocol";
+import { create } from "zustand";
+
+export interface ActiveStreamRun {
+  runId: string;
+  agentId: string;
+  text: string;
+  thinking: string;
+  process: ProcessItem[];
+  goal?: AgentGoal;
+  plan?: AgentPlan;
+}
+
+export interface StreamState {
+  runs: Record<string, ActiveStreamRun>;
+  pendingQuestions: Record<string, InputRequestPayload>;
+  applyEvent<K extends KernelEventType>(type: K, payload: KernelEventPayloads[K]): void;
+  resolveQuestion(questionId: string): void;
+  reset(): void;
+}
+
+export const useStreamStore = create<StreamState>((set) => ({
+  runs: {},
+  pendingQuestions: {},
+  applyEvent(type, payload) {
+    set((state) => {
+      if (type === "run.started") {
+        const p = payload as KernelEventPayloads["run.started"];
+        return {
+          runs: {
+            ...state.runs,
+            [p.runId]: { runId: p.runId, agentId: p.agentId, text: "", thinking: "", process: [] },
+          },
+        };
+      }
+      if (type === "run.delta") {
+        const p = payload as KernelEventPayloads["run.delta"];
+        const prev = state.runs[p.runId] ?? {
+          runId: p.runId,
+          agentId: p.agentId,
+          text: "",
+          thinking: "",
+          process: [],
+        };
+        return {
+          runs: {
+            ...state.runs,
+            [p.runId]: {
+              ...prev,
+              text: p.clearText ? p.text : prev.text + p.text,
+              thinking: p.thinking ? prev.thinking + p.thinking : prev.thinking,
+              process: p.process ? [...prev.process, ...p.process] : prev.process,
+            },
+          },
+        };
+      }
+      if (type === "run.progress") {
+        const p = payload as KernelEventPayloads["run.progress"];
+        const prev = state.runs[p.runId];
+        if (!prev) return state;
+        return {
+          runs: {
+            ...state.runs,
+            [p.runId]: {
+              ...prev,
+              goal: p.goal ?? prev.goal,
+              plan: p.plan ?? prev.plan,
+            },
+          },
+        };
+      }
+      if (type === "run.input_request") {
+        const p = payload as KernelEventPayloads["run.input_request"];
+        return {
+          pendingQuestions: { ...state.pendingQuestions, [p.questionId]: p },
+        };
+      }
+      if (type === "run.completed" || type === "run.canceled" || type === "run.failed") {
+        const p = payload as { runId: string };
+        const nextRuns = { ...state.runs };
+        delete nextRuns[p.runId];
+        const nextQuestions: Record<string, InputRequestPayload> = {};
+        for (const [qid, q] of Object.entries(state.pendingQuestions)) {
+          if (q.runId !== p.runId) nextQuestions[qid] = q;
+        }
+        return { runs: nextRuns, pendingQuestions: nextQuestions };
+      }
+      return state;
+    });
+  },
+  resolveQuestion(questionId) {
+    set((state) => {
+      const next = { ...state.pendingQuestions };
+      delete next[questionId];
+      return { pendingQuestions: next };
+    });
+  },
+  reset: () => set({ runs: {}, pendingQuestions: {} }),
+}));
