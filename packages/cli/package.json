@@ -12,6 +12,7 @@
   "dependencies": {
     "@agentx/kernel": "workspace:*",
     "@agentx/plugin-example-notes": "workspace:*",
+    "@agentx/plugin-runtime-agy": "workspace:*",
     "@agentx/plugin-runtime-claude": "workspace:*",
     "@agentx/plugin-runtime-codex": "workspace:*",
     "@agentx/plugin-runtime-fake": "workspace:*",

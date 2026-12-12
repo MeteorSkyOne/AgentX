@@ -1,0 +1,410 @@
+import type {
+  AgentSessionHandle,
+  ContextUsage,
+  ManagedProcess,
+  RuntimeEvent,
+  RuntimeInput,
+  StartSessionRequest,
+} from "@agentx/plugin-sdk";
+import { type AgyRecord, mapVal, strVal } from "./model.ts";
+import { AgyPermissionTracker } from "./permissions.ts";
+import {
+  awaitAgyRpcWithMessages,
+  ensureAgySession,
+  reconcileAgyConfig,
+  StaleAgySessionError,
+  synchronizeAgyPromptCancel,
+} from "./prepare.ts";
+import {
+  type AgyRuntimeOptions,
+  buildAgyPromptBlocks,
+  effectiveAgySkipPermissions,
+  encodeAgyProviderSessionId,
+  usablePreviousAgySessionId,
+} from "./protocol.ts";
+import type { AgyRpcClient, AgyRpcMessage } from "./rpc.ts";
+import {
+  type AgyTurnState,
+  applyAgyUpdate,
+  buildAgyUsage,
+  createAgyTurnState,
+  finishAgyGoal,
+  flushAgyRemaining,
+  initialAgyTurnEvents,
+} from "./updates.ts";
+
+export interface AgySessionOptions {
+  req: StartSessionRequest;
+  runtimeOptions: AgyRuntimeOptions;
+  providerSessionId: string;
+  desiredRawSessionId: string;
+  needsNewSession: boolean;
+  startupTimeoutMs: number;
+  interruptTimeoutMs: number;
+  closeSessionTimeoutMs: number;
+  onRecycle: () => Promise<void>;
+}
+
+type AgyTurnPhase = "idle" | "preparing" | "running";
+
+export class AgyPersistentSession implements AgentSessionHandle {
+  private readonly managed: ManagedProcess;
+  private readonly rpc: AgyRpcClient;
+  private readonly opts: AgySessionOptions;
+  private readonly eventQueue: RuntimeEvent[] = [];
+  private readonly closeAbort = new AbortController();
+  private readonly permissions = new AgyPermissionTracker();
+  private eventWaiter: (() => void) | null = null;
+  private providerSessionId: string;
+  private activeRawSessionId: string;
+  private needsNewSession: boolean;
+  private phase: AgyTurnPhase = "idle";
+  private turnDone = false;
+  private interruptSent = false;
+  private turnInterruptAbort: AbortController | null = null;
+  private activeSendPromise: Promise<void> | null = null;
+
+  constructor(managed: ManagedProcess, rpc: AgyRpcClient, options: AgySessionOptions) {
+    this.managed = managed;
+    this.rpc = rpc;
+    this.opts = options;
+    this.providerSessionId = options.providerSessionId;
+    this.activeRawSessionId = options.desiredRawSessionId;
+    this.needsNewSession = options.needsNewSession;
+  }
+
+  private pushEvent(ev: RuntimeEvent): void {
+    if (this.turnDone) return;
+    this.eventQueue.push(ev);
+    if (ev.type === "completed" || ev.type === "failed" || ev.type === "canceled") {
+      this.turnDone = true;
+    }
+    const w = this.eventWaiter;
+    this.eventWaiter = null;
+    w?.();
+  }
+
+  async interrupt(): Promise<void> {
+    if (this.interruptSent || !this.managed.isAlive) return;
+    this.interruptSent = true;
+    this.turnInterruptAbort?.abort(new Error("agy turn interrupted"));
+    if (this.phase === "preparing") {
+      // Pre-prompt setup (session/new, session/resume, config) has no active turn to cancel
+      // safely via session/cancel; recycle the subprocess cleanly before releasing Turn lock.
+      this.permissions.clear();
+      await this.opts.onRecycle().catch(() => {});
+      return;
+    }
+    if (this.phase !== "running") {
+      await this.permissions.cancelAll(this.rpc);
+      return;
+    }
+    // Queue `session/cancel` notification BEFORE cancelling pending permission dialogs so
+    // agy marks the turn canceled first instead of continuing after a rejected tool prompt.
+    const sid = this.activeRawSessionId || this.rpc.sessionState().activeSessionId;
+    if (sid) {
+      await this.rpc.notify("session/cancel", { sessionId: sid }).catch(() => {});
+    }
+    await this.permissions.cancelAll(this.rpc);
+  }
+
+  async getContextUsage(): Promise<ContextUsage | null> {
+    if (this.rpc.isClosed) return null;
+    const cached = this.rpc.contextUsage();
+    const { activeSessionId } = this.rpc.sessionState();
+    const prevRaw = usablePreviousAgySessionId(
+      this.opts.req.previousSessionId,
+      this.opts.req.workspacePath,
+    );
+    if (cached && (!prevRaw || activeSessionId === prevRaw)) {
+      return cached;
+    }
+    return cached ?? null;
+  }
+
+  send(input: RuntimeInput, signal?: AbortSignal): Promise<void> {
+    const turnAbort = new AbortController();
+    this.turnInterruptAbort = turnAbort;
+    const signals = signal
+      ? [signal, this.closeAbort.signal, turnAbort.signal]
+      : [this.closeAbort.signal, turnAbort.signal];
+    const combinedSignal = AbortSignal.any(signals);
+    const promise = this.runTurn(input, combinedSignal).finally(() => {
+      if (this.turnInterruptAbort === turnAbort) this.turnInterruptAbort = null;
+      if (this.activeSendPromise === promise) this.activeSendPromise = null;
+    });
+    this.activeSendPromise = promise;
+    return promise;
+  }
+
+  private async runTurn(input: RuntimeInput, signal: AbortSignal): Promise<void> {
+    if (signal.aborted || this.interruptSent) {
+      this.pushEvent({ type: "canceled" });
+      return;
+    }
+
+    let releaseTurn: (() => void) | undefined;
+    try {
+      releaseTurn = await this.managed.acquireTurn(signal);
+    } catch (err) {
+      if (signal.aborted || this.interruptSent) {
+        this.pushEvent({ type: "canceled" });
+      } else {
+        this.pushEvent({
+          type: "failed",
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+      return;
+    }
+
+    this.turnDone = false;
+    this.interruptSent = false;
+    this.phase = "preparing";
+
+    try {
+      if (signal.aborted || this.interruptSent) {
+        this.pushEvent({ type: "canceled" });
+        return;
+      }
+
+      // Discard leftover notifications from prior turns ONLY after acquiring the Turn lock.
+      this.rpc.discardStaleMessages();
+
+      const needsNew = this.needsNewSession;
+      this.needsNewSession = false;
+      const rawSid = await ensureAgySession({
+        rpc: this.rpc,
+        req: this.opts.req,
+        options: this.opts.runtimeOptions,
+        needsNewSession: needsNew,
+        desiredRawSessionId: this.activeRawSessionId,
+        startupTimeoutMs: this.opts.startupTimeoutMs,
+        closeSessionTimeoutMs: this.opts.closeSessionTimeoutMs,
+        signal,
+        onMessage: (msg) => this.handleSetupMessage(msg),
+      });
+      this.activeRawSessionId = rawSid;
+      this.providerSessionId = encodeAgyProviderSessionId(rawSid, this.opts.req.workspacePath);
+
+      await reconcileAgyConfig({
+        rpc: this.rpc,
+        req: this.opts.req,
+        options: this.opts.runtimeOptions,
+        signal,
+        pushEvent: (ev) => this.pushEvent(ev),
+      });
+
+      if (signal.aborted || this.interruptSent) {
+        await this.cancelPreparingTurn();
+        return;
+      }
+
+      // Drain config/usage notifications emitted during setup before starting the prompt.
+      this.rpc.discardStaleMessages();
+
+      await this.executePrompt(rawSid, input, signal);
+    } catch (err) {
+      if (signal.aborted || this.interruptSent) {
+        await this.cancelPreparingTurn();
+      } else if (err instanceof StaleAgySessionError) {
+        await this.opts.onRecycle().catch(() => {});
+        this.pushEvent({ type: "failed", error: err.message, staleSession: true });
+      } else {
+        const detail = this.rpc.isClosed && this.rpc.stderrText ? `: ${this.rpc.stderrText}` : "";
+        const message = err instanceof Error ? err.message : String(err);
+        this.pushEvent({
+          type: "failed",
+          error: detail && !message.includes(this.rpc.stderrText) ? `${message}${detail}` : message,
+        });
+      }
+    } finally {
+      this.phase = "idle";
+      this.permissions.clear();
+      releaseTurn();
+    }
+  }
+
+  private async executePrompt(
+    rawSid: string,
+    input: RuntimeInput,
+    signal: AbortSignal,
+  ): Promise<void> {
+    const state = createAgyTurnState(input.prompt);
+    state.contextUsage = this.rpc.contextUsage();
+    for (const ev of initialAgyTurnEvents(state)) this.pushEvent(ev);
+
+    const blocks = buildAgyPromptBlocks(input);
+    this.phase = "running";
+    const promptPromise = this.rpc.callMap("session/prompt", {
+      sessionId: rawSid,
+      prompt: blocks,
+    });
+
+    const waitRes = await awaitAgyRpcWithMessages({
+      rpc: this.rpc,
+      rpcPromise: promptPromise,
+      signal,
+      onMessage: (msg) => this.handleTurnMessage(rawSid, state, msg, signal.aborted),
+    });
+
+    if (waitRes.kind === "aborted" || signal.aborted || this.interruptSent) {
+      await this.cancelRunningTurn(promptPromise);
+      return;
+    }
+    if (waitRes.kind === "eof") {
+      const detail = this.rpc.stderrText
+        ? `agy acp exited: ${this.rpc.stderrText}`
+        : "agy acp exited before completing turn";
+      this.pushEvent({ type: "failed", error: detail });
+      return;
+    }
+
+    // Process any trailing same-batch notifications queued right alongside the prompt response.
+    for (const msg of this.rpc.drainPendingMessages()) {
+      await this.handleTurnMessage(rawSid, state, msg, true);
+    }
+
+    if (waitRes.kind === "error") {
+      this.finishTurn(state, undefined, waitRes.error);
+      return;
+    }
+    this.finishTurn(state, waitRes.value, undefined);
+  }
+
+  private async handleSetupMessage(msg: AgyRpcMessage): Promise<void> {
+    if (msg.method === "session/request_permission" && msg.idPresent && msg.id !== undefined) {
+      await this.permissions.decline(msg.id, this.rpc);
+      return;
+    }
+    if (msg.idPresent && msg.id !== undefined) {
+      await this.rpc
+        .respondError(msg.id, -32601, `Method not found: ${msg.method}`)
+        .catch(() => {});
+    }
+  }
+
+  private async handleTurnMessage(
+    rawSid: string,
+    state: AgyTurnState,
+    msg: AgyRpcMessage,
+    drainingOrAborted: boolean,
+  ): Promise<void> {
+    if (msg.method === "session/update") {
+      const msgSid = strVal(msg.params, "sessionId");
+      if (msgSid && rawSid && msgSid !== rawSid) return;
+      const update = mapVal(msg.params, "update");
+      for (const ev of applyAgyUpdate(update, state)) this.pushEvent(ev);
+      return;
+    }
+    if (msg.method === "session/request_permission") {
+      if (!msg.idPresent || msg.id === undefined) return;
+      const allow = !drainingOrAborted && !this.interruptSent && !this.closeAbort.signal.aborted;
+      await this.permissions.handleRequest({
+        reqId: msg.id,
+        reqParams: msg.params,
+        activeSessionId: rawSid,
+        allow,
+        autoApprove: effectiveAgySkipPermissions(this.opts.req, this.opts.runtimeOptions),
+        rpc: this.rpc,
+        pushEvent: (ev) => this.pushEvent(ev),
+      });
+      return;
+    }
+    if (msg.idPresent && msg.id !== undefined) {
+      await this.rpc
+        .respondError(msg.id, -32601, `Method not found: ${msg.method}`)
+        .catch(() => {});
+    }
+  }
+
+  private async cancelPreparingTurn(): Promise<void> {
+    this.permissions.clear();
+    await this.opts.onRecycle().catch(() => {});
+    this.pushEvent({ type: "canceled" });
+  }
+
+  private async cancelRunningTurn(promptPromise: Promise<AgyRecord | undefined>): Promise<void> {
+    await this.interrupt();
+    await this.permissions.cancelAll(this.rpc);
+    const confirmed = await synchronizeAgyPromptCancel({
+      rpc: this.rpc,
+      promptPromise,
+      timeoutMs: this.opts.interruptTimeoutMs,
+      declinePermission: (reqId) => this.permissions.decline(reqId, this.rpc),
+    });
+    if (!confirmed) await this.opts.onRecycle().catch(() => {});
+    this.pushEvent({ type: "canceled" });
+  }
+
+  private finishTurn(state: AgyTurnState, result: AgyRecord | undefined, err: unknown): void {
+    for (const ev of flushAgyRemaining(state)) this.pushEvent(ev);
+
+    const durationMs = Math.max(0, Date.now() - state.startedAtMs);
+    const stopReason = strVal(result, "stopReason").trim().toLowerCase();
+    if (stopReason === "cancelled" || stopReason === "canceled" || this.interruptSent) {
+      finishAgyGoal(state, "cancelled");
+      this.pushEvent({ type: "canceled" });
+      return;
+    }
+    if (err !== undefined) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.pushEvent({ type: "failed", error: msg });
+      return;
+    }
+
+    const modelId = this.rpc.sessionState().currentModelId || this.opts.req.model.trim();
+    const ctxUsage = state.contextUsage ?? this.rpc.contextUsage();
+    const usage = buildAgyUsage(result, modelId, durationMs, ctxUsage);
+    const goal = finishAgyGoal(state, stopReason, usage?.totalTokens);
+    this.pushEvent({
+      type: "completed",
+      text: state.text,
+      usage,
+      goal,
+      plan: state.plan,
+    });
+  }
+
+  async *events(): AsyncIterable<RuntimeEvent> {
+    while (!this.turnDone || this.eventQueue.length > 0) {
+      if (this.eventQueue.length === 0) {
+        await new Promise<void>((resolve) => {
+          this.eventWaiter = resolve;
+        });
+      }
+      while (this.eventQueue.length > 0) {
+        const ev = this.eventQueue.shift();
+        if (ev) yield ev;
+      }
+    }
+  }
+
+  currentSessionId(): string {
+    return this.providerSessionId;
+  }
+
+  isAlive(): boolean {
+    return this.managed.isAlive;
+  }
+
+  async close(): Promise<void> {
+    if (!this.closeAbort.signal.aborted) {
+      this.closeAbort.abort(new Error("agy session closed"));
+    }
+    this.turnDone = true;
+    const w = this.eventWaiter;
+    this.eventWaiter = null;
+    w?.();
+    if (this.activeSendPromise) {
+      await Promise.race([
+        this.activeSendPromise.catch(() => {}),
+        Bun.sleep(this.opts.interruptTimeoutMs + 500),
+      ]);
+    }
+  }
+
+  async respondToInputRequest(questionId: string, answer: string): Promise<void> {
+    await this.permissions.answer(questionId, answer, this.rpc);
+  }
+}

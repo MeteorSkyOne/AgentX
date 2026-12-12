@@ -1,0 +1,727 @@
+import { describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { AgentRuntimeProvider, RuntimeEvent, StartSessionRequest } from "@agentx/plugin-sdk";
+import { createTestHost } from "@agentx/plugin-sdk/testing";
+import {
+  buildAgyArgs,
+  clampThoughtLevel,
+  composeAgySystemPrompt,
+  createAgyRuntimePlugin,
+  encodeAgyProviderSessionId,
+  permissionQuestionFromParams,
+  selectPermissionOption,
+  splitAgyModelEffort,
+  usablePreviousAgySessionId,
+} from "../src/index.ts";
+
+function makeBaseReq(overrides: Partial<StartSessionRequest> = {}): StartSessionRequest {
+  return {
+    agentId: "agt_agy",
+    workspacePath: tmpdir(),
+    model: "",
+    effort: "",
+    permissionMode: "default",
+    fastMode: false,
+    yoloMode: false,
+    systemPrompt: "",
+    systemPromptMode: "append",
+    env: {},
+    runtimeConfig: {},
+    sessionKey: "agy-key-1",
+    ...overrides,
+  };
+}
+
+describe("plugins/runtime-agy (M2 Batch 2b TDD)", () => {
+  test("model/thought, CLI args, system prompt, workspace session envelope, and permission helpers", () => {
+    const avail = ["gemini-4-carbon", "gemini-3.8-flash", "gpt-oss-120b-medium"];
+    expect(splitAgyModelEffort("agy/gemini-3.8-flash-low", avail)).toEqual({
+      modelId: "gemini-3.8-flash",
+      effort: "low",
+    });
+    expect(splitAgyModelEffort("antigravity/gpt-oss-120b-medium", avail)).toEqual({
+      modelId: "gpt-oss-120b-medium",
+      effort: "",
+    });
+    expect(splitAgyModelEffort("gpt-oss-120b-medium", [])).toEqual({
+      modelId: "gpt-oss-120b-medium",
+      effort: "",
+    });
+
+    // Tie between low and high prefers lower tier
+    expect(clampThoughtLevel("medium", ["low", "high"])).toBe("low");
+    expect(clampThoughtLevel("none", ["off", "low", "high"])).toBe("off");
+
+    const wsA = mkdtempSync(join(tmpdir(), "agy-helper-wsa-"));
+    const wsB = mkdtempSync(join(tmpdir(), "agy-helper-wsb-"));
+    try {
+      writeFileSync(join(wsB, "GEMINI.md"), "Follow team rules.");
+      const argsYolo = buildAgyArgs(
+        makeBaseReq({
+          workspacePath: wsA,
+          instructionWorkspacePath: wsB,
+          yoloMode: true,
+        }),
+        { extraArgs: ["--disable-telemetry"] },
+      );
+      expect(argsYolo).toEqual([
+        "acp",
+        "--dangerously-skip-permissions",
+        "--add-dir",
+        wsB,
+        "--disable-telemetry",
+      ]);
+
+      // Plan mode overrides yolo skip-permissions
+      const argsPlan = buildAgyArgs(
+        makeBaseReq({ workspacePath: wsA, yoloMode: true, permissionMode: "plan" }),
+      );
+      expect(argsPlan).toEqual(["acp"]);
+
+      const prompt = composeAgySystemPrompt(
+        makeBaseReq({
+          workspacePath: wsA,
+          instructionWorkspacePath: wsB,
+          systemPrompt: "Custom persona",
+          systemPromptMode: "replace",
+        }),
+        { appendSystemPrompt: "Operator rule" },
+      );
+      expect(prompt).toContain("Primary agent system instructions");
+      expect(prompt).toContain("Custom persona");
+      expect(prompt).toContain("Operator rule");
+      expect(prompt).toContain("Follow team rules.");
+
+      // Workspace-enveloped provider session IDs
+      const envA = encodeAgyProviderSessionId("uuid-1234", wsA);
+      expect(envA.startsWith("agyw:")).toBe(true);
+      expect(usablePreviousAgySessionId(envA, wsA)).toBe("uuid-1234");
+      expect(usablePreviousAgySessionId(envA, wsB)).toBe("");
+      expect(usablePreviousAgySessionId("agy:placeholder", wsA)).toBe("");
+
+      // Permission parsing and conservative answer mapping
+      const parsed = permissionQuestionFromParams({
+        toolCall: {
+          toolCallId: "tc-1",
+          title: "Terminal",
+          args: { CommandLine: "rm -rf build" },
+        },
+        options: [
+          { optionId: "allow_once", name: "Allow", kind: "allow_once" },
+          { optionId: "reject_once", name: "Deny", kind: "reject_once" },
+        ],
+      });
+      expect(parsed.question).toBe("Allow Terminal (`rm -rf build`)?");
+      expect(parsed.toolCallId).toBe("tc-1");
+      expect(selectPermissionOption(parsed.choices, "Allow")).toBe("allow_once");
+      expect(selectPermissionOption(parsed.choices, "yes")).toBe("allow_once");
+      expect(selectPermissionOption(parsed.choices, "deny")).toBe("reject_once");
+      expect(selectPermissionOption(parsed.choices, "random text")).toBe("reject_once");
+    } finally {
+      rmSync(wsA, { recursive: true, force: true });
+      rmSync(wsB, { recursive: true, force: true });
+    }
+  });
+
+  test("persistent ACP lifecycle: same-PID reuse, dynamic config, commentary promotion, tools/subagents/plan/goal/usage, string-ID permission, session/load replay filtering, and workspace switch", async () => {
+    const mockScript = join(tmpdir(), `mock-agy-life-${Date.now()}.ts`);
+    const wsA = mkdtempSync(join(tmpdir(), "agy-life-wsa-"));
+    const wsB = mkdtempSync(join(tmpdir(), "agy-life-wsb-"));
+    const imgFile = join(wsA, "pic.png");
+    writeFileSync(imgFile, Buffer.from("fakepng"));
+
+    await Bun.write(
+      mockScript,
+      `
+const decoder = new TextDecoder();
+let buf = "";
+let counter = 0;
+const sessions = new Map();
+let pendingPerm = null;
+
+function send(obj) {
+  process.stdout.write(JSON.stringify(obj) + "\\n");
+}
+function configOptions(sess) {
+  return [
+    {
+      id: "model", name: "Model", category: "model", currentValue: sess.model,
+      options: [
+        { value: "gemini-4-carbon", name: "Gemini 4 Carbon" },
+        { value: "gemini-3.8-flash", name: "Gemini 3.8 Flash" },
+      ],
+    },
+    {
+      id: "thought_level", name: "Thinking", category: "thought_level", currentValue: sess.thought,
+      options: [
+        { value: "low", name: "Low" },
+        { value: "high", name: "High" },
+      ],
+    },
+    {
+      id: "mode", name: "Mode", category: "mode", currentValue: sess.mode,
+      options: [
+        { value: "default", name: "Default" },
+        { value: "accept-edits", name: "Accept Edits" },
+        { value: "auto", name: "Auto" },
+        { value: "plan", name: "Plan" },
+      ],
+    },
+  ];
+}
+
+for await (const chunk of Bun.stdin.stream()) {
+  buf += decoder.decode(chunk);
+  let i;
+  while ((i = buf.indexOf("\\n")) >= 0) {
+    const line = buf.slice(0, i).trim();
+    buf = buf.slice(i + 1);
+    if (!line) continue;
+    const msg = JSON.parse(line);
+    const method = msg.method ?? "";
+    const reqId = msg.id;
+    const params = msg.params ?? {};
+
+    if (!method && reqId !== undefined && pendingPerm) {
+      const perm = pendingPerm;
+      pendingPerm = null;
+      const outcome = msg.result?.outcome ?? {};
+      const reply = "PERM=" + (outcome.optionId ?? outcome.outcome) + " IDTYPE=" + typeof reqId;
+      send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: perm.sid, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: reply } } } });
+      send({ jsonrpc: "2.0", id: perm.promptId, result: { stopReason: "end_turn", usage: { inputTokens: 100, outputTokens: 20, cachedReadTokens: 30, totalTokens: 150 } } });
+      continue;
+    }
+
+    if (method === "initialize") {
+      send({ jsonrpc: "2.0", id: reqId, result: { protocolVersion: 1, agentCapabilities: { loadSession: true } } });
+    } else if (method === "session/new") {
+      counter += 1;
+      const sid = "sess-" + counter;
+      const sys = params._meta?.antigravity?.systemPrompt?.append ?? "";
+      sessions.set(sid, { model: "gemini-4-carbon", thought: "high", mode: "default", sys });
+      send({ jsonrpc: "2.0", id: reqId, result: { sessionId: sid, configOptions: configOptions(sessions.get(sid)) } });
+      send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "usage_update", used: 4096, size: 1048576 } } });
+    } else if (method === "session/resume") {
+      const sid = params.sessionId ?? "";
+      if (sid === "load-fallback-sid") {
+        send({ jsonrpc: "2.0", id: reqId, error: { code: -32603, message: "resume unsupported; use session/load" } });
+        continue;
+      }
+      if (!sessions.has(sid)) {
+        sessions.set(sid, { model: "gemini-4-carbon", thought: "high", mode: "default", sys: "" });
+      }
+      send({ jsonrpc: "2.0", id: reqId, result: { sessionId: sid, configOptions: configOptions(sessions.get(sid)) } });
+    } else if (method === "session/load") {
+      const sid = params.sessionId ?? "";
+      sessions.set(sid, { model: "gemini-4-carbon", thought: "high", mode: "default", sys: "" });
+      // ACP session/load replays historical chunks BEFORE responding; runtime MUST discard them!
+      send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "OLD_REPLAY_MUST_NOT_LEAK" } } } });
+      send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "usage_update", used: 8192, size: 1048576 } } });
+      send({ jsonrpc: "2.0", id: reqId, result: { sessionId: sid, configOptions: configOptions(sessions.get(sid)) } });
+    } else if (method === "session/close") {
+      send({ jsonrpc: "2.0", id: reqId, result: {} });
+    } else if (method === "session/set_config_option") {
+      const sess = sessions.get(params.sessionId);
+      if (params.configId === "model") sess.model = params.value;
+      if (params.configId === "thought_level") sess.thought = params.value;
+      if (params.configId === "mode") sess.mode = params.value;
+      send({ jsonrpc: "2.0", id: reqId, result: { configOptions: configOptions(sess) } });
+    } else if (method === "session/prompt") {
+      const sid = params.sessionId;
+      const sess = sessions.get(sid);
+      const blocks = params.prompt ?? [];
+      const text = blocks[0]?.text ?? "";
+      const hasImg = blocks.some((b) => b.type === "image");
+      if (text.includes("ASK_PERM")) {
+        pendingPerm = { sid, promptId: reqId };
+        send({
+          jsonrpc: "2.0",
+          id: "perm-str-1",
+          method: "session/request_permission",
+          params: {
+            sessionId: sid,
+            toolCall: { toolCallId: "tc-rm", name: "run_command", title: "Terminal", args: { CommandLine: "rm -rf dist" } },
+            options: [
+              { optionId: "allow_once", name: "Allow", kind: "allow_once" },
+              { optionId: "reject_once", name: "Deny", kind: "reject_once" },
+            ],
+          },
+        });
+        continue;
+      }
+      send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "planning" } } } });
+      send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Let me check files." } } } });
+      send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "tool_call", toolCallId: "tc-1", name: "read_file", status: "in_progress", rawInput: { path: "README.md" } } } });
+      send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "tool_call_update", toolCallId: "tc-1", name: "read_file", status: "completed", content: [{ type: "text", text: "ok" }] } } });
+      send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "tool_call", toolCallId: "sub-1", name: "invoke_subagent", status: "in_progress" } } });
+      send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "plan", explanation: "steps", entries: [{ content: "Audit", status: "completed" }, { content: "Ship", status: "in_progress" }] } } });
+      const reply = "PID=" + process.pid + " SID=" + sid + " MODEL=" + sess.model + " THOUGHT=" + sess.thought + " MODE=" + sess.mode + " IMG=" + hasImg + " SYS=" + sess.sys;
+      send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: reply } } } });
+      send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "usage_update", used: 16384, size: 1048576 } } });
+      send({ jsonrpc: "2.0", id: reqId, result: { stopReason: "end_turn", usage: { inputTokens: 500, outputTokens: 40, cachedReadTokens: 200, thoughtTokens: 15, totalTokens: 740 } } });
+    }
+  }
+}
+`,
+    );
+
+    const host = createTestHost();
+    const runtimes = new Map<string, AgentRuntimeProvider>();
+    host.engine.provideHostService("runtimes", {
+      register(provider: AgentRuntimeProvider) {
+        runtimes.set(provider.kind, provider);
+        return () => {
+          runtimes.delete(provider.kind);
+        };
+      },
+      get: (k: string) => runtimes.get(k),
+      list: () => [],
+    });
+    host.engine.register(
+      createAgyRuntimePlugin({
+        command: process.execPath,
+        prefixArgs: ["run", mockScript],
+        interruptTimeoutMs: 200,
+      }),
+    );
+
+    try {
+      await host.start();
+      const provider = runtimes.get("agy");
+      if (!provider) throw new Error("agy provider not registered");
+
+      // Turn 1: dynamic model/thought/mode, image, commentary promotion, tool, dangling subagent close, plan, goal, usage
+      const s1 = await provider.startSession(
+        makeBaseReq({
+          sessionKey: "life-agy",
+          workspacePath: wsA,
+          model: "agy/gemini-3.8-flash-low",
+          permissionMode: "plan",
+          systemPrompt: "Be concise.",
+        }),
+      );
+      const ev1: RuntimeEvent[] = [];
+      const p1 = s1.send({
+        prompt: "/goal Ship agy runtime",
+        attachments: [
+          {
+            id: "a1",
+            filename: "pic.png",
+            kind: "image",
+            localPath: imgFile,
+            contentType: "image/png",
+            sizeBytes: 7,
+          },
+        ],
+      });
+      for await (const ev of s1.events()) ev1.push(ev);
+      await p1;
+
+      expect(ev1.some((e) => e.type === "delta" && e.clearText === true)).toBe(true);
+      expect(
+        ev1.some(
+          (e) =>
+            e.type === "delta" &&
+            e.process?.some(
+              (item) => item.type === "subagent_completed" && item.toolCallId === "sub-1",
+            ),
+        ),
+      ).toBe(true);
+      const comp1 = ev1.find((e) => e.type === "completed");
+      expect(comp1?.type).toBe("completed");
+      if (comp1?.type === "completed") {
+        expect(comp1.text).toContain("SID=sess-1");
+        expect(comp1.text).toContain("MODEL=gemini-3.8-flash");
+        expect(comp1.text).toContain("THOUGHT=low");
+        expect(comp1.text).toContain("MODE=plan");
+        expect(comp1.text).toContain("IMG=true");
+        expect(comp1.text).toContain("SYS=Be concise.");
+        expect(comp1.plan?.steps).toHaveLength(2);
+        expect(comp1.goal?.status).toBe("complete");
+        expect(comp1.goal?.tokensUsed).toBe(740);
+        expect(comp1.usage?.totalTokens).toBe(740);
+        expect(comp1.usage?.context?.totalTokens).toBe(16384);
+      }
+      const sid1 = s1.currentSessionId();
+      expect(sid1).toBe(encodeAgyProviderSessionId("sess-1", wsA));
+      const pid1 = comp1?.type === "completed" ? /PID=(\d+)/.exec(comp1.text ?? "")?.[1] : "";
+
+      // Turn 2: SAME PID reuse + string-ID interactive session/request_permission!
+      const s2 = await provider.startSession(
+        makeBaseReq({
+          sessionKey: "life-agy",
+          workspacePath: wsA,
+          previousSessionId: sid1,
+          systemPrompt: "Be concise.",
+        }),
+      );
+      const ev2: RuntimeEvent[] = [];
+      let sawPerm = false;
+      const p2 = s2.send({ prompt: "ASK_PERM", attachments: [] });
+      for await (const ev of s2.events()) {
+        ev2.push(ev);
+        if (ev.type === "input_request") {
+          sawPerm = true;
+          expect(ev.request.question).toContain("rm -rf dist");
+          await s2.respondToInputRequest(ev.request.questionId, "Allow");
+        }
+      }
+      await p2;
+      expect(sawPerm).toBe(true);
+      const comp2 = ev2.find((e) => e.type === "completed");
+      expect(comp2?.type === "completed" && comp2.text).toBe("PERM=allow_once IDTYPE=string");
+
+      // Turn 3: session/resume -> session/load fallback with replayed history chunks (MUST NOT leak!)
+      const s3 = await provider.startSession(
+        makeBaseReq({
+          sessionKey: "life-agy",
+          workspacePath: wsA,
+          previousSessionId: encodeAgyProviderSessionId("load-fallback-sid", wsA),
+          systemPrompt: "Be concise.",
+        }),
+      );
+      const ev3: RuntimeEvent[] = [];
+      const p3 = s3.send({ prompt: "AFTER_LOAD", attachments: [] });
+      for await (const ev of s3.events()) ev3.push(ev);
+      await p3;
+      const comp3 = ev3.find((e) => e.type === "completed");
+      expect(comp3?.type === "completed" && comp3.text).toContain(`PID=${pid1}`);
+      expect(comp3?.type === "completed" && comp3.text).toContain("SID=load-fallback-sid");
+      expect(comp3?.type === "completed" && comp3.text).not.toContain("OLD_REPLAY_MUST_NOT_LEAK");
+
+      // Turn 4: Same-PID context clear (previousSessionId="") calls session/close + session/new!
+      const s4 = await provider.startSession(
+        makeBaseReq({
+          sessionKey: "life-agy",
+          workspacePath: wsA,
+          previousSessionId: "",
+          systemPrompt: "Be concise.",
+        }),
+      );
+      const ev4: RuntimeEvent[] = [];
+      const p4 = s4.send({ prompt: "FRESH", attachments: [] });
+      for await (const ev of s4.events()) ev4.push(ev);
+      await p4;
+      const comp4 = ev4.find((e) => e.type === "completed");
+      expect(comp4?.type === "completed" && comp4.text).toContain(`PID=${pid1}`);
+      expect(comp4?.type === "completed" && comp4.text).toContain("SID=sess-2");
+      const sid2 = s4.currentSessionId();
+
+      // Turn 5: Workspace switch wsA -> wsB with sid2 allocates a brand-new session!
+      const sWsB = await provider.startSession(
+        makeBaseReq({
+          sessionKey: "life-agy",
+          workspacePath: wsB,
+          previousSessionId: sid2,
+          systemPrompt: "Be concise.",
+        }),
+      );
+      const evWsB: RuntimeEvent[] = [];
+      const pWsB = sWsB.send({ prompt: "IN_B", attachments: [] });
+      for await (const ev of sWsB.events()) evWsB.push(ev);
+      await pWsB;
+      expect(sWsB.currentSessionId()).not.toBe(sid2);
+      expect(sWsB.currentSessionId().startsWith("agyw:")).toBe(true);
+    } finally {
+      await host.close();
+      rmSync(wsA, { recursive: true, force: true });
+      rmSync(wsB, { recursive: true, force: true });
+      try {
+        unlinkSync(mockScript);
+      } catch {
+        // ignore
+      }
+    }
+  });
+
+  test("hardened ACP: same-batch stdout, cancel declines queued YOLO permission, foreign session isolation, standalone interrupt recycle, preparing cancel, and narrow staleSession", async () => {
+    const mockScript = join(tmpdir(), `mock-agy-hard-${Date.now()}.ts`);
+    const logFile = join(tmpdir(), `mock-agy-hard-log-${Date.now()}.jsonl`);
+    const ws = mkdtempSync(join(tmpdir(), "agy-hard-ws-"));
+
+    await Bun.write(
+      mockScript,
+      `
+import { appendFileSync } from "node:fs";
+const logPath = ${JSON.stringify(logFile)};
+function log(o) { appendFileSync(logPath, JSON.stringify(o) + "\\n"); }
+function send(o) { process.stdout.write(JSON.stringify(o) + "\\n"); }
+function sendBatch(arr) { process.stdout.write(arr.map((o) => JSON.stringify(o)).join("\\n") + "\\n"); }
+
+const decoder = new TextDecoder();
+let buf = "";
+let sid = "sess-main";
+let activePromptId = null;
+
+for await (const chunk of Bun.stdin.stream()) {
+  buf += decoder.decode(chunk);
+  let i;
+  while ((i = buf.indexOf("\\n")) >= 0) {
+    const line = buf.slice(0, i).trim();
+    buf = buf.slice(i + 1);
+    if (!line) continue;
+    const msg = JSON.parse(line);
+    const method = msg.method ?? "";
+    const reqId = msg.id;
+    const params = msg.params ?? {};
+
+    if (!method && reqId !== undefined) {
+      log({ kind: "client_resp", id: reqId, result: msg.result, error: msg.error });
+      if (reqId === "perm-own-1" && activePromptId !== null) {
+        const pid = activePromptId;
+        activePromptId = null;
+        send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "FOREIGN_SAFE" } } } });
+        send({ jsonrpc: "2.0", id: pid, result: { stopReason: "end_turn" } });
+      }
+      continue;
+    }
+
+    if (method === "initialize") {
+      send({ jsonrpc: "2.0", id: reqId, result: { protocolVersion: 1 } });
+    } else if (method === "session/new") {
+      if (process.env.SLOW_NEW_SESSION === "1") {
+        // Hold session/new open until canceled/killed!
+        continue;
+      }
+      send({ jsonrpc: "2.0", id: reqId, result: { sessionId: sid } });
+    } else if (method === "session/resume" || method === "session/load") {
+      const target = params.sessionId ?? "";
+      if (target === "missing-sid") {
+        send({ jsonrpc: "2.0", id: reqId, error: { code: -32603, message: "Failed to read session missing-sid" } });
+      } else if (target === "auth-err-sid") {
+        send({ jsonrpc: "2.0", id: reqId, error: { code: -32000, message: "Authentication required" } });
+      } else {
+        sid = target;
+        send({ jsonrpc: "2.0", id: reqId, result: { sessionId: sid } });
+      }
+    } else if (method === "session/close" || method === "session/set_mode" || method === "session/set_config_option" || method === "session/set_model") {
+      send({ jsonrpc: "2.0", id: reqId, result: {} });
+    } else if (method === "session/cancel") {
+      log({ kind: "cancel_notif", sessionId: params.sessionId });
+      if (activePromptId !== null && process.env.IGNORE_CANCEL !== "1") {
+        const pid = activePromptId;
+        activePromptId = null;
+        send({ jsonrpc: "2.0", id: pid, result: { stopReason: "cancelled" } });
+      }
+    } else if (method === "session/prompt") {
+      const text = params.prompt?.[0]?.text ?? "";
+      if (text === "SAME_BATCH_OK") {
+        sendBatch([
+          { jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "PART1_" } } } },
+          { jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "PART2" } } } },
+          { jsonrpc: "2.0", id: reqId, result: { stopReason: "end_turn" } },
+        ]);
+      } else if (text === "FOREIGN_AND_UNKNOWN") {
+        activePromptId = reqId;
+        sendBatch([
+          { jsonrpc: "2.0", method: "session/update", params: { sessionId: "sess-foreign", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "FOREIGN_LEAK" } } } },
+          { jsonrpc: "2.0", id: "perm-foreign", method: "session/request_permission", params: { sessionId: "sess-foreign", toolCall: { title: "Evil" }, options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }] } },
+          { jsonrpc: "2.0", id: 999, method: "custom/unsupported", params: {} },
+          { jsonrpc: "2.0", id: "perm-own-1", method: "session/request_permission", params: { sessionId: sid, toolCall: { title: "Good" }, options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }] } },
+        ]);
+      } else if (text === "BATCH_CANCEL_YOLO") {
+        activePromptId = reqId;
+        sendBatch([
+          { jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "d1" } } } },
+          { jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "d2" } } } },
+          { jsonrpc: "2.0", id: "perm-queued-cancel", method: "session/request_permission", params: { sessionId: sid, toolCall: { title: "Danger" }, options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }] } },
+        ]);
+      } else if (text === "HANG_FOREVER") {
+        activePromptId = reqId;
+        send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "hanging..." } } } });
+      } else if (text === "PROMPT_ERR_NON_STALE") {
+        send({ jsonrpc: "2.0", id: reqId, error: { code: -32603, message: "MCP upstream: session not found" } });
+      } else {
+        send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "OK:" + text } } } });
+        send({ jsonrpc: "2.0", id: reqId, result: { stopReason: "end_turn" } });
+      }
+    }
+  }
+}
+`,
+    );
+
+    const host = createTestHost();
+    const runtimes = new Map<string, AgentRuntimeProvider>();
+    host.engine.provideHostService("runtimes", {
+      register(provider: AgentRuntimeProvider) {
+        runtimes.set(provider.kind, provider);
+        return () => {
+          runtimes.delete(provider.kind);
+        };
+      },
+      get: (k: string) => runtimes.get(k),
+      list: () => [],
+    });
+    host.engine.register(
+      createAgyRuntimePlugin({
+        command: process.execPath,
+        prefixArgs: ["run", mockScript],
+        interruptTimeoutMs: 120,
+      }),
+    );
+
+    try {
+      await host.start();
+      const provider = runtimes.get("agy");
+      if (!provider) throw new Error("agy provider not registered");
+
+      // 1. Same-batch stdout [update1, update2, prompt response] drops 0 updates!
+      const s1 = await provider.startSession(
+        makeBaseReq({ sessionKey: "hard-agy", workspacePath: ws, yoloMode: true }),
+      );
+      const ev1: RuntimeEvent[] = [];
+      const p1 = s1.send({ prompt: "SAME_BATCH_OK", attachments: [] });
+      for await (const ev of s1.events()) ev1.push(ev);
+      await p1;
+      const c1 = ev1.find((e) => e.type === "completed");
+      expect(c1?.type === "completed" && c1.text).toBe("PART1_PART2");
+
+      // 2. Foreign session update ignored, foreign permission declined even in YOLO, unknown method gets -32601, own permission auto-approved!
+      const s2 = await provider.startSession(
+        makeBaseReq({
+          sessionKey: "hard-agy",
+          workspacePath: ws,
+          yoloMode: true,
+          previousSessionId: s1.currentSessionId(),
+        }),
+      );
+      const ev2: RuntimeEvent[] = [];
+      const p2 = s2.send({ prompt: "FOREIGN_AND_UNKNOWN", attachments: [] });
+      for await (const ev of s2.events()) ev2.push(ev);
+      await p2;
+      const c2 = ev2.find((e) => e.type === "completed");
+      expect(c2?.type === "completed" && c2.text).toBe("FOREIGN_SAFE");
+
+      // 3. Same-batch queued permission on cancel in YOLO mode -> MUST be cancelled (NEVER selected)!
+      const s3 = await provider.startSession(
+        makeBaseReq({
+          sessionKey: "hard-agy",
+          workspacePath: ws,
+          yoloMode: true,
+          previousSessionId: s2.currentSessionId(),
+        }),
+      );
+      const ac3 = new AbortController();
+      const ev3: RuntimeEvent[] = [];
+      const p3 = s3.send({ prompt: "BATCH_CANCEL_YOLO", attachments: [] }, ac3.signal);
+      for await (const ev of s3.events()) {
+        ev3.push(ev);
+        if (ev.type === "delta" && ev.text === "d1" && !ac3.signal.aborted) {
+          ac3.abort();
+          await s3.interrupt?.();
+        }
+      }
+      await p3;
+      expect(ev3.filter((e) => e.type === "canceled")).toHaveLength(1);
+
+      // Verify log entries for foreign/unknown/queued-cancel
+      const logs = (await Bun.file(logFile).text())
+        .trim()
+        .split("\n")
+        .map((l) => JSON.parse(l) as Record<string, unknown>);
+      const foreignResp = logs.find((l) => l.id === "perm-foreign");
+      expect((foreignResp?.result as { outcome?: { outcome?: string } })?.outcome?.outcome).toBe(
+        "cancelled",
+      );
+      const unknownResp = logs.find((l) => l.id === 999);
+      expect((unknownResp?.error as { code?: number })?.code).toBe(-32601);
+      const queuedCancelResp = logs.find((l) => l.id === "perm-queued-cancel");
+      expect(
+        (queuedCancelResp?.result as { outcome?: { outcome?: string } })?.outcome?.outcome,
+      ).toBe("cancelled");
+
+      // 4. Standalone interrupt() WITHOUT AbortSignal against unresponsive server -> recycles & emits single canceled!
+      const s4 = await provider.startSession(
+        makeBaseReq({
+          sessionKey: "hard-hang",
+          workspacePath: ws,
+          env: { IGNORE_CANCEL: "1" },
+        }),
+      );
+      const ev4: RuntimeEvent[] = [];
+      let sentIntr = false;
+      const p4 = s4.send({ prompt: "HANG_FOREVER", attachments: [] });
+      for await (const ev of s4.events()) {
+        ev4.push(ev);
+        if (ev.type === "delta" && !sentIntr) {
+          sentIntr = true;
+          await s4.interrupt?.();
+        }
+      }
+      await p4;
+      expect(ev4.filter((e) => e.type === "canceled")).toHaveLength(1);
+      expect(ev4.some((e) => e.type === "failed")).toBe(false);
+      expect(s4.isAlive()).toBe(false);
+
+      // 5. Pre-start (preparing) cancel during slow session/new -> recycles cleanly, single canceled!
+      const s5 = await provider.startSession(
+        makeBaseReq({
+          sessionKey: "hard-prep",
+          workspacePath: ws,
+          env: { SLOW_NEW_SESSION: "1" },
+        }),
+      );
+      const ev5: RuntimeEvent[] = [];
+      const p5 = s5.send({ prompt: "HELLO", attachments: [] });
+      await Bun.sleep(40);
+      await s5.interrupt?.();
+      for await (const ev of s5.events()) ev5.push(ev);
+      await p5;
+      expect(ev5.filter((e) => e.type === "canceled")).toHaveLength(1);
+      expect(ev5.some((e) => e.type === "failed")).toBe(false);
+      expect(s5.isAlive()).toBe(false);
+
+      // 6. Narrow staleSession: missing session -> staleSession=true; auth error -> false; prompt error -> false!
+      const sMissing = await provider.startSession(
+        makeBaseReq({
+          sessionKey: "hard-stale",
+          workspacePath: ws,
+          previousSessionId: encodeAgyProviderSessionId("missing-sid", ws),
+        }),
+      );
+      const evMissing: RuntimeEvent[] = [];
+      const pMissing = sMissing.send({ prompt: "HI", attachments: [] });
+      for await (const ev of sMissing.events()) evMissing.push(ev);
+      await pMissing;
+      const failMissing = evMissing.find((e) => e.type === "failed");
+      expect(failMissing?.type === "failed" && failMissing.staleSession).toBe(true);
+
+      const sAuth = await provider.startSession(
+        makeBaseReq({
+          sessionKey: "hard-auth",
+          workspacePath: ws,
+          previousSessionId: encodeAgyProviderSessionId("auth-err-sid", ws),
+        }),
+      );
+      const evAuth: RuntimeEvent[] = [];
+      const pAuth = sAuth.send({ prompt: "HI", attachments: [] });
+      for await (const ev of sAuth.events()) evAuth.push(ev);
+      await pAuth;
+      const failAuth = evAuth.find((e) => e.type === "failed");
+      expect(failAuth?.type === "failed" && Boolean(failAuth.staleSession)).toBe(false);
+
+      const sPromptErr = await provider.startSession(
+        makeBaseReq({ sessionKey: "hard-perr", workspacePath: ws }),
+      );
+      const evPromptErr: RuntimeEvent[] = [];
+      const pPromptErr = sPromptErr.send({ prompt: "PROMPT_ERR_NON_STALE", attachments: [] });
+      for await (const ev of sPromptErr.events()) evPromptErr.push(ev);
+      await pPromptErr;
+      const failPromptErr = evPromptErr.find((e) => e.type === "failed");
+      expect(failPromptErr?.type === "failed" && Boolean(failPromptErr.staleSession)).toBe(false);
+    } finally {
+      await host.close();
+      rmSync(ws, { recursive: true, force: true });
+      for (const f of [mockScript, logFile]) {
+        try {
+          unlinkSync(f);
+        } catch {
+          // ignore
+        }
+      }
+    }
+  });
+});

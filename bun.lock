@@ -16,6 +16,7 @@
       "dependencies": {
         "@agentx/kernel": "workspace:*",
         "@agentx/plugin-example-notes": "workspace:*",
+        "@agentx/plugin-runtime-agy": "workspace:*",
         "@agentx/plugin-runtime-claude": "workspace:*",
         "@agentx/plugin-runtime-codex": "workspace:*",
         "@agentx/plugin-runtime-fake": "workspace:*",
@@ -107,6 +108,14 @@
         "react": "^19.1.0",
       },
     },
+    "plugins/runtime-agy": {
+      "name": "@agentx/plugin-runtime-agy",
+      "version": "2.0.0",
+      "dependencies": {
+        "@agentx/plugin-sdk": "workspace:*",
+        "@agentx/protocol": "workspace:*",
+      },
+    },
     "plugins/runtime-claude": {
       "name": "@agentx/plugin-runtime-claude",
       "version": "2.0.0",
@@ -151,6 +160,8 @@
     "@agentx/kernel": ["@agentx/kernel@workspace:packages/kernel"],
 
     "@agentx/plugin-example-notes": ["@agentx/plugin-example-notes@workspace:plugins/example-notes"],
+
+    "@agentx/plugin-runtime-agy": ["@agentx/plugin-runtime-agy@workspace:plugins/runtime-agy"],
 
     "@agentx/plugin-runtime-claude": ["@agentx/plugin-runtime-claude@workspace:plugins/runtime-claude"],
 
