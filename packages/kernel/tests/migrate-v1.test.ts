@@ -1,10 +1,11 @@
 import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
-import { unlinkSync } from "node:fs";
+import { existsSync, linkSync, readdirSync, readFileSync, symlinkSync, unlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { openKernelDatabase } from "../src/db/database.ts";
-import { migrateV1Core } from "../src/migrate-v1.ts";
+import { migrateV1Core, migrateV1DatabaseFile } from "../src/migrate-v1.ts";
+import { AuthService } from "../src/services/auth.ts";
 import { ChatService } from "../src/services/chat.ts";
 
 function createV1FixtureDb(filePath: string): void {
@@ -108,6 +109,156 @@ describe("migrateV1Core (RFC-002 TDD)", () => {
     } finally {
       target.close();
       unlinkSync(v1Path);
+    }
+  });
+
+  test("P1 #10: refuses same-file/symlink/hardlink overwrite, rejects existing target without force, and catches FK errors in --dry-run", () => {
+    const suffix = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const v1Path = join(tmpdir(), `agentx-v1-safe-${suffix}.db`);
+    const symlinkPath = join(tmpdir(), `agentx-v1-sym-${suffix}.db`);
+    const hardlinkPath = join(tmpdir(), `agentx-v1-hard-${suffix}.db`);
+    const existingTarget = join(tmpdir(), `agentx-v2-exists-${suffix}.db`);
+    const brokenFkPath = join(tmpdir(), `agentx-v1-broken-${suffix}.db`);
+    createV1FixtureDb(v1Path);
+    symlinkSync(v1Path, symlinkPath);
+    linkSync(v1Path, hardlinkPath);
+
+    const beforeBytes = readFileSync(v1Path);
+
+    try {
+      // Same path, symlink, and hardlink must all be rejected BEFORE modifying source DB
+      expect(() => migrateV1DatabaseFile({ v1Path, toPath: v1Path })).toThrow(/same file/i);
+      expect(() => migrateV1DatabaseFile({ v1Path, toPath: symlinkPath })).toThrow(/same file/i);
+      expect(() => migrateV1DatabaseFile({ v1Path, toPath: hardlinkPath })).toThrow(/same file/i);
+
+      // Source DB bytes and table list must be 100% untouched
+      expect(Buffer.compare(readFileSync(v1Path), beforeBytes)).toBe(0);
+      const checkSrc = new Database(v1Path, { readonly: true });
+      const tables = (
+        checkSrc.query("SELECT name FROM sqlite_master WHERE type='table'").all() as Array<{
+          name: string;
+        }>
+      ).map((r) => r.name);
+      checkSrc.close();
+      expect(tables).not.toContain("org_members");
+      expect(tables).not.toContain("conversation_members");
+      expect(tables).not.toContain("plugins");
+
+      // Existing target refused by default
+      const pre = openKernelDatabase(existingTarget);
+      pre.close();
+      expect(() => migrateV1DatabaseFile({ v1Path, toPath: existingTarget })).toThrow(
+        /already exists/i,
+      );
+
+      // --dry-run must execute writes against :memory: and catch FK constraint violations
+      createV1FixtureDb(brokenFkPath);
+      const badDb = new Database(brokenFkPath);
+      badDb.exec(
+        "INSERT INTO projects VALUES ('prj_bad', 'org_1', 'Broken', 'wks_missing', 'usr_1', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+      );
+      badDb.close();
+
+      const memTarget = openKernelDatabase(":memory:");
+      try {
+        expect(() => migrateV1Core(brokenFkPath, memTarget, { dryRun: true })).toThrow();
+      } finally {
+        memTarget.close();
+      }
+    } finally {
+      for (const p of [v1Path, symlinkPath, hardlinkPath, existingTarget, brokenFkPath]) {
+        if (existsSync(p)) unlinkSync(p);
+      }
+    }
+  });
+
+  test("P1 #11: imports real v1 20-migration DB including password login, conversation_bindings fallback, message attachments, and deferred warnings", async () => {
+    const suffix = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const v1Path = join(tmpdir(), `agentx-v1-real-${suffix}.db`);
+    const v2Path = join(tmpdir(), `agentx-v2-real-${suffix}.db`);
+
+    const migrationsDir = resolve(process.cwd(), "legacy/internal/store/sqlite/migrations");
+    const sqlFiles = readdirSync(migrationsDir)
+      .filter((f) => f.endsWith(".sql"))
+      .sort();
+    expect(sqlFiles.length).toBeGreaterThanOrEqual(20);
+
+    const v1 = new Database(v1Path, { create: true });
+    v1.exec("PRAGMA foreign_keys = ON;");
+    for (const file of sqlFiles) {
+      const raw = readFileSync(join(migrationsDir, file), "utf8");
+      const upSql = raw.split("-- +goose Down")[0] ?? raw;
+      v1.exec(upSql);
+    }
+
+    const passwordHash = await Bun.password.hash("real-v1-pass", { algorithm: "bcrypt", cost: 4 });
+    v1.query(
+      "INSERT INTO users (id, username, display_name, password_hash, password_updated_at, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+    ).run(
+      "usr_real",
+      "realuser",
+      "Real User",
+      passwordHash,
+      "2026-01-01T00:00:00Z",
+      "2026-01-01T00:00:00Z",
+    );
+    v1.exec(`
+      INSERT INTO organizations (id, name, created_at) VALUES ('org_r', 'Real Org', '2026-01-01T00:00:00Z');
+      INSERT INTO memberships (org_id, user_id, role, created_at) VALUES ('org_r', 'usr_real', 'owner', '2026-01-01T00:00:00Z');
+      INSERT INTO workspaces (id, org_id, type, name, path, created_by, created_at, updated_at)
+        VALUES ('wks_r', 'org_r', 'local', 'Main', '/tmp/real-repo', 'usr_real', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+      INSERT INTO workspaces (id, org_id, type, name, path, created_by, created_at, updated_at)
+        VALUES ('wks_bound', 'org_r', 'local', 'Bound', '/tmp/bound-repo', 'usr_real', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+      INSERT INTO projects (id, org_id, name, workspace_id, created_by, created_at, updated_at)
+        VALUES ('prj_r', 'org_r', 'RealPrj', 'wks_r', 'usr_real', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+      INSERT INTO channels (id, org_id, project_id, type, name, created_at, updated_at)
+        VALUES ('chn_r', 'org_r', 'prj_r', 'thread', 'forum', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+      INSERT INTO threads (id, org_id, project_id, channel_id, title, created_by, created_at, updated_at)
+        VALUES ('thr_r', 'org_r', 'prj_r', 'chn_r', 'Legacy Thread', 'usr_real', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+      INSERT INTO bot_users (id, org_id, display_name, created_at)
+        VALUES ('bot_r', 'org_r', 'Legacy Claude', '2026-01-01T00:00:00Z');
+      INSERT INTO agents (id, org_id, bot_user_id, kind, name, handle, model, config_workspace_id, default_workspace_id, created_at, updated_at)
+        VALUES ('agt_r', 'org_r', 'bot_r', 'claude-persistent', 'Claude', 'claude', 'claude-sonnet-4-6', 'wks_r', 'wks_r', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+      INSERT INTO conversation_bindings (id, org_id, conversation_type, conversation_id, agent_id, workspace_id, created_at, updated_at)
+        VALUES ('cb_1', 'org_r', 'thread', 'thr_r', 'agt_r', 'wks_bound', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+      INSERT INTO messages (id, org_id, conversation_type, conversation_id, sender_type, sender_id, kind, body, metadata_json, created_at)
+        VALUES ('msg_r1', 'org_r', 'thread', 'thr_r', 'user', 'usr_real', 'text', 'See attached', '{}', '2026-01-01T00:05:00Z');
+      INSERT INTO message_attachments (id, message_id, org_id, conversation_type, conversation_id, filename, content_type, kind, size_bytes, storage_path, created_at)
+        VALUES ('att_r1', 'msg_r1', 'org_r', 'thread', 'thr_r', 'design.png', 'image/png', 'image', 1024, 'attachments/design.png', '2026-01-01T00:05:00Z');
+      INSERT INTO scheduled_tasks (id, org_id, project_id, name, kind, schedule, timezone, created_by, created_at, updated_at)
+        VALUES ('st_1', 'org_r', 'prj_r', 'Nightly', 'prompt', '0 0 * * *', 'UTC', 'usr_real', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+    `);
+    v1.close();
+
+    try {
+      const report = migrateV1DatabaseFile({ v1Path, toPath: v2Path });
+      expect(report.counts.conversationMembers).toBe(1);
+      expect(report.counts.attachments).toBe(1);
+      expect(report.warnings.some((w) => w.includes("scheduled_tasks"))).toBe(true);
+
+      const target = openKernelDatabase(v2Path);
+      try {
+        const auth = new AuthService(target);
+        const login = await auth.login("realuser", "real-v1-pass");
+        expect(login.user.id).toBe("usr_real");
+
+        const chat = new ChatService(target);
+        const members = chat.resolveConversationMembers("thread", "thr_r");
+        expect(members).toHaveLength(1);
+        expect(members[0]?.agent.id).toBe("agt_r");
+        expect(members[0]?.runWorkspaceId).toBe("wks_bound");
+
+        const msgs = chat.listMessages("thread", "thr_r");
+        expect(msgs).toHaveLength(1);
+        expect(msgs[0]?.attachments).toHaveLength(1);
+        expect(msgs[0]?.attachments[0]?.filename).toBe("design.png");
+      } finally {
+        target.close();
+      }
+    } finally {
+      for (const p of [v1Path, v2Path, `${v2Path}-wal`, `${v2Path}-shm`]) {
+        if (existsSync(p)) unlinkSync(p);
+      }
     }
   });
 });

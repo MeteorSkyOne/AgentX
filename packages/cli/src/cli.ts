@@ -1,7 +1,7 @@
 import { mkdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
-import { type AgentXKernel, createKernel, migrateV1Core, openKernelDatabase } from "@agentx/kernel";
+import { type AgentXKernel, createKernel, migrateV1DatabaseFile } from "@agentx/kernel";
 import { getBuiltinPlugins, loadLocalDirectoryPlugins } from "./builtins.ts";
 
 export const AGENTX_VERSION = "2.0.0";
@@ -75,11 +75,14 @@ function runMigrateV1(
   const v1Path = args[0];
   let toPath = "";
   let dryRun = false;
+  let force = false;
 
   for (let i = 1; i < args.length; i++) {
     const a = args[i];
     if (a === "--dry-run") {
       dryRun = true;
+    } else if (a === "--force") {
+      force = true;
     } else if (a === "--to" && args[i + 1]) {
       toPath = args[i + 1] ?? "";
       i++;
@@ -87,17 +90,17 @@ function runMigrateV1(
   }
 
   if (!v1Path || (!dryRun && !toPath)) {
-    writeErr("Usage: agentx migrate-v1 <v1.db> --to <v2.db> [--dry-run]\n");
+    writeErr("Usage: agentx migrate-v1 <v1.db> --to <v2.db> [--dry-run] [--force]\n");
     return 2;
   }
 
-  const target = openKernelDatabase(dryRun ? ":memory:" : toPath);
   try {
-    const report = migrateV1Core(v1Path, target, { dryRun });
+    const report = migrateV1DatabaseFile({ v1Path, toPath: toPath || undefined, dryRun, force });
     writeOut(`${JSON.stringify(report, null, 2)}\n`);
     return 0;
-  } finally {
-    target.close();
+  } catch (err) {
+    writeErr(`migrate-v1 failed: ${err instanceof Error ? err.message : String(err)}\n`);
+    return 1;
   }
 }
 

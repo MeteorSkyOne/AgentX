@@ -1,6 +1,8 @@
 import { Database } from "bun:sqlite";
-import type { KernelDatabase } from "./db/database.ts";
+import { type KernelDatabase, openKernelDatabase } from "./db/database.ts";
 import { type PreparedV1Data, writePreparedV1Data } from "./migrate-v1-writer.ts";
+
+export { type MigrateV1FileOptions, migrateV1DatabaseFile } from "./migrate-v1-file.ts";
 
 export interface MigrateV1Options {
   dryRun?: boolean;
@@ -66,6 +68,33 @@ function safeParseObject(raw: unknown): Record<string, unknown> {
   }
 }
 
+const REQUIRED_V1_TABLES = [
+  "users",
+  "organizations",
+  "projects",
+  "channels",
+  "agents",
+  "messages",
+] as const;
+
+const DEFERRED_V1_TABLES = [
+  "scheduled_tasks",
+  "roadmap_stages",
+  "roadmap_tasks",
+  "notification_settings",
+  "agent_run_metrics",
+  "user_messages",
+] as const;
+
+export function validateV1SourceSchema(src: Database): void {
+  const missing = REQUIRED_V1_TABLES.filter((t) => !tableExists(src, t));
+  if (missing.length > 0) {
+    throw new Error(
+      `Source database does not match AgentX v1 schema (missing tables: ${missing.join(", ")})`,
+    );
+  }
+}
+
 /**
  * One-way best-effort core data importer from AgentX v1 SQLite into v2 KernelDatabase.
  * Always opens v1 read-only and executes target writes atomically inside one transaction.
@@ -81,6 +110,8 @@ export function migrateV1Core(
   const src = new Database(v1DbPath, { readonly: true });
 
   try {
+    validateV1SourceSchema(src);
+
     const readTable = (name: string): Record<string, unknown>[] =>
       tableExists(src, name)
         ? (src.query(`SELECT * FROM ${name}`).all() as Record<string, unknown>[])
@@ -102,8 +133,18 @@ export function migrateV1Core(
     const v1Agents = readTable("agents");
     const v1ChannelAgents = readTable("channel_agents");
     const v1ThreadAgents = readTable("thread_agents");
+    const v1Bindings = readTable("conversation_bindings");
     const v1Messages = readTable("messages");
     const v1Attachments = readTable("message_attachments");
+
+    for (const deferred of DEFERRED_V1_TABLES) {
+      const count = countTable(deferred);
+      if (count > 0) {
+        warnings.push(
+          `Deferred v1 table "${deferred}" has ${count} row(s) not migrated by core importer`,
+        );
+      }
+    }
 
     const botNameById = new Map<string, string>();
     for (const b of v1BotUsers) botNameById.set(String(b.id), String(b.display_name ?? b.id));
@@ -143,6 +184,23 @@ export function migrateV1Core(
         runWorkspaceId: null,
         createdAt: ts,
         updatedAt: ts,
+      });
+    }
+    for (const cb of v1Bindings) {
+      const convType = String(cb.conversation_type ?? "");
+      if (convType !== "channel" && convType !== "thread") continue;
+      const convId = String(cb.conversation_id);
+      const agentId = String(cb.agent_id);
+      const key = `${convType}:${convId}:${agentId}`;
+      if (memberSet.has(key)) continue;
+      memberSet.add(key);
+      conversationMembers.push({
+        conversationType: convType,
+        conversationId: convId,
+        agentId,
+        runWorkspaceId: cb.workspace_id ? String(cb.workspace_id) : null,
+        createdAt: parseTs(cb.created_at, warnings, key),
+        updatedAt: parseTs(cb.updated_at, warnings, key),
       });
     }
 
@@ -234,7 +292,7 @@ export function migrateV1Core(
         systemPromptMode: String(a.system_prompt_mode ?? "append"),
         model: String(a.model ?? ""),
         effort: String(a.effort ?? ""),
-        configWorkspaceId: String(a.config_workspace_id),
+        configWorkspaceId: String(a.config_workspace_id || a.default_workspace_id),
         defaultWorkspaceId: a.default_workspace_id ? String(a.default_workspace_id) : null,
         flagsJson: JSON.stringify({
           enabled: Boolean(a.enabled ?? true),
@@ -298,7 +356,15 @@ export function migrateV1Core(
       })),
     };
 
-    if (!dryRun) {
+    if (dryRun) {
+      // Execute the full write against an ephemeral in-memory DB to validate all FK/UNIQUE constraints.
+      const memTarget = openKernelDatabase(":memory:");
+      try {
+        writePreparedV1Data(memTarget, prepared);
+      } finally {
+        memTarget.close();
+      }
+    } else {
       writePreparedV1Data(target, prepared);
     }
 
