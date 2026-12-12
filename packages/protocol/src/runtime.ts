@@ -110,6 +110,7 @@ export interface AgentSessionHandle {
   isAlive(): boolean;
   close(): Promise<void>;
   respondToInputRequest(questionId: string, answer: string): Promise<void>;
+  canSteer?(): boolean;
   steer?(input: RuntimeInput): Promise<void>;
   interrupt?(): Promise<void>;
   stopSubagent?(toolCallId: string): Promise<void>;

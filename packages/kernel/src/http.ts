@@ -12,7 +12,11 @@ import {
 } from "./http-helpers.ts";
 import type { AuthService } from "./services/auth.ts";
 import type { ChatService } from "./services/chat.ts";
-import type { OrchestratorService } from "./services/orchestrator.ts";
+import {
+  type OrchestratorService,
+  QueuedPromptNotFoundError,
+  QueuedPromptNotSteerableError,
+} from "./services/orchestrator.ts";
 import type { CommandRegistry, RuntimeRegistry } from "./services/registries.ts";
 
 export interface KernelHttpDeps {
@@ -298,6 +302,34 @@ export function createKernelHttpApp(deps: KernelHttpDeps) {
       requireOrgMember(c.get("user").id, orgId);
       return c.json(orchestrator.listActiveRuns(type, convId));
     })
+    .get("/conversations/:type/:id/queue", (c) => {
+      const type = ConversationTypeSchema.parse(c.req.param("type"));
+      const convId = c.req.param("id");
+      const orgId = chat.resolveConversationOrgId(type, convId);
+      if (!orgId) throw new HttpError(404, "conversation_not_found");
+      requireOrgMember(c.get("user").id, orgId);
+      return c.json(orchestrator.listQueuedPrompts(type, convId));
+    })
+    .post("/conversations/:type/:id/queue/:queueId/steer", async (c) => {
+      const type = ConversationTypeSchema.parse(c.req.param("type"));
+      const convId = c.req.param("id");
+      const queueId = c.req.param("queueId");
+      const orgId = chat.resolveConversationOrgId(type, convId);
+      if (!orgId) throw new HttpError(404, "conversation_not_found");
+      requireOrgMember(c.get("user").id, orgId);
+      await orchestrator.steerQueuedPrompt(type, convId, queueId);
+      return c.json({ ok: true });
+    })
+    .delete("/conversations/:type/:id/queue/:queueId", async (c) => {
+      const type = ConversationTypeSchema.parse(c.req.param("type"));
+      const convId = c.req.param("id");
+      const queueId = c.req.param("queueId");
+      const orgId = chat.resolveConversationOrgId(type, convId);
+      if (!orgId) throw new HttpError(404, "conversation_not_found");
+      requireOrgMember(c.get("user").id, orgId);
+      await orchestrator.deleteQueuedPrompt(type, convId, queueId);
+      return c.json({ ok: true });
+    })
     .get("/conversations/:type/:id/input-requests", (c) => {
       const type = ConversationTypeSchema.parse(c.req.param("type"));
       const convId = c.req.param("id");
@@ -350,6 +382,12 @@ export function createKernelHttpApp(deps: KernelHttpDeps) {
   app.onError((err, c) => {
     if (err instanceof HttpError) {
       return c.json({ error: err.message }, err.status);
+    }
+    if (err instanceof QueuedPromptNotFoundError) {
+      return c.json({ error: err.message }, 404);
+    }
+    if (err instanceof QueuedPromptNotSteerableError) {
+      return c.json({ error: err.message }, 409);
     }
     if (err instanceof z.ZodError) {
       return c.json({ error: "validation_error", issues: err.issues }, 400);

@@ -8,6 +8,7 @@ import { destroyClientSession } from "../src/stores/sessionLifecycle.ts";
 import { useSlotStore } from "../src/stores/slotStore.ts";
 import {
   selectQuestionsForConversation,
+  selectQueueForConversation,
   selectRunsForConversation,
   useStreamStore,
 } from "../src/stores/streamStore.ts";
@@ -466,5 +467,82 @@ describe("@agentx/web-core Zustand stores & UI Slot Registry (TDD)", () => {
         "chn_multi",
       ),
     ).toEqual([]);
+  });
+
+  test("M2 Batch 3a: queue.added / queue.removed and hydrateQueuedPrompts merge reconnect snapshots cleanly", () => {
+    useStreamStore.getState().reset();
+    const store = useStreamStore.getState();
+
+    // Seed an existing queued item (seq=1)
+    store.applyEvent(
+      "queue.added",
+      {
+        queueId: "que_offline_gone",
+        messageId: "msg_1",
+        agentId: "agt_1",
+        body: "will be steered offline",
+        canSteer: true,
+        createdAt: 1000,
+      },
+      { conversationType: "channel", conversationId: "ch_q" },
+    );
+
+    // Snapshot starts at seq=1
+    const fetchedAtSeq = useStreamStore.getState().getConversationSeq("channel", "ch_q");
+
+    // While snapshot is in flight, live WS adds que_live_new AND removes que_offline_added!
+    store.applyEvent(
+      "queue.added",
+      {
+        queueId: "que_live_new",
+        messageId: "msg_3",
+        agentId: "agt_2",
+        body: "live queued",
+        canSteer: false,
+        createdAt: 3000,
+      },
+      { conversationType: "channel", conversationId: "ch_q" },
+    );
+    store.applyEvent(
+      "queue.removed",
+      { queueId: "que_offline_added", status: "steered" },
+      { conversationType: "channel", conversationId: "ch_q" },
+    );
+
+    // Delayed snapshot arrives: offline_gone removed, offline_added NOT resurrected, live_new preserved, offline_kept merged!
+    store.hydrateQueuedPrompts(
+      "channel",
+      "ch_q",
+      [
+        {
+          queueId: "que_offline_added",
+          messageId: "msg_2",
+          agentId: "agt_1",
+          conversationType: "channel",
+          conversationId: "ch_q",
+          body: "already steered live",
+          canSteer: true,
+          createdAt: 2000,
+        },
+        {
+          queueId: "que_offline_kept",
+          messageId: "msg_4",
+          agentId: "agt_1",
+          conversationType: "channel",
+          conversationId: "ch_q",
+          body: "missed while offline",
+          canSteer: true,
+          createdAt: 2500,
+        },
+      ],
+      fetchedAtSeq,
+    );
+
+    const visible = selectQueueForConversation(
+      useStreamStore.getState().queuedPrompts,
+      "channel",
+      "ch_q",
+    );
+    expect(visible.map((q) => q.queueId).sort()).toEqual(["que_live_new", "que_offline_kept"]);
   });
 });

@@ -55,6 +55,12 @@ export async function runAgentTurn(
   const emitTerminalOnce: TerminalEmitter = async (eventType, extra = {}) => {
     if (activeRun.terminalEmitted) return false;
     activeRun.terminalEmitted = true;
+    activeRun.terminalStatus =
+      eventType === "run.completed"
+        ? "completed"
+        : eventType === "run.canceled"
+          ? "canceled"
+          : "failed";
     await engine.events.emit(eventType, {
       ...scope,
       runId,

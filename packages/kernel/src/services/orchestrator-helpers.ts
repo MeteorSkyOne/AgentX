@@ -5,7 +5,6 @@ import type {
   AgentSessionHandle,
   ConversationType,
   InputRequestOption,
-  Message,
   ProcessItem,
 } from "@agentx/protocol";
 import type { ChatService } from "./chat.ts";
@@ -38,12 +37,6 @@ export interface PendingQuestion extends PendingInputRequestView {
   submitting: boolean;
 }
 
-export interface QueuedPrompt {
-  queueId: string;
-  message: Message;
-  member: ResolvedConversationMember;
-}
-
 export interface ActiveRunView {
   runId: string;
   agentId: string;
@@ -58,8 +51,10 @@ export interface ActiveRunView {
 
 export interface ActiveRun extends ActiveRunView {
   orgId: string;
+  messageId: string;
   abortController: AbortController;
   terminalEmitted: boolean;
+  terminalStatus?: "completed" | "canceled" | "failed";
   session?: AgentSessionHandle;
 }
 

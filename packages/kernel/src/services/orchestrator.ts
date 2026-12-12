@@ -8,15 +8,30 @@ import {
   isAgentEnabled,
   type PendingInputRequestView,
   type PendingQuestion,
-  type QueuedPrompt,
   runKey,
   type SendMessageInput,
   selectTargetMembers,
 } from "./orchestrator-helpers.ts";
+import {
+  isQueuedPromptSteerable,
+  PromptQueueManager,
+  performDeleteQueuedPrompt,
+  performSteerQueuedPrompt,
+  QueuedPromptNotFoundError,
+  QueuedPromptNotSteerableError,
+  type QueuedPromptView,
+} from "./orchestrator-queue.ts";
 import { runAgentTurn } from "./orchestrator-runner.ts";
 import type { CommandRegistry, RuntimeRegistry } from "./registries.ts";
 
-export type { ActiveRunView, PendingInputRequestView, SendMessageInput };
+export {
+  type ActiveRunView,
+  type PendingInputRequestView,
+  QueuedPromptNotFoundError,
+  QueuedPromptNotSteerableError,
+  type QueuedPromptView,
+  type SendMessageInput,
+};
 
 export class OrchestratorService {
   private readonly engine: PluginEngine;
@@ -25,7 +40,8 @@ export class OrchestratorService {
   private readonly commands: CommandRegistry;
 
   private readonly activeRuns = new Map<string, ActiveRun>();
-  private readonly queues = new Map<string, QueuedPrompt[]>();
+  private readonly queue: PromptQueueManager;
+  private readonly lastTerminalStatus = new Map<string, "completed" | "canceled" | "failed">();
   private readonly pendingQuestions = new Map<string, PendingQuestion>();
   private readonly inFlightPromises = new Set<Promise<void>>();
   private shuttingDown = false;
@@ -41,6 +57,7 @@ export class OrchestratorService {
     this.chat = deps.chat;
     this.runtimes = deps.runtimes;
     this.commands = deps.commands;
+    this.queue = new PromptQueueManager(deps.engine);
   }
 
   /** Marks SQLite closed during shutdown so late-settling tasks never touch a closed DB. */
@@ -51,18 +68,8 @@ export class OrchestratorService {
   /** Stops accepting new runs and cancels queued prompts while letting active runs drain. */
   quiesce(): void {
     this.shuttingDown = true;
-    for (const [key, queued] of Array.from(this.queues.entries())) {
-      this.queues.delete(key);
-      for (const item of queued) {
-        void this.engine.events.emit("queue.removed", {
-          orgId: item.message.orgId,
-          conversationType: item.message.conversationType,
-          conversationId: item.message.conversationId,
-          queueId: item.queueId,
-          status: "canceled",
-        });
-      }
-    }
+    this.lastTerminalStatus.clear();
+    this.queue.clearAll("canceled");
   }
 
   async cancelAllRuns(timeoutMs = 300): Promise<number> {
@@ -175,6 +182,49 @@ export class OrchestratorService {
     return result;
   }
 
+  listQueuedPrompts(
+    conversationType: ConversationType,
+    conversationId: string,
+  ): QueuedPromptView[] {
+    return this.queue.list(conversationType, conversationId, (item) =>
+      isQueuedPromptSteerable(item, this.activeRuns.get(item.key), this.shuttingDown),
+    );
+  }
+
+  async steerQueuedPrompt(
+    conversationType: ConversationType,
+    conversationId: string,
+    queueId: string,
+  ): Promise<void> {
+    await performSteerQueuedPrompt({
+      engine: this.engine,
+      queue: this.queue,
+      activeRuns: this.activeRuns,
+      isShuttingDown: () => this.shuttingDown,
+      onSettled: (key) => this.settleQueueAfterSteer(key),
+      conversationType,
+      conversationId,
+      queueId,
+    });
+  }
+
+  async deleteQueuedPrompt(
+    conversationType: ConversationType,
+    conversationId: string,
+    queueId: string,
+  ): Promise<void> {
+    await performDeleteQueuedPrompt({
+      engine: this.engine,
+      chat: this.chat,
+      queue: this.queue,
+      activeRuns: this.activeRuns,
+      isDbClosed: () => this.dbClosed,
+      conversationType,
+      conversationId,
+      queueId,
+    });
+  }
+
   async respondToInputRequest(
     conversationType: ConversationType,
     conversationId: string,
@@ -281,47 +331,58 @@ export class OrchestratorService {
     return reply;
   }
 
+  private settleQueueAfterSteer(key: string): void {
+    if (this.shuttingDown || this.activeRuns.has(key)) return;
+    const lastStatus = this.lastTerminalStatus.get(key);
+    if (lastStatus === "failed") {
+      this.queue.clearKey(key, "canceled");
+      if (!this.queue.hasItems(key)) this.lastTerminalStatus.delete(key);
+      return;
+    }
+    this.dispatchNextQueued(key);
+  }
+
+  private dispatchNextQueued(key: string): void {
+    if (this.shuttingDown || this.activeRuns.has(key)) return;
+    const next = this.queue.dequeueNext(key);
+    if (!next) {
+      if (!this.queue.hasItems(key)) this.lastTerminalStatus.delete(key);
+      return;
+    }
+    this.lastTerminalStatus.delete(key);
+    this.enqueueOrDispatch(next.message, next.member);
+  }
+
   private enqueueOrDispatch(message: Message, member: ResolvedConversationMember): void {
     const agent = member.agent;
     const key = runKey(message.conversationType, message.conversationId, agent.id);
     if (this.activeRuns.has(key)) {
-      const queueId = newId(IdPrefix.queue);
-      const list = this.queues.get(key) ?? [];
-      list.push({ queueId, message, member });
-      this.queues.set(key, list);
-      void this.engine.events.emit("queue.added", {
-        orgId: message.orgId,
-        conversationType: message.conversationType,
-        conversationId: message.conversationId,
-        queueId,
-        messageId: message.id,
-        agentId: agent.id,
-        body: message.body,
-        canSteer: false,
-        createdAt: Date.now(),
-      });
+      const canSteer = isQueuedPromptSteerable(
+        { queueId: "", key, message, member, createdAt: 0, steering: false },
+        this.activeRuns.get(key),
+        this.shuttingDown,
+      );
+      this.queue.enqueue(key, message, member, canSteer);
       return;
     }
 
-    const task = this.executeAgentRun(key, message, member).finally(() => {
-      this.inFlightPromises.delete(task);
-      if (this.shuttingDown) return;
-      const queued = this.queues.get(key);
-      if (queued && queued.length > 0) {
-        const next = queued.shift();
-        if (queued.length === 0) this.queues.delete(key);
-        if (next) {
-          void this.engine.events.emit("queue.removed", {
-            orgId: next.message.orgId,
-            conversationType: next.message.conversationType,
-            conversationId: next.message.conversationId,
-            queueId: next.queueId,
-            status: "dispatched",
-          });
-          this.enqueueOrDispatch(next.message, next.member);
+    this.lastTerminalStatus.delete(key);
+    let terminalStatus: "completed" | "canceled" | "failed" = "failed";
+    const task = this.executeAgentRun(key, message, member)
+      .then((status) => {
+        terminalStatus = status;
+      })
+      .finally(() => {
+        this.inFlightPromises.delete(task);
+        if (this.shuttingDown) return;
+        this.lastTerminalStatus.set(key, terminalStatus);
+        if (terminalStatus === "failed") {
+          this.queue.clearKey(key, "canceled");
+          if (!this.queue.hasItems(key)) this.lastTerminalStatus.delete(key);
+          return;
         }
-      }
-    });
+        this.dispatchNextQueued(key);
+      });
     this.inFlightPromises.add(task);
   }
 
@@ -329,12 +390,13 @@ export class OrchestratorService {
     key: string,
     message: Message,
     member: ResolvedConversationMember,
-  ): Promise<void> {
+  ): Promise<"completed" | "canceled" | "failed"> {
     const runId = newId(IdPrefix.run);
     const activeRun: ActiveRun = {
       runId,
       agentId: member.agent.id,
       orgId: message.orgId,
+      messageId: message.id,
       conversationType: message.conversationType,
       conversationId: message.conversationId,
       text: "",
@@ -359,6 +421,7 @@ export class OrchestratorService {
         member,
         activeRun,
       );
+      return activeRun.terminalStatus ?? "failed";
     } finally {
       this.activeRuns.delete(key);
       for (const [qId, pending] of Array.from(this.pendingQuestions.entries())) {

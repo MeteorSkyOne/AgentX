@@ -415,6 +415,15 @@ export class ChatService {
     this.kdb.db.delete(messages).where(eq(messages.id, id)).run();
   }
 
+  hasRepliesToMessage(messageId: string): boolean {
+    const row = this.kdb.sqlite
+      .query<{ found: number }, [string]>(
+        "SELECT 1 AS found FROM messages WHERE reply_to_id = ? LIMIT 1",
+      )
+      .get(messageId);
+    return Boolean(row);
+  }
+
   getAgentSession(
     agentId: string,
     conversationType: ConversationType,

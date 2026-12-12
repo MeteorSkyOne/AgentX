@@ -96,6 +96,10 @@ export class PiPersistentSession implements AgentSessionHandle {
     await abortPromise;
   }
 
+  canSteer(): boolean {
+    return Boolean(this.managed.isAlive && this.phase === "running" && !this.interruptSent);
+  }
+
   async steer(input: RuntimeInput): Promise<void> {
     if (!this.managed.isAlive) throw new Error("pi process is not alive");
     if (this.phase !== "running") throw new Error("No active pi turn to steer");

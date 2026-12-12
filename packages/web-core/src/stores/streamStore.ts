@@ -1,50 +1,36 @@
-import type {
-  AgentGoal,
-  AgentPlan,
-  ConversationType,
-  InputRequestPayload,
-  KernelEventPayloads,
-  KernelEventType,
-  ProcessItem,
-} from "@agentx/protocol";
+import type { ConversationType, KernelEventPayloads, KernelEventType } from "@agentx/protocol";
 import { create } from "zustand";
+import {
+  type ActiveStreamRun,
+  convKey,
+  mergeActiveRunsSnapshot,
+  mergePendingQuestionsSnapshot,
+  mergeQueuedPromptsSnapshot,
+  type ScopedPendingQuestion,
+  type ScopedQueuedPrompt,
+} from "./streamMerge.ts";
+
+export type { ActiveStreamRun, ScopedPendingQuestion, ScopedQueuedPrompt };
 
 export interface ConversationScope {
   conversationType?: ConversationType;
   conversationId?: string;
 }
 
-export interface ActiveStreamRun {
-  runId: string;
-  agentId: string;
-  conversationType?: ConversationType;
-  conversationId?: string;
-  text: string;
-  thinking: string;
-  process: ProcessItem[];
-  goal?: AgentGoal;
-  plan?: AgentPlan;
-}
-
-export interface ScopedPendingQuestion extends InputRequestPayload {
-  conversationType?: ConversationType;
-  conversationId?: string;
-}
-
-function convKey(conversationType: ConversationType, conversationId: string): string {
-  return `${conversationType}:${conversationId}`;
-}
-
 export interface StreamState {
   runs: Record<string, ActiveStreamRun>;
   pendingQuestions: Record<string, ScopedPendingQuestion>;
+  queuedPrompts: Record<string, ScopedQueuedPrompt>;
   convSeq: Record<string, number>;
   runSeq: Record<string, number>;
   endedRunSeq: Record<string, number>;
   questionSeq: Record<string, number>;
   resolvedQuestionSeq: Record<string, number>;
+  queueSeq: Record<string, number>;
+  removedQueueSeq: Record<string, number>;
   lastHydratedRunsSeq: Record<string, number>;
   lastHydratedQuestionsSeq: Record<string, number>;
+  lastHydratedQueueSeq: Record<string, number>;
   getConversationSeq(conversationType: ConversationType, conversationId: string): number;
   applyEvent<K extends KernelEventType>(
     type: K,
@@ -61,6 +47,12 @@ export interface StreamState {
     conversationType: ConversationType,
     conversationId: string,
     items: ScopedPendingQuestion[],
+    fetchedAtSeq?: number,
+  ): void;
+  hydrateQueuedPrompts(
+    conversationType: ConversationType,
+    conversationId: string,
+    items: ScopedQueuedPrompt[],
     fetchedAtSeq?: number,
   ): void;
   resolveQuestion(questionId: string): void;
@@ -87,16 +79,30 @@ export function selectQuestionsForConversation(
   );
 }
 
+export function selectQueueForConversation(
+  queuedPrompts: Record<string, ScopedQueuedPrompt>,
+  conversationType: ConversationType,
+  conversationId: string,
+): ScopedQueuedPrompt[] {
+  return Object.values(queuedPrompts)
+    .filter((q) => q.conversationType === conversationType && q.conversationId === conversationId)
+    .sort((a, b) => a.createdAt - b.createdAt);
+}
+
 export const useStreamStore = create<StreamState>((set, get) => ({
   runs: {},
   pendingQuestions: {},
+  queuedPrompts: {},
   convSeq: {},
   runSeq: {},
   endedRunSeq: {},
   questionSeq: {},
   resolvedQuestionSeq: {},
+  queueSeq: {},
+  removedQueueSeq: {},
   lastHydratedRunsSeq: {},
   lastHydratedQuestionsSeq: {},
+  lastHydratedQueueSeq: {},
   getConversationSeq(conversationType, conversationId) {
     return get().convSeq[convKey(conversationType, conversationId)] ?? 0;
   },
@@ -167,11 +173,7 @@ export const useStreamStore = create<StreamState>((set, get) => ({
           runSeq: scopeKey ? { ...state.runSeq, [p.runId]: seq } : state.runSeq,
           runs: {
             ...state.runs,
-            [p.runId]: {
-              ...prev,
-              goal: p.goal ?? prev.goal,
-              plan: p.plan ?? prev.plan,
-            },
+            [p.runId]: { ...prev, goal: p.goal ?? prev.goal, plan: p.plan ?? prev.plan },
           },
         };
       }
@@ -215,45 +217,55 @@ export const useStreamStore = create<StreamState>((set, get) => ({
           pendingQuestions: nextQuestions,
         };
       }
+      if (type === "queue.added") {
+        const p = payload as KernelEventPayloads["queue.added"];
+        const nextRemoved = { ...state.removedQueueSeq };
+        delete nextRemoved[p.queueId];
+        return {
+          convSeq: nextSeq,
+          queueSeq: scopeKey ? { ...state.queueSeq, [p.queueId]: seq } : state.queueSeq,
+          removedQueueSeq: nextRemoved,
+          queuedPrompts: {
+            ...state.queuedPrompts,
+            [p.queueId]: {
+              ...p,
+              conversationType: scope?.conversationType,
+              conversationId: scope?.conversationId,
+            },
+          },
+        };
+      }
+      if (type === "queue.removed") {
+        const p = payload as KernelEventPayloads["queue.removed"];
+        const nextQueue = { ...state.queuedPrompts };
+        delete nextQueue[p.queueId];
+        const removedSeq = scopeKey ? seq : Math.max(1, state.removedQueueSeq[p.queueId] ?? 0);
+        return {
+          convSeq: nextSeq,
+          removedQueueSeq: { ...state.removedQueueSeq, [p.queueId]: removedSeq },
+          queuedPrompts: nextQueue,
+        };
+      }
       return state;
     });
   },
   hydrateActiveRuns(conversationType, conversationId, items, fetchedAtSeq) {
     set((state) => {
       const key = convKey(conversationType, conversationId);
-      const currentSeq = state.convSeq[key] ?? 0;
       const lastHydrated = state.lastHydratedRunsSeq[key] ?? 0;
-      if (fetchedAtSeq !== undefined && fetchedAtSeq < lastHydrated) {
-        return state;
-      }
-      const cutoff = fetchedAtSeq ?? currentSeq;
-
-      // Per-runId merge:
-      // - Local runs in this conversation with runSeq <= cutoff and absent from snapshot were ended offline -> remove.
-      // - Local runs with runSeq > cutoff received live WS events while snapshot was in flight -> preserve.
-      // - Snapshot runs whose endedRunSeq > cutoff already ended via live WS -> skip.
-      const next: Record<string, ActiveStreamRun> = {};
-      const nextRunSeq: Record<string, number> = { ...state.runSeq };
-      for (const [rid, run] of Object.entries(state.runs)) {
-        if (run.conversationType !== conversationType || run.conversationId !== conversationId) {
-          next[rid] = run;
-        } else if ((state.runSeq[rid] ?? 0) > cutoff) {
-          next[rid] = run;
-        }
-      }
-      for (const item of items) {
-        if ((state.endedRunSeq[item.runId] ?? 0) > cutoff) continue;
-        if ((state.runSeq[item.runId] ?? 0) > cutoff && next[item.runId]) continue;
-        next[item.runId] = {
-          ...item,
-          conversationType,
-          conversationId,
-        };
-        nextRunSeq[item.runId] = cutoff;
-      }
+      if (fetchedAtSeq !== undefined && fetchedAtSeq < lastHydrated) return state;
+      const cutoff = fetchedAtSeq ?? state.convSeq[key] ?? 0;
+      const merged = mergeActiveRunsSnapshot({
+        conversationType,
+        conversationId,
+        items,
+        cutoff,
+        runs: state.runs,
+        runSeq: state.runSeq,
+        endedRunSeq: state.endedRunSeq,
+      });
       return {
-        runs: next,
-        runSeq: nextRunSeq,
+        ...merged,
         lastHydratedRunsSeq: {
           ...state.lastHydratedRunsSeq,
           [key]: Math.max(lastHydrated, cutoff),
@@ -264,42 +276,47 @@ export const useStreamStore = create<StreamState>((set, get) => ({
   hydratePendingQuestions(conversationType, conversationId, items, fetchedAtSeq) {
     set((state) => {
       const key = convKey(conversationType, conversationId);
-      const currentSeq = state.convSeq[key] ?? 0;
       const lastHydrated = state.lastHydratedQuestionsSeq[key] ?? 0;
-      if (fetchedAtSeq !== undefined && fetchedAtSeq < lastHydrated) {
-        return state;
-      }
-      const cutoff = fetchedAtSeq ?? currentSeq;
-
-      // Per-questionId merge:
-      // - Local questions with questionSeq <= cutoff and absent from snapshot were resolved/canceled offline -> remove.
-      // - Local questions with questionSeq > cutoff arrived via live WS while snapshot was in flight -> preserve.
-      // - Snapshot questions resolved or belonging to a run ended after cutoff -> skip.
-      const next: Record<string, ScopedPendingQuestion> = {};
-      const nextQuestionSeq: Record<string, number> = { ...state.questionSeq };
-      for (const [qid, q] of Object.entries(state.pendingQuestions)) {
-        if (q.conversationType !== conversationType || q.conversationId !== conversationId) {
-          next[qid] = q;
-        } else if ((state.questionSeq[qid] ?? 0) > cutoff) {
-          next[qid] = q;
-        }
-      }
-      for (const item of items) {
-        if ((state.resolvedQuestionSeq[item.questionId] ?? 0) > cutoff) continue;
-        if ((state.endedRunSeq[item.runId] ?? 0) > cutoff) continue;
-        if ((state.questionSeq[item.questionId] ?? 0) > cutoff && next[item.questionId]) continue;
-        next[item.questionId] = {
-          ...item,
-          conversationType,
-          conversationId,
-        };
-        nextQuestionSeq[item.questionId] = cutoff;
-      }
+      if (fetchedAtSeq !== undefined && fetchedAtSeq < lastHydrated) return state;
+      const cutoff = fetchedAtSeq ?? state.convSeq[key] ?? 0;
+      const merged = mergePendingQuestionsSnapshot({
+        conversationType,
+        conversationId,
+        items,
+        cutoff,
+        pendingQuestions: state.pendingQuestions,
+        questionSeq: state.questionSeq,
+        resolvedQuestionSeq: state.resolvedQuestionSeq,
+        endedRunSeq: state.endedRunSeq,
+      });
       return {
-        pendingQuestions: next,
-        questionSeq: nextQuestionSeq,
+        ...merged,
         lastHydratedQuestionsSeq: {
           ...state.lastHydratedQuestionsSeq,
+          [key]: Math.max(lastHydrated, cutoff),
+        },
+      };
+    });
+  },
+  hydrateQueuedPrompts(conversationType, conversationId, items, fetchedAtSeq) {
+    set((state) => {
+      const key = convKey(conversationType, conversationId);
+      const lastHydrated = state.lastHydratedQueueSeq[key] ?? 0;
+      if (fetchedAtSeq !== undefined && fetchedAtSeq < lastHydrated) return state;
+      const cutoff = fetchedAtSeq ?? state.convSeq[key] ?? 0;
+      const merged = mergeQueuedPromptsSnapshot({
+        conversationType,
+        conversationId,
+        items,
+        cutoff,
+        queuedPrompts: state.queuedPrompts,
+        queueSeq: state.queueSeq,
+        removedQueueSeq: state.removedQueueSeq,
+      });
+      return {
+        ...merged,
+        lastHydratedQueueSeq: {
+          ...state.lastHydratedQueueSeq,
           [key]: Math.max(lastHydrated, cutoff),
         },
       };
@@ -328,12 +345,16 @@ export const useStreamStore = create<StreamState>((set, get) => ({
     set({
       runs: {},
       pendingQuestions: {},
+      queuedPrompts: {},
       convSeq: {},
       runSeq: {},
       endedRunSeq: {},
       questionSeq: {},
       resolvedQuestionSeq: {},
+      queueSeq: {},
+      removedQueueSeq: {},
       lastHydratedRunsSeq: {},
       lastHydratedQuestionsSeq: {},
+      lastHydratedQueueSeq: {},
     }),
 }));

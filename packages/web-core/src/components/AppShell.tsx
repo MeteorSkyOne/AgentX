@@ -70,11 +70,12 @@ export function AppShell() {
       ws = new WebSocket(`${proto}//${location.host}/api/ws?token=${encodeURIComponent(token)}`);
       ws.onopen = () => {
         backoffMs = 250;
-        // On reconnect (and initial connect), re-sync messages, pending questions, and active runs
+        // On reconnect (and initial connect), re-sync messages, pending questions, active runs, and queues
         if (connectedOnce) {
           void queryClient.invalidateQueries({ queryKey: ["messages"] });
           void queryClient.invalidateQueries({ queryKey: ["pending-input-requests"] });
           void queryClient.invalidateQueries({ queryKey: ["active-runs"] });
+          void queryClient.invalidateQueries({ queryKey: ["queued-prompts"] });
         }
         connectedOnce = true;
       };
@@ -85,8 +86,20 @@ export function AppShell() {
             conversationType: env.conversationType,
             conversationId: env.conversationId,
           });
-          if (env.type === "message.created" || env.type === "run.completed") {
+          if (
+            env.type === "message.created" ||
+            env.type === "message.deleted" ||
+            env.type === "run.completed"
+          ) {
             void queryClient.invalidateQueries({ queryKey: ["messages"] });
+          }
+          if (
+            env.type === "run.started" ||
+            env.type === "run.completed" ||
+            env.type === "run.canceled" ||
+            env.type === "run.failed"
+          ) {
+            void queryClient.invalidateQueries({ queryKey: ["queued-prompts"] });
           }
           if (
             env.type === "run.completed" ||

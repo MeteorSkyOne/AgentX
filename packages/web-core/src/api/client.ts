@@ -133,6 +133,20 @@ export function createApiClient(
       unwrapJson(
         await core.conversations[":type"][":id"]["active-runs"].$get({ param: { type, id } }),
       ),
+    queuedPrompts: async (type: ConversationType, id: string) =>
+      unwrapJson(await core.conversations[":type"][":id"].queue.$get({ param: { type, id } })),
+    steerQueuedPrompt: async (type: ConversationType, id: string, queueId: string) =>
+      unwrapJson(
+        await core.conversations[":type"][":id"].queue[":queueId"].steer.$post({
+          param: { type, id, queueId },
+        }),
+      ),
+    deleteQueuedPrompt: async (type: ConversationType, id: string, queueId: string) =>
+      unwrapJson(
+        await core.conversations[":type"][":id"].queue[":queueId"].$delete({
+          param: { type, id, queueId },
+        }),
+      ),
     pendingInputRequests: async (type: ConversationType, id: string) =>
       unwrapJson(
         await core.conversations[":type"][":id"]["input-requests"].$get({ param: { type, id } }),

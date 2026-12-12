@@ -6,6 +6,7 @@ import { useAuthStore } from "../stores/authStore.ts";
 import { useNavStore } from "../stores/navStore.ts";
 import {
   selectQuestionsForConversation,
+  selectQueueForConversation,
   selectRunsForConversation,
   useStreamStore,
 } from "../stores/streamStore.ts";
@@ -32,8 +33,10 @@ export function ChatView() {
   const threadId = useNavStore((s) => s.threadId);
   const allRuns = useStreamStore((s) => s.runs);
   const allPendingQuestions = useStreamStore((s) => s.pendingQuestions);
+  const allQueuedPrompts = useStreamStore((s) => s.queuedPrompts);
   const hydrateActiveRuns = useStreamStore((s) => s.hydrateActiveRuns);
   const hydratePendingQuestions = useStreamStore((s) => s.hydratePendingQuestions);
+  const hydrateQueuedPrompts = useStreamStore((s) => s.hydrateQueuedPrompts);
   const resolveQuestion = useStreamStore((s) => s.resolveQuestion);
   const queryClient = useQueryClient();
 
@@ -101,6 +104,23 @@ export function ChatView() {
     }
   }, [convType, convId, pendingQuery.data, pendingQuery.dataUpdatedAt, hydratePendingQuestions]);
 
+  const queuedQuery = useQuery({
+    queryKey: ["queued-prompts", userId, convType, convId],
+    enabled: Boolean(convId && token && userId),
+    queryFn: async () => {
+      if (!convId) return { items: [], fetchedAtSeq: 0 };
+      const fetchedAtSeq = useStreamStore.getState().getConversationSeq(convType, convId);
+      const items = await api.queuedPrompts(convType, convId);
+      return { items, fetchedAtSeq };
+    },
+  });
+
+  useEffect(() => {
+    if (convId && queuedQuery.data && queuedQuery.dataUpdatedAt > 0) {
+      hydrateQueuedPrompts(convType, convId, queuedQuery.data.items, queuedQuery.data.fetchedAtSeq);
+    }
+  }, [convType, convId, queuedQuery.data, queuedQuery.dataUpdatedAt, hydrateQueuedPrompts]);
+
   const sendMutation = useMutation({
     mutationFn: (text: string) => {
       if (!convId) throw new Error("No active conversation");
@@ -119,6 +139,20 @@ export function ChatView() {
     },
   });
 
+  const steerMutation = useMutation({
+    mutationFn: (queueId: string) => {
+      if (!convId) throw new Error("No active conversation");
+      return api.steerQueuedPrompt(convType, convId, queueId);
+    },
+  });
+
+  const deleteQueueMutation = useMutation({
+    mutationFn: (queueId: string) => {
+      if (!convId) throw new Error("No active conversation");
+      return api.deleteQueuedPrompt(convType, convId, queueId);
+    },
+  });
+
   if (!convId) {
     return (
       <div style={{ padding: 24, color: "#666" }}>
@@ -130,6 +164,7 @@ export function ChatView() {
   const messages = flattenMessagePages(messagesQuery.data?.pages);
   const runs = selectRunsForConversation(allRuns, convType, convId);
   const pendingQuestions = selectQuestionsForConversation(allPendingQuestions, convType, convId);
+  const queuedPrompts = selectQueueForConversation(allQueuedPrompts, convType, convId);
 
   return (
     <div style={{ display: "flex", flexDirection: "column", height: "100%" }}>
@@ -221,6 +256,46 @@ export function ChatView() {
                   </button>
                 ),
               )}
+            </div>
+          </div>
+        ))}
+
+        {queuedPrompts.map((item) => (
+          <div
+            key={item.queueId}
+            data-queue-id={item.queueId}
+            style={{
+              padding: 10,
+              borderRadius: 8,
+              background: "#f9fafb",
+              border: "1px solid #d1d5db",
+              display: "flex",
+              justifyContent: "space-between",
+              alignItems: "center",
+              gap: 8,
+            }}
+          >
+            <div style={{ minWidth: 0 }}>
+              <div style={{ fontSize: 11, color: "#6b7280" }}>Queued ({item.agentId})</div>
+              <div style={{ whiteSpace: "pre-wrap" }}>{item.body}</div>
+            </div>
+            <div style={{ display: "flex", gap: 6 }}>
+              {item.canSteer && (
+                <button
+                  type="button"
+                  disabled={steerMutation.isPending}
+                  onClick={() => steerMutation.mutate(item.queueId)}
+                >
+                  Steer
+                </button>
+              )}
+              <button
+                type="button"
+                disabled={deleteQueueMutation.isPending}
+                onClick={() => deleteQueueMutation.mutate(item.queueId)}
+              >
+                Remove
+              </button>
             </div>
           </div>
         ))}

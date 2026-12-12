@@ -85,6 +85,12 @@ export class CodexPersistentSession implements AgentSessionHandle {
     }
   }
 
+  canSteer(): boolean {
+    return Boolean(
+      this.managed.isAlive && this.threadId && this.activeTurnId && !this.interruptSent,
+    );
+  }
+
   async steer(input: RuntimeInput): Promise<void> {
     if (!this.managed.isAlive) {
       throw new Error("Codex app-server process is not alive");
