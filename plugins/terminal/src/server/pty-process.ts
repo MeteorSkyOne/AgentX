@@ -212,10 +212,9 @@ export function spawnPtyProcess(options: SpawnPtyOptions): PtyHandle {
           cleanupOrphansOnceAfterExit();
           return;
         }
-        const snapshotPids = listSessionPids(proc.pid);
         closeTerminal();
         if (!termOpts.force && !exitSettled) {
-          signalProcessGroupAndSession(proc.pid, "SIGTERM", snapshotPids, true);
+          signalProcessGroupAndSession(proc.pid, "SIGTERM");
           const graceMs = Math.max(0, termOpts.graceMs ?? 300);
           if (graceMs > 0) {
             await Promise.race([exited.catch(() => {}), Bun.sleep(graceMs)]);
@@ -225,7 +224,7 @@ export function spawnPtyProcess(options: SpawnPtyOptions): PtyHandle {
           (pid) => pid !== process.pid && (!exitSettled || pid !== proc.pid),
         );
         if (!exitSettled) {
-          signalProcessGroupAndSession(proc.pid, "SIGKILL", snapshotPids, true);
+          signalProcessGroupAndSession(proc.pid, "SIGKILL");
           await Promise.race([exited.catch(() => {}), Bun.sleep(500)]);
         } else if (remainingBeforeKill.length > 0) {
           signalPids(remainingBeforeKill, "SIGKILL");
@@ -235,7 +234,7 @@ export function spawnPtyProcess(options: SpawnPtyOptions): PtyHandle {
           (pid) => pid !== process.pid && (!exitSettled || pid !== proc.pid),
         );
         if (!exitSettled) {
-          signalProcessGroupAndSession(proc.pid, "SIGKILL", finalOrphans, true);
+          signalProcessGroupAndSession(proc.pid, "SIGKILL");
         } else if (finalOrphans.length > 0) {
           signalPids(finalOrphans, "SIGKILL");
         }

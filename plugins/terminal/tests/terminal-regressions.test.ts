@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Workspace } from "@agentx/plugin-sdk";
@@ -211,6 +211,79 @@ describe("@agentx/plugin-terminal R1 regressions (server)", () => {
   test("P2 #3: SSE keepalive interval stays below Bun default 10s idleTimeout", () => {
     expect(SSE_KEEPALIVE_MS).toBeGreaterThanOrEqual(1_000);
     expect(SSE_KEEPALIVE_MS).toBeLessThanOrEqual(5_000);
+  });
+
+  test("R2 P2 #1: escalating to SIGKILL after SIGTERM grace does not signal child PID that already exited and was reaped", async () => {
+    const base = mkdtempSync(join(tmpdir(), "agentx-term-r2-grace-"));
+    const ws = makeWorkspace(base, "ws_grace");
+    const pidFile = join(base, "child.pid");
+    const manager = new TerminalManager({
+      shell: "/bin/sh",
+      idleTimeoutMs: 60_000,
+      reaperIntervalMs: 60_000,
+    });
+
+    try {
+      const s = manager.createSession(ws, { title: "GraceChild" });
+      // Parent replaces shell, ignores HUP/TERM, forks a child that exits cleanly on SIGTERM,
+      // and reaps the child via waitpid() while parent stays alive until SIGKILL.
+      const pyScript = [
+        "import os, signal, sys, time",
+        "signal.signal(signal.SIGHUP, signal.SIG_IGN)",
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN)",
+        "pid = os.fork()",
+        "if pid == 0:",
+        "    signal.signal(signal.SIGHUP, signal.SIG_IGN)",
+        "    signal.signal(signal.SIGTERM, lambda *_: os._exit(0))",
+        "    time.sleep(30)",
+        "    os._exit(0)",
+        `open(${JSON.stringify(pidFile)}, 'w').write(str(pid))`,
+        "os.waitpid(pid, 0)",
+        "time.sleep(30)",
+      ].join("\n");
+      const b64 = Buffer.from(pyScript, "utf8").toString("base64");
+      manager.writeInput(
+        ws,
+        s.id,
+        `exec python3 -c "import base64; exec(base64.b64decode('${b64}'))"\n`,
+      );
+
+      await waitUntil(
+        () => existsSync(pidFile) && readFileSync(pidFile, "utf8").trim().length > 0,
+        3_000,
+      );
+      const childPid = Number(readFileSync(pidFile, "utf8").trim());
+      expect(childPid).toBeGreaterThan(0);
+      expect(existsSync(`/proc/${childPid}`)).toBe(true);
+
+      const killRecords: Array<{
+        pid: number;
+        signal: string | number | undefined;
+        existedAtCall: boolean;
+      }> = [];
+      const origKill = process.kill;
+      process.kill = ((pid: number, signal?: string | number) => {
+        const existedAtCall = pid > 0 ? existsSync(`/proc/${pid}`) : true;
+        killRecords.push({ pid, signal, existedAtCall });
+        return origKill(pid, signal);
+      }) as typeof process.kill;
+
+      try {
+        await manager.deleteSession(ws, s.id);
+      } finally {
+        process.kill = origKill;
+      }
+
+      // Child exited and was reaped during SIGTERM grace -> MUST NOT receive SIGKILL after disappearing!
+      const staleChildKills = killRecords.filter(
+        (r) => r.pid === childPid && r.signal === "SIGKILL" && !r.existedAtCall,
+      );
+      expect(staleChildKills).toEqual([]);
+      expect(existsSync(`/proc/${childPid}`)).toBe(false);
+    } finally {
+      await manager.drain();
+      rmSync(base, { recursive: true, force: true });
+    }
   });
 });
 

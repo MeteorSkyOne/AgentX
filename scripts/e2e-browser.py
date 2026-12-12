@@ -839,6 +839,8 @@ def main() -> None:
                   window.__termStreamCount = 0;
                   window.__termFailNextInput = false;
                   window.__termFailedInputCount = 0;
+                  window.__termHoldAndDropInput = false;
+                  window.__termDropInputReject = null;
                   window.__termHoldNextResize = false;
                   window.__termResizeHoldResolve = null;
                   window.__restoreTermFetch = () => { window.fetch = origFetch; };
@@ -858,6 +860,14 @@ def main() -> None:
                       window.__termFailNextInput = false;
                       window.__termFailedInputCount += 1;
                       throw new TypeError('Failed to fetch');
+                    }
+                    if (method === 'POST' && url.includes('/api/plugins/terminal/workspaces/') && url.endsWith('/input') && window.__termHoldAndDropInput) {
+                      window.__termHoldAndDropInput = false;
+                      window.__termFailedInputCount += 1;
+                      await origFetch(input, init);
+                      await new Promise((_resolve, reject) => {
+                        window.__termDropInputReject = () => reject(new TypeError('Failed to fetch'));
+                      });
                     }
                     if (method === 'POST' && url.includes('/api/plugins/terminal/workspaces/') && url.endsWith('/resize') && window.__termHoldNextResize) {
                       window.__termHoldNextResize = false;
@@ -969,7 +979,7 @@ def main() -> None:
                 "Failed input command was auto-resent!"
             )
 
-            # Per-session draft isolation: creating Terminal 2 must NOT carry Terminal 1's unsent draft
+            # Per-session draft & error isolation: creating Terminal 2 must NOT carry Terminal 1's unsent draft or error alert
             page.get_by_role("button", name="+ New Terminal", exact=True).click()
             page.wait_for_function(
                 "() => document.querySelectorAll('[data-testid^=\"terminal-tab-\"]').length === 2",
@@ -982,6 +992,69 @@ def main() -> None:
             assert term_cmd.input_value() == "", (
                 f"Terminal 1 draft leaked into newly created Terminal 2: {term_cmd.input_value()!r}"
             )
+            assert page.locator('[data-testid="terminal-view"] [role="alert"]').count() == 0, (
+                "Terminal 1 alert leaked into Terminal 2!"
+            )
+
+            # R2 P2 #2: Terminal 1 submits command (executes on server, response dropped AFTER switching to Terminal 2)
+            # -> Terminal 2 keeps its own draft with 0 alerts; switching back to Terminal 1 shows BOTH recovered draft AND delivery-unknown alert!
+            term1_tab = page.locator('[data-testid^="terminal-tab-"]').nth(0)
+            term2_tab = page.locator('[data-testid^="terminal-tab-"]').nth(1)
+            term1_tab.click()
+            page.wait_for_function(
+                "() => document.querySelector('[data-testid=\"terminal-status\"]')?.textContent === 'connected'",
+                timeout=5000,
+            )
+            # Terminal 1's earlier alert & draft were preserved across switching to Terminal 2 and back!
+            assert page.locator('[data-testid="terminal-view"] [role="alert"]').count() == 1
+            assert term_cmd.input_value() == "echo SHOULD_RECOVER_DRAFT"
+
+            # Editing Terminal 1 clears its alert; now submit a command whose server response executes once then drops mid-flight
+            page.evaluate("() => { window.__termHoldAndDropInput = true; window.__termDropInputReject = null; window.__termFailedInputCount = 0; }")
+            term_cmd.fill("printf '%s_%s\\n' EXEC ONCE_A")
+            assert page.locator('[data-testid="terminal-view"] [role="alert"]').count() == 0, (
+                "Editing Terminal 1 draft did not clear its input error alert!"
+            )
+            page.locator('[data-testid="terminal-view"] form button[type="submit"]').click()
+            page.wait_for_function("() => window.__termDropInputReject !== null", timeout=5000)
+
+            # Switch to Terminal 2, enter a draft, then drop Terminal 1's response
+            term2_tab.click()
+            page.wait_for_function(
+                "() => document.querySelector('[data-testid=\"terminal-status\"]')?.textContent === 'connected'",
+                timeout=5000,
+            )
+            term_cmd.fill("draft for B")
+            page.evaluate("() => { window.__termDropInputReject(); }")
+            page.wait_for_timeout(150)
+            assert term_cmd.input_value() == "draft for B", "Terminal 2 draft was altered by Terminal 1 failure!"
+            assert page.locator('[data-testid="terminal-view"] [role="alert"]').count() == 0, (
+                "Terminal 1 delayed input failure leaked alert onto Terminal 2!"
+            )
+
+            # Switch back to Terminal 1 -> MUST show both recovered draft AND delivery-unknown alert, and command executed once!
+            term1_tab.click()
+            page.wait_for_function(
+                "() => (document.querySelector('[data-testid=\"terminal-output\"]')?.textContent || '').includes('EXEC_ONCE_A')",
+                timeout=5000,
+            )
+            assert term_cmd.input_value() == "printf '%s_%s\\n' EXEC ONCE_A", (
+                f"Terminal 1 draft not recovered: {term_cmd.input_value()!r}"
+            )
+            t1_alert = page.locator('[data-testid="terminal-view"] [role="alert"]')
+            assert t1_alert.count() == 1, "Terminal 1 delivery-unknown alert disappeared after switching back!"
+            assert "Delivery status is unknown" in t1_alert.inner_text()
+            assert page.evaluate("() => window.__termFailedInputCount") == 1
+            assert page.get_by_test_id("terminal-output").inner_text().count("EXEC_ONCE_A") == 1
+
+            # Switch back to Terminal 2 for Scenario B (delayed resize vs exit 7)
+            term2_tab.click()
+            page.wait_for_function(
+                "() => document.querySelector('[data-testid=\"terminal-status\"]')?.textContent === 'connected'",
+                timeout=5000,
+            )
+            assert term_cmd.input_value() == "draft for B"
+            assert page.locator('[data-testid="terminal-view"] [role="alert"]').count() == 0
 
             # P2 #2 Scenario B: Delayed Resize HTTP response arriving after SSE exit 7 must NOT regress exited -> running!
             page.evaluate("() => { window.__termHoldNextResize = true; window.__termResizeHoldResolve = null; }")

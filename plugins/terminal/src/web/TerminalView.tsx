@@ -34,6 +34,7 @@ export function TerminalView({ token, projectId }: TerminalViewProps) {
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
   const [outputText, setOutputText] = useState("");
   const [draftsBySession, setDraftsBySession] = useState<Record<string, string>>({});
+  const [inputErrorsBySession, setInputErrorsBySession] = useState<Record<string, string>>({});
   const [colsInput, setColsInput] = useState(String(DEFAULT_TERMINAL_COLS));
   const [rowsInput, setRowsInput] = useState(String(DEFAULT_TERMINAL_ROWS));
   const [connState, setConnState] = useState<
@@ -53,10 +54,25 @@ export function TerminalView({ token, projectId }: TerminalViewProps) {
     [sessions, activeSessionId],
   );
   const commandInput = activeSessionId ? (draftsBySession[activeSessionId] ?? "") : "";
+  const displayedError =
+    (activeSessionId ? inputErrorsBySession[activeSessionId] : undefined) ?? errorMessage;
 
-  const setSessionDraft = useCallback((sid: string, value: string) => {
-    setDraftsBySession((prev) => (prev[sid] === value ? prev : { ...prev, [sid]: value }));
+  const clearSessionInputError = useCallback((sid: string) => {
+    setInputErrorsBySession((prev) => {
+      if (!(sid in prev)) return prev;
+      const next = { ...prev };
+      delete next[sid];
+      return next;
+    });
   }, []);
+
+  const setSessionDraft = useCallback(
+    (sid: string, value: string, clearError = true) => {
+      setDraftsBySession((prev) => (prev[sid] === value ? prev : { ...prev, [sid]: value }));
+      if (clearError) clearSessionInputError(sid);
+    },
+    [clearSessionInputError],
+  );
 
   const refreshSessions = useCallback(
     async (wsId: string, expectedSeq: number) => {
@@ -107,6 +123,7 @@ export function TerminalView({ token, projectId }: TerminalViewProps) {
     setSessions([]);
     setActiveSessionId(null);
     setDraftsBySession({});
+    setInputErrorsBySession({});
     setOutputText("");
     setErrorMessage(null);
     setConnState("closed");
@@ -248,11 +265,15 @@ export function TerminalView({ token, projectId }: TerminalViewProps) {
       const expectedSeq = projectSeqRef.current;
       const wsId = workspace.id;
       const sid = activeSessionId;
+      clearSessionInputError(sid);
       setErrorMessage(null);
       const restoreIfEmpty = () => {
         if (options?.restoreDraft === undefined) return;
         const draftToRestore = options.restoreDraft;
         setDraftsBySession((prev) => (prev[sid] ? prev : { ...prev, [sid]: draftToRestore }));
+      };
+      const reportInputError = (message: string) => {
+        setInputErrorsBySession((prev) => ({ ...prev, [sid]: message }));
       };
       try {
         const res = await enqueueTerminalInput(token, sid, () =>
@@ -261,25 +282,25 @@ export function TerminalView({ token, projectId }: TerminalViewProps) {
             json: { data, encoding },
           }),
         );
-        if (projectSeqRef.current !== expectedSeq) return;
+        if (projectSeqRef.current !== expectedSeq || closedIdsRef.current.has(sid)) return;
         if (!res.ok) {
           restoreIfEmpty();
-          setErrorMessage(
+          reportInputError(
             res.status >= 500 || res.status === 429
               ? `Terminal input failed (${res.status}). Delivery status is uncertain; command was not automatically resent.`
               : `Terminal input failed (${res.status})`,
           );
         }
       } catch (err) {
-        if (projectSeqRef.current !== expectedSeq) return;
+        if (projectSeqRef.current !== expectedSeq || closedIdsRef.current.has(sid)) return;
         restoreIfEmpty();
         const reason = err instanceof Error ? err.message : String(err);
-        setErrorMessage(
+        reportInputError(
           `Failed to deliver terminal command (${reason}). Delivery status is unknown; command was not automatically resent.`,
         );
       }
     },
-    [client, token, workspace, activeSessionId],
+    [client, token, workspace, activeSessionId, clearSessionInputError],
   );
 
   const handleResize = useCallback(async () => {
@@ -338,6 +359,7 @@ export function TerminalView({ token, projectId }: TerminalViewProps) {
         closedIdsRef.current.add(sessionId);
         createdIdsRef.current.delete(sessionId);
         clearCachedTerminalSession(token, sessionId);
+        clearSessionInputError(sessionId);
         setDraftsBySession((prev) => {
           if (!(sessionId in prev)) return prev;
           const next = { ...prev };
@@ -356,7 +378,7 @@ export function TerminalView({ token, projectId }: TerminalViewProps) {
         );
       }
     },
-    [client, token, workspace],
+    [client, token, workspace, clearSessionInputError],
   );
 
   if (!projectId) {
@@ -374,7 +396,7 @@ export function TerminalView({ token, projectId }: TerminalViewProps) {
     >
       <TerminalHeader
         workspace={workspace}
-        errorMessage={errorMessage}
+        errorMessage={displayedError}
         sessions={sessions}
         activeSessionId={activeSessionId}
         onCreate={() => void handleCreate()}
