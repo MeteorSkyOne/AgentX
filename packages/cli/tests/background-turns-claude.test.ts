@@ -15,6 +15,7 @@ const logFile = ${JSON.stringify(logFile)};
 const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
 const sid = "claude-bg-sess-" + process.pid;
 let bgTimer = null;
+let interruptMode = "normal";
 
 function emit(obj) {
   process.stdout.write(JSON.stringify(obj) + "\\n");
@@ -42,6 +43,63 @@ rl.on("line", (raw) => {
     if (bgTimer) {
       clearTimeout(bgTimer);
       bgTimer = null;
+    }
+    const mode = interruptMode;
+    interruptMode = "normal";
+    if (mode === "trailing_result") {
+      const batch = [
+        JSON.stringify({
+          type: "control_response",
+          response: { subtype: "success", request_id: msg.request_id },
+        }),
+        JSON.stringify({
+          type: "result",
+          subtype: "error_during_execution",
+          is_error: true,
+          errors: ["interrupted"],
+        }),
+        JSON.stringify({
+          type: "result",
+          subtype: "success",
+          result: "BG_TRAIL_2",
+          session_id: sid,
+        }),
+        JSON.stringify({
+          type: "control_request",
+          request_id: "idle_ask_after_cancel",
+          request: { subtype: "can_use_tool", tool_name: "AskUserQuestion", input: { questions: [] } },
+        }),
+      ].join("\\n") + "\\n";
+      process.stdout.write(batch);
+      return;
+    }
+    if (mode === "trailing_stream") {
+      const batch = [
+        JSON.stringify({
+          type: "control_response",
+          response: { subtype: "success", request_id: msg.request_id },
+        }),
+        JSON.stringify({
+          type: "result",
+          subtype: "error_during_execution",
+          is_error: true,
+          errors: ["interrupted"],
+        }),
+        JSON.stringify({
+          type: "assistant",
+          message: { content: [{ type: "text", text: "BG_TRAIL_UNFINISHED" }] },
+        }),
+      ].join("\\n") + "\\n";
+      process.stdout.write(batch);
+      bgTimer = setTimeout(() => {
+        emit({
+          type: "result",
+          subtype: "success",
+          result: "BG_TRAIL_UNFINISHED",
+          session_id: sid,
+        });
+      }, 200);
+      return;
     }
     emit({
       type: "control_response",
@@ -349,6 +407,99 @@ rl.on("line", (raw) => {
       ].join("\\n") + "\\n";
       process.stdout.write(batch);
     }, 30);
+    return;
+  }
+
+  if (text.includes("PREP_THREE_BG")) {
+    // R4 P1 #1a: FG finishes, then at 80ms result BG1 + assistant BG2, at 110ms result BG2 + idle ask + result BG3!
+    emit({ type: "assistant", message: { content: [{ type: "text", text: "FG:armed_three_bg" }] } });
+    emit({ type: "result", subtype: "success", result: "FG:armed_three_bg", session_id: sid });
+    setTimeout(() => {
+      const b1 = [
+        JSON.stringify({ type: "result", subtype: "success", result: "BG_PREP_1", session_id: sid }),
+        JSON.stringify({
+          type: "assistant",
+          message: { content: [{ type: "text", text: "BG_PREP_2" }] },
+        }),
+      ].join("\\n") + "\\n";
+      process.stdout.write(b1);
+    }, 80);
+    setTimeout(() => {
+      const b2 = [
+        JSON.stringify({ type: "result", subtype: "success", result: "BG_PREP_2", session_id: sid }),
+        JSON.stringify({
+          type: "control_request",
+          request_id: "idle_ask_between_prep_bg",
+          request: { subtype: "can_use_tool", tool_name: "AskUserQuestion", input: { questions: [] } },
+        }),
+        JSON.stringify({ type: "result", subtype: "success", result: "BG_PREP_3", session_id: sid }),
+      ].join("\\n") + "\\n";
+      process.stdout.write(b2);
+    }, 110);
+    return;
+  }
+
+  if (text.includes("PREP_TWO_COMPLETE_AND_STREAMING")) {
+    // R4 P1 #1b: At 80ms result BG1 + assistant BG2; at 110ms result BG2 + unfinished assistant BG3!
+    emit({ type: "assistant", message: { content: [{ type: "text", text: "FG:armed_two_plus_stream" }] } });
+    emit({ type: "result", subtype: "success", result: "FG:armed_two_plus_stream", session_id: sid });
+    setTimeout(() => {
+      const b1 = [
+        JSON.stringify({ type: "result", subtype: "success", result: "BG_MIX_PREP_1", session_id: sid }),
+        JSON.stringify({
+          type: "assistant",
+          message: { content: [{ type: "text", text: "BG_MIX_PREP_2" }] },
+        }),
+      ].join("\\n") + "\\n";
+      process.stdout.write(b1);
+    }, 80);
+    setTimeout(() => {
+      const b2 = [
+        JSON.stringify({ type: "result", subtype: "success", result: "BG_MIX_PREP_2", session_id: sid }),
+        JSON.stringify({
+          type: "assistant",
+          message: { content: [{ type: "text", text: "BG_MIX_PREP_3_UNFINISHED" }] },
+        }),
+      ].join("\\n") + "\\n";
+      process.stdout.write(b2);
+      bgTimer = setTimeout(() => {
+        emit({ type: "result", subtype: "success", result: "BG_MIX_PREP_3_UNFINISHED", session_id: sid });
+      }, 3000);
+    }, 110);
+    return;
+  }
+
+  if (text.includes("TRAIL_RES_ON_CANCEL")) {
+    // R4 P1 #2a: Streaming BG1; when interrupted, emits interrupted result + trailing result BG2 + idle ask in one write!
+    emit({ type: "assistant", message: { content: [{ type: "text", text: "FG:trail_res" }] } });
+    emit({ type: "result", subtype: "success", result: "FG:trail_res", session_id: sid });
+    interruptMode = "trailing_result";
+    setTimeout(() => {
+      emit({
+        type: "assistant",
+        message: { content: [{ type: "text", text: "BG_CANCEL_TRAIL_START" }] },
+      });
+      bgTimer = setTimeout(() => {
+        emit({ type: "result", subtype: "success", result: "BG_SHOULD_BE_CANCELED", session_id: sid });
+      }, 4000);
+    }, 40);
+    return;
+  }
+
+  if (text.includes("TRAIL_STREAM_ON_CANCEL")) {
+    // R4 P1 #2b: Streaming BG1; when interrupted, emits interrupted result + unfinished assistant BG2 in one write!
+    emit({ type: "assistant", message: { content: [{ type: "text", text: "FG:trail_stream" }] } });
+    emit({ type: "result", subtype: "success", result: "FG:trail_stream", session_id: sid });
+    interruptMode = "trailing_stream";
+    setTimeout(() => {
+      emit({
+        type: "assistant",
+        message: { content: [{ type: "text", text: "BG_CANCEL_STREAM_START" }] },
+      });
+      bgTimer = setTimeout(() => {
+        emit({ type: "result", subtype: "success", result: "BG_SHOULD_BE_CANCELED", session_id: sid });
+      }, 4000);
+    }, 40);
     return;
   }
 
@@ -1206,6 +1357,289 @@ describe("M2 Batch 3c: Kernel + Claude persistent Background Turns integration (
           .map((e) => e.pid),
       );
       expect(pidsR3.size).toBe(1);
+    } finally {
+      await kernel.shutdown().catch(() => {});
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  test("Batch 3c R4 regressions: 3 consecutive BG turns during foreground preparing, and trailing completed/streaming stdout after cancel synchronization", async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), "agentx-claude-bg-r4-"));
+    const logFile = join(tmpDir, "claude-bg-r4.log");
+    const mockCmd = writeMockClaudeBgScript(tmpDir, logFile);
+    const kernel = createKernel({ dbPath: ":memory:", setupToken: "tok-cbg-r4" });
+    kernel.engine.register(
+      createClaudeRuntimePlugin({
+        command: mockCmd,
+        interruptTimeoutMs: 500,
+      }),
+    );
+
+    try {
+      await kernel.start();
+      const { user, org, token } = await kernel.auth.setupAdmin({
+        setupToken: "tok-cbg-r4",
+        username: "admin",
+        displayName: "Admin",
+        password: "password123",
+      });
+      const headers = { authorization: `Bearer ${token}`, "content-type": "application/json" };
+      const ws = kernel.chat.createWorkspace({
+        orgId: org.id,
+        name: "WS",
+        path: tmpDir,
+        createdBy: user.id,
+      });
+      const prj = kernel.chat.createProject({
+        orgId: org.id,
+        name: "Prj",
+        workspaceId: ws.id,
+        createdBy: user.id,
+      });
+      const ch = kernel.chat.createChannel({
+        orgId: org.id,
+        projectId: prj.id,
+        type: "text",
+        name: "claude-bg-r4",
+      });
+      const agent = kernel.chat.createAgent({
+        orgId: org.id,
+        kind: "claude",
+        name: "ClaudeR4",
+        handle: "clauder4",
+        configWorkspaceId: ws.id,
+        defaultWorkspaceId: ws.id,
+      });
+      kernel.chat.setConversationMembers("channel", ch.id, [{ agentId: agent.id }]);
+
+      const sendMsg = async (body: string): Promise<{ id: string }> => {
+        const res = await kernel.httpApp.request(
+          `/api/core/conversations/channel/${ch.id}/messages`,
+          { method: "POST", headers, body: JSON.stringify({ body }) },
+        );
+        expect(res.status).toBe(201);
+        return (await res.json()) as { id: string };
+      };
+
+      const waitForMsgBody = (body: string) =>
+        new Promise<void>((resolve, reject) => {
+          const timer = setTimeout(
+            () => reject(new Error(`Timed out waiting for "${body}"`)),
+            3_000,
+          );
+          const unsub = kernel.engine.events.subscribe("message.created", `r4-${body}`, (raw) => {
+            const msg = (raw as { message?: { body?: string } }).message;
+            if (msg?.body === body) {
+              clearTimeout(timer);
+              unsub();
+              resolve();
+            }
+          });
+        });
+
+      const waitForDelta = (needle: string) =>
+        new Promise<void>((resolve, reject) => {
+          const timer = setTimeout(
+            () => reject(new Error(`Timed out waiting for delta "${needle}"`)),
+            3_000,
+          );
+          const unsub = kernel.engine.events.subscribe("run.delta", `r4-d-${needle}`, (raw) => {
+            const text = (raw as { text?: string }).text ?? "";
+            if (text.includes(needle)) {
+              clearTimeout(timer);
+              unsub();
+              resolve();
+            }
+          });
+        });
+
+      const inputRequests: unknown[] = [];
+      const unsubAsk = kernel.engine.events.subscribe("run.input_request", "r4-ask", (ev) => {
+        inputRequests.push(ev);
+      });
+
+      let delayNextStartMs = 0;
+      const unsubSlowStart = kernel.engine.events.subscribe(
+        "run.started",
+        "r4-slow-start",
+        async () => {
+          if (delayNextStartMs > 0) {
+            const ms = delayNextStartMs;
+            delayNextStartMs = 0;
+            await Bun.sleep(ms);
+          }
+        },
+      );
+
+      // --- R4 P1 #1a: 3 consecutive BG turns (80ms: BG1+BG2_a, 110ms: BG2_r+idleAsk+BG3_r) during 175ms preparing ---
+      await sendMsg("PREP_THREE_BG");
+      expect(await kernel.orchestrator.waitForIdle(2_000)).toBe(true);
+      const bgPrep3Seen = waitForMsgBody("BG_PREP_3");
+      delayNextStartMs = 175;
+      const mNext1a = await sendMsg("NEXT_R4_1A");
+      const mThird1a = await sendMsg("THIRD_R4_1A");
+      await bgPrep3Seen;
+      expect(await kernel.orchestrator.waitForIdle(3_000)).toBe(true);
+
+      const msgs1a = kernel.chat.listMessages("channel", ch.id);
+      const bg1a = msgs1a.find((m) => m.body === "BG_PREP_1");
+      const bg2a = msgs1a.find((m) => m.body === "BG_PREP_2");
+      const bg3a = msgs1a.find((m) => m.body === "BG_PREP_3");
+      const fgNext1a = msgs1a.find((m) => m.body === "FG_ECHO:NEXT_R4_1A");
+      const fgThird1a = msgs1a.find((m) => m.body === "FG_ECHO:THIRD_R4_1A");
+
+      expect(bg1a?.replyToId).toBeNull();
+      expect(bg2a?.replyToId).toBeNull();
+      expect(bg3a?.replyToId).toBeNull();
+      expect((bg1a?.metadata as { backgroundTurn?: boolean } | undefined)?.backgroundTurn).toBe(
+        true,
+      );
+      expect((bg2a?.metadata as { backgroundTurn?: boolean } | undefined)?.backgroundTurn).toBe(
+        true,
+      );
+      expect((bg3a?.metadata as { backgroundTurn?: boolean } | undefined)?.backgroundTurn).toBe(
+        true,
+      );
+      expect(msgs1a.findIndex((m) => m.body === "BG_PREP_1")).toBeLessThan(
+        msgs1a.findIndex((m) => m.body === "BG_PREP_2"),
+      );
+      expect(msgs1a.findIndex((m) => m.body === "BG_PREP_2")).toBeLessThan(
+        msgs1a.findIndex((m) => m.body === "BG_PREP_3"),
+      );
+      expect(fgNext1a?.replyToId).toBe(mNext1a.id);
+      expect(
+        (fgNext1a?.metadata as { backgroundTurn?: boolean } | undefined)?.backgroundTurn,
+      ).toBeUndefined();
+      expect(fgThird1a?.replyToId).toBe(mThird1a.id);
+      expect(
+        (fgThird1a?.metadata as { backgroundTurn?: boolean } | undefined)?.backgroundTurn,
+      ).toBeUndefined();
+
+      // Same single PID reused across PREP_THREE_BG, NEXT_R4_1A, and THIRD_R4_1A!
+      const pidsAfter1a = new Set(
+        readFileSync(logFile, "utf8")
+          .trim()
+          .split("\n")
+          .map((l) => JSON.parse(l) as { pid: number; kind: string })
+          .filter((e) => e.kind === "user")
+          .map((e) => e.pid),
+      );
+      expect(pidsAfter1a.size).toBe(1);
+
+      // --- R4 P1 #2a: Interrupt confirmation + trailing result BG2 + idle AskUserQuestion in SAME stdout.write ---
+      const canceledEvents: unknown[] = [];
+      const unsubCancel = kernel.engine.events.subscribe("run.canceled", "r4-cancel", (ev) => {
+        canceledEvents.push(ev);
+      });
+      const trailStart = waitForDelta("BG_CANCEL_TRAIL_START");
+      await sendMsg("TRAIL_RES_ON_CANCEL");
+      await trailStart;
+      const cancelRes1 = await kernel.httpApp.request(
+        `/api/core/conversations/channel/${ch.id}/cancel`,
+        { method: "POST", headers, body: JSON.stringify({ agentId: agent.id }) },
+      );
+      expect(cancelRes1.status).toBe(200);
+      expect(await kernel.orchestrator.waitForIdle(2_000)).toBe(true);
+      expect(canceledEvents.length).toBeGreaterThanOrEqual(1);
+
+      const mNext2a = await sendMsg("NEXT_R4_2A");
+      expect(await kernel.orchestrator.waitForIdle(2_000)).toBe(true);
+      const mThird2a = await sendMsg("THIRD_R4_2A");
+      expect(await kernel.orchestrator.waitForIdle(2_000)).toBe(true);
+
+      const msgs2a = kernel.chat.listMessages("channel", ch.id);
+      expect(msgs2a.some((m) => m.body === "BG_TRAIL_2")).toBe(false);
+      const fgNext2a = msgs2a.find((m) => m.body === "FG_ECHO:NEXT_R4_2A");
+      const fgThird2a = msgs2a.find((m) => m.body === "FG_ECHO:THIRD_R4_2A");
+      expect(fgNext2a?.replyToId).toBe(mNext2a.id);
+      expect(
+        (fgNext2a?.metadata as { backgroundTurn?: boolean } | undefined)?.backgroundTurn,
+      ).toBeUndefined();
+      expect(fgThird2a?.replyToId).toBe(mThird2a.id);
+      expect(
+        (fgThird2a?.metadata as { backgroundTurn?: boolean } | undefined)?.backgroundTurn,
+      ).toBeUndefined();
+
+      // Still the exact same single PID through 1a AND 2a!
+      const logEntries2a = readFileSync(logFile, "utf8")
+        .trim()
+        .split("\n")
+        .map(
+          (l) =>
+            JSON.parse(l) as {
+              pid: number;
+              kind: string;
+              response?: { request_id?: string; response?: { behavior?: string } };
+            },
+        );
+      const pidsAfter2a = new Set(logEntries2a.filter((e) => e.kind === "user").map((e) => e.pid));
+      expect(pidsAfter2a.size).toBe(1);
+      // Both idle AskUserQuestion control_requests were answered with deny and never surfaced to UI!
+      expect(inputRequests).toHaveLength(0);
+      expect(
+        logEntries2a.find(
+          (e) =>
+            e.kind === "control_response" && e.response?.request_id === "idle_ask_between_prep_bg",
+        )?.response?.response?.behavior,
+      ).toBe("deny");
+      expect(
+        logEntries2a.find(
+          (e) =>
+            e.kind === "control_response" && e.response?.request_id === "idle_ask_after_cancel",
+        )?.response?.response?.behavior,
+      ).toBe("deny");
+
+      // --- R4 P1 #1b: 2 completed BG turns + 1 unfinished streaming BG3 during 175ms preparing -> detach 1&2, recycle 3 ---
+      await sendMsg("PREP_TWO_COMPLETE_AND_STREAMING");
+      expect(await kernel.orchestrator.waitForIdle(2_000)).toBe(true);
+      const mixPrep2Seen = waitForMsgBody("BG_MIX_PREP_2");
+      delayNextStartMs = 175;
+      const mNext1b = await sendMsg("NEXT_R4_1B");
+      const mThird1b = await sendMsg("THIRD_R4_1B");
+      await mixPrep2Seen;
+      expect(await kernel.orchestrator.waitForIdle(3_000)).toBe(true);
+
+      const msgs1b = kernel.chat.listMessages("channel", ch.id);
+      expect(msgs1b.find((m) => m.body === "BG_MIX_PREP_1")?.replyToId).toBeNull();
+      expect(msgs1b.find((m) => m.body === "BG_MIX_PREP_2")?.replyToId).toBeNull();
+      expect(msgs1b.some((m) => m.body === "BG_MIX_PREP_3_UNFINISHED")).toBe(false);
+      expect(msgs1b.find((m) => m.body === "FG_ECHO:NEXT_R4_1B")?.replyToId).toBe(mNext1b.id);
+      expect(msgs1b.find((m) => m.body === "FG_ECHO:THIRD_R4_1B")?.replyToId).toBe(mThird1b.id);
+
+      // --- R4 P1 #2b: Interrupt confirmation + trailing UNFINISHED streaming BG2 -> recycle dirty process ---
+      const trailStreamStart = waitForDelta("BG_CANCEL_STREAM_START");
+      await sendMsg("TRAIL_STREAM_ON_CANCEL");
+      await trailStreamStart;
+      const cancelRes2 = await kernel.httpApp.request(
+        `/api/core/conversations/channel/${ch.id}/cancel`,
+        { method: "POST", headers, body: JSON.stringify({ agentId: agent.id }) },
+      );
+      expect(cancelRes2.status).toBe(200);
+      expect(await kernel.orchestrator.waitForIdle(2_000)).toBe(true);
+
+      const mNext2b = await sendMsg("NEXT_R4_2B");
+      expect(await kernel.orchestrator.waitForIdle(2_000)).toBe(true);
+      const mThird2b = await sendMsg("THIRD_R4_2B");
+      expect(await kernel.orchestrator.waitForIdle(2_000)).toBe(true);
+      // Wait past the old process's 200ms timer to prove it was killed & never leaked!
+      await Bun.sleep(250);
+
+      const msgs2b = kernel.chat.listMessages("channel", ch.id);
+      expect(msgs2b.some((m) => m.body === "BG_TRAIL_UNFINISHED")).toBe(false);
+      const fgNext2b = msgs2b.find((m) => m.body === "FG_ECHO:NEXT_R4_2B");
+      const fgThird2b = msgs2b.find((m) => m.body === "FG_ECHO:THIRD_R4_2B");
+      expect(fgNext2b?.replyToId).toBe(mNext2b.id);
+      expect(
+        (fgNext2b?.metadata as { backgroundTurn?: boolean } | undefined)?.backgroundTurn,
+      ).toBeUndefined();
+      expect(fgThird2b?.replyToId).toBe(mThird2b.id);
+      expect(
+        (fgThird2b?.metadata as { backgroundTurn?: boolean } | undefined)?.backgroundTurn,
+      ).toBeUndefined();
+
+      unsubCancel();
+      unsubSlowStart();
+      unsubAsk();
     } finally {
       await kernel.shutdown().catch(() => {});
       rmSync(tmpDir, { recursive: true, force: true });

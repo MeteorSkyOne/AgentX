@@ -109,24 +109,139 @@ export function getOrStartLineStream(
   return stream;
 }
 
+function parseJsonObject(raw: string): Record<string, unknown> | null {
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (typeof parsed !== "object" || parsed === null) return null;
+    return parsed as Record<string, unknown>;
+  } catch {
+    return null;
+  }
+}
+
 function findFirstTerminalResultIndex(lines: readonly string[]): number {
   for (let i = 0; i < lines.length; i++) {
     const raw = lines[i];
     if (!raw) continue;
-    try {
-      const parsed: unknown = JSON.parse(raw);
-      if (
-        typeof parsed === "object" &&
-        parsed !== null &&
-        (parsed as Record<string, unknown>).type === "result"
-      ) {
-        return i;
-      }
-    } catch {
-      // Ignore malformed JSON line.
+    const parsed = parseJsonObject(raw);
+    if (parsed?.type === "result") {
+      return i;
     }
   }
   return -1;
+}
+
+function respondToIdleControlRequest(
+  managed: ManagedProcess,
+  payload: Record<string, unknown>,
+): void {
+  if (payload.type !== "control_request") return;
+  const requestId = typeof payload.request_id === "string" ? payload.request_id : "";
+  if (!requestId || !managed.isAlive) return;
+
+  const request =
+    typeof payload.request === "object" && payload.request !== null
+      ? (payload.request as Record<string, unknown>)
+      : {};
+  const toolName = typeof request.tool_name === "string" ? request.tool_name : "";
+
+  const inner =
+    toolName === "AskUserQuestion"
+      ? {
+          behavior: "deny",
+          message:
+            "No interactive user is available for a background subagent. Continue with your best judgement.",
+        }
+      : { behavior: "allow" };
+
+  const response = `${JSON.stringify({
+    type: "control_response",
+    response: {
+      subtype: "success",
+      request_id: requestId,
+      response: inner,
+    },
+  })}\n`;
+
+  try {
+    managed.proc.stdin.write(response);
+    void managed.proc.stdin.flush();
+  } catch {
+    // Ignore broken stdin if process exited concurrently.
+  }
+}
+
+function filterCompletedTurnLines(managed: ManagedProcess, lines: string[]): string[] {
+  const kept: string[] = [];
+  for (const line of lines) {
+    const payload = parseJsonObject(line);
+    if (payload?.type === "control_request") {
+      respondToIdleControlRequest(managed, payload);
+      continue;
+    }
+    kept.push(line);
+  }
+  return kept;
+}
+
+/**
+ * Drains `stream.lines` completely before handing the process to a foreground turn or releasing
+ * after cancel:
+ * - Completed turns (up through their terminal `result`) are either detached into
+ *   `DetachedBackgroundQueue` (`mode="detach"`) or discarded (`mode="discard"`), in arrival order.
+ * - Idle `control_request` lines are answered with the idle policy; stray non-turn lines are dropped.
+ * - Any unfinished streaming turn without a matching `result` kills the process synchronously and
+ *   schedules a recycle so dirty stdout can never contaminate the next turn.
+ */
+export function flushBufferedLines(
+  managed: ManagedProcess,
+  stream: SharedLineStream,
+  mode: "detach" | "discard",
+): Promise<void> | null {
+  stream.streamingOfferDeferred = false;
+  if (!managed.isAlive) {
+    stream.lines.length = 0;
+    return null;
+  }
+
+  while (stream.lines.length > 0) {
+    const raw = stream.lines[0];
+    if (!raw) {
+      stream.lines.shift();
+      continue;
+    }
+    const payload = parseJsonObject(raw);
+    if (!payload) {
+      stream.lines.shift();
+      continue;
+    }
+    if (typeof payload.session_id === "string" && payload.session_id.trim()) {
+      stream.sessionId = payload.session_id.trim();
+    }
+
+    if (startsClaudeBackgroundTurn(payload)) {
+      const resultIdx = findFirstTerminalResultIndex(stream.lines);
+      if (resultIdx >= 0) {
+        const completedLines = filterCompletedTurnLines(
+          managed,
+          stream.lines.splice(0, resultIdx + 1),
+        );
+        if (mode === "detach" && stream.detachedTurns && completedLines.length > 0) {
+          stream.detachedTurns.enqueue(managed.key, completedLines);
+        }
+        continue;
+      }
+      stream.lines.length = 0;
+      void managed.kill();
+      return stream.onRecycle();
+    }
+
+    stream.lines.shift();
+    if (payload.type === "control_request") {
+      respondToIdleControlRequest(managed, payload);
+    }
+  }
+  return null;
 }
 
 export function discardOrRecycleUnadoptedTurn(
@@ -198,30 +313,20 @@ export function offerPendingBackgroundTurns(
 }
 
 /**
- * Resolves a pending background claim when a foreground turn is about to acquire the process:
- * detaches any already-completed buffered turn so it is preserved, or recycles an unfinished stream.
+ * Resolves any pending background claim (or unconsumed idle buffer) before a foreground turn
+ * acquires the process: detaches all already-completed buffered turns in order, answers idle
+ * control requests, and recycles the process if an unfinished streaming turn remains.
  */
 export function clearPendingClaimForForegroundTurn(
   managed: ManagedProcess,
   stream: SharedLineStream,
 ): void {
-  if (!managed.hasPendingBackgroundClaim) return;
-  stream.streamingOfferDeferred = false;
-  const resultIdx = findFirstTerminalResultIndex(stream.lines);
-  if (resultIdx >= 0 && stream.detachedTurns) {
-    const completedLines = stream.lines.splice(0, resultIdx + 1);
-    stream.detachedTurns.enqueue(managed.key, completedLines);
+  if (managed.isBusy && !managed.hasPendingBackgroundClaim) return;
+  if (!managed.hasPendingBackgroundClaim && stream.lines.length === 0) return;
+  void flushBufferedLines(managed, stream, "detach");
+  if (managed.hasPendingBackgroundClaim) {
     managed.abandonBackgroundClaim();
-    if (stream.lines.length > 0 && findFirstTerminalResultIndex(stream.lines) < 0) {
-      // Another unfinished turn remains behind it: recycle to keep foreground stdout clean.
-      stream.lines.length = 0;
-      void managed.kill();
-      void stream.onRecycle();
-    }
-    return;
   }
-  discardOrRecycleUnadoptedTurn(managed, stream);
-  managed.abandonBackgroundClaim();
 }
 
 /**
@@ -232,14 +337,7 @@ export function abandonPendingClaudeBackgroundTurn(managed: ManagedProcess): voi
   if (!managed.hasPendingBackgroundClaim) return;
   const stream = getExistingLineStream(managed);
   if (stream) {
-    stream.streamingOfferDeferred = false;
-    while (findFirstTerminalResultIndex(stream.lines) >= 0) {
-      const idx = findFirstTerminalResultIndex(stream.lines);
-      stream.lines.splice(0, idx + 1);
-    }
-    if (stream.lines.length > 0) {
-      discardOrRecycleUnadoptedTurn(managed, stream);
-    }
+    void flushBufferedLines(managed, stream, "discard");
   }
   managed.abandonBackgroundClaim();
 }
@@ -273,14 +371,8 @@ export function handleIdleClaudeLine(
   stream: SharedLineStream,
   line: string,
 ): void {
-  let payload: Record<string, unknown>;
-  try {
-    const parsed: unknown = JSON.parse(line);
-    if (typeof parsed !== "object" || parsed === null) return;
-    payload = parsed as Record<string, unknown>;
-  } catch {
-    return;
-  }
+  const payload = parseJsonObject(line);
+  if (!payload) return;
 
   if (typeof payload.session_id === "string" && payload.session_id.trim()) {
     stream.sessionId = payload.session_id.trim();
@@ -292,8 +384,13 @@ export function handleIdleClaudeLine(
     stream.lines.unshift(line);
     const resultIdx = findFirstTerminalResultIndex(stream.lines);
     if (resultIdx >= 0 && stream.detachedTurns) {
-      const completedLines = stream.lines.splice(0, resultIdx + 1);
-      stream.detachedTurns.enqueue(managed.key, completedLines);
+      const completedLines = filterCompletedTurnLines(
+        managed,
+        stream.lines.splice(0, resultIdx + 1),
+      );
+      if (completedLines.length > 0) {
+        stream.detachedTurns.enqueue(managed.key, completedLines);
+      }
       return;
     }
     // Remove temporary unshift before taking a timed claim for an in-flight streaming turn.
@@ -329,38 +426,5 @@ export function handleIdleClaudeLine(
     }
   }
 
-  if (payload.type !== "control_request") return;
-  const requestId = typeof payload.request_id === "string" ? payload.request_id : "";
-  if (!requestId || !managed.isAlive) return;
-
-  const request =
-    typeof payload.request === "object" && payload.request !== null
-      ? (payload.request as Record<string, unknown>)
-      : {};
-  const toolName = typeof request.tool_name === "string" ? request.tool_name : "";
-
-  const inner =
-    toolName === "AskUserQuestion"
-      ? {
-          behavior: "deny",
-          message:
-            "No interactive user is available for a background subagent. Continue with your best judgement.",
-        }
-      : { behavior: "allow" };
-
-  const response = `${JSON.stringify({
-    type: "control_response",
-    response: {
-      subtype: "success",
-      request_id: requestId,
-      response: inner,
-    },
-  })}\n`;
-
-  try {
-    managed.proc.stdin.write(response);
-    void managed.proc.stdin.flush();
-  } catch {
-    // Ignore broken stdin if process exited concurrently.
-  }
+  respondToIdleControlRequest(managed, payload);
 }

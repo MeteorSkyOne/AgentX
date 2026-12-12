@@ -5,10 +5,12 @@ import type {
   RuntimeInput,
 } from "@agentx/plugin-sdk";
 import {
+  abandonPendingClaudeBackgroundTurn,
   type ClaudeBackgroundTurnOffer,
   clearPendingClaimForForegroundTurn,
   type DetachedBackgroundQueue,
   drainIdleBufferedLines,
+  flushBufferedLines,
   getOrStartLineStream,
   type LineReadResult,
   offerPendingBackgroundTurns,
@@ -101,13 +103,7 @@ export class ClaudePersistentSession implements AgentSessionHandle {
     const combinedSignal = signal
       ? AbortSignal.any([signal, this.closeAbort.signal])
       : this.closeAbort.signal;
-    const promise = this.runTurn(input, combinedSignal).finally(() => {
-      if (this.activeSendPromise === promise) {
-        this.activeSendPromise = null;
-      }
-    });
-    this.activeSendPromise = promise;
-    return promise;
+    return this.trackActiveSend(this.runTurn(input, combinedSignal));
   }
 
   async adoptBackgroundTurn(signal?: AbortSignal): Promise<void> {
@@ -119,17 +115,13 @@ export class ClaudePersistentSession implements AgentSessionHandle {
     if (detachedLines !== null) {
       if (combinedSignal.aborted) {
         this.options.detachedTurns?.clearKey(this.managed.key);
+        abandonPendingClaudeBackgroundTurn(this.managed);
         throw new Error("Background turn adoption aborted");
       }
       // Defer by one microtask so host adoption state commits before any next-turn offer fires.
-      const promise = Promise.resolve()
-        .then(() => this.consumeDetachedTurnLines(detachedLines, combinedSignal))
-        .finally(() => {
-          if (this.activeSendPromise === promise) {
-            this.activeSendPromise = null;
-          }
-        });
-      this.activeSendPromise = promise;
+      this.trackActiveSend(
+        Promise.resolve().then(() => this.consumeDetachedTurnLines(detachedLines, combinedSignal)),
+      );
       return;
     }
 
@@ -141,20 +133,24 @@ export class ClaudePersistentSession implements AgentSessionHandle {
     if (combinedSignal.aborted) {
       this.options.detachedTurns?.clearKey(this.managed.key);
       this.stream.lines.length = 0;
+      void this.managed.kill();
       releaseTurn();
       await this.onRecycle(this.managed);
       throw new Error("Background turn adoption aborted");
     }
 
     // Defer by one microtask so host adoption state commits before a result-only turn completes.
-    const promise = Promise.resolve()
-      .then(() => this.consumeTurnStream(releaseTurn, combinedSignal, false))
-      .finally(() => {
-        if (this.activeSendPromise === promise) {
-          this.activeSendPromise = null;
-        }
-      });
+    this.trackActiveSend(
+      Promise.resolve().then(() => this.consumeTurnStream(releaseTurn, combinedSignal, false)),
+    );
+  }
+
+  private trackActiveSend(task: Promise<void>): Promise<void> {
+    const promise = task.finally(() => {
+      if (this.activeSendPromise === promise) this.activeSendPromise = null;
+    });
     this.activeSendPromise = promise;
+    return promise;
   }
 
   private async consumeDetachedTurnLines(lines: string[], signal: AbortSignal): Promise<void> {
@@ -188,6 +184,7 @@ export class ClaudePersistentSession implements AgentSessionHandle {
     } finally {
       if (canceled || signal.aborted) {
         this.options.detachedTurns?.clearKey(this.managed.key);
+        abandonPendingClaudeBackgroundTurn(this.managed);
       } else {
         offerPendingBackgroundTurns(this.managed, this.stream);
         drainIdleBufferedLines(this.managed, this.stream);
@@ -319,10 +316,13 @@ export class ClaudePersistentSession implements AgentSessionHandle {
       }
     } finally {
       this.pendingControls.clear();
-      releaseTurn();
       if (signal.aborted) {
         this.options.detachedTurns?.clearKey(this.managed.key);
+        const recycle = flushBufferedLines(this.managed, this.stream, "discard");
+        releaseTurn();
+        if (recycle) await recycle;
       } else {
+        releaseTurn();
         drainIdleBufferedLines(this.managed, this.stream);
       }
     }
