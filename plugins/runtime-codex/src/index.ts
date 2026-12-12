@@ -63,7 +63,7 @@ export function createCodexRuntimePlugin(options: CodexRuntimeOptions = {}) {
             throw err;
           }
 
-          const prev = req.previousSessionId?.trim();
+          const prev = req.freshContext ? "" : req.previousSessionId?.trim();
           const resumedThreadId = prev && !prev.startsWith("codex:") ? prev : undefined;
           return new CodexPersistentSession(managed, rpc, {
             req,

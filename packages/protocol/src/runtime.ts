@@ -34,6 +34,7 @@ export const StartSessionRequestSchema = z.object({
   env: z.record(z.string()).default({}),
   sessionKey: z.string(),
   previousSessionId: z.string().optional(),
+  freshContext: z.boolean().optional(),
   runtimeConfig: z.record(z.unknown()).default({}),
 });
 export type StartSessionRequest = z.infer<typeof StartSessionRequestSchema>;

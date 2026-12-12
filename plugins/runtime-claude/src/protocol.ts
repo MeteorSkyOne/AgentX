@@ -77,7 +77,7 @@ export function buildClaudeArgs(
     }
   }
 
-  const prev = req.previousSessionId?.trim();
+  const prev = req.freshContext ? "" : req.previousSessionId?.trim();
   if (prev && !prev.startsWith("claude:")) {
     args.push("--resume", prev);
   }

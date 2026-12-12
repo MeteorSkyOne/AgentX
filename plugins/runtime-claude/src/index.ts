@@ -142,9 +142,27 @@ export function createClaudeRuntimePlugin(options: ClaudeRuntimeOptions = {}) {
           }
           return registry.readOutput(taskId);
         },
-        async startSession(req: StartSessionRequest) {
+        async startSession(req: StartSessionRequest, signal?: AbortSignal) {
           if (quiesced) {
             throw new Error("Claude runtime plugin is draining; refusing new session");
+          }
+          if (signal?.aborted) {
+            throw signal.reason instanceof Error
+              ? signal.reason
+              : new Error("Claude startSession aborted");
+          }
+          if (req.freshContext) {
+            detachedTurns.clearKey(req.sessionKey);
+            const existing = pool.get(req.sessionKey);
+            if (existing) {
+              getExistingClaudeTaskRegistry(existing)?.processExited();
+              await pool.remove(req.sessionKey, existing);
+            }
+            if (signal?.aborted) {
+              throw signal.reason instanceof Error
+                ? signal.reason
+                : new Error("Claude startSession aborted");
+            }
           }
           const args = buildClaudeArgs(req, options);
           const signature = computeClaudeSignature(req);
@@ -159,7 +177,7 @@ export function createClaudeRuntimePlugin(options: ClaudeRuntimeOptions = {}) {
             return proc;
           };
           const managed = await acquireManaged();
-          const prev = req.previousSessionId?.trim();
+          const prev = req.freshContext ? "" : req.previousSessionId?.trim();
           const resumedWithId = prev && !prev.startsWith("claude:") ? prev : undefined;
           return new ClaudePersistentSession(managed, {
             fallbackSessionId: resumedWithId || `claude:${req.sessionKey}`,

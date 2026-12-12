@@ -80,7 +80,9 @@ export function createPiRuntimePlugin(options: PiRuntimeOptions = {}) {
               : new Error("Pi startSession aborted");
           }
           const key = req.sessionKey || req.agentId;
-          const prevSessionId = usablePreviousPiSessionId(req.previousSessionId, req.workspacePath);
+          const prevSessionId = req.freshContext
+            ? ""
+            : usablePreviousPiSessionId(req.previousSessionId, req.workspacePath);
           const startSessionId = prevSessionId || newPiSessionId();
           const signature = computePiSignature(req, options, extensionPath);
           const args = buildPiArgs(req, startSessionId, options, extensionPath);
@@ -115,7 +117,7 @@ export function createPiRuntimePlugin(options: PiRuntimeOptions = {}) {
           return new PiPersistentSession(managed, rpc, {
             req,
             sessionId: encodePiProviderSessionId(effectiveRawSessionId, req.workspacePath),
-            needsNewSession: wasAlreadyReady && prevSessionId === "",
+            needsNewSession: wasAlreadyReady && (Boolean(req.freshContext) || prevSessionId === ""),
             extensionEnabled: Boolean(extensionPath),
             interruptTimeoutMs,
             statsTimeoutMs,

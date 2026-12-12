@@ -65,10 +65,9 @@ export function createAgyRuntimePlugin(options: AgyRuntimeOptions = {}) {
               : new Error("Antigravity startSession aborted");
           }
           const key = req.sessionKey || req.agentId;
-          const prevRawSessionId = usablePreviousAgySessionId(
-            req.previousSessionId,
-            req.workspacePath,
-          );
+          const prevRawSessionId = req.freshContext
+            ? ""
+            : usablePreviousAgySessionId(req.previousSessionId, req.workspacePath);
           const signature = computeAgySignature(req, options);
           const args = buildAgyArgs(req, options);
 
@@ -103,7 +102,8 @@ export function createAgyRuntimePlugin(options: AgyRuntimeOptions = {}) {
             runtimeOptions: options,
             providerSessionId,
             desiredRawSessionId: prevRawSessionId,
-            needsNewSession: wasInitialized && prevRawSessionId === "",
+            needsNewSession:
+              wasInitialized && (Boolean(req.freshContext) || prevRawSessionId === ""),
             startupTimeoutMs,
             interruptTimeoutMs,
             closeSessionTimeoutMs,
