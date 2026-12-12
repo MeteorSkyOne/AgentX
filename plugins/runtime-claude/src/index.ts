@@ -106,7 +106,7 @@ export function createClaudeRuntimePlugin(options: ClaudeRuntimeOptions = {}) {
           const managed = pool.get(sessionKey);
           if (managed) abandonPendingClaudeBackgroundTurn(managed);
         },
-        async stopBackgroundTask(sessionKey, taskId) {
+        async stopBackgroundTask(sessionKey, taskId, signal) {
           const managed = pool.get(sessionKey);
           if (!managed?.isAlive) {
             throw new BackgroundTaskNotFoundError("No running background task");
@@ -116,17 +116,20 @@ export function createClaudeRuntimePlugin(options: ClaudeRuntimeOptions = {}) {
             throw new BackgroundTaskNotFoundError("No running background task");
           }
           const reqId = `stop_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+          const stopPromise = registry.beginStop(reqId, taskId, signal);
           try {
             managed.proc.stdin.write(encodeClaudeStopTaskRequest(reqId, taskId));
             await managed.proc.stdin.flush();
           } catch (err) {
+            registry.cancelPendingStop(reqId);
+            stopPromise.catch(() => {});
             if (!managed.isAlive) {
               registry.processExited();
               throw new BackgroundTaskNotFoundError("No running background task");
             }
             throw err;
           }
-          registry.markStopped(taskId, "Stopped by user.");
+          await stopPromise;
         },
         async readBackgroundTaskOutput(sessionKey, taskId) {
           const managed = pool.get(sessionKey);

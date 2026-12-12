@@ -70,13 +70,15 @@ export function AppShell() {
       ws = new WebSocket(`${proto}//${location.host}/api/ws?token=${encodeURIComponent(token)}`);
       ws.onopen = () => {
         backoffMs = 250;
-        // On reconnect (and initial connect), re-sync messages, pending questions, active runs, and queues
+        // Always sync background tasks on first open too so tasks started while initial WS
+        // connection was retrying are recovered immediately.
+        void queryClient.invalidateQueries({ queryKey: ["background-tasks"] });
+        // On reconnect, re-sync messages, pending questions, active runs, and queues
         if (connectedOnce) {
           void queryClient.invalidateQueries({ queryKey: ["messages"] });
           void queryClient.invalidateQueries({ queryKey: ["pending-input-requests"] });
           void queryClient.invalidateQueries({ queryKey: ["active-runs"] });
           void queryClient.invalidateQueries({ queryKey: ["queued-prompts"] });
-          void queryClient.invalidateQueries({ queryKey: ["background-tasks"] });
         }
         connectedOnce = true;
       };

@@ -501,4 +501,266 @@ describe("M2 Batch 3d: Orchestrator Background Tasks, HTTP/WS Isolation, and Lif
       rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  test("Batch 3d R1 regressions: removed/disabled member cannot register new tasks while old tasks remain clearable; registration rollback clears initial snapshot and isolates stale callbacks", async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), "agentx-bgtask-r1-"));
+    const kernel = createKernel({ dbPath: ":memory:", setupToken: "tok-bgtask-r1" });
+
+    const rtOld = createMockTaskRuntime("rt_r1");
+    const disposeOld = kernel.runtimes.register(rtOld.provider);
+
+    try {
+      await kernel.start();
+      const { user, org, token } = await kernel.auth.setupAdmin({
+        setupToken: "tok-bgtask-r1",
+        username: "admin",
+        displayName: "Admin",
+        password: "password123",
+      });
+      const headers = { authorization: `Bearer ${token}`, "content-type": "application/json" };
+      const ws = kernel.chat.createWorkspace({
+        orgId: org.id,
+        name: "WS",
+        path: tmpDir,
+        createdBy: user.id,
+      });
+      const prj = kernel.chat.createProject({
+        orgId: org.id,
+        name: "Prj",
+        workspaceId: ws.id,
+        createdBy: user.id,
+      });
+      const ch = kernel.chat.createChannel({
+        orgId: org.id,
+        projectId: prj.id,
+        type: "text",
+        name: "r1-ch",
+      });
+      const thr = kernel.chat.createThread({
+        orgId: org.id,
+        projectId: prj.id,
+        channelId: ch.id,
+        title: "r1-thr",
+        createdBy: user.id,
+      });
+      const agentA = kernel.chat.createAgent({
+        orgId: org.id,
+        kind: "rt_r1",
+        name: "AgentA",
+        handle: "agenta",
+        configWorkspaceId: ws.id,
+        defaultWorkspaceId: ws.id,
+      });
+      const agentB = kernel.chat.createAgent({
+        orgId: org.id,
+        kind: "rt_r1",
+        name: "AgentB",
+        handle: "agentb",
+        configWorkspaceId: ws.id,
+        defaultWorkspaceId: ws.id,
+      });
+      kernel.chat.setConversationMembers("channel", ch.id, [
+        { agentId: agentA.id },
+        { agentId: agentB.id },
+      ]);
+      kernel.chat.setConversationMembers("thread", thr.id, [
+        { agentId: agentA.id },
+        { agentId: agentB.id },
+      ]);
+
+      // --- P1 #2a: Channel member removed -> old task stays observable/clearable, new task REJECTED ---
+      const chKeyA = `channel:${ch.id}:${agentA.id}`;
+      rtOld.emit(chKeyA, [makeTask({ id: "old_task", startedAt: 1_000 })]);
+      expect(kernel.orchestrator.listBackgroundTasks("channel", ch.id).map((t) => t.id)).toEqual([
+        "old_task",
+      ]);
+
+      const rmRes = await kernel.httpApp.request(`/api/core/channels/${ch.id}/members`, {
+        method: "PUT",
+        headers,
+        body: JSON.stringify({ members: [{ agentId: agentB.id }] }),
+      });
+      expect(rmRes.status).toBe(200);
+
+      // Removed member reports [old_task, new_after_removal] -> ONLY old_task kept!
+      rtOld.emit(chKeyA, [
+        makeTask({ id: "old_task", startedAt: 1_000 }),
+        makeTask({ id: "new_after_removal", startedAt: 2_000 }),
+      ]);
+      expect(kernel.orchestrator.listBackgroundTasks("channel", ch.id).map((t) => t.id)).toEqual([
+        "old_task",
+      ]);
+      expect(
+        (
+          await kernel.httpApp.request(
+            `/api/core/conversations/channel/${ch.id}/background-tasks/${agentA.id}/new_after_removal/output`,
+            { headers },
+          )
+        ).status,
+      ).toBe(404);
+      expect(
+        (
+          await kernel.httpApp.request(
+            `/api/core/conversations/channel/${ch.id}/background-tasks/${agentA.id}/new_after_removal/stop`,
+            { method: "POST", headers },
+          )
+        ).status,
+      ).toBe(404);
+
+      // When old_task ends (only new_after_removal left), session clears cleanly and broadcasts []!
+      const clearedEvents: BackgroundTask[][] = [];
+      const unsubClear = kernel.engine.events.subscribe(
+        "background_tasks.updated",
+        "r1-clr",
+        (raw) => {
+          const ev = raw as { conversationId: string; agentId: string; tasks: BackgroundTask[] };
+          if (ev.conversationId === ch.id && ev.agentId === agentA.id) {
+            clearedEvents.push(ev.tasks);
+          }
+        },
+      );
+      rtOld.emit(chKeyA, [makeTask({ id: "new_after_removal", startedAt: 2_000 })]);
+      expect(kernel.orchestrator.listBackgroundTasks("channel", ch.id)).toEqual([]);
+      expect(clearedEvents).toEqual([[]]);
+      unsubClear();
+
+      // --- P1 #2b: Thread member removed -> same strict filter ---
+      const thrKeyA = `thread:${thr.id}:${agentA.id}`;
+      rtOld.emit(thrKeyA, [makeTask({ id: "thr_old", startedAt: 1_000 })]);
+      await kernel.httpApp.request(`/api/core/threads/${thr.id}/members`, {
+        method: "PUT",
+        headers,
+        body: JSON.stringify({ members: [{ agentId: agentB.id }] }),
+      });
+      rtOld.emit(thrKeyA, [
+        makeTask({ id: "thr_old", startedAt: 1_000 }),
+        makeTask({ id: "thr_new_after_removal", startedAt: 2_000 }),
+      ]);
+      expect(kernel.orchestrator.listBackgroundTasks("thread", thr.id).map((t) => t.id)).toEqual([
+        "thr_old",
+      ]);
+      rtOld.emit(thrKeyA, []);
+
+      // --- P1 #2c: Disabled agent (still a channel member) cannot register new tasks while old task remains clearable ---
+      const chKeyB = `channel:${ch.id}:${agentB.id}`;
+      rtOld.emit(chKeyB, [makeTask({ id: "disabled_old", startedAt: 1_000 })]);
+      expect(kernel.orchestrator.listBackgroundTasks("channel", ch.id).map((t) => t.id)).toEqual([
+        "disabled_old",
+      ]);
+      kernel.db.sqlite.run("UPDATE agents SET flags_json = ? WHERE id = ?", [
+        JSON.stringify({ enabled: false }),
+        agentB.id,
+      ]);
+      rtOld.emit(chKeyB, [
+        makeTask({ id: "disabled_old", startedAt: 1_000 }),
+        makeTask({ id: "disabled_new_rejected", startedAt: 2_000 }),
+      ]);
+      expect(kernel.orchestrator.listBackgroundTasks("channel", ch.id).map((t) => t.id)).toEqual([
+        "disabled_old",
+      ]);
+      rtOld.emit(chKeyB, []);
+      expect(kernel.orchestrator.listBackgroundTasks("channel", ch.id)).toEqual([]);
+      kernel.db.sqlite.run("UPDATE agents SET flags_json = ? WHERE id = ?", [
+        JSON.stringify({ enabled: true }),
+        agentB.id,
+      ]);
+
+      // --- P2 #1a: Runtime emits initial snapshot inside onBackgroundTasks and THEN throws -> rolled back cleanly! ---
+      const leakyKey = `channel:${ch.id}:${agentB.id}`;
+      // Add an agent with kind "rt_leaky" to ch
+      const agentLeaky = kernel.chat.createAgent({
+        orgId: org.id,
+        kind: "rt_leaky",
+        name: "Leaky",
+        handle: "leaky",
+        configWorkspaceId: ws.id,
+        defaultWorkspaceId: ws.id,
+      });
+      kernel.chat.setConversationMembers("channel", ch.id, [
+        { agentId: agentB.id },
+        { agentId: agentLeaky.id },
+      ]);
+      const leakyAgentKey = `channel:${ch.id}:${agentLeaky.id}`;
+      const leakedRef: { fn: ((sessionKey: string, tasks: BackgroundTask[]) => void) | null } = {
+        fn: null,
+      };
+      const leakyProvider: AgentRuntimeProvider = {
+        kind: "rt_leaky",
+        displayName: "Leaky",
+        onBackgroundTasks(handler) {
+          leakedRef.fn = handler;
+          handler(leakyAgentKey, [makeTask({ id: "rollback_leak", startedAt: 1_000 })]);
+          throw new Error("initialization failed");
+        },
+        async startSession(): Promise<AgentSessionHandle> {
+          throw new Error("not used");
+        },
+      };
+      expect(() => kernel.runtimes.register(leakyProvider)).toThrow("initialization failed");
+      expect(kernel.runtimes.get("rt_leaky")).toBeUndefined();
+      expect(kernel.orchestrator.listBackgroundTasks("channel", ch.id)).toEqual([]);
+      // Calling the stale handler captured from failed registration must also be ignored!
+      leakedRef.fn?.(leakyAgentKey, [makeTask({ id: "post_fail_leak", startedAt: 2_000 })]);
+      expect(kernel.orchestrator.listBackgroundTasks("channel", ch.id)).toEqual([]);
+
+      // --- P2 #1b: Old runtime instance late callback after reload MUST NOT overwrite/clear new instance's tasks ---
+      const oldCallbackRef: {
+        fn: ((sessionKey: string, tasks: BackgroundTask[]) => void) | null;
+      } = { fn: null };
+      const rtV1: AgentRuntimeProvider = {
+        kind: "rt_reloadable",
+        displayName: "V1",
+        onBackgroundTasks(handler) {
+          oldCallbackRef.fn = handler;
+          return () => {};
+        },
+        async startSession(): Promise<AgentSessionHandle> {
+          throw new Error("not used");
+        },
+      };
+      const agentReload = kernel.chat.createAgent({
+        orgId: org.id,
+        kind: "rt_reloadable",
+        name: "Reloadable",
+        handle: "reloadable",
+        configWorkspaceId: ws.id,
+        defaultWorkspaceId: ws.id,
+      });
+      kernel.chat.setConversationMembers("channel", ch.id, [
+        { agentId: agentB.id },
+        { agentId: agentReload.id },
+      ]);
+      const reloadKey = `channel:${ch.id}:${agentReload.id}`;
+      const disposeV1 = kernel.runtimes.register(rtV1);
+      oldCallbackRef.fn?.(reloadKey, [makeTask({ id: "v1_task", startedAt: 1_000 })]);
+      expect(kernel.orchestrator.listBackgroundTasks("channel", ch.id).map((t) => t.id)).toEqual([
+        "v1_task",
+      ]);
+
+      // Unload V1 -> clears v1_task; register V2 -> emits v2_task
+      disposeV1();
+      expect(kernel.orchestrator.listBackgroundTasks("channel", ch.id)).toEqual([]);
+      const rtV2 = createMockTaskRuntime("rt_reloadable");
+      kernel.runtimes.register(rtV2.provider);
+      rtV2.emit(reloadKey, [makeTask({ id: "v2_task", startedAt: 2_000 })]);
+      expect(kernel.orchestrator.listBackgroundTasks("channel", ch.id).map((t) => t.id)).toEqual([
+        "v2_task",
+      ]);
+
+      // Late callbacks from old V1 instance (empty OR stale tasks) MUST be completely ignored!
+      oldCallbackRef.fn?.(reloadKey, []);
+      expect(kernel.orchestrator.listBackgroundTasks("channel", ch.id).map((t) => t.id)).toEqual([
+        "v2_task",
+      ]);
+      oldCallbackRef.fn?.(reloadKey, [makeTask({ id: "v1_zombie", startedAt: 500 })]);
+      expect(kernel.orchestrator.listBackgroundTasks("channel", ch.id).map((t) => t.id)).toEqual([
+        "v2_task",
+      ]);
+      void leakyKey;
+      void disposeOld;
+    } finally {
+      await kernel.shutdown().catch(() => {});
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

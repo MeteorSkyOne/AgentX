@@ -121,7 +121,15 @@ export class BackgroundTaskCoordinator {
     const existing = this.tasksBySession.get(sessionKey);
     const running = normalizeRunningTasks(parsed.agentId, rawTasks);
 
-    if (running.length === 0) {
+    const members = deps.chat.resolveConversationMembers(
+      parsed.conversationType,
+      parsed.conversationId,
+    );
+    const isMember = members.some((m) => m.agent.id === parsed.agentId && isAgentEnabled(m.agent));
+    const previousIds = new Set(existing?.tasks.map((t) => t.id) ?? []);
+    const accepted = isMember ? running : running.filter((t) => previousIds.has(t.id));
+
+    if (accepted.length === 0) {
       if (!existing) return;
       this.tasksBySession.delete(sessionKey);
       this.publishUpdate(deps.engine, {
@@ -134,26 +142,13 @@ export class BackgroundTaskCoordinator {
       return;
     }
 
-    // Do not register brand-new background tasks for an agent that is not an enabled member of
-    // this conversation; updates to already-running tasks remain observable until stopped/ended.
-    if (!existing) {
-      const members = deps.chat.resolveConversationMembers(
-        parsed.conversationType,
-        parsed.conversationId,
-      );
-      const isMember = members.some(
-        (m) => m.agent.id === parsed.agentId && isAgentEnabled(m.agent),
-      );
-      if (!isMember) return;
-    }
-
     this.tasksBySession.set(sessionKey, {
       runtimeKind,
       orgId,
       conversationType: parsed.conversationType,
       conversationId: parsed.conversationId,
       agentId: parsed.agentId,
-      tasks: running,
+      tasks: accepted,
     });
 
     this.publishUpdate(deps.engine, {
@@ -161,7 +156,7 @@ export class BackgroundTaskCoordinator {
       conversationType: parsed.conversationType,
       conversationId: parsed.conversationId,
       agentId: parsed.agentId,
-      tasks: running,
+      tasks: accepted,
     });
   }
 

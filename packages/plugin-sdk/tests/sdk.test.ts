@@ -492,6 +492,37 @@ describe("@agentx/plugin-sdk ProcessPool", () => {
       expect(tail.output.endsWith("row-199-你好世界\n")).toBe(true);
       expect(Buffer.byteLength(tail.output, "utf8")).toBeLessThanOrEqual(256);
 
+      // 2b. Batch 3d R1 P2: exact-boundary complete line, giant Chinese single line, giant ASCII line + \n
+      const exactBoundaryFile = join(allowedDir, "sess", "tasks", "exact-boundary.output");
+      const exactLine = `${"x".repeat(65_535)}\n`;
+      writeFileSync(exactBoundaryFile, `abc\n${exactLine}`);
+      const exactRes = await readBoundedTaskOutputFile(exactBoundaryFile, {
+        allowedRoots: [allowedDir],
+      });
+      expect(exactRes.truncated).toBe(true);
+      expect(exactRes.output).toBe(exactLine);
+      expect(Buffer.byteLength(exactRes.output, "utf8")).toBe(65_536);
+
+      const cjkSingleLineFile = join(allowedDir, "sess", "tasks", "cjk-single.output");
+      writeFileSync(cjkSingleLineFile, "汉".repeat(22_000));
+      const cjkRes = await readBoundedTaskOutputFile(cjkSingleLineFile, {
+        allowedRoots: [allowedDir],
+      });
+      expect(cjkRes.truncated).toBe(true);
+      expect(cjkRes.output.includes("\uFFFD")).toBe(false);
+      expect(cjkRes.output.startsWith("汉")).toBe(true);
+      expect(Buffer.byteLength(cjkRes.output, "utf8")).toBeLessThanOrEqual(65_536);
+      expect(Buffer.byteLength(cjkRes.output, "utf8")).toBe(65_535);
+
+      const asciiGiantLineFile = join(allowedDir, "sess", "tasks", "ascii-giant.output");
+      writeFileSync(asciiGiantLineFile, `${"a".repeat(70_000)}\n`);
+      const asciiRes = await readBoundedTaskOutputFile(asciiGiantLineFile, {
+        allowedRoots: [allowedDir],
+      });
+      expect(asciiRes.truncated).toBe(true);
+      expect(asciiRes.output.endsWith("\n")).toBe(true);
+      expect(Buffer.byteLength(asciiRes.output, "utf8")).toBe(65_536);
+
       // 3. Missing in-bounds file returns empty output (e.g. CLI cleaned up temp file)
       const missingInBounds = join(allowedDir, "sess", "tasks", "gone.output");
       expect(

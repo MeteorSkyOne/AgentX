@@ -180,23 +180,52 @@ export async function readBoundedTaskOutputFile(
       return { output: "", truncated: false };
     }
     const offset = size > limit ? size - limit : 0;
-    const toRead = size - offset;
+    const readStart = offset > 0 ? offset - 1 : 0;
+    const toRead = size - readStart;
     const buf = new Uint8Array(toRead);
     let totalRead = 0;
     while (totalRead < toRead) {
-      const n = readSync(fd, buf, totalRead, toRead - totalRead, offset + totalRead);
+      const n = readSync(fd, buf, totalRead, toRead - totalRead, readStart + totalRead);
       if (n <= 0) break;
       totalRead += n;
     }
-    const slice = totalRead === toRead ? buf : buf.subarray(0, totalRead);
-    let text = new TextDecoder("utf-8", { fatal: false }).decode(slice);
-    if (offset > 0) {
-      const nl = text.indexOf("\n");
-      if (nl >= 0) {
-        text = text.slice(nl + 1);
+    const rawSlice = totalRead === toRead ? buf : buf.subarray(0, totalRead);
+    if (offset === 0) {
+      const text = new TextDecoder("utf-8", { fatal: false }).decode(rawSlice);
+      return { output: text, truncated: false };
+    }
+
+    const prevByte = rawSlice[0];
+    let tailBytes = rawSlice.subarray(1);
+    if (prevByte !== 0x0a) {
+      const nlIdx = tailBytes.indexOf(0x0a);
+      if (nlIdx >= 0 && nlIdx < tailBytes.length - 1) {
+        // Skip the partial leading line to start cleanly on the next whole line.
+        tailBytes = tailBytes.subarray(nlIdx + 1);
+      } else {
+        // Single giant line (> limit) with no following whole line: skip leading UTF-8
+        // continuation bytes (10xxxxxx) so we start on a valid codepoint boundary.
+        let start = 0;
+        while (start < tailBytes.length) {
+          const byte = tailBytes[start];
+          if (byte === undefined || (byte & 0xc0) !== 0x80) break;
+          start += 1;
+        }
+        tailBytes = tailBytes.subarray(start);
       }
     }
-    return { output: text, truncated: offset > 0 };
+
+    let text = new TextDecoder("utf-8", { fatal: false }).decode(tailBytes);
+    // Guarantee re-encoded UTF-8 never exceeds `limit` bytes even on invalid binary input.
+    if (Buffer.byteLength(text, "utf8") > limit) {
+      const chars = Array.from(text);
+      let drop = 0;
+      while (drop < chars.length && Buffer.byteLength(chars.slice(drop).join(""), "utf8") > limit) {
+        drop += 1;
+      }
+      text = chars.slice(drop).join("");
+    }
+    return { output: text, truncated: true };
   } catch (err) {
     if (err instanceof BackgroundTaskOutputAccessError) throw err;
     if (isEnoent(err)) return { output: "", truncated: false };

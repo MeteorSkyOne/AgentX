@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import { join } from "node:path";
 import {
   type BackgroundTask,
@@ -8,21 +9,29 @@ import {
   type ManagedProcess,
   readBoundedTaskOutputFile,
 } from "@agentx/plugin-sdk";
+import {
+  asRecord,
+  claudeSanitizeWorkspacePath,
+  claudeTaskOutputBase,
+  claudeTaskOutputBases,
+  extractTaskOutputPathFromText,
+  extractToolResultText,
+  isClaudeTerminalTaskStatus,
+  normalizeClaudeTerminalStatus,
+  str,
+} from "./task-paths.ts";
+import { PendingStopTracker } from "./task-stops.ts";
+
+export {
+  claudeSanitizeWorkspacePath,
+  claudeTaskOutputBase,
+  claudeTaskOutputBases,
+  extractTaskOutputPathFromText,
+  isClaudeTerminalTaskStatus,
+};
 
 const TASK_REGISTRY_KEY = "claude.taskRegistry";
 const MAX_ENDED_TASKS = 20;
-const OUTPUT_FILE_RE = /Output is being written to:\s*(\S+)/;
-
-const TERMINAL_STATUSES = new Set([
-  "completed",
-  "failed",
-  "stopped",
-  "killed",
-  "cancelled",
-  "canceled",
-  "error",
-  "timeout",
-]);
 
 interface InternalClaudeTask {
   id: string;
@@ -46,78 +55,26 @@ export interface ClaudeTaskRegistryOptions {
   report: (sessionKey: string, tasks: BackgroundTask[]) => void;
 }
 
-export function isClaudeTerminalTaskStatus(status: string): boolean {
-  return TERMINAL_STATUSES.has(status.toLowerCase());
-}
-
-function normalizeTerminalStatus(status: string): BackgroundTask["status"] {
-  const lower = status.toLowerCase();
-  if (lower === "completed") return "completed";
-  if (lower === "failed" || lower === "error" || lower === "timeout") return "failed";
-  return "stopped";
-}
-
-/**
- * Mirrors where Claude Code writes per-project background task output files:
- * `<CLAUDE_CODE_TMPDIR|TMPDIR|/tmp>/claude-<uid>/<workspace with non-alnum replaced by '-'>`.
- */
-export function claudeTaskOutputBase(workspacePath: string, env?: Record<string, string>): string {
-  const trimmed = workspacePath.trim();
-  if (!trimmed) return "";
-  const tmp =
-    env?.CLAUDE_CODE_TMPDIR?.trim() ||
-    env?.TMPDIR?.trim() ||
-    process.env.CLAUDE_CODE_TMPDIR?.trim() ||
-    process.env.TMPDIR?.trim() ||
-    "/tmp";
-  const sanitized = trimmed.replace(/[^a-zA-Z0-9]/g, "-");
-  const uid = typeof process.getuid === "function" ? process.getuid() : 0;
-  return join(tmp, `claude-${uid}`, sanitized);
-}
-
-function asRecord(v: unknown): Record<string, unknown> | undefined {
-  return typeof v === "object" && v !== null && !Array.isArray(v)
-    ? (v as Record<string, unknown>)
-    : undefined;
-}
-
-function str(obj: Record<string, unknown> | undefined, key: string): string {
-  const v = obj?.[key];
-  return typeof v === "string" ? v : "";
-}
-
-function extractToolResultText(content: unknown): string {
-  if (typeof content === "string") return content;
-  if (Array.isArray(content)) {
-    let out = "";
-    for (const item of content) {
-      const rec = asRecord(item);
-      if (rec && typeof rec.text === "string") out += rec.text;
-    }
-    return out;
-  }
-  return "";
-}
-
 /**
  * Tracks all background tasks (shell commands, monitors, subagents) of a single persistent
- * Claude Code process across active and idle stdout lines.
+ * Claude Code process across active and idle stdout lines, and correlates `stop_task` requests.
  */
 export class ClaudeTaskRegistry {
   readonly sessionKey: string;
   readonly agentId: string;
-  readonly outputBase: string;
+  readonly outputBases: readonly string[];
   private readonly reportFn: (sessionKey: string, tasks: BackgroundTask[]) => void;
   private sessionId = "";
   private readonly tasks = new Map<string, InternalClaudeTask>();
   private readonly toolNames = new Map<string, string>();
   private readonly toolCommands = new Map<string, string>();
   private readonly toolOutputs = new Map<string, string>();
+  private readonly stops = new PendingStopTracker();
 
   constructor(options: ClaudeTaskRegistryOptions) {
     this.sessionKey = options.sessionKey;
     this.agentId = options.agentId;
-    this.outputBase = claudeTaskOutputBase(options.workspacePath, options.env);
+    this.outputBases = claudeTaskOutputBases(options.workspacePath, options.env);
     this.reportFn = options.report;
   }
 
@@ -139,10 +96,12 @@ export class ClaudeTaskRegistry {
     return Boolean(task && task.status === "running");
   }
 
-  markStopped(taskId: string, summary: string): void {
-    if (this.endTask(taskId, "stopped", summary, "")) {
-      this.emitSnapshot();
-    }
+  beginStop(requestId: string, taskId: string, signal?: AbortSignal): Promise<void> {
+    return this.stops.begin(requestId, taskId, signal);
+  }
+
+  cancelPendingStop(requestId: string): void {
+    this.stops.cancel(requestId);
   }
 
   processExited(): void {
@@ -152,6 +111,7 @@ export class ClaudeTaskRegistry {
         changed = this.endTask(id, "stopped", "The agent process exited.", "") || changed;
       }
     }
+    this.stops.resolveAllAndClear();
     if (changed) {
       this.emitSnapshot();
     }
@@ -175,7 +135,6 @@ export class ClaudeTaskRegistry {
         const cmd = this.toolCommands.get(task.toolCallId);
         if (cmd) task.command = cmd;
       }
-      const outputFile = this.resolveOutputFile(task);
       out.push({
         id: task.id,
         agentId: this.agentId,
@@ -185,7 +144,7 @@ export class ClaudeTaskRegistry {
         toolCallId: task.toolCallId,
         status: task.status,
         summary: task.summary,
-        hasOutput: Boolean(outputFile),
+        hasOutput: Boolean(this.resolveOutputFile(task)),
         startedAt: task.startedAt,
         endedAt: task.endedAt,
       });
@@ -198,16 +157,10 @@ export class ClaudeTaskRegistry {
 
   async readOutput(taskId: string): Promise<BackgroundTaskOutput> {
     const task = this.tasks.get(taskId);
-    if (!task) {
-      throw new BackgroundTaskNotFoundError();
-    }
+    if (!task) throw new BackgroundTaskNotFoundError();
     const outputFile = this.resolveOutputFile(task);
-    if (!outputFile) {
-      throw new BackgroundTaskNotFoundError();
-    }
-    return readBoundedTaskOutputFile(outputFile, {
-      allowedRoots: this.outputBase ? [this.outputBase] : [],
-    });
+    if (!outputFile) throw new BackgroundTaskNotFoundError();
+    return readBoundedTaskOutputFile(outputFile, { allowedRoots: this.outputBases });
   }
 
   private emitSnapshot(): void {
@@ -219,42 +172,60 @@ export class ClaudeTaskRegistry {
     if (sid) this.sessionId = sid;
 
     const type = str(payload, "type");
-    if (type === "system") {
-      return this.applySystem(payload);
+    if (type === "control_response") {
+      const outcome = this.stops.handleControlResponse(payload);
+      if (outcome.kind !== "confirmed") return false;
+      const changed = outcome.taskId
+        ? this.endTask(outcome.taskId, "stopped", "Stopped by user.", "")
+        : false;
+      outcome.resolve();
+      return changed;
     }
-    if (type === "assistant" || type === "user") {
-      const message = asRecord(payload.message);
-      const content = Array.isArray(message?.content) ? message.content : [];
-      let changed = false;
-      for (const item of content) {
-        const block = asRecord(item);
-        const blockType = str(block, "type");
-        if (blockType === "tool_use") {
-          const id = str(block, "id");
-          if (id) {
-            const name = str(block, "name");
-            if (name) this.toolNames.set(id, name);
-            const input = asRecord(block?.input);
-            const cmd = str(input, "command").trim();
-            if (cmd) this.toolCommands.set(id, cmd);
-          }
-        } else if (blockType === "tool_result") {
-          const toolUseId = str(block, "tool_use_id");
-          const match = extractToolResultText(block?.content).match(OUTPUT_FILE_RE);
-          if (toolUseId && match?.[1]) {
-            this.toolOutputs.set(toolUseId, match[1]);
-            for (const task of this.tasks.values()) {
-              if (task.toolCallId === toolUseId && !task.outputFile) {
-                task.outputFile = match[1];
-                changed = true;
-              }
+    if (type === "system") return this.applySystem(payload);
+    if (type !== "assistant" && type !== "user") return false;
+
+    const structuredToolRes = asRecord(payload.tool_use_result);
+    const structuredOutPath = (
+      str(structuredToolRes, "backgroundOutputPath") ||
+      str(structuredToolRes, "outputFile") ||
+      str(structuredToolRes, "output_file")
+    ).trim();
+
+    const message = asRecord(payload.message);
+    const content = Array.isArray(message?.content) ? message.content : [];
+    let toolResultCount = 0;
+    for (const item of content) {
+      if (str(asRecord(item), "type") === "tool_result") toolResultCount++;
+    }
+
+    let changed = false;
+    for (const item of content) {
+      const block = asRecord(item);
+      const blockType = str(block, "type");
+      if (blockType === "tool_use") {
+        const id = str(block, "id");
+        if (id) {
+          const name = str(block, "name");
+          if (name) this.toolNames.set(id, name);
+          const cmd = str(asRecord(block?.input), "command").trim();
+          if (cmd) this.toolCommands.set(id, cmd);
+        }
+      } else if (blockType === "tool_result") {
+        const toolUseId = str(block, "tool_use_id");
+        const fromText = extractTaskOutputPathFromText(extractToolResultText(block?.content));
+        const outPath = (toolResultCount === 1 ? structuredOutPath : "") || fromText;
+        if (toolUseId && outPath) {
+          this.toolOutputs.set(toolUseId, outPath);
+          for (const task of this.tasks.values()) {
+            if (task.toolCallId === toolUseId && task.outputFile !== outPath) {
+              task.outputFile = outPath;
+              changed = true;
             }
           }
         }
       }
-      return changed;
     }
-    return false;
+    return changed;
   }
 
   private applySystem(payload: Record<string, unknown>): boolean {
@@ -266,6 +237,7 @@ export class ClaudeTaskRegistry {
         str(payload, "description"),
         str(payload, "command"),
         str(payload, "tool_use_id"),
+        str(payload, "output_file"),
       );
     }
     if (subtype === "background_tasks_changed") {
@@ -289,9 +261,9 @@ export class ClaudeTaskRegistry {
             str(task, "description"),
             str(task, "command"),
             str(task, "tool_use_id"),
+            str(task, "output_file"),
           ) || changed;
       }
-      // Reconcile dropped live non-agent tasks as completed (foreground subagents are not listed).
       for (const [taskId, task] of this.tasks.entries()) {
         if (!live.has(taskId) && task.status === "running" && task.kind !== "agent") {
           changed = this.endTask(taskId, "completed", "", "") || changed;
@@ -301,11 +273,21 @@ export class ClaudeTaskRegistry {
     }
     if (subtype === "task_updated") {
       const patch = asRecord(payload.patch);
+      const taskId = str(payload, "task_id").trim();
       const status = str(patch, "status");
-      if (status && isClaudeTerminalTaskStatus(status)) {
-        return this.endTask(str(payload, "task_id"), status, "", "");
+      const outFile = str(patch, "output_file").trim();
+      let changed = false;
+      if (outFile && taskId) {
+        const existing = this.tasks.get(taskId);
+        if (existing && existing.outputFile !== outFile) {
+          existing.outputFile = outFile;
+          changed = true;
+        }
       }
-      return false;
+      if (status && isClaudeTerminalTaskStatus(status)) {
+        return this.endTask(taskId, status, "", outFile) || changed;
+      }
+      return changed;
     }
     if (subtype === "task_notification") {
       const status = str(payload, "status");
@@ -317,7 +299,6 @@ export class ClaudeTaskRegistry {
           str(payload, "output_file"),
         );
       }
-      return false;
     }
     return false;
   }
@@ -328,6 +309,7 @@ export class ClaudeTaskRegistry {
     description: string,
     command: string,
     toolUseId: string,
+    outputFile: string,
   ): boolean {
     const taskId = rawTaskId.trim();
     if (!taskId) return false;
@@ -365,27 +347,22 @@ export class ClaudeTaskRegistry {
       task.kind = nextKind;
       changed = true;
     }
-    const toolOut = task.toolCallId ? this.toolOutputs.get(task.toolCallId) : undefined;
-    if (!task.outputFile && toolOut) {
-      task.outputFile = toolOut;
+    const explicitOut =
+      outputFile.trim() || (task.toolCallId ? (this.toolOutputs.get(task.toolCallId) ?? "") : "");
+    if (explicitOut && task.outputFile !== explicitOut) {
+      task.outputFile = explicitOut;
       changed = true;
-    }
-    if (!task.outputFile) {
-      const resolvedOut = this.resolveOutputFile(task);
-      if (resolvedOut) {
-        task.outputFile = resolvedOut;
-        changed = true;
-      }
     }
     return changed;
   }
 
   private endTask(taskId: string, rawStatus: string, summary: string, outputFile: string): boolean {
-    const task = this.tasks.get(taskId.trim());
+    const trimmedId = taskId.trim();
+    const task = this.tasks.get(trimmedId);
     if (!task) return false;
     let changed = false;
     if (task.status === "running") {
-      task.status = normalizeTerminalStatus(rawStatus);
+      task.status = normalizeClaudeTerminalStatus(rawStatus);
       task.endedAt = Date.now();
       changed = true;
     }
@@ -397,14 +374,12 @@ export class ClaudeTaskRegistry {
       task.outputFile = outputFile;
       changed = true;
     }
+    this.stops.resolveForTask(trimmedId);
     return changed;
   }
 
   private resolveKind(taskType: string, toolUseId: string): BackgroundTask["kind"] {
     if (taskType === "local_agent" || taskType === "remote_agent") return "agent";
-    if (taskType === "local_bash") {
-      return this.toolNames.get(toolUseId) === "Monitor" ? "monitor" : "shell";
-    }
     return this.toolNames.get(toolUseId) === "Monitor" ? "monitor" : "shell";
   }
 
@@ -415,7 +390,7 @@ export class ClaudeTaskRegistry {
       if (fromTool) return fromTool;
     }
     if (
-      !this.outputBase ||
+      this.outputBases.length === 0 ||
       !this.sessionId ||
       task.kind === "agent" ||
       !isSafeBackgroundTaskId(this.sessionId) ||
@@ -423,8 +398,14 @@ export class ClaudeTaskRegistry {
     ) {
       return "";
     }
-    const candidate = join(this.outputBase, this.sessionId, "tasks", `${task.id}.output`);
-    return isPathWithinAllowedRoots(candidate, [this.outputBase]) ? candidate : "";
+    let fallback = "";
+    for (const base of this.outputBases) {
+      const candidate = join(base, this.sessionId, "tasks", `${task.id}.output`);
+      if (!isPathWithinAllowedRoots(candidate, this.outputBases)) continue;
+      if (existsSync(candidate)) return candidate;
+      if (!fallback) fallback = candidate;
+    }
+    return fallback;
   }
 }
 

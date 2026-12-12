@@ -1,11 +1,24 @@
 import { describe, expect, test } from "bun:test";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createKernel } from "@agentx/kernel";
 import type { BackgroundTask, BackgroundTaskOutput } from "@agentx/plugin-sdk";
 import { createClaudeRuntimePlugin } from "../../../plugins/runtime-claude/src/index.ts";
-import { claudeTaskOutputBase } from "../../../plugins/runtime-claude/src/tasks.ts";
+import {
+  claudeSanitizeWorkspacePath,
+  claudeTaskOutputBase,
+  claudeTaskOutputBases,
+  extractTaskOutputPathFromText,
+} from "../../../plugins/runtime-claude/src/tasks.ts";
 
 function writeMockClaudeTasksScript(
   dir: string,
@@ -22,6 +35,7 @@ const logFile = ${JSON.stringify(logFile)};
 const outsideSecretFile = ${JSON.stringify(outsideSecretFile)};
 const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
 const sid = "claude-task-sess-" + process.pid;
+let refusedAttempts = 0;
 
 function emit(obj) {
   process.stdout.write(JSON.stringify(obj) + "\\n");
@@ -49,7 +63,49 @@ rl.on("line", (raw) => {
   }
 
   if (msg.type === "control_request" && msg.request?.subtype === "stop_task") {
-    log({ kind: "stop_task", request_id: msg.request_id, task_id: msg.request.task_id });
+    const taskId = msg.request.task_id;
+    log({ kind: "stop_task", request_id: msg.request_id, task_id: taskId });
+    if (taskId === "refused_task") {
+      refusedAttempts++;
+      if (refusedAttempts === 1) {
+        emit({
+          type: "control_response",
+          response: { subtype: "error", request_id: msg.request_id, error: "Permission denied to stop task" },
+        });
+        return;
+      }
+      emit({
+        type: "control_response",
+        response: { subtype: "success", request_id: msg.request_id },
+      });
+      return;
+    }
+    if (taskId === "silent_task") {
+      // Intentionally do NOT send control_response so caller times out (504)!
+      return;
+    }
+    if (taskId === "late_confirm_task") {
+      // Reply AFTER the caller's short timeout so late confirmation reconciles cleanly!
+      setTimeout(() => {
+        emit({
+          type: "control_response",
+          response: { subtype: "success", request_id: msg.request_id },
+        });
+      }, 240);
+      return;
+    }
+    if (taskId === "notify_first_task") {
+      // Emit task_updated + task_notification BEFORE control_response (matches real Claude CLI!)
+      emit({ type: "system", subtype: "task_updated", task_id: taskId, patch: { status: "killed" } });
+      emit({ type: "system", subtype: "task_notification", task_id: taskId, status: "stopped", summary: "Killed" });
+      setTimeout(() => {
+        emit({
+          type: "control_response",
+          response: { subtype: "success", request_id: msg.request_id },
+        });
+      }, 25);
+      return;
+    }
     emit({
       type: "control_response",
       response: { subtype: "success", request_id: msg.request_id },
@@ -143,6 +199,45 @@ rl.on("line", (raw) => {
     emit({ type: "system", subtype: "task_started", task_id: "recycle_task_" + process.pid, task_type: "local_bash", description: "Task on PID " + process.pid, command: "sleep 999", is_backgrounded: true });
     emit({ type: "assistant", message: { content: [{ type: "text", text: "Started recycle task." }] } });
     emit({ type: "result", subtype: "success", result: "Started recycle task.", session_id: sid });
+    return;
+  }
+
+  if (text.includes("START_STOP_CASES")) {
+    const base = taskOutputBase();
+    const tasksDir = join(base, sid, "tasks");
+    mkdirSync(tasksDir, { recursive: true });
+    for (const tid of ["refused_task", "silent_task", "late_confirm_task", "notify_first_task"]) {
+      const f = join(tasksDir, tid + ".output");
+      writeFileSync(f, "running:" + tid + "\\n");
+      emit({
+        type: "assistant",
+        message: { content: [{ type: "tool_use", id: "tu_" + tid, name: "Bash", input: { command: "run " + tid } }] },
+      });
+      emit({
+        type: "user",
+        tool_use_result: { backgroundOutputPath: f },
+        message: {
+          content: [
+            {
+              type: "tool_result",
+              tool_use_id: "tu_" + tid,
+              content: "Output is being written to: " + f + ". You will be notified when it completes.",
+            },
+          ],
+        },
+      });
+      emit({
+        type: "system",
+        subtype: "task_started",
+        task_id: tid,
+        task_type: "local_bash",
+        description: "Desc " + tid,
+        tool_use_id: "tu_" + tid,
+        is_backgrounded: true,
+      });
+    }
+    emit({ type: "assistant", message: { content: [{ type: "text", text: "Started stop cases." }] } });
+    emit({ type: "result", subtype: "success", result: "Started stop cases.", session_id: sid });
     return;
   }
 
@@ -416,4 +511,390 @@ describe("M2 Batch 3d: Kernel + Claude persistent Background Tasks integration (
       rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  test("Batch 3d R1 P1 #1 & P2 #2 regressions: rejected/silent stop keeps task running (409/504), late confirmation reconciles, notify-first stop is idempotent, and special workspace paths/env precedence work", async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), "agentx-claude-bgtasks-r1-"));
+    const claudeTmpDir = join(tmpDir, "claude-tmp");
+    const wsDir = join(tmpDir, "workspace");
+    const secretFile = join(tmpDir, "secret.txt");
+    mkdirSync(claudeTmpDir, { recursive: true });
+    mkdirSync(wsDir, { recursive: true });
+    writeFileSync(secretFile, "SECRET");
+    const logFile = join(tmpDir, "claude-r1.log");
+    const mockCmd = writeMockClaudeTasksScript(tmpDir, logFile, secretFile);
+
+    const kernel = createKernel({
+      dbPath: ":memory:",
+      setupToken: "tok-cbgt-r1",
+      backgroundTaskOpTimeoutMs: 120,
+    });
+    kernel.engine.register(
+      createClaudeRuntimePlugin({
+        command: mockCmd,
+        interruptTimeoutMs: 250,
+      }),
+    );
+
+    try {
+      await kernel.start();
+      const { user, org, token } = await kernel.auth.setupAdmin({
+        setupToken: "tok-cbgt-r1",
+        username: "admin",
+        displayName: "Admin",
+        password: "password123",
+      });
+      const headers = { authorization: `Bearer ${token}`, "content-type": "application/json" };
+      const ws = kernel.chat.createWorkspace({
+        orgId: org.id,
+        name: "WS",
+        path: wsDir,
+        createdBy: user.id,
+      });
+      const prj = kernel.chat.createProject({
+        orgId: org.id,
+        name: "Prj",
+        workspaceId: ws.id,
+        createdBy: user.id,
+      });
+      const ch = kernel.chat.createChannel({
+        orgId: org.id,
+        projectId: prj.id,
+        type: "text",
+        name: "r1-stops",
+      });
+      const agent = kernel.chat.createAgent({
+        orgId: org.id,
+        kind: "claude",
+        name: "ClaudeStopR1",
+        handle: "claudestopr1",
+        configWorkspaceId: ws.id,
+        defaultWorkspaceId: ws.id,
+        env: { CLAUDE_CODE_TMPDIR: claudeTmpDir },
+      });
+      kernel.chat.setConversationMembers("channel", ch.id, [{ agentId: agent.id }]);
+
+      const getTasks = async (): Promise<BackgroundTask[]> => {
+        const res = await kernel.httpApp.request(
+          `/api/core/conversations/channel/${ch.id}/background-tasks`,
+          { headers },
+        );
+        expect(res.status).toBe(200);
+        return (await res.json()) as BackgroundTask[];
+      };
+
+      const sendRes = await kernel.httpApp.request(
+        `/api/core/conversations/channel/${ch.id}/messages`,
+        { method: "POST", headers, body: JSON.stringify({ body: "START_STOP_CASES" }) },
+      );
+      expect(sendRes.status).toBe(201);
+      expect(await kernel.orchestrator.waitForIdle(2_000)).toBe(true);
+      expect((await getTasks()).map((t) => t.id).sort()).toEqual([
+        "late_confirm_task",
+        "notify_first_task",
+        "refused_task",
+        "silent_task",
+      ]);
+
+      // 1. Rejected stop -> HTTP 409 AND task stays running & output readable!
+      const refusedRes = await kernel.httpApp.request(
+        `/api/core/conversations/channel/${ch.id}/background-tasks/${agent.id}/refused_task/stop`,
+        { method: "POST", headers },
+      );
+      expect(refusedRes.status).toBe(409);
+      expect((await getTasks()).some((t) => t.id === "refused_task")).toBe(true);
+      const refusedOut = await kernel.httpApp.request(
+        `/api/core/conversations/channel/${ch.id}/background-tasks/${agent.id}/refused_task/output`,
+        { headers },
+      );
+      expect(refusedOut.status).toBe(200);
+      expect(await refusedOut.json()).toEqual({
+        output: "running:refused_task\n",
+        truncated: false,
+      });
+
+      // 2. Silent stop -> HTTP 504 (waits for timeout!) AND task stays running & output readable!
+      const t0 = Date.now();
+      const silentRes = await kernel.httpApp.request(
+        `/api/core/conversations/channel/${ch.id}/background-tasks/${agent.id}/silent_task/stop`,
+        { method: "POST", headers },
+      );
+      expect(silentRes.status).toBe(504);
+      expect(Date.now() - t0).toBeGreaterThanOrEqual(90);
+      expect((await getTasks()).some((t) => t.id === "silent_task")).toBe(true);
+      expect(
+        (
+          await kernel.httpApp.request(
+            `/api/core/conversations/channel/${ch.id}/background-tasks/${agent.id}/silent_task/output`,
+            { headers },
+          )
+        ).status,
+      ).toBe(200);
+
+      // 3. Late confirmation -> HTTP 504 initially, task still running, then after late control_response(success) task clears!
+      const lateRes = await kernel.httpApp.request(
+        `/api/core/conversations/channel/${ch.id}/background-tasks/${agent.id}/late_confirm_task/stop`,
+        { method: "POST", headers },
+      );
+      expect(lateRes.status).toBe(504);
+      expect((await getTasks()).some((t) => t.id === "late_confirm_task")).toBe(true);
+      await Bun.sleep(220);
+      expect((await getTasks()).some((t) => t.id === "late_confirm_task")).toBe(false);
+
+      // 4. Terminal notification arriving BEFORE control_response -> HTTP 200 and idempotent!
+      const notifyFirstRes = await kernel.httpApp.request(
+        `/api/core/conversations/channel/${ch.id}/background-tasks/${agent.id}/notify_first_task/stop`,
+        { method: "POST", headers },
+      );
+      expect(notifyFirstRes.status).toBe(200);
+      expect((await getTasks()).some((t) => t.id === "notify_first_task")).toBe(false);
+      await Bun.sleep(50);
+      // Late control_response(success) for notify_first_task causes no errors; remaining tasks untouched!
+      expect((await getTasks()).map((t) => t.id).sort()).toEqual(["refused_task", "silent_task"]);
+
+      // 5. Retrying stop on previously-rejected task succeeds cleanly (200) and removes it!
+      const retryRefusedRes = await kernel.httpApp.request(
+        `/api/core/conversations/channel/${ch.id}/background-tasks/${agent.id}/refused_task/stop`,
+        { method: "POST", headers },
+      );
+      expect(retryRefusedRes.status).toBe(200);
+      expect((await getTasks()).map((t) => t.id)).toEqual(["silent_task"]);
+
+      // 6. Special path/env helpers: long path (>200 chars), symlink realpath, merged env precedence, trailing punctuation
+      expect(
+        extractTaskOutputPathFromText(
+          "Output is being written to: /tmp/claude-1000/-ws/sid/tasks/t1.output. You will be notified.",
+        ),
+      ).toBe("/tmp/claude-1000/-ws/sid/tasks/t1.output");
+      const longWs = join(tmpDir, "a".repeat(80), "b".repeat(80), "c".repeat(80));
+      const longSanitized = claudeSanitizeWorkspacePath(longWs);
+      expect(longSanitized.length).toBeGreaterThan(200);
+      expect(longSanitized.length).toBeLessThan(220);
+      const linkWs = join(tmpDir, "ws-link");
+      symlinkSync(wsDir, linkWs);
+      const linkBases = claudeTaskOutputBases(linkWs, { CLAUDE_CODE_TMPDIR: claudeTmpDir });
+      expect(linkBases).toHaveLength(2);
+      expect(linkBases[0]).toBe(claudeTaskOutputBase(wsDir, { CLAUDE_CODE_TMPDIR: claudeTmpDir }));
+      const prevHostTmp = process.env.CLAUDE_CODE_TMPDIR;
+      try {
+        process.env.CLAUDE_CODE_TMPDIR = claudeTmpDir;
+        const mergedBases = claudeTaskOutputBases(wsDir, { TMPDIR: join(tmpDir, "agent-tmp") });
+        expect(mergedBases[0]?.startsWith(claudeTmpDir)).toBe(true);
+      } finally {
+        if (prevHostTmp === undefined) delete process.env.CLAUDE_CODE_TMPDIR;
+        else process.env.CLAUDE_CODE_TMPDIR = prevHostTmp;
+      }
+    } finally {
+      await kernel.shutdown().catch(() => {});
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  const claudeBin = Bun.which("claude");
+  (claudeBin ? test : test.skip)(
+    "real Claude Code CLI: background Bash output & stop_task work for long (>200-char) workspace, symlink workspace, and host CLAUDE_CODE_TMPDIR precedence",
+    async () => {
+      const tmpDir = mkdtempSync(join(tmpdir(), "agentx-real-claude-bgtasks-"));
+      const hostClaudeTmp = join(tmpDir, "host-claude-tmp");
+      const agentTmp = join(tmpDir, "agent-tmp");
+      const realWs = join(tmpDir, "real-workspace");
+      const linkWs = join(tmpDir, "symlink-workspace");
+      const longWs = join(tmpDir, "seg-a-".repeat(16), "seg-b-".repeat(16), "seg-c-".repeat(12));
+      mkdirSync(hostClaudeTmp, { recursive: true });
+      mkdirSync(agentTmp, { recursive: true });
+      mkdirSync(realWs, { recursive: true });
+      mkdirSync(longWs, { recursive: true });
+      symlinkSync(realWs, linkWs);
+
+      // Local mock Anthropic Messages SSE server (zero external network calls).
+      let callCount = 0;
+      const mockApi = Bun.serve({
+        port: 0,
+        async fetch(req) {
+          const url = new URL(req.url);
+          if (!url.pathname.endsWith("/v1/messages")) {
+            return new Response(JSON.stringify({ ok: true }), {
+              headers: { "content-type": "application/json" },
+            });
+          }
+          const body = (await req.json()) as {
+            messages?: Array<{ role?: string; content?: unknown }>;
+            tools?: Array<{ name?: string }>;
+          };
+          const serialized = JSON.stringify(body.messages ?? []);
+          const hasToolResult = serialized.includes("tool_result");
+          const hasBashTool =
+            Array.isArray(body.tools) && body.tools.some((t) => t?.name === "Bash");
+          const marker = serialized.includes("MARKER_LONG")
+            ? "MARKER_LONG_OK"
+            : serialized.includes("MARKER_SYMLINK")
+              ? "MARKER_SYMLINK_OK"
+              : serialized.includes("MARKER_ENV")
+                ? "MARKER_ENV_OK"
+                : "";
+          callCount++;
+
+          const sse = (chunks: string[]) =>
+            new Response(chunks.join(""), {
+              headers: {
+                "content-type": "text/event-stream; charset=utf-8",
+                "cache-control": "no-cache",
+              },
+            });
+
+          if (!hasToolResult && hasBashTool && marker) {
+            const toolId = `toolu_bg_${callCount}`;
+            const inputJson = JSON.stringify({
+              command: `echo ${marker}; sleep 30`,
+              run_in_background: true,
+              description: `bg ${marker}`,
+            });
+            return sse([
+              `event: message_start\ndata: ${JSON.stringify({ type: "message_start", message: { id: `msg_${callCount}`, type: "message", role: "assistant", content: [], model: "claude-sonnet-4-6", stop_reason: null, usage: { input_tokens: 10, output_tokens: 1 } } })}\n\n`,
+              `event: content_block_start\ndata: ${JSON.stringify({ type: "content_block_start", index: 0, content_block: { type: "tool_use", id: toolId, name: "Bash", input: {} } })}\n\n`,
+              `event: content_block_delta\ndata: ${JSON.stringify({ type: "content_block_delta", index: 0, delta: { type: "input_json_delta", partial_json: inputJson } })}\n\n`,
+              `event: content_block_stop\ndata: ${JSON.stringify({ type: "content_block_stop", index: 0 })}\n\n`,
+              `event: message_delta\ndata: ${JSON.stringify({ type: "message_delta", delta: { stop_reason: "tool_use" }, usage: { output_tokens: 20 } })}\n\n`,
+              `event: message_stop\ndata: ${JSON.stringify({ type: "message_stop" })}\n\n`,
+            ]);
+          }
+
+          return sse([
+            `event: message_start\ndata: ${JSON.stringify({ type: "message_start", message: { id: `msg_${callCount}`, type: "message", role: "assistant", content: [], model: "claude-sonnet-4-6", stop_reason: null, usage: { input_tokens: 10, output_tokens: 1 } } })}\n\n`,
+            `event: content_block_start\ndata: ${JSON.stringify({ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } })}\n\n`,
+            `event: content_block_delta\ndata: ${JSON.stringify({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "Background command started." } })}\n\n`,
+            `event: content_block_stop\ndata: ${JSON.stringify({ type: "content_block_stop", index: 0 })}\n\n`,
+            `event: message_delta\ndata: ${JSON.stringify({ type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 5 } })}\n\n`,
+            `event: message_stop\ndata: ${JSON.stringify({ type: "message_stop" })}\n\n`,
+          ]);
+        },
+      });
+
+      const prevHostClaudeTmp = process.env.CLAUDE_CODE_TMPDIR;
+      const kernel = createKernel({ dbPath: ":memory:", setupToken: "tok-real-claude-bgt" });
+      kernel.engine.register(createClaudeRuntimePlugin({ command: claudeBin ?? "claude" }));
+
+      try {
+        process.env.CLAUDE_CODE_TMPDIR = hostClaudeTmp;
+        await kernel.start();
+        const { user, org, token } = await kernel.auth.setupAdmin({
+          setupToken: "tok-real-claude-bgt",
+          username: "admin",
+          displayName: "Admin",
+          password: "password123",
+        });
+        const headers = { authorization: `Bearer ${token}`, "content-type": "application/json" };
+        const baseEnv = {
+          ANTHROPIC_BASE_URL: `http://127.0.0.1:${mockApi.port}`,
+          ANTHROPIC_API_KEY: "sk-ant-mock-local-test",
+          DISABLE_TELEMETRY: "1",
+          DISABLE_ERROR_REPORTING: "1",
+          CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
+        };
+
+        const runRealCase = async (
+          name: string,
+          wsPath: string,
+          markerPrompt: string,
+          expectedMarker: string,
+          extraEnv: Record<string, string>,
+        ) => {
+          const ws = kernel.chat.createWorkspace({
+            orgId: org.id,
+            name: `WS-${name}`,
+            path: wsPath,
+            createdBy: user.id,
+          });
+          const prj = kernel.chat.createProject({
+            orgId: org.id,
+            name: `Prj-${name}`,
+            workspaceId: ws.id,
+            createdBy: user.id,
+          });
+          const ch = kernel.chat.createChannel({
+            orgId: org.id,
+            projectId: prj.id,
+            type: "text",
+            name: `ch-${name}`,
+          });
+          const agent = kernel.chat.createAgent({
+            orgId: org.id,
+            kind: "claude",
+            name: `Claude-${name}`,
+            handle: `claude${name}`,
+            configWorkspaceId: ws.id,
+            defaultWorkspaceId: ws.id,
+            env: { ...baseEnv, ...extraEnv },
+          });
+          kernel.chat.setConversationMembers("channel", ch.id, [{ agentId: agent.id }]);
+
+          const msgRes = await kernel.httpApp.request(
+            `/api/core/conversations/channel/${ch.id}/messages`,
+            {
+              method: "POST",
+              headers,
+              body: JSON.stringify({ body: markerPrompt }),
+            },
+          );
+          expect(msgRes.status).toBe(201);
+          expect(await kernel.orchestrator.waitForIdle(15_000)).toBe(true);
+
+          const tasksRes = await kernel.httpApp.request(
+            `/api/core/conversations/channel/${ch.id}/background-tasks`,
+            { headers },
+          );
+          expect(tasksRes.status).toBe(200);
+          const tasks = (await tasksRes.json()) as BackgroundTask[];
+          expect(tasks).toHaveLength(1);
+          const task = tasks[0];
+          expect(task?.status).toBe("running");
+
+          // Poll briefly for the shell echo to flush into the task output file
+          let outputBody: BackgroundTaskOutput | null = null;
+          for (let i = 0; i < 20; i++) {
+            const outRes = await kernel.httpApp.request(
+              `/api/core/conversations/channel/${ch.id}/background-tasks/${agent.id}/${task?.id}/output`,
+              { headers },
+            );
+            expect(outRes.status).toBe(200);
+            outputBody = (await outRes.json()) as BackgroundTaskOutput;
+            if (outputBody.output.includes(expectedMarker)) break;
+            await Bun.sleep(50);
+          }
+          expect(outputBody?.output).toContain(expectedMarker);
+
+          // Real stop_task confirmation -> HTTP 200 and task cleared!
+          const stopRes = await kernel.httpApp.request(
+            `/api/core/conversations/channel/${ch.id}/background-tasks/${agent.id}/${task?.id}/stop`,
+            { method: "POST", headers },
+          );
+          expect(stopRes.status).toBe(200);
+          const afterStopRes = await kernel.httpApp.request(
+            `/api/core/conversations/channel/${ch.id}/background-tasks`,
+            { headers },
+          );
+          expect(await afterStopRes.json()).toEqual([]);
+        };
+
+        // Case 1: Long >200-char workspace path
+        await runRealCase("long", longWs, "MARKER_LONG", "MARKER_LONG_OK", {
+          CLAUDE_CODE_TMPDIR: hostClaudeTmp,
+        });
+        // Case 2: Symlinked workspace (wsLink -> realWs)
+        await runRealCase("symlink", linkWs, "MARKER_SYMLINK", "MARKER_SYMLINK_OK", {
+          CLAUDE_CODE_TMPDIR: hostClaudeTmp,
+        });
+        // Case 3: Host process.env.CLAUDE_CODE_TMPDIR takes precedence over agent.env.TMPDIR
+        await runRealCase("env", realWs, "MARKER_ENV", "MARKER_ENV_OK", {
+          TMPDIR: agentTmp,
+        });
+      } finally {
+        if (prevHostClaudeTmp === undefined) delete process.env.CLAUDE_CODE_TMPDIR;
+        else process.env.CLAUDE_CODE_TMPDIR = prevHostClaudeTmp;
+        await kernel.shutdown().catch(() => {});
+        mockApi.stop(true);
+        rmSync(tmpDir, { recursive: true, force: true });
+      }
+    },
+    30_000,
+  );
 });

@@ -137,6 +137,13 @@ export class BackgroundTaskTimeoutError extends Error {
   }
 }
 
+export class BackgroundTaskStopRejectedError extends Error {
+  constructor(message = "Background task stop rejected") {
+    super(message);
+    this.name = "BackgroundTaskStopRejectedError";
+  }
+}
+
 export interface AgentSessionHandle {
   send(input: RuntimeInput, signal?: AbortSignal): Promise<void>;
   events(): AsyncIterable<RuntimeEvent>;

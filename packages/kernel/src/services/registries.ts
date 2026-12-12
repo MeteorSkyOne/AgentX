@@ -60,6 +60,11 @@ export class RuntimeRegistry {
       this.unbindBackgroundHandler(provider.kind);
       this.unbindBackgroundTasksHandler(provider.kind);
       this.runtimes.delete(provider.kind);
+      try {
+        this.onUnregisteredHandler?.(provider.kind);
+      } catch {
+        // Ignore host rollback errors during failed registration.
+      }
       throw err;
     }
     let active = true;
@@ -130,10 +135,15 @@ export class RuntimeRegistry {
     if (!this.bgHandler || !provider.onBackgroundTurn) return;
     this.unbindBackgroundHandler(provider.kind);
     const handler = this.bgHandler;
-    const dispose = provider.onBackgroundTurn((sessionKey, options) =>
-      handler(sessionKey, provider.kind, options),
-    );
-    this.bgDisposers.set(provider.kind, dispose);
+    let active = true;
+    const rawDispose = provider.onBackgroundTurn((sessionKey, options) => {
+      if (!active || this.runtimes.get(provider.kind) !== provider) return false;
+      return handler(sessionKey, provider.kind, options);
+    });
+    this.bgDisposers.set(provider.kind, () => {
+      active = false;
+      rawDispose();
+    });
   }
 
   private unbindBackgroundHandler(kind: string): void {
@@ -157,10 +167,15 @@ export class RuntimeRegistry {
     if (!this.bgTasksHandler || !provider.onBackgroundTasks) return;
     this.unbindBackgroundTasksHandler(provider.kind);
     const handler = this.bgTasksHandler;
-    const dispose = provider.onBackgroundTasks((sessionKey, tasks) =>
-      handler(sessionKey, provider.kind, tasks),
-    );
-    this.bgTaskDisposers.set(provider.kind, dispose);
+    let active = true;
+    const rawDispose = provider.onBackgroundTasks((sessionKey, tasks) => {
+      if (!active || this.runtimes.get(provider.kind) !== provider) return;
+      handler(sessionKey, provider.kind, tasks);
+    });
+    this.bgTaskDisposers.set(provider.kind, () => {
+      active = false;
+      rawDispose();
+    });
   }
 
   private unbindBackgroundTasksHandler(kind: string): void {
