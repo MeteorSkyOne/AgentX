@@ -1,4 +1,5 @@
 import type { ManagedProcess } from "@agentx/plugin-sdk";
+import { type TokenUsageBreakdown, ZERO_TOKEN_TOTALS } from "./parsers.ts";
 
 export interface JsonRpcErrorObject {
   code: number;
@@ -58,6 +59,7 @@ export class CodexRpcClient {
   private stderrBuf = "";
   readonly loadedThreads = new Set<string>();
   private readonly threadModels = new Map<string, string>();
+  private readonly threadTokenTotals = new Map<string, TokenUsageBreakdown>();
   private defaultModel = "";
 
   constructor(managed: ManagedProcess) {
@@ -73,14 +75,26 @@ export class CodexRpcClient {
     return this.stderrBuf.trim();
   }
 
-  recordLoadedThread(threadId: string, model?: string): void {
+  recordLoadedThread(threadId: string, model?: string, isFreshThread = false): void {
     if (!threadId) return;
     this.loadedThreads.add(threadId);
+    if (isFreshThread) {
+      this.threadTokenTotals.set(threadId, ZERO_TOKEN_TOTALS);
+    }
     const trimmed = model?.trim();
     if (trimmed) {
       this.threadModels.set(threadId, trimmed);
       this.defaultModel = trimmed;
     }
+  }
+
+  getThreadTokenTotals(threadId: string): TokenUsageBreakdown | undefined {
+    return threadId ? this.threadTokenTotals.get(threadId) : undefined;
+  }
+
+  setThreadTokenTotals(threadId: string, totals: TokenUsageBreakdown): void {
+    if (!threadId) return;
+    this.threadTokenTotals.set(threadId, totals);
   }
 
   getThreadModel(threadId?: string): string {
@@ -329,6 +343,7 @@ export class CodexRpcClient {
     if (this.closed) return;
     this.closed = true;
     this.loadedThreads.clear();
+    this.threadTokenTotals.clear();
     const err = new Error(
       this.stderrText ? `codex app-server exited: ${this.stderrText}` : "codex app-server exited",
     );

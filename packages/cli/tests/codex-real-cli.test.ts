@@ -66,6 +66,91 @@ function buildResponsesSse(id: string, text: string, inputTokens: number, output
   return events.map((ev) => `event: ${ev.type}\ndata: ${JSON.stringify(ev)}\n\n`).join("");
 }
 
+function buildToolCallResponsesSse(
+  id: string,
+  callId: string,
+  toolName: string,
+  argsJson: string,
+  inputTokens: number,
+  outputTokens: number,
+) {
+  const item = {
+    id: `fc_${id}`,
+    type: "function_call",
+    call_id: callId,
+    name: toolName,
+    arguments: argsJson,
+    status: "completed",
+  };
+  const events = [
+    { type: "response.created", response: { id, status: "in_progress" } },
+    {
+      type: "response.output_item.added",
+      output_index: 0,
+      item: { ...item, status: "in_progress" },
+    },
+    { type: "response.output_item.done", output_index: 0, item },
+    {
+      type: "response.completed",
+      response: {
+        id,
+        status: "completed",
+        usage: {
+          input_tokens: inputTokens,
+          output_tokens: outputTokens,
+          total_tokens: inputTokens + outputTokens,
+          input_tokens_details: { cached_tokens: 0 },
+          output_tokens_details: { reasoning_tokens: 0 },
+        },
+      },
+    },
+  ];
+  return events.map((ev) => `event: ${ev.type}\ndata: ${JSON.stringify(ev)}\n\n`).join("");
+}
+
+function extractLatestUserText(parsed: Record<string, unknown>): string {
+  const input = parsed.input;
+  if (!Array.isArray(input)) return "";
+  for (let i = input.length - 1; i >= 0; i--) {
+    const item = input[i] as Record<string, unknown> | undefined;
+    if (item?.type !== "message" || item?.role !== "user") continue;
+    const content = item.content;
+    if (!Array.isArray(content)) continue;
+    const texts: string[] = [];
+    for (const part of content) {
+      const p = part as Record<string, unknown> | undefined;
+      if (typeof p?.text === "string") texts.push(p.text);
+    }
+    if (texts.length > 0) return texts.join("\n");
+  }
+  return "";
+}
+
+function buildPartialDropSse(id: string, partialText: string) {
+  const events = [
+    { type: "response.created", response: { id, status: "in_progress" } },
+    {
+      type: "response.output_item.added",
+      output_index: 0,
+      item: {
+        id: `msg_${id}`,
+        type: "message",
+        role: "assistant",
+        status: "in_progress",
+        content: [],
+      },
+    },
+    {
+      type: "response.output_text.delta",
+      item_id: `msg_${id}`,
+      output_index: 0,
+      content_index: 0,
+      delta: partialText,
+    },
+  ];
+  return events.map((ev) => `event: ${ev.type}\ndata: ${JSON.stringify(ev)}\n\n`).join("");
+}
+
 describe("Real Codex CLI app-server + Local Mock Responses API (M2 Batch 1)", () => {
   const maybeTest = hasCodexBinary() ? test : test.skip;
 
@@ -106,8 +191,10 @@ describe("Real Codex CLI app-server + Local Mock Responses API (M2 Batch 1)", ()
             );
           }
 
+          const latestUser = extractLatestUserText(parsed);
+
           // Simulate MCP/upstream error containing "thread not found" on Turn 4 (P1 #2)
-          if (rawBody.includes("TRIGGER_NON_STALE_ERR")) {
+          if (latestUser.includes("TRIGGER_NON_STALE_ERR")) {
             return new Response(
               JSON.stringify({
                 error: { message: "MCP upstream: thread not found", type: "invalid_request_error" },
@@ -116,22 +203,49 @@ describe("Real Codex CLI app-server + Local Mock Responses API (M2 Batch 1)", ()
             );
           }
 
-          // Simulate mid-stream disconnect on first attempt of Turn 2 so real Codex emits willRetry: true (P0)
-          if (rawBody.includes("TURN2_RETRY") && dropOnceForRetry) {
+          // Simulate mid-stream disconnect AFTER partial text delta on first attempt of Turn 2 (P1 #1)
+          if (latestUser.includes("TURN2_RETRY") && dropOnceForRetry) {
             dropOnceForRetry = false;
-            const incomplete = `event: response.created\ndata: ${JSON.stringify({ type: "response.created", response: { id: "resp_drop", status: "in_progress" } })}\n\n`;
+            const incomplete = buildPartialDropSse("resp_drop", "PARTIAL_TO_DISCARD");
             return new Response(incomplete, {
               status: 200,
               headers: { "content-type": "text/event-stream" },
             });
           }
 
+          // Simulate a 2-call turn (tool call = 12 tokens -> final reply = 47 tokens, total = 59)
+          if (latestUser.includes("TURN5_MULTI_CALL") && !rawBody.includes("call_multi_1")) {
+            respSeq++;
+            const tools = Array.isArray(parsed.tools)
+              ? (parsed.tools as Array<{ name?: string }>)
+              : [];
+            const hasExecCommand = tools.some((t) => t.name === "exec_command");
+            const toolName = hasExecCommand ? "exec_command" : "shell_command";
+            const argsJson = hasExecCommand
+              ? JSON.stringify({ cmd: "echo ok" })
+              : JSON.stringify({ command: "echo ok" });
+            const sse = buildToolCallResponsesSse(
+              `resp_${respSeq}`,
+              "call_multi_1",
+              toolName,
+              argsJson,
+              10,
+              2,
+            );
+            return new Response(sse, {
+              status: 200,
+              headers: { "content-type": "text/event-stream", "cache-control": "no-cache" },
+            });
+          }
+
           respSeq++;
-          const replyText = rawBody.includes("TURN3_RELOADED")
-            ? "REPLY_TURN3"
-            : rawBody.includes("TURN2_RETRY")
-              ? "REPLY_TURN2"
-              : "REPLY_TURN1";
+          const replyText = latestUser.includes("TURN5_MULTI_CALL")
+            ? "REPLY_TURN5_MULTI"
+            : latestUser.includes("TURN3_RELOADED")
+              ? "REPLY_TURN3"
+              : latestUser.includes("TURN2_RETRY")
+                ? "REPLY_TURN2"
+                : "REPLY_TURN1";
           const sse = buildResponsesSse(`resp_${respSeq}`, replyText, 42, 5);
           return new Response(sse, {
             status: 200,
@@ -189,12 +303,15 @@ describe("Real Codex CLI app-server + Local Mock Responses API (M2 Batch 1)", ()
           name: "real-codex",
         });
         // Leave model EMPTY to reproduce P1 #3 (default model from config.toml = "gpt-5.4")
+        // Set unique appended systemPrompt to verify single injection (P2 #2)
         const agent = kernel.chat.createAgent({
           orgId: org.id,
           kind: "codex",
           name: "RealCodex",
           handle: "realcodex",
           model: "",
+          systemPrompt: "UNIQUE_PROMPT_MARKER_R2",
+          systemPromptMode: "append",
           configWorkspaceId: ws.id,
           env: {
             CODEX_HOME: codexHome,
@@ -222,15 +339,18 @@ describe("Real Codex CLI app-server + Local Mock Responses API (M2 Batch 1)", ()
         const reply1 = msgs1.find(
           (m) => m.senderType === "agent" && m.body.includes("REPLY_TURN1"),
         );
-        expect(reply1).toBeDefined();
+        expect(reply1?.body).toBe("REPLY_TURN1");
         const usage1 = reply1?.metadata.usage as
           | { inputTokens?: number; outputTokens?: number; totalTokens?: number }
           | undefined;
         expect(usage1?.inputTokens).toBe(42);
         expect(usage1?.outputTokens).toBe(5);
         expect(usage1?.totalTokens).toBe(47);
+        // Appended systemPrompt must appear ONCE (not duplicated across thread + collaborationMode)
+        const turn1Req = captured[captured.length - 1];
+        expect((turn1Req?.rawBody.match(/UNIQUE_PROMPT_MARKER_R2/g) ?? []).length).toBe(1);
 
-        // Turn 2 (same process, empty agent model): drops first SSE stream -> real Codex sends willRetry: true -> retries and succeeds with "gpt-5.4"!
+        // Turn 2 (same process, empty agent model): emits PARTIAL_TO_DISCARD then drops SSE stream -> real Codex sends willRetry: true -> retries and succeeds with EXACT "REPLY_TURN2"!
         const reqCountBeforeTurn2 = captured.length;
         await kernel.orchestrator.sendMessage({
           orgId: org.id,
@@ -243,9 +363,12 @@ describe("Real Codex CLI app-server + Local Mock Responses API (M2 Batch 1)", ()
         // Confirm real Codex retried the dropped stream (2 HTTP requests for Turn 2) and succeeded cleanly
         expect(captured.length - reqCountBeforeTurn2).toBeGreaterThanOrEqual(2);
         const msgs2 = kernel.chat.listMessages("channel", ch.id);
-        expect(msgs2.some((m) => m.senderType === "agent" && m.body.includes("REPLY_TURN2"))).toBe(
-          true,
+        const reply2 = msgs2.find(
+          (m) => m.senderType === "agent" && m.body.includes("REPLY_TURN2"),
         );
+        expect(reply2?.body).toBe("REPLY_TURN2");
+        const turn2Req = captured[captured.length - 1];
+        expect((turn2Req?.rawBody.match(/UNIQUE_PROMPT_MARKER_R2/g) ?? []).length).toBe(1);
 
         // Reload codex runtime plugin -> kills old app-server process!
         await kernel.engine.reloadPlugin("@agentx/plugin-runtime-codex");
@@ -266,6 +389,7 @@ describe("Real Codex CLI app-server + Local Mock Responses API (M2 Batch 1)", ()
         const turn3Reqs = captured.slice(reqCountBeforeTurn3);
         expect(turn3Reqs.length).toBeGreaterThanOrEqual(1);
         expect(turn3Reqs.some((r) => r.rawBody.includes("TURN1_HELLO_HISTORY_MARKER"))).toBe(true);
+        expect((turn3Reqs[0]?.rawBody.match(/UNIQUE_PROMPT_MARKER_R2/g) ?? []).length).toBe(1);
         expect(captured.every((r) => r.model === "gpt-5.4")).toBe(true);
 
         // Turn 4: HTTP 400 error containing "thread not found" MUST NOT retry or wipe valid threadId1!
@@ -293,6 +417,33 @@ describe("Real Codex CLI app-server + Local Mock Responses API (M2 Batch 1)", ()
         expect(kernel.chat.getAgentSession(agent.id, "channel", ch.id)?.providerSessionId).toBe(
           threadId1,
         );
+
+        // Turn 5: Multi-call tool turn (call 1 = 12 tokens, call 2 = 47 tokens) -> persisted turn delta = 59, context(last) = 47!
+        await kernel.orchestrator.sendMessage({
+          orgId: org.id,
+          conversationType: "channel",
+          conversationId: ch.id,
+          senderId: user.id,
+          body: "TURN5_MULTI_CALL",
+        });
+        expect(await kernel.orchestrator.waitForIdle(15_000)).toBe(true);
+        const msgs5 = kernel.chat.listMessages("channel", ch.id);
+        const reply5 = msgs5.find(
+          (m) => m.senderType === "agent" && m.body === "REPLY_TURN5_MULTI",
+        );
+        expect(reply5).toBeDefined();
+        const usage5 = reply5?.metadata.usage as
+          | {
+              inputTokens?: number;
+              outputTokens?: number;
+              totalTokens?: number;
+              context?: { totalTokens?: number };
+            }
+          | undefined;
+        expect(usage5?.inputTokens).toBe(52);
+        expect(usage5?.outputTokens).toBe(7);
+        expect(usage5?.totalTokens).toBe(59);
+        expect(usage5?.context?.totalTokens).toBe(47);
       } finally {
         await kernel.shutdown();
         mockApi.stop(true);

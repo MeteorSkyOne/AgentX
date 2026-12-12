@@ -78,9 +78,6 @@ export function buildCodexThreadParams(req: StartSessionRequest): Record<string,
   const params: Record<string, unknown> = { cwd: req.workspacePath };
   const model = req.model.trim();
   if (model) params.model = model;
-  if (req.systemPromptMode !== "replace" && req.systemPrompt.trim()) {
-    params.developerInstructions = req.systemPrompt.trim();
-  }
   if (req.yoloMode) {
     params.approvalPolicy = "never";
     params.sandbox = "danger-full-access";
@@ -95,9 +92,6 @@ export function buildCodexThreadResumeParams(
   const params: Record<string, unknown> = { threadId, cwd: req.workspacePath };
   const model = req.model.trim();
   if (model) params.model = model;
-  if (req.systemPromptMode !== "replace" && req.systemPrompt.trim()) {
-    params.developerInstructions = req.systemPrompt.trim();
-  }
   if (req.yoloMode) {
     params.approvalPolicy = "never";
     params.sandbox = "danger-full-access";
@@ -151,6 +145,36 @@ export function buildCodexTurnParams(
   if (req.effort.trim()) turnParams.effort = req.effort.trim();
   if (req.yoloMode) turnParams.approvalPolicy = "never";
   return turnParams;
+}
+
+const ACCEPT_APPROVAL_METHODS = new Set([
+  "item/commandExecution/requestApproval",
+  "item/fileChange/requestApproval",
+]);
+const REVIEW_APPROVAL_METHODS = new Set(["execCommandApproval", "applyPatchApproval"]);
+
+/**
+ * Builds schema-compliant approval responses for Codex app-server requests.
+ * When `allow` is false (foreign thread, stale turnId, or active cancellation),
+ * explicitly declines or grants empty permissions so stale/foreign operations never run.
+ */
+export function buildCodexApprovalResponse(
+  method: string,
+  params: Record<string, unknown> | undefined,
+  allow: boolean,
+): Record<string, unknown> | null {
+  if (ACCEPT_APPROVAL_METHODS.has(method)) {
+    return { decision: allow ? "accept" : "decline" };
+  }
+  if (REVIEW_APPROVAL_METHODS.has(method)) {
+    return { decision: allow ? "approved" : "denied" };
+  }
+  if (method === "item/permissions/requestApproval") {
+    if (!allow) return { permissions: {} };
+    const requested = (params?.permissions as Record<string, unknown> | undefined) ?? {};
+    return { permissions: requested, scope: "turn" };
+  }
+  return null;
 }
 
 export function isStaleCodexThreadError(text: string): boolean {

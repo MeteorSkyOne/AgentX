@@ -74,6 +74,67 @@ export function parseGoalState(goal: Record<string, unknown> | undefined): Agent
   };
 }
 
+export interface TokenUsageBreakdown {
+  inputTokens?: number;
+  cachedInputTokens?: number;
+  outputTokens?: number;
+  reasoningOutputTokens?: number;
+  totalTokens?: number;
+}
+
+export const ZERO_TOKEN_TOTALS: TokenUsageBreakdown = {
+  inputTokens: 0,
+  cachedInputTokens: 0,
+  outputTokens: 0,
+  reasoningOutputTokens: 0,
+  totalTokens: 0,
+};
+
+function parseTokenBreakdown(
+  obj: Record<string, unknown> | undefined,
+): TokenUsageBreakdown | undefined {
+  if (!obj) return undefined;
+  const inputTokens = numField(obj, "inputTokens");
+  const cachedInputTokens = numField(obj, "cachedInputTokens");
+  const outputTokens = numField(obj, "outputTokens");
+  const reasoningOutputTokens = numField(obj, "reasoningOutputTokens");
+  const totalTokens = numField(obj, "totalTokens");
+  if (
+    inputTokens === undefined &&
+    cachedInputTokens === undefined &&
+    outputTokens === undefined &&
+    reasoningOutputTokens === undefined &&
+    totalTokens === undefined
+  ) {
+    return undefined;
+  }
+  return {
+    inputTokens,
+    cachedInputTokens,
+    outputTokens,
+    reasoningOutputTokens,
+    totalTokens,
+  };
+}
+
+function subOpt(a: number | undefined, b: number | undefined): number | undefined {
+  if (a === undefined) return undefined;
+  return Math.max(0, a - (b ?? 0));
+}
+
+function subtractBreakdown(
+  total: TokenUsageBreakdown,
+  baseline: TokenUsageBreakdown,
+): TokenUsageBreakdown {
+  return {
+    inputTokens: subOpt(total.inputTokens, baseline.inputTokens),
+    cachedInputTokens: subOpt(total.cachedInputTokens, baseline.cachedInputTokens),
+    outputTokens: subOpt(total.outputTokens, baseline.outputTokens),
+    reasoningOutputTokens: subOpt(total.reasoningOutputTokens, baseline.reasoningOutputTokens),
+    totalTokens: subOpt(total.totalTokens, baseline.totalTokens),
+  };
+}
+
 function parseContextUsage(
   usage: Record<string, unknown>,
   model: string,
@@ -109,6 +170,74 @@ function parseContextUsage(
   };
 }
 
+export interface ComputedThreadTokenUsage {
+  usage: RuntimeUsage;
+  total?: TokenUsageBreakdown;
+  inferredBaseline?: TokenUsageBreakdown;
+}
+
+export function computeThreadTokenUsage(
+  params: Record<string, unknown>,
+  fallbackModel = "",
+  baseline?: TokenUsageBreakdown,
+): ComputedThreadTokenUsage | undefined {
+  const usage =
+    (params.tokenUsage as Record<string, unknown> | undefined) ??
+    (params.token_usage as Record<string, unknown> | undefined);
+  if (!usage) return undefined;
+
+  const last = parseTokenBreakdown(usage.last as Record<string, unknown> | undefined);
+  const total = parseTokenBreakdown(
+    (usage.total as Record<string, unknown> | undefined) ??
+      (usage.totalTokenUsage as Record<string, unknown> | undefined),
+  );
+  if (!last && !total) return undefined;
+
+  const context = parseContextUsage(usage, fallbackModel, "thread/tokenUsage/updated");
+  let effectiveBaseline = baseline;
+  let inferredBaseline: TokenUsageBreakdown | undefined;
+  let turnBreakdown: TokenUsageBreakdown;
+
+  if (total) {
+    if (!effectiveBaseline) {
+      if (
+        last &&
+        total.totalTokens !== undefined &&
+        last.totalTokens !== undefined &&
+        total.totalTokens >= last.totalTokens
+      ) {
+        inferredBaseline = subtractBreakdown(total, last);
+        effectiveBaseline = inferredBaseline;
+      } else {
+        effectiveBaseline = ZERO_TOKEN_TOTALS;
+      }
+    }
+    const baselineTotal = effectiveBaseline.totalTokens ?? 0;
+    if (total.totalTokens !== undefined && total.totalTokens < baselineTotal) {
+      // Counter reset or compacted below baseline: fall back to last snapshot.
+      turnBreakdown = last ?? total;
+    } else {
+      turnBreakdown = subtractBreakdown(total, effectiveBaseline);
+    }
+  } else {
+    turnBreakdown = last as TokenUsageBreakdown;
+  }
+
+  return {
+    usage: {
+      model: context?.model || fallbackModel || undefined,
+      inputTokens: turnBreakdown.inputTokens,
+      outputTokens: turnBreakdown.outputTokens,
+      cachedInputTokens: turnBreakdown.cachedInputTokens,
+      reasoningOutputTokens: turnBreakdown.reasoningOutputTokens,
+      totalTokens: turnBreakdown.totalTokens,
+      context,
+    },
+    total,
+    inferredBaseline,
+  };
+}
+
 export function parseTurnUsage(params: Record<string, unknown>): RuntimeUsage | undefined {
   const turn = params.turn as Record<string, unknown> | undefined;
   const usage = turn?.tokenUsage as Record<string, unknown> | undefined;
@@ -130,25 +259,7 @@ export function parseThreadTokenUsage(
   params: Record<string, unknown>,
   fallbackModel = "",
 ): RuntimeUsage | undefined {
-  const usage =
-    (params.tokenUsage as Record<string, unknown> | undefined) ??
-    (params.token_usage as Record<string, unknown> | undefined);
-  if (!usage) return undefined;
-  const snap =
-    (usage.last as Record<string, unknown> | undefined) ??
-    (usage.total as Record<string, unknown> | undefined) ??
-    (usage.totalTokenUsage as Record<string, unknown> | undefined);
-  if (!snap) return undefined;
-  const context = parseContextUsage(usage, fallbackModel, "thread/tokenUsage/updated");
-  return {
-    model: context?.model || fallbackModel || undefined,
-    inputTokens: numField(snap, "inputTokens"),
-    outputTokens: numField(snap, "outputTokens"),
-    cachedInputTokens: numField(snap, "cachedInputTokens"),
-    reasoningOutputTokens: numField(snap, "reasoningOutputTokens"),
-    totalTokens: numField(snap, "totalTokens"),
-    context,
-  };
+  return computeThreadTokenUsage(params, fallbackModel)?.usage;
 }
 
 export function parseUserInputRequests(

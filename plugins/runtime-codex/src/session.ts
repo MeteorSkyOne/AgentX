@@ -8,6 +8,7 @@ import type {
 } from "@agentx/plugin-sdk";
 import { applyCodexNotification, createTurnNotificationState } from "./notifications.ts";
 import {
+  buildCodexApprovalResponse,
   buildCodexThreadParams,
   buildCodexThreadResumeParams,
   buildCodexTurnParams,
@@ -36,12 +37,6 @@ interface PendingUserInput {
   batch: PendingQuestionBatch;
   questionRefId: string;
 }
-
-const ACCEPT_APPROVAL_METHODS = new Set([
-  "item/commandExecution/requestApproval",
-  "item/fileChange/requestApproval",
-]);
-const REVIEW_APPROVAL_METHODS = new Set(["execCommandApproval", "applyPatchApproval"]);
 
 let questionSeq = 0;
 
@@ -172,7 +167,7 @@ export class CodexPersistentSession implements AgentSessionHandle {
         }
         this.threadId = tid;
         this.sessionId = tid;
-        this.rpc.recordLoadedThread(tid, strField(res, "model"));
+        this.rpc.recordLoadedThread(tid, strField(res, "model"), true);
       } else if (!this.rpc.loadedThreads.has(this.threadId)) {
         // Fresh/rebuilt process with an existing persisted threadId: explicitly resume via thread/resume.
         try {
@@ -206,7 +201,11 @@ export class CodexPersistentSession implements AgentSessionHandle {
       }
 
       const resolvedModel = this.req.model.trim() || this.rpc.getThreadModel(this.threadId);
-      const notifState = createTurnNotificationState(this.lastGoal, resolvedModel);
+      const notifState = createTurnNotificationState(
+        this.lastGoal,
+        resolvedModel,
+        this.rpc.getThreadTokenTotals(this.threadId),
+      );
 
       turnStartSent = true;
       const turnRes = await this.rpc.call(
@@ -253,6 +252,9 @@ export class CodexPersistentSession implements AgentSessionHandle {
 
         const applied = applyCodexNotification(msg, notifState);
         this.lastGoal = notifState.lastGoal;
+        if (applied.latestThreadTotals) {
+          this.rpc.setThreadTokenTotals(this.threadId, applied.latestThreadTotals);
+        }
         if (applied.activeTurnId) this.activeTurnId = applied.activeTurnId;
         if (applied.clearActiveTurn) this.activeTurnId = "";
         for (const ev of applied.events) {
@@ -289,17 +291,9 @@ export class CodexPersistentSession implements AgentSessionHandle {
 
   private async handleServerRequest(msg: JsonRpcMessage, foreign: boolean): Promise<void> {
     if (msg.id === undefined || !msg.method) return;
-    if (ACCEPT_APPROVAL_METHODS.has(msg.method)) {
-      await this.safeRespond(msg.id, { decision: "accept" });
-      return;
-    }
-    if (REVIEW_APPROVAL_METHODS.has(msg.method)) {
-      await this.safeRespond(msg.id, { decision: "approved" });
-      return;
-    }
-    if (msg.method === "item/permissions/requestApproval") {
-      const requested = (msg.params?.permissions as Record<string, unknown> | undefined) ?? {};
-      await this.safeRespond(msg.id, { permissions: requested, scope: "turn" });
+    const approvalResp = buildCodexApprovalResponse(msg.method, msg.params, !foreign);
+    if (approvalResp) {
+      await this.safeRespond(msg.id, approvalResp);
       return;
     }
     if (msg.method === "item/tool/requestUserInput") {
@@ -361,6 +355,10 @@ export class CodexPersistentSession implements AgentSessionHandle {
       if (read.kind === "timeout") break;
       if (read.kind === "message") {
         const msg = read.msg;
+        if (msg.id !== undefined && msg.method) {
+          await this.handleServerRequest(msg, true);
+          continue;
+        }
         if (this.isForeignMessage(msg)) continue;
         if (msg.method === "turn/completed" || msg.method === "thread/closed") {
           boundaryConfirmed = true;

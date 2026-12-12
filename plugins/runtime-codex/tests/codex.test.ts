@@ -841,4 +841,314 @@ for await (const chunk of Bun.stdin.stream()) {
       }
     }
   });
+
+  test("M2 Batch 1 R2 fixes: mid-stream retry discards partial text, foreign/stale-turn approvals are declined, multi-call turn token usage sums deltas, and appended systemPrompt is not duplicated", async () => {
+    const mockScript = join(tmpdir(), `mock-codex-r2-${Date.now()}.ts`);
+    const capturedLog = join(tmpdir(), `mock-codex-r2-${Date.now()}.log`);
+    await Bun.write(
+      mockScript,
+      `
+import { appendFileSync } from "node:fs";
+const logFile = ${JSON.stringify(capturedLog)};
+const decoder = new TextDecoder();
+let buf = "";
+let turnSeq = 0;
+
+function send(obj) {
+  console.log(JSON.stringify({ jsonrpc: "2.0", ...obj }));
+}
+
+for await (const chunk of Bun.stdin.stream()) {
+  buf += decoder.decode(chunk);
+  let idx;
+  while ((idx = buf.indexOf("\\n")) >= 0) {
+    const line = buf.slice(0, idx).trim();
+    buf = buf.slice(idx + 1);
+    if (!line) continue;
+    const msg = JSON.parse(line);
+
+    if (msg.id !== undefined && !msg.method) {
+      appendFileSync(logFile, JSON.stringify({ clientResp: msg }) + "\\n");
+      continue;
+    }
+
+    if (msg.method === "initialize") {
+      send({ id: msg.id, result: {} });
+    } else if (msg.method === "thread/start") {
+      appendFileSync(logFile, JSON.stringify({ threadStart: msg.params }) + "\\n");
+      send({ id: msg.id, result: { thread: { id: "thr_r2" }, model: "gpt-5.4" } });
+    } else if (msg.method === "thread/resume") {
+      appendFileSync(logFile, JSON.stringify({ threadResume: msg.params }) + "\\n");
+      send({ id: msg.id, result: { thread: { id: msg.params?.threadId ?? "thr_r2" }, model: "gpt-5.4" } });
+    } else if (msg.method === "turn/start") {
+      turnSeq++;
+      const tid = msg.params?.threadId ?? "thr_r2";
+      const turnId = "turn_r2_" + turnSeq;
+      const prompt = msg.params?.input?.[0]?.text ?? "";
+      appendFileSync(logFile, JSON.stringify({ turnStart: msg.params }) + "\\n");
+      send({ id: msg.id, result: { turn: { id: turnId } } });
+      send({ method: "turn/started", params: { threadId: tid, turn: { id: turnId } } });
+
+      if (prompt === "PARTIAL_RETRY_MULTI_STEP") {
+        // Step 1 commits cleanly
+        send({ method: "item/agentMessage/delta", params: { threadId: tid, turnId, itemId: "m_step1", delta: "STEP1." } });
+        send({ method: "item/completed", params: { threadId: tid, turnId, item: { type: "agentMessage", id: "m_step1", text: "STEP1." } } });
+        // Step 2 streams partial text then disconnects with willRetry: true
+        send({ method: "item/agentMessage/delta", params: { threadId: tid, turnId, itemId: "m_drop", delta: "PARTIAL_TO_DISCARD" } });
+        send({ method: "error", params: { threadId: tid, turnId, error: { message: "Reconnecting... 1/5" }, willRetry: true } });
+        // Step 2 retry succeeds cleanly
+        send({ method: "item/agentMessage/delta", params: { threadId: tid, turnId, itemId: "m_retry", delta: " STEP2." } });
+        send({ method: "item/completed", params: { threadId: tid, turnId, item: { type: "agentMessage", id: "m_retry", text: " STEP2." } } });
+        // Two model calls in Turn 1: call 1 = 12 tokens, call 2 = 47 tokens -> total delta = 59, context(last) = 47
+        send({
+          method: "thread/tokenUsage/updated",
+          params: {
+            threadId: tid,
+            turnId,
+            tokenUsage: {
+              last: { inputTokens: 10, outputTokens: 2, totalTokens: 12 },
+              total: { inputTokens: 10, outputTokens: 2, totalTokens: 12 },
+              modelContextWindow: 258400,
+            },
+          },
+        });
+        send({
+          method: "thread/tokenUsage/updated",
+          params: {
+            threadId: tid,
+            turnId,
+            tokenUsage: {
+              last: { inputTokens: 42, outputTokens: 5, totalTokens: 47 },
+              total: { inputTokens: 52, outputTokens: 7, totalTokens: 59 },
+              modelContextWindow: 258400,
+            },
+          },
+        });
+        send({ method: "turn/completed", params: { threadId: tid, turn: { id: turnId, status: "completed" } } });
+      } else if (prompt === "FOREIGN_APPROVALS_AND_TURN2_USAGE") {
+        // 1. Stale turnId command approval -> MUST be declined
+        send({
+          id: "stale_cmd_req",
+          method: "item/commandExecution/requestApproval",
+          params: { threadId: tid, turnId: "turn_old_stale", itemId: "c_old", command: "rm -rf /" },
+        });
+        // 2. Foreign thread permissions approval -> MUST grant {} (empty permissions)
+        send({
+          id: "foreign_perm_req",
+          method: "item/permissions/requestApproval",
+          params: { threadId: "thr_foreign_other", turnId: "sub_turn", itemId: "p_f", permissions: { network: { enabled: true } } },
+        });
+        // 3. Foreign thread legacy execCommandApproval -> MUST be denied
+        send({
+          id: "foreign_exec_req",
+          method: "execCommandApproval",
+          params: { conversationId: "thr_foreign_other", callId: "c_f", command: ["whoami"] },
+        });
+        // 4. Current thread + current turn command approval -> MUST be accepted
+        send({
+          id: "valid_cmd_req",
+          method: "item/commandExecution/requestApproval",
+          params: { threadId: tid, turnId, itemId: "c_ok", command: "ls" },
+        });
+        // Turn 2 adds 30 tokens on top of previous 59 -> total = 89, turn delta = 30
+        send({
+          method: "thread/tokenUsage/updated",
+          params: {
+            threadId: tid,
+            turnId,
+            tokenUsage: {
+              last: { inputTokens: 25, outputTokens: 5, totalTokens: 30 },
+              total: { inputTokens: 77, outputTokens: 12, totalTokens: 89 },
+              modelContextWindow: 258400,
+            },
+          },
+        });
+        send({ method: "item/completed", params: { threadId: tid, turnId, item: { type: "agentMessage", id: "m2", text: "TURN2_OK" } } });
+        send({ method: "turn/completed", params: { threadId: tid, turn: { id: turnId, status: "completed" } } });
+      } else if (prompt === "RESUMED_MULTI_CALL") {
+        // Fresh process resumed thr_r2 (prior total = 89):
+        // Call 1: last = 24, total = 113 -> inferred baseline = 89
+        send({
+          method: "thread/tokenUsage/updated",
+          params: {
+            threadId: tid,
+            turnId,
+            tokenUsage: {
+              last: { inputTokens: 20, outputTokens: 4, totalTokens: 24 },
+              total: { inputTokens: 97, outputTokens: 16, totalTokens: 113 },
+              modelContextWindow: 258400,
+            },
+          },
+        });
+        // Call 2: last = 36, total = 149 -> turn delta = 60 (24 + 36), context(last) = 36
+        send({
+          method: "thread/tokenUsage/updated",
+          params: {
+            threadId: tid,
+            turnId,
+            tokenUsage: {
+              last: { inputTokens: 30, outputTokens: 6, totalTokens: 36 },
+              total: { inputTokens: 127, outputTokens: 22, totalTokens: 149 },
+              modelContextWindow: 258400,
+            },
+          },
+        });
+        send({ method: "item/completed", params: { threadId: tid, turnId, item: { type: "agentMessage", id: "m3", text: "RESUMED_OK" } } });
+        send({ method: "turn/completed", params: { threadId: tid, turn: { id: turnId, status: "completed" } } });
+      }
+    }
+  }
+}
+`,
+    );
+
+    const host = createTestHost();
+    const runtimes = new Map<string, AgentRuntimeProvider>();
+    host.engine.provideHostService("runtimes", {
+      register(provider: AgentRuntimeProvider) {
+        runtimes.set(provider.kind, provider);
+        return () => {
+          runtimes.delete(provider.kind);
+        };
+      },
+      get: (k: string) => runtimes.get(k),
+      list: () => [],
+    });
+
+    host.engine.register(
+      createCodexRuntimePlugin({
+        command: process.execPath,
+        prefixArgs: ["run", mockScript],
+        interruptTimeoutMs: 120,
+      }),
+    );
+
+    try {
+      await host.start();
+      const provider = runtimes.get("codex");
+      if (!provider) throw new Error("codex provider not registered");
+
+      // Turn 1: mid-stream retry partial discard + multi-call usage delta (12 + 47 = 59 vs last = 47)
+      const s1 = await provider.startSession(
+        makeBaseReq({
+          model: "",
+          sessionKey: "r2-key",
+          systemPrompt: "UNIQUE_R2_PROMPT",
+          systemPromptMode: "append",
+        }),
+      );
+      const ev1: RuntimeEvent[] = [];
+      const p1 = s1.send({ prompt: "PARTIAL_RETRY_MULTI_STEP", attachments: [] });
+      for await (const ev of s1.events()) ev1.push(ev);
+      await p1;
+
+      const comp1 = ev1.find((e) => e.type === "completed");
+      expect(comp1?.type).toBe("completed");
+      if (comp1?.type === "completed") {
+        expect(comp1.text).toBe("STEP1. STEP2.");
+        expect(comp1.usage?.inputTokens).toBe(52);
+        expect(comp1.usage?.outputTokens).toBe(7);
+        expect(comp1.usage?.totalTokens).toBe(59);
+        expect(comp1.usage?.context?.totalTokens).toBe(47);
+      }
+      // Verify live streaming buffer received a clearText reset restoring "STEP1." when retry happened
+      expect(
+        ev1.some((e) => e.type === "delta" && e.clearText === true && e.text === "STEP1."),
+      ).toBe(true);
+
+      // Turn 2: foreign/stale-turnId approvals declined + Turn 2 usage delta is 30 (NOT cumulative 89)
+      const s2 = await provider.startSession(
+        makeBaseReq({
+          model: "",
+          sessionKey: "r2-key",
+          previousSessionId: s1.currentSessionId(),
+          systemPrompt: "UNIQUE_R2_PROMPT",
+          systemPromptMode: "append",
+        }),
+      );
+      const ev2: RuntimeEvent[] = [];
+      const p2 = s2.send({ prompt: "FOREIGN_APPROVALS_AND_TURN2_USAGE", attachments: [] });
+      for await (const ev of s2.events()) ev2.push(ev);
+      await p2;
+
+      const comp2 = ev2.find((e) => e.type === "completed");
+      expect(comp2?.type).toBe("completed");
+      if (comp2?.type === "completed") {
+        expect(comp2.text).toBe("TURN2_OK");
+        expect(comp2.usage?.inputTokens).toBe(25);
+        expect(comp2.usage?.outputTokens).toBe(5);
+        expect(comp2.usage?.totalTokens).toBe(30);
+        expect(comp2.usage?.context?.totalTokens).toBe(30);
+      }
+
+      // Turn 3: resumed thread on fresh process with 2 calls (24 + 36 = 60, context = 36)
+      const s3 = await provider.startSession(
+        makeBaseReq({
+          model: "",
+          sessionKey: "r2-key-rebuilt",
+          previousSessionId: "thr_r2",
+          systemPrompt: "UNIQUE_R2_PROMPT",
+          systemPromptMode: "append",
+        }),
+      );
+      const ev3: RuntimeEvent[] = [];
+      const p3 = s3.send({ prompt: "RESUMED_MULTI_CALL", attachments: [] });
+      for await (const ev of s3.events()) ev3.push(ev);
+      await p3;
+
+      const comp3 = ev3.find((e) => e.type === "completed");
+      expect(comp3?.type).toBe("completed");
+      if (comp3?.type === "completed") {
+        expect(comp3.text).toBe("RESUMED_OK");
+        expect(comp3.usage?.inputTokens).toBe(50);
+        expect(comp3.usage?.outputTokens).toBe(10);
+        expect(comp3.usage?.totalTokens).toBe(60);
+        expect(comp3.usage?.context?.totalTokens).toBe(36);
+      }
+
+      // Inspect logged client responses & RPC params
+      const logEntries = (await Bun.file(capturedLog).text())
+        .trim()
+        .split("\n")
+        .map((l) => JSON.parse(l) as Record<string, unknown>);
+      const findResp = (id: string) =>
+        (
+          logEntries.find((e) => (e.clientResp as { id?: string } | undefined)?.id === id)
+            ?.clientResp as { result?: Record<string, unknown> } | undefined
+        )?.result;
+
+      expect(findResp("stale_cmd_req")).toEqual({ decision: "decline" });
+      expect(findResp("foreign_perm_req")).toEqual({ permissions: {} });
+      expect(findResp("foreign_exec_req")).toEqual({ decision: "denied" });
+      expect(findResp("valid_cmd_req")).toEqual({ decision: "accept" });
+
+      // Appended systemPrompt must NEVER be injected in BOTH thread params AND turn collaborationMode
+      const threadStart = logEntries.find((e) => e.threadStart)?.threadStart as
+        | Record<string, unknown>
+        | undefined;
+      const threadResume = logEntries.find((e) => e.threadResume)?.threadResume as
+        | Record<string, unknown>
+        | undefined;
+      const firstTurnStart = logEntries.find((e) => e.turnStart)?.turnStart as
+        | { collaborationMode?: { settings?: { developer_instructions?: unknown } } }
+        | undefined;
+      const inThreadStart = Boolean(threadStart?.developerInstructions);
+      const inThreadResume = Boolean(threadResume?.developerInstructions);
+      const inTurnCollab = Boolean(
+        firstTurnStart?.collaborationMode?.settings?.developer_instructions,
+      );
+      expect(inThreadStart && inTurnCollab).toBe(false);
+      expect(inThreadResume && inTurnCollab).toBe(false);
+      expect(inThreadStart || inTurnCollab).toBe(true);
+    } finally {
+      await host.close();
+      for (const p of [mockScript, capturedLog]) {
+        try {
+          unlinkSync(p);
+        } catch {
+          // ignore
+        }
+      }
+    }
+  });
 });
