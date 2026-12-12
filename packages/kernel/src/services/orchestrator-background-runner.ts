@@ -25,9 +25,10 @@ export async function executeAdoptedBackgroundTurn(params: {
   scope: RunEventScope;
   member: ResolvedConversationMember;
   signal: AbortSignal;
+  onAdopting?: () => void;
   onAdopted?: () => void;
 }): Promise<void> {
-  const { deps, key, scope, member, signal, onAdopted } = params;
+  const { deps, key, scope, member, signal, onAdopting, onAdopted } = params;
   const { engine, chat, runtimes, activeRuns, pendingQuestions, isDbClosed, onSteerReady } = deps;
   const agent = member.agent;
   const runtime = runtimes.get(agent.kind);
@@ -114,6 +115,7 @@ export async function executeAdoptedBackgroundTurn(params: {
     );
     if (!session.adoptBackgroundTurn) return;
 
+    onAdopting?.();
     try {
       await session.adoptBackgroundTurn(abortController.signal);
     } catch {

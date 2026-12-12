@@ -2,6 +2,7 @@ import type { Disposer } from "@agentx/core";
 import type {
   Agent,
   AgentRuntimeProvider,
+  BackgroundTurnOfferOptions,
   ConversationType,
   McpToolDescriptor,
   SlashCommandDescriptor,
@@ -24,7 +25,11 @@ export interface RegisteredMcpTool extends McpToolDescriptor {
   execute(args: Record<string, unknown>): Promise<unknown>;
 }
 
-export type BackgroundTurnHandler = (sessionKey: string, runtimeKind: string) => boolean;
+export type BackgroundTurnHandler = (
+  sessionKey: string,
+  runtimeKind: string,
+  options?: BackgroundTurnOfferOptions,
+) => boolean;
 
 export class RuntimeRegistry {
   private readonly runtimes = new Map<string, AgentRuntimeProvider>();
@@ -78,7 +83,9 @@ export class RuntimeRegistry {
     if (!this.bgHandler || !provider.onBackgroundTurn) return;
     this.unbindBackgroundHandler(provider.kind);
     const handler = this.bgHandler;
-    const dispose = provider.onBackgroundTurn((sessionKey) => handler(sessionKey, provider.kind));
+    const dispose = provider.onBackgroundTurn((sessionKey, options) =>
+      handler(sessionKey, provider.kind, options),
+    );
     this.bgDisposers.set(provider.kind, dispose);
   }
 

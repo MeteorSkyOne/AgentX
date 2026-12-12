@@ -207,6 +207,34 @@ rl.on("line", (raw) => {
     return;
   }
 
+  if (text.includes("BATCH_RESULT_ONLY_AND_BG2")) {
+    // R2 P1 #1: First BG turn contains ONLY a result line, followed in the SAME stdout.write by BG2!
+    emit({ type: "assistant", message: { content: [{ type: "text", text: "FG:res_only" }] } });
+    emit({ type: "result", subtype: "success", result: "FG:res_only", session_id: sid });
+    setTimeout(() => {
+      const batch = [
+        JSON.stringify({
+          type: "result",
+          subtype: "success",
+          result: "BG_RES_ONLY_1",
+          session_id: sid,
+        }),
+        JSON.stringify({
+          type: "assistant",
+          message: { content: [{ type: "text", text: "BG_AFTER_RES_ONLY_2" }] },
+        }),
+        JSON.stringify({
+          type: "result",
+          subtype: "success",
+          result: "BG_AFTER_RES_ONLY_2",
+          session_id: sid,
+        }),
+      ].join("\\n") + "\\n";
+      process.stdout.write(batch);
+    }, 30);
+    return;
+  }
+
   if (text.includes("BATCH_FG_AND_ASK")) {
     // P1 #1 Scenario C: FG result + idle AskUserQuestion control_request in a SINGLE stdout.write!
     const batch = [
@@ -769,6 +797,28 @@ describe("M2 Batch 3c: Kernel + Claude persistent Background Turns integration (
       );
       expect(fgNextB?.replyToId).toBe(mNextB.id);
 
+      // --- R2 P1 #1: Result-only BG1 + BG2 in single stdout.write must deliver BOTH BG1 and BG2 ---
+      const resOnlyBg2Seen = waitForMsgBody("BG_AFTER_RES_ONLY_2");
+      await sendMsg("BATCH_RESULT_ONLY_AND_BG2");
+      await resOnlyBg2Seen;
+      expect(await kernel.orchestrator.waitForIdle(2_000)).toBe(true);
+      const mNextResOnly = await sendMsg("NEXT_AFTER_RES_ONLY");
+      expect(await kernel.orchestrator.waitForIdle(2_000)).toBe(true);
+
+      const msgsResOnly = kernel.chat.listMessages("channel", ch.id);
+      const resOnly1 = msgsResOnly.find((m) => m.body === "BG_RES_ONLY_1");
+      const resOnly2 = msgsResOnly.find((m) => m.body === "BG_AFTER_RES_ONLY_2");
+      const fgNextResOnly = msgsResOnly.find((m) => m.body === "FG_ECHO:NEXT_AFTER_RES_ONLY");
+      expect(resOnly1?.replyToId).toBeNull();
+      expect(resOnly2?.replyToId).toBeNull();
+      expect((resOnly1?.metadata as { backgroundTurn?: boolean } | undefined)?.backgroundTurn).toBe(
+        true,
+      );
+      expect((resOnly2?.metadata as { backgroundTurn?: boolean } | undefined)?.backgroundTurn).toBe(
+        true,
+      );
+      expect(fgNextResOnly?.replyToId).toBe(mNextResOnly.id);
+
       // --- P1 #1 Scenario C: FG result + idle AskUserQuestion in single stdout.write ---
       const inputRequests: unknown[] = [];
       const unsubReq = kernel.engine.events.subscribe("run.input_request", "r1-ask", (ev) => {
@@ -861,15 +911,28 @@ describe("M2 Batch 3c: Kernel + Claude persistent Background Turns integration (
         },
       );
 
-      // Variant 1: Completed BG arrives during slow run.started
+      // Variant 1 (R2 P2): Completed BG arrives during slow run.started -> BG1 PRESERVED + NEXT/THIRD succeed on SAME PID!
       await sendMsg("PREP_DEADLOCK_COMPLETE");
       expect(await kernel.orchestrator.waitForIdle(2_000)).toBe(true);
+      const bgCompletePreserved = waitForMsgBody("BG_RACE_COMPLETE");
       delayNextStarted = true;
       const t0 = Date.now();
       const mNextP1 = await sendMsg("NEXT_P1");
       const mThirdP1 = await sendMsg("THIRD_P1");
+      await bgCompletePreserved;
       expect(await kernel.orchestrator.waitForIdle(3_000)).toBe(true);
       expect(Date.now() - t0).toBeLessThan(2_500);
+
+      // Still the exact same PID across Scenarios A, B, R2-result-only, C, P1 #3, and Variant 1!
+      const pidsAfterVariant1 = new Set(
+        readFileSync(logFile, "utf8")
+          .trim()
+          .split("\n")
+          .map((l) => JSON.parse(l) as { pid: number; kind: string })
+          .filter((e) => e.kind === "user")
+          .map((e) => e.pid),
+      );
+      expect(pidsAfterVariant1.size).toBe(1);
 
       // Variant 2: Unfinished streaming BG arrives during slow run.started (default 30s claim timeout!)
       await sendMsg("PREP_DEADLOCK_STREAMING");
@@ -886,6 +949,11 @@ describe("M2 Batch 3c: Kernel + Claude persistent Background Turns integration (
 
       expect(failedRuns).toHaveLength(0);
       const finalMsgs = kernel.chat.listMessages("channel", ch.id);
+      const preservedBg = finalMsgs.find((m) => m.body === "BG_RACE_COMPLETE");
+      expect(preservedBg?.replyToId).toBeNull();
+      expect(
+        (preservedBg?.metadata as { backgroundTurn?: boolean } | undefined)?.backgroundTurn,
+      ).toBe(true);
       expect(finalMsgs.find((m) => m.body === "FG_ECHO:NEXT_P1")?.replyToId).toBe(mNextP1.id);
       expect(finalMsgs.find((m) => m.body === "FG_ECHO:THIRD_P1")?.replyToId).toBe(mThirdP1.id);
       expect(finalMsgs.find((m) => m.body === "FG_ECHO:NEXT_P2")?.replyToId).toBe(mNextP2.id);

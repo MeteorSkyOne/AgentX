@@ -1,5 +1,9 @@
 import type { PluginEngine } from "@agentx/core";
-import type { ConversationType } from "@agentx/protocol";
+import type {
+  AgentRuntimeProvider,
+  BackgroundTurnOfferOptions,
+  ConversationType,
+} from "@agentx/protocol";
 import type { ChatService } from "./chat.ts";
 import type { ResolvedConversationMember } from "./chat-records.ts";
 import { executeAdoptedBackgroundTurn } from "./orchestrator-background-runner.ts";
@@ -111,15 +115,20 @@ export class BackgroundTurnCoordinator {
     }
   }
 
-  tryOffer(deps: BackgroundOfferDeps, sessionKey: string, runtimeKind: string): boolean {
+  tryOffer(
+    deps: BackgroundOfferDeps,
+    sessionKey: string,
+    runtimeKind: string,
+    options?: BackgroundTurnOfferOptions,
+  ): boolean {
     if (deps.isShuttingDown() || deps.isDbClosed()) return false;
     const parsed = parseRunKey(sessionKey);
     if (!parsed) return false;
     // Reject duplicate offers while an unadopted claim is already pending for this key.
     if (this.pendingOffers.has(sessionKey)) return false;
     // Never wait behind a foreground/team run that has not yet acquired the runtime's process lock
-    // (would invert lock order and deadlock the foreground run waiting on this background claim).
-    if (deps.isSlotPreparing(sessionKey)) return false;
+    // unless the runtime already detached a completed turn (holding no process lock).
+    if (!options?.detached && deps.isSlotPreparing(sessionKey)) return false;
 
     const orgId = deps.chat.resolveConversationOrgId(
       parsed.conversationType,
@@ -227,6 +236,11 @@ export class BackgroundTurnCoordinator {
         },
         member: freshMember,
         signal,
+        onAdopting: () => {
+          if (this.pendingOffers.get(key) === entry) {
+            this.pendingOffers.delete(key);
+          }
+        },
         onAdopted: () => {
           adopted = true;
           if (this.pendingOffers.get(key) === entry) {
@@ -238,15 +252,16 @@ export class BackgroundTurnCoordinator {
       if (this.pendingOffers.get(key) === entry) {
         this.pendingOffers.delete(key);
       }
-      if (!adopted) {
-        // Notify the runtime immediately so unadopted claims never block subsequent foreground turns.
-        await Promise.resolve(deps.runtimes.get(runtimeKind)?.abandonBackgroundTurn?.(key)).catch(
-          () => {},
-        );
-      }
-      if (ownsSlot) {
-        this.releaseReservedSlot(key);
-        deps.onReleaseSlot(key);
+      try {
+        if (!adopted) {
+          // Notify the runtime safely (guarded against sync throw, rejection, and hangs).
+          await runBoundedAbandon(deps.runtimes.get(runtimeKind), key, 1_000);
+        }
+      } finally {
+        if (ownsSlot) {
+          this.releaseReservedSlot(key);
+          deps.onReleaseSlot(key);
+        }
       }
     }
   }
@@ -294,4 +309,32 @@ function resolveMatchingMember(
     (m) => m.agent.id === agentId && isAgentEnabled(m.agent) && m.agent.kind === runtimeKind,
   );
   return found ?? null;
+}
+
+async function runBoundedAbandon(
+  provider: AgentRuntimeProvider | undefined,
+  sessionKey: string,
+  timeoutMs: number,
+): Promise<void> {
+  if (!provider?.abandonBackgroundTurn) return;
+  let result: void | Promise<void>;
+  try {
+    result = provider.abandonBackgroundTurn(sessionKey);
+  } catch {
+    return;
+  }
+  if (!result || typeof (result as Promise<void>).then !== "function") return;
+  const safePromise = result.catch(() => {});
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      safePromise,
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, Math.max(10, timeoutMs));
+        timer.unref?.();
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
 }

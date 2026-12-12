@@ -23,6 +23,7 @@ function createBackgroundTestRuntime(kind: string) {
   let adoptDelayMs = 0;
   let interruptCalls = 0;
   let fgTurnCount = 0;
+  let abandonBehavior: "normal" | "sync_throw" | "async_reject" = "normal";
   const abandonedKeys: string[] = [];
   const fgPrompts: string[] = [];
   const fgWorkspaces: string[] = [];
@@ -89,6 +90,12 @@ function createBackgroundTestRuntime(kind: string) {
     abandonBackgroundTurn(sessionKey) {
       claimed = false;
       abandonedKeys.push(sessionKey);
+      if (abandonBehavior === "sync_throw") {
+        throw new Error("sync abandon failure");
+      }
+      if (abandonBehavior === "async_reject") {
+        return Promise.reject(new Error("async abandon failure"));
+      }
     },
     async startSession(req) {
       const events: RuntimeEvent[] = [];
@@ -201,6 +208,9 @@ function createBackgroundTestRuntime(kind: string) {
     hasHandler: () => bgHandler !== null,
     setAdoptDelayMs: (ms: number) => {
       adoptDelayMs = ms;
+    },
+    setAbandonBehavior: (mode: "normal" | "sync_throw" | "async_reject") => {
+      abandonBehavior = mode;
     },
     waitForBgTurn,
     waitForFgTurn,
@@ -700,6 +710,31 @@ describe("M2 Batch 3c: Orchestrator Background Turns (TDD)", () => {
       expect(m1?.replyToId).toBeNull();
       expect(m2?.replyToId).toBeNull();
       expect((m2?.metadata as { backgroundTurn?: boolean } | undefined)?.backgroundTurn).toBe(true);
+
+      // 5. R2 P1 #2: sync throw and async reject in abandonBackgroundTurn() must NEVER leak reservedSlots!
+      for (const mode of ["sync_throw", "async_reject", "normal"] as const) {
+        rtBg.setAbandonBehavior(mode);
+        // Lapsed claim (hasClaim = false) triggers abandonBackgroundTurn on slot release
+        expect(rtBg.offer(key, false)).toBe(true);
+        expect(await kernel.orchestrator.waitForIdle(2_000)).toBe(true);
+
+        const nextIdx = rtBg.getFgTurnCount();
+        const postRes = await kernel.httpApp.request(
+          `/api/core/conversations/channel/${ch.id}/messages`,
+          {
+            method: "POST",
+            headers,
+            body: JSON.stringify({ body: `AFTER_ABANDON_${mode}` }),
+          },
+        );
+        expect(postRes.status).toBe(201);
+        const fgNext = await rtBg.waitForFgTurn(nextIdx);
+        expect(fgNext.prompt).toBe(`AFTER_ABANDON_${mode}`);
+        fgNext.finish("completed", `DONE_${mode}`);
+        expect(await kernel.orchestrator.waitForIdle(2_000)).toBe(true);
+        expect(kernel.orchestrator.listQueuedPrompts("channel", ch.id)).toHaveLength(0);
+      }
+      rtBg.setAbandonBehavior("normal");
     } finally {
       await kernel.shutdown();
       rmSync(wsDir, { recursive: true, force: true });

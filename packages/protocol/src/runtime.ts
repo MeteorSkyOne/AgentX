@@ -135,11 +135,21 @@ export interface AgentSessionHandle {
   getContextUsage?(): Promise<z.infer<typeof ContextUsageSchema> | null>;
 }
 
+export interface BackgroundTurnOfferOptions {
+  /**
+   * True when the runtime has already captured a complete background turn in memory and is NOT
+   * holding an exclusive process turn lock that would block a preparing foreground run.
+   */
+  detached?: boolean;
+}
+
 export interface AgentRuntimeProvider {
   readonly kind: string;
   readonly displayName: string;
   startSession(req: StartSessionRequest, signal?: AbortSignal): Promise<AgentSessionHandle>;
-  onBackgroundTurn?(handler: (sessionKey: string) => boolean): () => void;
+  onBackgroundTurn?(
+    handler: (sessionKey: string, options?: BackgroundTurnOfferOptions) => boolean,
+  ): () => void;
   /**
    * Optional: releases or recycles a claimed (not yet adopted) background turn when the host
    * abandons adoption due to timeout, cancellation, or membership changes.

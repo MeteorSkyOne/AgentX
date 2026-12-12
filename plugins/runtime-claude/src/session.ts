@@ -5,8 +5,12 @@ import type {
   RuntimeInput,
 } from "@agentx/plugin-sdk";
 import {
+  type ClaudeBackgroundTurnOffer,
+  type DetachedBackgroundQueue,
   drainIdleBufferedLines,
   getOrStartLineStream,
+  type LineReadResult,
+  readNextStreamLine,
   type SharedLineStream,
 } from "./background.ts";
 import {
@@ -21,16 +25,11 @@ export interface ClaudeSessionOptions {
   resumedSessionId?: string;
   interruptTimeoutMs: number;
   backgroundTurnClaimTimeoutMs?: number;
-  offerBackgroundTurn?: (sessionKey: string) => boolean;
+  offerBackgroundTurn?: ClaudeBackgroundTurnOffer;
+  detachedTurns?: DetachedBackgroundQueue;
   onRecycle: (proc: ManagedProcess) => Promise<void>;
   reacquireManaged?: () => Promise<ManagedProcess>;
 }
-
-type LineReadResult =
-  | { kind: "line"; line: string }
-  | { kind: "eof" }
-  | { kind: "aborted" }
-  | { kind: "timeout" };
 
 const TURN_COUNT_KEY = "claude.turnCount";
 
@@ -65,6 +64,7 @@ export class ClaudePersistentSession implements AgentSessionHandle {
       fallbackSessionId: this.options.fallbackSessionId,
       backgroundTurnClaimTimeoutMs: this.options.backgroundTurnClaimTimeoutMs,
       offerBackgroundTurn: this.options.offerBackgroundTurn,
+      detachedTurns: this.options.detachedTurns,
       onRecycle: () => this.onRecycle(managed),
     });
   }
@@ -107,13 +107,31 @@ export class ClaudePersistentSession implements AgentSessionHandle {
   }
 
   async adoptBackgroundTurn(signal?: AbortSignal): Promise<void> {
+    const combinedSignal = signal
+      ? AbortSignal.any([signal, this.closeAbort.signal])
+      : this.closeAbort.signal;
+
+    const detachedLines = this.options.detachedTurns?.adopt(this.managed.key) ?? null;
+    if (detachedLines !== null) {
+      if (combinedSignal.aborted) {
+        throw new Error("Background turn adoption aborted");
+      }
+      // Defer by one microtask so host adoption state commits before any next-turn offer fires.
+      const promise = Promise.resolve()
+        .then(() => this.consumeDetachedTurnLines(detachedLines, combinedSignal))
+        .finally(() => {
+          if (this.activeSendPromise === promise) {
+            this.activeSendPromise = null;
+          }
+        });
+      this.activeSendPromise = promise;
+      return;
+    }
+
     const releaseTurn = this.managed.adoptBackgroundClaim();
     if (!releaseTurn) {
       throw new Error("No claimed Claude background turn to adopt");
     }
-    const combinedSignal = signal
-      ? AbortSignal.any([signal, this.closeAbort.signal])
-      : this.closeAbort.signal;
     if (combinedSignal.aborted) {
       this.stream.lines.length = 0;
       releaseTurn();
@@ -121,12 +139,49 @@ export class ClaudePersistentSession implements AgentSessionHandle {
       throw new Error("Background turn adoption aborted");
     }
 
-    const promise = this.consumeTurnStream(releaseTurn, combinedSignal, false).finally(() => {
-      if (this.activeSendPromise === promise) {
-        this.activeSendPromise = null;
-      }
-    });
+    // Defer by one microtask so host adoption state commits before a result-only turn completes.
+    const promise = Promise.resolve()
+      .then(() => this.consumeTurnStream(releaseTurn, combinedSignal, false))
+      .finally(() => {
+        if (this.activeSendPromise === promise) {
+          this.activeSendPromise = null;
+        }
+      });
     this.activeSendPromise = promise;
+  }
+
+  private async consumeDetachedTurnLines(lines: string[], signal: AbortSignal): Promise<void> {
+    this.turnDone = false;
+    try {
+      for (const line of lines) {
+        if (this.turnDone) break;
+        if (signal.aborted) {
+          this.pushEvent({ type: "canceled" });
+          return;
+        }
+        const parsed = parseClaudeStreamLine(line);
+        if (!parsed) continue;
+        if (parsed.sessionId) {
+          this.stream.sessionId = parsed.sessionId;
+        }
+        if (parsed.event) {
+          if (parsed.event.type === "failed" && parsed.event.staleSession) {
+            this.pushEvent({ type: "failed", error: parsed.event.error });
+          } else {
+            this.pushEvent(parsed.event);
+          }
+        }
+      }
+      if (!this.turnDone) {
+        this.pushEvent({ type: signal.aborted ? "canceled" : "completed" });
+      }
+    } finally {
+      this.options.detachedTurns?.offerNextIfIdle(
+        this.managed.key,
+        this.stream.offerBackgroundTurn,
+      );
+      drainIdleBufferedLines(this.managed, this.stream);
+    }
   }
 
   private async runTurn(input: RuntimeInput, signal: AbortSignal): Promise<void> {
@@ -365,43 +420,8 @@ export class ClaudePersistentSession implements AgentSessionHandle {
     this.pendingControls.delete(questionId);
   }
 
-  private async nextLine(signal?: AbortSignal, timeoutMs?: number): Promise<LineReadResult> {
-    if (signal?.aborted) return { kind: "aborted" };
-    while (this.stream.lines.length === 0) {
-      if (signal?.aborted) return { kind: "aborted" };
-      if (this.stream.ended) return { kind: "eof" };
-
-      const outcome = await new Promise<"wake" | "aborted" | "timeout">((resolve) => {
-        let settled = false;
-        let timer: ReturnType<typeof setTimeout> | undefined;
-
-        const finish = (result: "wake" | "aborted" | "timeout") => {
-          if (settled) return;
-          settled = true;
-          if (timer !== undefined) clearTimeout(timer);
-          signal?.removeEventListener("abort", onAbort);
-          if (this.stream.waiter === onWake) {
-            this.stream.waiter = null;
-          }
-          resolve(result);
-        };
-
-        const onAbort = () => finish("aborted");
-        const onWake = () => finish("wake");
-
-        this.stream.waiter = onWake;
-        signal?.addEventListener("abort", onAbort, { once: true });
-        if (timeoutMs !== undefined) {
-          timer = setTimeout(() => finish("timeout"), Math.max(0, timeoutMs));
-        }
-      });
-
-      if (outcome === "aborted") return { kind: "aborted" };
-      if (outcome === "timeout") return { kind: "timeout" };
-    }
-
-    const line = this.stream.lines.shift();
-    return line !== undefined ? { kind: "line", line } : { kind: "eof" };
+  private nextLine(signal?: AbortSignal, timeoutMs?: number): Promise<LineReadResult> {
+    return readNextStreamLine(this.stream, signal, timeoutMs);
   }
 }
 

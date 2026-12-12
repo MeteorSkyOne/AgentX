@@ -1,5 +1,5 @@
 import type { Disposer, PluginEngine } from "@agentx/core";
-import type { ConversationType, Message } from "@agentx/protocol";
+import type { BackgroundTurnOfferOptions, ConversationType, Message } from "@agentx/protocol";
 import type { ChatService } from "./chat.ts";
 import type { ResolvedConversationMember } from "./chat-records.ts";
 import { BackgroundTurnCoordinator } from "./orchestrator-background.ts";
@@ -84,8 +84,8 @@ export class OrchestratorService {
     this.steerGraceAfterRunEndMs = deps.steerGraceAfterRunEndMs ?? 500;
     this.backgroundTurnReserveTimeoutMs = deps.backgroundTurnReserveTimeoutMs ?? 10_000;
     this.queue = new PromptQueueManager(deps.engine);
-    this.backgroundHandlerDisposer = this.runtimes.setBackgroundTurnHandler((key, kind) =>
-      this.handleBackgroundTurnOffer(key, kind),
+    this.backgroundHandlerDisposer = this.runtimes.setBackgroundTurnHandler((key, kind, opts) =>
+      this.handleBackgroundTurnOffer(key, kind, opts),
     );
   }
 
@@ -177,28 +177,21 @@ export class OrchestratorService {
       replyToId: input.replyToId ?? null,
     });
 
+    const { orgId, conversationType, conversationId } = message;
     await this.engine.events.emit("message.created", {
-      orgId: message.orgId,
-      conversationType: message.conversationType,
-      conversationId: message.conversationId,
+      orgId,
+      conversationType,
+      conversationId,
       message,
     });
-
     const members = this.chat
-      .resolveConversationMembers(input.conversationType, input.conversationId)
+      .resolveConversationMembers(conversationType, conversationId)
       .filter((m) => isAgentEnabled(m.agent));
-
-    const targets = selectTargetMembers(members, beforeSend.body);
     let deliveredDirectly = false;
-    for (const member of targets) {
-      if (this.enqueueExternal(message, member)) {
-        deliveredDirectly = true;
-      }
+    for (const member of selectTargetMembers(members, beforeSend.body)) {
+      if (this.enqueueExternal(message, member)) deliveredDirectly = true;
     }
-    if (deliveredDirectly) {
-      this.queue.recordDeliveredMessage(message.id);
-    }
-
+    if (deliveredDirectly) this.queue.recordDeliveredMessage(message.id);
     return message;
   }
 
@@ -313,7 +306,11 @@ export class OrchestratorService {
     );
   }
 
-  private handleBackgroundTurnOffer(sessionKey: string, runtimeKind: string): boolean {
+  private handleBackgroundTurnOffer(
+    sessionKey: string,
+    runtimeKind: string,
+    options?: BackgroundTurnOfferOptions,
+  ): boolean {
     return this.backgroundCoordinator.tryOffer(
       {
         engine: this.engine,
@@ -338,6 +335,7 @@ export class OrchestratorService {
       },
       sessionKey,
       runtimeKind,
+      options,
     );
   }
 
@@ -357,16 +355,19 @@ export class OrchestratorService {
     this.dispatchNextQueued(key);
   }
 
+  private settleRunSlotAfterFailure(key: string): void {
+    this.queue.clearKey(key, "canceled");
+    if (!this.queue.hasItems(key)) this.lastTerminalStatus.delete(key);
+    if (this.backgroundCoordinator.tryWakeNextWaiter(key)) return;
+    this.teamCoordinator.tryWakeNextWaiter(key);
+  }
+
   private settleQueueAfterSteer(key: string): void {
     if (this.shuttingDown || this.activeRuns.has(key) || (this.inFlightSteers.get(key) ?? 0) > 0) {
       return;
     }
-    const lastStatus = this.lastTerminalStatus.get(key);
-    if (lastStatus === "failed") {
-      this.queue.clearKey(key, "canceled");
-      if (!this.queue.hasItems(key)) this.lastTerminalStatus.delete(key);
-      if (this.backgroundCoordinator.tryWakeNextWaiter(key)) return;
-      this.teamCoordinator.tryWakeNextWaiter(key);
+    if (this.lastTerminalStatus.get(key) === "failed") {
+      this.settleRunSlotAfterFailure(key);
       return;
     }
     this.releaseRunSlot(key);
@@ -407,14 +408,9 @@ export class OrchestratorService {
         this.inFlightPromises.delete(task);
         if (this.shuttingDown) return;
         this.lastTerminalStatus.set(key, effectiveStatus);
-        // Defer queue clear/dispatch while a steer is still in flight so we neither start a new
-        // turn before an uncertain steer recycles the subprocess nor wipe queued items prematurely.
         if ((this.inFlightSteers.get(key) ?? 0) > 0) return;
         if (effectiveStatus === "failed") {
-          this.queue.clearKey(key, "canceled");
-          if (!this.queue.hasItems(key)) this.lastTerminalStatus.delete(key);
-          if (this.backgroundCoordinator.tryWakeNextWaiter(key)) return;
-          this.teamCoordinator.tryWakeNextWaiter(key);
+          this.settleRunSlotAfterFailure(key);
           return;
         }
         this.releaseRunSlot(key);

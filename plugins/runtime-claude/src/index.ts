@@ -1,10 +1,11 @@
 import {
   type AgentRuntimeProvider,
+  type BackgroundTurnOfferOptions,
   definePlugin,
   ProcessPool,
   type StartSessionRequest,
 } from "@agentx/plugin-sdk";
-import { abandonPendingClaudeBackgroundTurn } from "./background.ts";
+import { abandonPendingClaudeBackgroundTurn, DetachedBackgroundQueue } from "./background.ts";
 import { buildClaudeArgs, type ClaudeRuntimeOptions, computeClaudeSignature } from "./protocol.ts";
 import { ClaudePersistentSession } from "./session.ts";
 
@@ -28,17 +29,24 @@ export function createClaudeRuntimePlugin(options: ClaudeRuntimeOptions = {}) {
       });
 
       let quiesced = false;
-      let bgHandler: ((sessionKey: string) => boolean) | null = null;
+      let bgHandler:
+        | ((sessionKey: string, options?: BackgroundTurnOfferOptions) => boolean)
+        | null = null;
+      const detachedTurns = new DetachedBackgroundQueue();
       ctx.onQuiesce(() => {
         quiesced = true;
+        detachedTurns.clearAll();
       });
       ctx.onDrain(async ({ force, signal }) => {
         await pool.drain({ force, signal });
       });
 
-      const offerBackgroundTurn = (sessionKey: string): boolean => {
+      const offerBackgroundTurn = (
+        sessionKey: string,
+        offerOptions?: BackgroundTurnOfferOptions,
+      ): boolean => {
         if (quiesced || !bgHandler) return false;
-        return bgHandler(sessionKey);
+        return bgHandler(sessionKey, offerOptions);
       };
 
       const provider: AgentRuntimeProvider = {
@@ -51,6 +59,7 @@ export function createClaudeRuntimePlugin(options: ClaudeRuntimeOptions = {}) {
           };
         },
         abandonBackgroundTurn(sessionKey) {
+          detachedTurns.abandon(sessionKey);
           const managed = pool.get(sessionKey);
           if (managed) abandonPendingClaudeBackgroundTurn(managed);
         },
@@ -76,11 +85,13 @@ export function createClaudeRuntimePlugin(options: ClaudeRuntimeOptions = {}) {
             interruptTimeoutMs: options.interruptTimeoutMs ?? 1_500,
             backgroundTurnClaimTimeoutMs: options.backgroundTurnClaimTimeoutMs ?? 30_000,
             offerBackgroundTurn,
+            detachedTurns,
             onRecycle: (proc) => pool.remove(req.sessionKey, proc),
             reacquireManaged: acquireManaged,
           });
         },
         async shutdown() {
+          detachedTurns.clearAll();
           await pool.shutdown();
         },
       };
