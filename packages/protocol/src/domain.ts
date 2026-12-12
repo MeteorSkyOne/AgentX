@@ -242,6 +242,12 @@ export const BackgroundTaskSchema = z.object({
 });
 export type BackgroundTask = z.infer<typeof BackgroundTaskSchema>;
 
+export const BackgroundTaskOutputSchema = z.object({
+  output: z.string(),
+  truncated: z.boolean(),
+});
+export type BackgroundTaskOutput = z.infer<typeof BackgroundTaskOutputSchema>;
+
 export const TeamMetadataSchema = z.object({
   sessionId: NonEmptyIdSchema,
   rootMessageId: NonEmptyIdSchema,

@@ -1,12 +1,18 @@
 import { describe, expect, test } from "bun:test";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { z } from "zod";
 import {
+  BackgroundTaskOutputAccessError,
   createPluginRouter,
   definePlugin,
   Hono,
   hc,
+  isSafeBackgroundTaskId,
   PluginRouterRegistry,
   ProcessPool,
+  readBoundedTaskOutputFile,
 } from "../src/index.ts";
 import { createTestHost } from "../src/testing.ts";
 
@@ -441,6 +447,103 @@ describe("@agentx/plugin-sdk ProcessPool", () => {
       expect(killed.claimBackgroundTurn(500)).toBe(false);
     } finally {
       await pool.shutdown();
+    }
+  });
+
+  test("readBoundedTaskOutputFile enforces allowed roots, symlink/FIFO/traversal boundaries, and bounded whole-line tail truncation", async () => {
+    const base = mkdtempSync(join(tmpdir(), "agentx-task-out-"));
+    const allowedDir = join(base, "allowed");
+    const siblingDir = join(base, "allowed-evil");
+    const outsideDir = join(base, "outside");
+    mkdirSync(join(allowedDir, "sess", "tasks"), { recursive: true });
+    mkdirSync(siblingDir, { recursive: true });
+    mkdirSync(outsideDir, { recursive: true });
+
+    try {
+      expect(isSafeBackgroundTaskId("task_123")).toBe(true);
+      expect(isSafeBackgroundTaskId("b1-a2_c3")).toBe(true);
+      expect(isSafeBackgroundTaskId("../escape")).toBe(false);
+      expect(isSafeBackgroundTaskId("a/b")).toBe(false);
+      expect(isSafeBackgroundTaskId("a\\b")).toBe(false);
+      expect(isSafeBackgroundTaskId("..")).toBe(false);
+      expect(isSafeBackgroundTaskId("")).toBe(false);
+
+      // 1. Normal small file
+      const smallFile = join(allowedDir, "sess", "tasks", "t1.output");
+      writeFileSync(smallFile, "line1\nline2\n");
+      expect(await readBoundedTaskOutputFile(smallFile, { allowedRoots: [allowedDir] })).toEqual({
+        output: "line1\nline2\n",
+        truncated: false,
+      });
+
+      // 2. Large file (> maxBytes) truncates to whole-line tail without corrupting UTF-8
+      const largeFile = join(allowedDir, "sess", "tasks", "large.output");
+      const lines = Array.from(
+        { length: 200 },
+        (_, i) => `row-${String(i).padStart(3, "0")}-你好世界\n`,
+      );
+      writeFileSync(largeFile, lines.join(""));
+      const tail = await readBoundedTaskOutputFile(largeFile, {
+        allowedRoots: [allowedDir],
+        maxBytes: 256,
+      });
+      expect(tail.truncated).toBe(true);
+      expect(tail.output.startsWith("row-")).toBe(true);
+      expect(tail.output.endsWith("row-199-你好世界\n")).toBe(true);
+      expect(Buffer.byteLength(tail.output, "utf8")).toBeLessThanOrEqual(256);
+
+      // 3. Missing in-bounds file returns empty output (e.g. CLI cleaned up temp file)
+      const missingInBounds = join(allowedDir, "sess", "tasks", "gone.output");
+      expect(
+        await readBoundedTaskOutputFile(missingInBounds, { allowedRoots: [allowedDir] }),
+      ).toEqual({ output: "", truncated: false });
+
+      // 4. Security boundaries: outside file, prefix-confusion sibling, .. escape, symlink escape, non-existent outside, directory, FIFO
+      const secretFile = join(outsideDir, "secret.txt");
+      writeFileSync(secretFile, "TOP_SECRET_OUTSIDE");
+      const siblingSecret = join(siblingDir, "secret.txt");
+      writeFileSync(siblingSecret, "TOP_SECRET_SIBLING");
+      const evilSymlink = join(allowedDir, "sess", "tasks", "evil.output");
+      symlinkSync(secretFile, evilSymlink);
+
+      await expect(
+        readBoundedTaskOutputFile(secretFile, { allowedRoots: [allowedDir] }),
+      ).rejects.toBeInstanceOf(BackgroundTaskOutputAccessError);
+      await expect(
+        readBoundedTaskOutputFile(siblingSecret, { allowedRoots: [allowedDir] }),
+      ).rejects.toBeInstanceOf(BackgroundTaskOutputAccessError);
+      await expect(
+        readBoundedTaskOutputFile(join(allowedDir, "..", "outside", "secret.txt"), {
+          allowedRoots: [allowedDir],
+        }),
+      ).rejects.toBeInstanceOf(BackgroundTaskOutputAccessError);
+      await expect(
+        readBoundedTaskOutputFile(evilSymlink, { allowedRoots: [allowedDir] }),
+      ).rejects.toBeInstanceOf(BackgroundTaskOutputAccessError);
+      await expect(
+        readBoundedTaskOutputFile(join(outsideDir, "does-not-exist.txt"), {
+          allowedRoots: [allowedDir],
+        }),
+      ).rejects.toBeInstanceOf(BackgroundTaskOutputAccessError);
+      await expect(
+        readBoundedTaskOutputFile("relative/path.output", { allowedRoots: [allowedDir] }),
+      ).rejects.toBeInstanceOf(BackgroundTaskOutputAccessError);
+      await expect(
+        readBoundedTaskOutputFile(join(allowedDir, "sess"), { allowedRoots: [allowedDir] }),
+      ).rejects.toBeInstanceOf(BackgroundTaskOutputAccessError);
+
+      // Named pipe (FIFO) inside allowedDir MUST fail immediately without blocking event loop!
+      const fifoPath = join(allowedDir, "sess", "tasks", "pipe.output");
+      const mkfifo = Bun.spawnSync(["mkfifo", fifoPath]);
+      if (mkfifo.exitCode === 0) {
+        const t0 = Date.now();
+        await expect(
+          readBoundedTaskOutputFile(fifoPath, { allowedRoots: [allowedDir] }),
+        ).rejects.toBeInstanceOf(BackgroundTaskOutputAccessError);
+        expect(Date.now() - t0).toBeLessThan(500);
+      }
+    } finally {
+      rmSync(base, { recursive: true, force: true });
     }
   });
 });

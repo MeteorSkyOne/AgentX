@@ -1,6 +1,61 @@
 import type { Agent } from "@agentx/protocol";
 import { validator } from "hono/validator";
-import type { z } from "zod";
+import { z } from "zod";
+
+export const SetupSchema = z.object({
+  setupToken: z.string(),
+  username: z.string(),
+  displayName: z.string(),
+  password: z.string(),
+  orgName: z.string().optional(),
+});
+
+export const LoginSchema = z.object({ username: z.string(), password: z.string() });
+export const WorkspaceCreateSchema = z.object({
+  name: z.string().min(1),
+  path: z.string().min(1),
+  type: z.string().optional(),
+});
+export const ProjectCreateSchema = z.object({
+  name: z.string().min(1),
+  workspaceId: z.string().min(1),
+});
+export const AgentCreateSchema = z.object({
+  kind: z.string().min(1),
+  name: z.string().min(1),
+  handle: z.string().min(1),
+  description: z.string().optional(),
+  systemPrompt: z.string().optional(),
+  systemPromptMode: z.enum(["append", "replace"]).optional(),
+  model: z.string().optional(),
+  effort: z.string().optional(),
+  configWorkspaceId: z.string().min(1),
+  defaultWorkspaceId: z.string().nullable().optional(),
+});
+export const ChannelCreateSchema = z.object({
+  name: z.string().min(1),
+  type: z.enum(["text", "forum"]).default("text"),
+});
+export const ThreadCreateSchema = z.object({ title: z.string().min(1) });
+export const MembersUpdateSchema = z.object({
+  members: z.array(
+    z.object({ agentId: z.string().min(1), runWorkspaceId: z.string().nullable().optional() }),
+  ),
+});
+export const MessageQuerySchema = z.object({
+  limit: z.coerce.number().int().min(1).max(500).optional(),
+  before: z.string().optional(),
+});
+export const MessageCreateSchema = z.object({
+  body: z.string().min(1),
+  replyToId: z.string().nullable().optional(),
+});
+export const InputResponseSchema = z.object({ questionId: z.string().min(1), answer: z.string() });
+export const CancelBodySchema = z.object({ agentId: z.string().min(1).optional() });
+export const ChannelSettingsPatchSchema = z.object({
+  teamMaxBatches: z.number().int().optional(),
+  teamMaxRuns: z.number().int().optional(),
+});
 
 export class HttpError extends Error {
   readonly status: 400 | 401 | 403 | 404 | 409 | 503;

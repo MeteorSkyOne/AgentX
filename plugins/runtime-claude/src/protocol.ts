@@ -119,6 +119,14 @@ export function encodeClaudeInterruptRequest(requestId: string): string {
   })}\n`;
 }
 
+export function encodeClaudeStopTaskRequest(requestId: string, taskId: string): string {
+  return `${JSON.stringify({
+    type: "control_request",
+    request_id: requestId,
+    request: { subtype: "stop_task", task_id: taskId },
+  })}\n`;
+}
+
 export function encodeClaudeControlResponse(
   requestId: string,
   answer: string,

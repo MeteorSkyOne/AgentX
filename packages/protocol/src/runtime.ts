@@ -2,6 +2,7 @@ import { z } from "zod";
 import {
   AgentGoalSchema,
   AgentPlanSchema,
+  type BackgroundTaskOutput,
   type BackgroundTaskSchema,
   ContextUsageSchema,
   ProcessItemSchema,
@@ -115,6 +116,27 @@ export class RuntimeSteerUncertainError extends Error {
   }
 }
 
+export class BackgroundTaskNotFoundError extends Error {
+  constructor(message = "Background task not found") {
+    super(message);
+    this.name = "BackgroundTaskNotFoundError";
+  }
+}
+
+export class BackgroundTaskOutputAccessError extends Error {
+  constructor(message = "Background task output access denied") {
+    super(message);
+    this.name = "BackgroundTaskOutputAccessError";
+  }
+}
+
+export class BackgroundTaskTimeoutError extends Error {
+  constructor(message = "Background task operation timed out") {
+    super(message);
+    this.name = "BackgroundTaskTimeoutError";
+  }
+}
+
 export interface AgentSessionHandle {
   send(input: RuntimeInput, signal?: AbortSignal): Promise<void>;
   events(): AsyncIterable<RuntimeEvent>;
@@ -158,7 +180,11 @@ export interface AgentRuntimeProvider {
   onBackgroundTasks?(
     handler: (sessionKey: string, tasks: z.infer<typeof BackgroundTaskSchema>[]) => void,
   ): () => void;
-  stopBackgroundTask?(sessionKey: string, taskId: string): Promise<void>;
-  readBackgroundTaskOutput?(sessionKey: string, taskId: string): Promise<string>;
+  stopBackgroundTask?(sessionKey: string, taskId: string, signal?: AbortSignal): Promise<void>;
+  readBackgroundTaskOutput?(
+    sessionKey: string,
+    taskId: string,
+    signal?: AbortSignal,
+  ): Promise<BackgroundTaskOutput>;
   shutdown?(): Promise<void>;
 }

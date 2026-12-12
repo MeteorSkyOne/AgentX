@@ -1,0 +1,213 @@
+import {
+  closeSync,
+  constants,
+  fstatSync,
+  lstatSync,
+  openSync,
+  readSync,
+  realpathSync,
+  statSync,
+} from "node:fs";
+import { isAbsolute, resolve, sep } from "node:path";
+import { type BackgroundTaskOutput, BackgroundTaskOutputAccessError } from "@agentx/protocol";
+
+export const DEFAULT_BACKGROUND_TASK_OUTPUT_LIMIT_BYTES = 64 * 1024;
+
+export interface ReadTaskOutputOptions {
+  /**
+   * Allowed root directories for task output files. The target file's resolved `realpath`
+   * MUST reside strictly inside at least one existing root (fail-closed against `..` traversal
+   * and symlinks escaping outside the task output boundary).
+   */
+  allowedRoots: readonly string[];
+  /** Maximum number of trailing bytes returned (defaults to 64 KiB). */
+  maxBytes?: number;
+}
+
+/**
+ * Validates that a runtime-reported background task ID cannot traverse filesystem paths when
+ * used in default output path construction (e.g. `<base>/<sessionId>/tasks/<taskId>.output`).
+ */
+export function isSafeBackgroundTaskId(taskId: string): boolean {
+  const trimmed = taskId.trim();
+  if (!trimmed || trimmed === "." || trimmed === "..") return false;
+  if (trimmed.includes("/") || trimmed.includes("\\") || trimmed.includes("\0")) return false;
+  if (trimmed.includes("..")) return false;
+  return true;
+}
+
+function normalizeRootPrefix(root: string): string {
+  const normalized = resolve(root);
+  return normalized.endsWith(sep) ? normalized : `${normalized}${sep}`;
+}
+
+function resolveExistingRealRoots(allowedRoots: readonly string[]): string[] {
+  const resolved: string[] = [];
+  for (const root of allowedRoots) {
+    const trimmed = root.trim();
+    if (!trimmed || !isAbsolute(trimmed) || trimmed.includes("\0")) continue;
+    try {
+      const real = realpathSync(trimmed);
+      resolved.push(real.endsWith(sep) ? real : `${real}${sep}`);
+    } catch {
+      // Root directory does not exist yet on disk.
+    }
+  }
+  return resolved;
+}
+
+function hasLexicalContainment(filePath: string, allowedRoots: readonly string[]): boolean {
+  const normalizedFile = resolve(filePath);
+  for (const root of allowedRoots) {
+    const trimmed = root.trim();
+    if (!trimmed || !isAbsolute(trimmed) || trimmed.includes("\0")) continue;
+    if (normalizedFile.startsWith(normalizeRootPrefix(trimmed))) {
+      return true;
+    }
+    try {
+      const realRoot = realpathSync(trimmed);
+      if (normalizedFile.startsWith(realRoot.endsWith(sep) ? realRoot : `${realRoot}${sep}`)) {
+        return true;
+      }
+    } catch {
+      // Ignore non-existent root.
+    }
+  }
+  return false;
+}
+
+/**
+ * Checks whether an existing file's realpath stays strictly inside one of `allowedRoots`
+ * and refers to a regular file (not a directory, FIFO, or device).
+ */
+export function isPathWithinAllowedRoots(
+  filePath: string,
+  allowedRoots: readonly string[],
+): boolean {
+  if (!filePath || !isAbsolute(filePath) || filePath.includes("\0")) return false;
+  const realRoots = resolveExistingRealRoots(allowedRoots);
+  if (realRoots.length === 0) return false;
+  let realTarget: string;
+  try {
+    realTarget = realpathSync(filePath);
+    if (!statSync(realTarget).isFile()) return false;
+  } catch {
+    return false;
+  }
+  return realRoots.some((rootPrefix) => realTarget.startsWith(rootPrefix));
+}
+
+function isEnoent(err: unknown): boolean {
+  return (
+    typeof err === "object" &&
+    err !== null &&
+    "code" in err &&
+    (err as { code?: unknown }).code === "ENOENT"
+  );
+}
+
+/**
+ * Safely reads up to `maxBytes` (default 64 KiB) from the tail of a background task output file.
+ * - Rejects relative paths, NUL bytes, lexical escapes, symlinks escaping `allowedRoots`, and
+ *   non-regular files (FIFOs, devices, directories) with `BackgroundTaskOutputAccessError`.
+ * - Opens with `O_RDONLY | O_NONBLOCK | O_NOFOLLOW` + `fstatSync` so a FIFO or TOCTOU swap
+ *   can never block the event loop or escape the boundary.
+ * - Returns `{ output: "", truncated: false }` if an in-bounds file does not exist (`ENOENT`).
+ * - Trims to the first whole line when truncated so callers never see a mid-line or mid-UTF-8 cut.
+ */
+export async function readBoundedTaskOutputFile(
+  filePath: string,
+  options: ReadTaskOutputOptions,
+): Promise<BackgroundTaskOutput> {
+  if (!filePath || !isAbsolute(filePath) || filePath.includes("\0")) {
+    throw new BackgroundTaskOutputAccessError("Invalid background task output path");
+  }
+  if (options.allowedRoots.length === 0) {
+    throw new BackgroundTaskOutputAccessError("No allowed output roots configured");
+  }
+
+  // First check lexical containment so non-existent paths outside allowedRoots fail closed (403)
+  // rather than acting as an existence oracle returning empty output.
+  if (!hasLexicalContainment(filePath, options.allowedRoots)) {
+    throw new BackgroundTaskOutputAccessError("Background task output path outside allowed root");
+  }
+
+  try {
+    lstatSync(filePath);
+  } catch (err) {
+    if (isEnoent(err)) {
+      return { output: "", truncated: false };
+    }
+    throw new BackgroundTaskOutputAccessError("Cannot access background task output");
+  }
+
+  let realTarget: string;
+  try {
+    realTarget = realpathSync(filePath);
+  } catch (err) {
+    if (isEnoent(err)) {
+      return { output: "", truncated: false };
+    }
+    throw new BackgroundTaskOutputAccessError("Cannot resolve background task output path");
+  }
+
+  const realRoots = resolveExistingRealRoots(options.allowedRoots);
+  if (realRoots.length === 0 || !realRoots.some((prefix) => realTarget.startsWith(prefix))) {
+    throw new BackgroundTaskOutputAccessError("Background task output path outside allowed root");
+  }
+
+  try {
+    if (!statSync(realTarget).isFile()) {
+      throw new BackgroundTaskOutputAccessError("Background task output must be a regular file");
+    }
+  } catch (err) {
+    if (err instanceof BackgroundTaskOutputAccessError) throw err;
+    if (isEnoent(err)) return { output: "", truncated: false };
+    throw new BackgroundTaskOutputAccessError("Cannot inspect background task output");
+  }
+
+  const limit = Math.max(1, options.maxBytes ?? DEFAULT_BACKGROUND_TASK_OUTPUT_LIMIT_BYTES);
+  const openFlags = constants.O_RDONLY | (constants.O_NONBLOCK ?? 0) | (constants.O_NOFOLLOW ?? 0);
+  let fd: number | undefined;
+  try {
+    fd = openSync(realTarget, openFlags);
+    const st = fstatSync(fd);
+    if (!st.isFile()) {
+      throw new BackgroundTaskOutputAccessError("Background task output must be a regular file");
+    }
+    const size = st.size;
+    if (size <= 0) {
+      return { output: "", truncated: false };
+    }
+    const offset = size > limit ? size - limit : 0;
+    const toRead = size - offset;
+    const buf = new Uint8Array(toRead);
+    let totalRead = 0;
+    while (totalRead < toRead) {
+      const n = readSync(fd, buf, totalRead, toRead - totalRead, offset + totalRead);
+      if (n <= 0) break;
+      totalRead += n;
+    }
+    const slice = totalRead === toRead ? buf : buf.subarray(0, totalRead);
+    let text = new TextDecoder("utf-8", { fatal: false }).decode(slice);
+    if (offset > 0) {
+      const nl = text.indexOf("\n");
+      if (nl >= 0) {
+        text = text.slice(nl + 1);
+      }
+    }
+    return { output: text, truncated: offset > 0 };
+  } catch (err) {
+    if (err instanceof BackgroundTaskOutputAccessError) throw err;
+    if (isEnoent(err)) return { output: "", truncated: false };
+    throw new BackgroundTaskOutputAccessError("Failed to read background task output");
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {
+        // Ignore close errors.
+      }
+    }
+  }
+}

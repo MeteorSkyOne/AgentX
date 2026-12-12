@@ -1,16 +1,39 @@
-import type { ConversationType, KernelEventPayloads, KernelEventType } from "@agentx/protocol";
+import type {
+  BackgroundTask,
+  ConversationType,
+  KernelEventPayloads,
+  KernelEventType,
+} from "@agentx/protocol";
 import { create } from "zustand";
 import {
   type ActiveStreamRun,
+  applyBackgroundTasksUpdated,
+  bgTaskAgentKey,
+  bgTaskKey,
   convKey,
   mergeActiveRunsSnapshot,
+  mergeBackgroundTasksSnapshot,
   mergePendingQuestionsSnapshot,
   mergeQueuedPromptsSnapshot,
+  type ScopedBackgroundTask,
   type ScopedPendingQuestion,
   type ScopedQueuedPrompt,
+  selectBackgroundTasksForConversation,
+  selectQuestionsForConversation,
+  selectQueueForConversation,
+  selectRunsForConversation,
 } from "./streamMerge.ts";
 
-export type { ActiveStreamRun, ScopedPendingQuestion, ScopedQueuedPrompt };
+export {
+  type ActiveStreamRun,
+  type ScopedBackgroundTask,
+  type ScopedPendingQuestion,
+  type ScopedQueuedPrompt,
+  selectBackgroundTasksForConversation,
+  selectQuestionsForConversation,
+  selectQueueForConversation,
+  selectRunsForConversation,
+};
 
 export interface ConversationScope {
   conversationType?: ConversationType;
@@ -21,6 +44,7 @@ export interface StreamState {
   runs: Record<string, ActiveStreamRun>;
   pendingQuestions: Record<string, ScopedPendingQuestion>;
   queuedPrompts: Record<string, ScopedQueuedPrompt>;
+  backgroundTasks: Record<string, ScopedBackgroundTask>;
   convSeq: Record<string, number>;
   runSeq: Record<string, number>;
   endedRunSeq: Record<string, number>;
@@ -28,9 +52,11 @@ export interface StreamState {
   resolvedQuestionSeq: Record<string, number>;
   queueSeq: Record<string, number>;
   removedQueueSeq: Record<string, number>;
+  bgTaskAgentSeq: Record<string, number>;
   lastHydratedRunsSeq: Record<string, number>;
   lastHydratedQuestionsSeq: Record<string, number>;
   lastHydratedQueueSeq: Record<string, number>;
+  lastHydratedBgTasksSeq: Record<string, number>;
   getConversationSeq(conversationType: ConversationType, conversationId: string): number;
   applyEvent<K extends KernelEventType>(
     type: K,
@@ -55,44 +81,27 @@ export interface StreamState {
     items: ScopedQueuedPrompt[],
     fetchedAtSeq?: number,
   ): void;
+  hydrateBackgroundTasks(
+    conversationType: ConversationType,
+    conversationId: string,
+    items: BackgroundTask[],
+    fetchedAtSeq?: number,
+  ): void;
+  removeBackgroundTask(
+    conversationType: ConversationType,
+    conversationId: string,
+    agentId: string,
+    taskId: string,
+  ): void;
   resolveQuestion(questionId: string): void;
   reset(): void;
-}
-
-export function selectRunsForConversation(
-  runs: Record<string, ActiveStreamRun>,
-  conversationType: ConversationType,
-  conversationId: string,
-): ActiveStreamRun[] {
-  return Object.values(runs).filter(
-    (r) => r.conversationType === conversationType && r.conversationId === conversationId,
-  );
-}
-
-export function selectQuestionsForConversation(
-  pendingQuestions: Record<string, ScopedPendingQuestion>,
-  conversationType: ConversationType,
-  conversationId: string,
-): ScopedPendingQuestion[] {
-  return Object.values(pendingQuestions).filter(
-    (q) => q.conversationType === conversationType && q.conversationId === conversationId,
-  );
-}
-
-export function selectQueueForConversation(
-  queuedPrompts: Record<string, ScopedQueuedPrompt>,
-  conversationType: ConversationType,
-  conversationId: string,
-): ScopedQueuedPrompt[] {
-  return Object.values(queuedPrompts)
-    .filter((q) => q.conversationType === conversationType && q.conversationId === conversationId)
-    .sort((a, b) => a.createdAt - b.createdAt);
 }
 
 export const useStreamStore = create<StreamState>((set, get) => ({
   runs: {},
   pendingQuestions: {},
   queuedPrompts: {},
+  backgroundTasks: {},
   convSeq: {},
   runSeq: {},
   endedRunSeq: {},
@@ -100,9 +109,11 @@ export const useStreamStore = create<StreamState>((set, get) => ({
   resolvedQuestionSeq: {},
   queueSeq: {},
   removedQueueSeq: {},
+  bgTaskAgentSeq: {},
   lastHydratedRunsSeq: {},
   lastHydratedQuestionsSeq: {},
   lastHydratedQueueSeq: {},
+  lastHydratedBgTasksSeq: {},
   getConversationSeq(conversationType, conversationId) {
     return get().convSeq[convKey(conversationType, conversationId)] ?? 0;
   },
@@ -254,6 +265,21 @@ export const useStreamStore = create<StreamState>((set, get) => ({
           queuedPrompts: nextQueue,
         };
       }
+      if (type === "background_tasks.updated" && scope?.conversationType && scope.conversationId) {
+        const p = payload as KernelEventPayloads["background_tasks.updated"];
+        return {
+          convSeq: nextSeq,
+          ...applyBackgroundTasksUpdated({
+            conversationType: scope.conversationType,
+            conversationId: scope.conversationId,
+            agentId: p.agentId,
+            tasks: p.tasks,
+            seq,
+            backgroundTasks: state.backgroundTasks,
+            bgTaskAgentSeq: state.bgTaskAgentSeq,
+          }),
+        };
+      }
       return state;
     });
   },
@@ -330,6 +356,45 @@ export const useStreamStore = create<StreamState>((set, get) => ({
       };
     });
   },
+  hydrateBackgroundTasks(conversationType, conversationId, items, fetchedAtSeq) {
+    set((state) => {
+      const key = convKey(conversationType, conversationId);
+      const lastHydrated = state.lastHydratedBgTasksSeq[key] ?? 0;
+      if (fetchedAtSeq !== undefined && fetchedAtSeq < lastHydrated) return state;
+      const cutoff = fetchedAtSeq ?? state.convSeq[key] ?? 0;
+      const merged = mergeBackgroundTasksSnapshot({
+        conversationType,
+        conversationId,
+        items,
+        cutoff,
+        backgroundTasks: state.backgroundTasks,
+        bgTaskAgentSeq: state.bgTaskAgentSeq,
+      });
+      return {
+        ...merged,
+        lastHydratedBgTasksSeq: {
+          ...state.lastHydratedBgTasksSeq,
+          [key]: Math.max(lastHydrated, cutoff),
+        },
+      };
+    });
+  },
+  removeBackgroundTask(conversationType, conversationId, agentId, taskId) {
+    set((state) => {
+      const cKey = convKey(conversationType, conversationId);
+      const seq = (state.convSeq[cKey] ?? 0) + 1;
+      const nextTasks = { ...state.backgroundTasks };
+      delete nextTasks[bgTaskKey(conversationType, conversationId, agentId, taskId)];
+      return {
+        convSeq: { ...state.convSeq, [cKey]: seq },
+        bgTaskAgentSeq: {
+          ...state.bgTaskAgentSeq,
+          [bgTaskAgentKey(conversationType, conversationId, agentId)]: seq,
+        },
+        backgroundTasks: nextTasks,
+      };
+    });
+  },
   resolveQuestion(questionId) {
     set((state) => {
       const existing = state.pendingQuestions[questionId];
@@ -354,6 +419,7 @@ export const useStreamStore = create<StreamState>((set, get) => ({
       runs: {},
       pendingQuestions: {},
       queuedPrompts: {},
+      backgroundTasks: {},
       convSeq: {},
       runSeq: {},
       endedRunSeq: {},
@@ -361,8 +427,10 @@ export const useStreamStore = create<StreamState>((set, get) => ({
       resolvedQuestionSeq: {},
       queueSeq: {},
       removedQueueSeq: {},
+      bgTaskAgentSeq: {},
       lastHydratedRunsSeq: {},
       lastHydratedQuestionsSeq: {},
       lastHydratedQueueSeq: {},
+      lastHydratedBgTasksSeq: {},
     }),
 }));

@@ -180,6 +180,36 @@ export function createApiClient(
           json: agentId ? { agentId } : {},
         }),
       ),
+    backgroundTasks: async (type: ConversationType, id: string) =>
+      unwrapJson(
+        await core.conversations[":type"][":id"]["background-tasks"].$get({ param: { type, id } }),
+      ),
+    backgroundTaskOutput: async (
+      type: ConversationType,
+      id: string,
+      agentId: string,
+      taskId: string,
+    ) =>
+      unwrapJson(
+        await core.conversations[":type"][":id"]["background-tasks"][":agentId"][
+          ":taskId"
+        ].output.$get({
+          param: { type, id, agentId, taskId },
+        }),
+      ),
+    stopBackgroundTask: async (
+      type: ConversationType,
+      id: string,
+      agentId: string,
+      taskId: string,
+    ) =>
+      unwrapJson(
+        await core.conversations[":type"][":id"]["background-tasks"][":agentId"][
+          ":taskId"
+        ].stop.$post({
+          param: { type, id, agentId, taskId },
+        }),
+      ),
     runtimes: async () => unwrapJson(await core.runtimes.$get()),
     commands: async () => unwrapJson(await core.commands.$get()),
   };

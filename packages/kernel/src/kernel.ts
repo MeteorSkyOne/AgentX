@@ -19,6 +19,7 @@ export interface CreateKernelOptions {
   steerTimeoutMs?: number;
   steerGraceAfterRunEndMs?: number;
   backgroundTurnReserveTimeoutMs?: number;
+  backgroundTaskOpTimeoutMs?: number;
   staticHandler?: (req: Request) => Promise<Response | null> | Response | null;
 }
 
@@ -97,6 +98,7 @@ export function createKernel(options: CreateKernelOptions): AgentXKernel {
     steerTimeoutMs: options.steerTimeoutMs,
     steerGraceAfterRunEndMs: options.steerGraceAfterRunEndMs,
     backgroundTurnReserveTimeoutMs: options.backgroundTurnReserveTimeoutMs,
+    backgroundTaskOpTimeoutMs: options.backgroundTaskOpTimeoutMs,
   });
   const pluginRouters = new PluginRouterRegistry({
     isAcceptingWork: (pluginId) => engine.isAcceptingWork(pluginId),
@@ -262,6 +264,7 @@ export function createKernel(options: CreateKernelOptions): AgentXKernel {
         "run.input_request",
         "queue.added",
         "queue.removed",
+        "background_tasks.updated",
         "plugin.state_changed",
         "plugin.custom",
       ];

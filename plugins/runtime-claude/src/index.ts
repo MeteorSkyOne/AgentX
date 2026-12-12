@@ -1,13 +1,22 @@
 import {
   type AgentRuntimeProvider,
+  type BackgroundTask,
+  BackgroundTaskNotFoundError,
   type BackgroundTurnOfferOptions,
   definePlugin,
+  type ManagedProcess,
   ProcessPool,
   type StartSessionRequest,
 } from "@agentx/plugin-sdk";
 import { abandonPendingClaudeBackgroundTurn, DetachedBackgroundQueue } from "./background.ts";
-import { buildClaudeArgs, type ClaudeRuntimeOptions, computeClaudeSignature } from "./protocol.ts";
+import {
+  buildClaudeArgs,
+  type ClaudeRuntimeOptions,
+  computeClaudeSignature,
+  encodeClaudeStopTaskRequest,
+} from "./protocol.ts";
 import { ClaudePersistentSession } from "./session.ts";
+import { getExistingClaudeTaskRegistry, getOrAttachClaudeTaskRegistry } from "./tasks.ts";
 
 export function createClaudeRuntimePlugin(options: ClaudeRuntimeOptions = {}) {
   const command = options.command ?? "claude";
@@ -32,6 +41,7 @@ export function createClaudeRuntimePlugin(options: ClaudeRuntimeOptions = {}) {
       let bgHandler:
         | ((sessionKey: string, options?: BackgroundTurnOfferOptions) => boolean)
         | null = null;
+      let bgTasksHandler: ((sessionKey: string, tasks: BackgroundTask[]) => void) | null = null;
       const detachedTurns = new DetachedBackgroundQueue();
       ctx.onQuiesce(() => {
         quiesced = true;
@@ -49,6 +59,33 @@ export function createClaudeRuntimePlugin(options: ClaudeRuntimeOptions = {}) {
         return bgHandler(sessionKey, offerOptions);
       };
 
+      const reportBackgroundTasks = (
+        owner: ManagedProcess,
+        sessionKey: string,
+        tasks: BackgroundTask[],
+      ): void => {
+        const current = pool.get(sessionKey);
+        if (current && current !== owner) return;
+        if (quiesced || !bgTasksHandler) return;
+        bgTasksHandler(sessionKey, tasks);
+      };
+
+      const bindTaskRegistry = (managed: ManagedProcess, req: StartSessionRequest): void => {
+        const { registry, attached } = getOrAttachClaudeTaskRegistry(managed, {
+          sessionKey: req.sessionKey,
+          agentId: req.agentId,
+          workspacePath: req.workspacePath,
+          env: req.env,
+          report: (key, tasks) => reportBackgroundTasks(managed, key, tasks),
+        });
+        if (attached) {
+          // A newly spawned process starts with zero live tasks; clear any stale task state left
+          // over from a previous process recycled under the same sessionKey.
+          reportBackgroundTasks(managed, req.sessionKey, []);
+          void managed.proc.exited.then(() => registry.processExited());
+        }
+      };
+
       const provider: AgentRuntimeProvider = {
         kind: "claude",
         displayName: "Claude Code",
@@ -58,10 +95,49 @@ export function createClaudeRuntimePlugin(options: ClaudeRuntimeOptions = {}) {
             if (bgHandler === handler) bgHandler = null;
           };
         },
+        onBackgroundTasks(handler) {
+          bgTasksHandler = handler;
+          return () => {
+            if (bgTasksHandler === handler) bgTasksHandler = null;
+          };
+        },
         abandonBackgroundTurn(sessionKey) {
           detachedTurns.clearKey(sessionKey);
           const managed = pool.get(sessionKey);
           if (managed) abandonPendingClaudeBackgroundTurn(managed);
+        },
+        async stopBackgroundTask(sessionKey, taskId) {
+          const managed = pool.get(sessionKey);
+          if (!managed?.isAlive) {
+            throw new BackgroundTaskNotFoundError("No running background task");
+          }
+          const registry = getExistingClaudeTaskRegistry(managed);
+          if (!registry?.hasRunningTask(taskId)) {
+            throw new BackgroundTaskNotFoundError("No running background task");
+          }
+          const reqId = `stop_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+          try {
+            managed.proc.stdin.write(encodeClaudeStopTaskRequest(reqId, taskId));
+            await managed.proc.stdin.flush();
+          } catch (err) {
+            if (!managed.isAlive) {
+              registry.processExited();
+              throw new BackgroundTaskNotFoundError("No running background task");
+            }
+            throw err;
+          }
+          registry.markStopped(taskId, "Stopped by user.");
+        },
+        async readBackgroundTaskOutput(sessionKey, taskId) {
+          const managed = pool.get(sessionKey);
+          if (!managed?.isAlive) {
+            throw new BackgroundTaskNotFoundError();
+          }
+          const registry = getExistingClaudeTaskRegistry(managed);
+          if (!registry) {
+            throw new BackgroundTaskNotFoundError();
+          }
+          return registry.readOutput(taskId);
         },
         async startSession(req: StartSessionRequest) {
           if (quiesced) {
@@ -69,13 +145,16 @@ export function createClaudeRuntimePlugin(options: ClaudeRuntimeOptions = {}) {
           }
           const args = buildClaudeArgs(req, options);
           const signature = computeClaudeSignature(req);
-          const acquireManaged = () =>
-            pool.getOrCreate(req.sessionKey, {
+          const acquireManaged = async () => {
+            const proc = await pool.getOrCreate(req.sessionKey, {
               cmd: [command, ...args],
               cwd: req.workspacePath,
               env: req.env,
               signature,
             });
+            bindTaskRegistry(proc, req);
+            return proc;
+          };
           const managed = await acquireManaged();
           const prev = req.previousSessionId?.trim();
           const resumedWithId = prev && !prev.startsWith("claude:") ? prev : undefined;
@@ -86,7 +165,10 @@ export function createClaudeRuntimePlugin(options: ClaudeRuntimeOptions = {}) {
             backgroundTurnClaimTimeoutMs: options.backgroundTurnClaimTimeoutMs ?? 30_000,
             offerBackgroundTurn,
             detachedTurns,
-            onRecycle: (proc) => pool.remove(req.sessionKey, proc),
+            onRecycle: async (proc) => {
+              getExistingClaudeTaskRegistry(proc)?.processExited();
+              await pool.remove(req.sessionKey, proc);
+            },
             reacquireManaged: acquireManaged,
           });
         },

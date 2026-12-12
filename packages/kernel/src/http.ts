@@ -1,12 +1,32 @@
 import type { PluginEngine } from "@agentx/core";
 import type { PluginRouterRegistry } from "@agentx/plugin-sdk";
-import { ConversationTypeSchema, RuntimeSteerUncertainError, type User } from "@agentx/protocol";
+import {
+  BackgroundTaskNotFoundError,
+  BackgroundTaskOutputAccessError,
+  BackgroundTaskTimeoutError,
+  ConversationTypeSchema,
+  RuntimeSteerUncertainError,
+  type User,
+} from "@agentx/protocol";
 import { Hono, type MiddlewareHandler } from "hono";
 import { z } from "zod";
 import {
+  AgentCreateSchema,
+  CancelBodySchema,
+  ChannelCreateSchema,
+  ChannelSettingsPatchSchema,
   extractBearerToken,
   HttpError,
+  InputResponseSchema,
+  LoginSchema,
+  MembersUpdateSchema,
+  MessageCreateSchema,
+  MessageQuerySchema,
+  ProjectCreateSchema,
+  SetupSchema,
   sanitizeAgentForApi,
+  ThreadCreateSchema,
+  WorkspaceCreateSchema,
   zJson,
   zQuery,
 } from "./http-helpers.ts";
@@ -31,58 +51,6 @@ export interface KernelHttpDeps {
 }
 
 type KernelEnv = { Variables: { user: User } };
-
-const SetupSchema = z.object({
-  setupToken: z.string(),
-  username: z.string(),
-  displayName: z.string(),
-  password: z.string(),
-  orgName: z.string().optional(),
-});
-
-const LoginSchema = z.object({ username: z.string(), password: z.string() });
-const WorkspaceCreateSchema = z.object({
-  name: z.string().min(1),
-  path: z.string().min(1),
-  type: z.string().optional(),
-});
-const ProjectCreateSchema = z.object({ name: z.string().min(1), workspaceId: z.string().min(1) });
-const AgentCreateSchema = z.object({
-  kind: z.string().min(1),
-  name: z.string().min(1),
-  handle: z.string().min(1),
-  description: z.string().optional(),
-  systemPrompt: z.string().optional(),
-  systemPromptMode: z.enum(["append", "replace"]).optional(),
-  model: z.string().optional(),
-  effort: z.string().optional(),
-  configWorkspaceId: z.string().min(1),
-  defaultWorkspaceId: z.string().nullable().optional(),
-});
-const ChannelCreateSchema = z.object({
-  name: z.string().min(1),
-  type: z.enum(["text", "forum"]).default("text"),
-});
-const ThreadCreateSchema = z.object({ title: z.string().min(1) });
-const MembersUpdateSchema = z.object({
-  members: z.array(
-    z.object({ agentId: z.string().min(1), runWorkspaceId: z.string().nullable().optional() }),
-  ),
-});
-const MessageQuerySchema = z.object({
-  limit: z.coerce.number().int().min(1).max(500).optional(),
-  before: z.string().optional(),
-});
-const MessageCreateSchema = z.object({
-  body: z.string().min(1),
-  replyToId: z.string().nullable().optional(),
-});
-const InputResponseSchema = z.object({ questionId: z.string().min(1), answer: z.string() });
-const CancelBodySchema = z.object({ agentId: z.string().min(1).optional() });
-const ChannelSettingsPatchSchema = z.object({
-  teamMaxBatches: z.number().int().optional(),
-  teamMaxRuns: z.number().int().optional(),
-});
 
 export function createKernelHttpApp(deps: KernelHttpDeps) {
   const { engine, auth, chat, orchestrator, runtimes, commands, pluginRouters, staticHandler } =
@@ -359,6 +327,36 @@ export function createKernelHttpApp(deps: KernelHttpDeps) {
       await orchestrator.respondToInputRequest(type, convId, body.questionId, body.answer);
       return c.json({ ok: true });
     })
+    .get("/conversations/:type/:id/background-tasks", (c) => {
+      const type = ConversationTypeSchema.parse(c.req.param("type"));
+      const convId = c.req.param("id");
+      const orgId = chat.resolveConversationOrgId(type, convId);
+      if (!orgId) throw new HttpError(404, "conversation_not_found");
+      requireOrgMember(c.get("user").id, orgId);
+      return c.json(orchestrator.listBackgroundTasks(type, convId));
+    })
+    .get("/conversations/:type/:id/background-tasks/:agentId/:taskId/output", async (c) => {
+      const type = ConversationTypeSchema.parse(c.req.param("type"));
+      const convId = c.req.param("id");
+      const agentId = c.req.param("agentId");
+      const taskId = c.req.param("taskId");
+      const orgId = chat.resolveConversationOrgId(type, convId);
+      if (!orgId) throw new HttpError(404, "conversation_not_found");
+      requireOrgMember(c.get("user").id, orgId);
+      const output = await orchestrator.readBackgroundTaskOutput(type, convId, agentId, taskId);
+      return c.json(output);
+    })
+    .post("/conversations/:type/:id/background-tasks/:agentId/:taskId/stop", async (c) => {
+      const type = ConversationTypeSchema.parse(c.req.param("type"));
+      const convId = c.req.param("id");
+      const agentId = c.req.param("agentId");
+      const taskId = c.req.param("taskId");
+      const orgId = chat.resolveConversationOrgId(type, convId);
+      if (!orgId) throw new HttpError(404, "conversation_not_found");
+      requireOrgMember(c.get("user").id, orgId);
+      await orchestrator.stopBackgroundTask(type, convId, agentId, taskId);
+      return c.json({ ok: true });
+    })
     .post("/conversations/:type/:id/cancel", zJson(CancelBodySchema), async (c) => {
       const type = ConversationTypeSchema.parse(c.req.param("type"));
       const convId = c.req.param("id");
@@ -394,13 +392,16 @@ export function createKernelHttpApp(deps: KernelHttpDeps) {
     if (err instanceof HttpError) {
       return c.json({ error: err.message }, err.status);
     }
-    if (err instanceof QueuedPromptNotFoundError) {
+    if (err instanceof QueuedPromptNotFoundError || err instanceof BackgroundTaskNotFoundError) {
       return c.json({ error: err.message }, 404);
+    }
+    if (err instanceof BackgroundTaskOutputAccessError) {
+      return c.json({ error: err.message }, 403);
     }
     if (err instanceof QueuedPromptNotSteerableError) {
       return c.json({ error: err.message }, 409);
     }
-    if (err instanceof RuntimeSteerUncertainError) {
+    if (err instanceof RuntimeSteerUncertainError || err instanceof BackgroundTaskTimeoutError) {
       return c.json({ error: err.message }, 504);
     }
     if (err instanceof z.ZodError) {

@@ -4,6 +4,7 @@ import type {
   DetachedBackgroundQueue,
   SharedLineStream,
 } from "./stream.ts";
+import { getExistingClaudeTaskRegistry } from "./tasks.ts";
 
 export {
   type ClaudeBackgroundTurnOffer,
@@ -71,6 +72,12 @@ export function getOrStartLineStream(
     let buffer = "";
     const enqueueChunkLines = (chunkLines: string[]) => {
       if (chunkLines.length === 0) return;
+      const taskRegistry = getExistingClaudeTaskRegistry(managed);
+      if (taskRegistry) {
+        for (const line of chunkLines) {
+          taskRegistry.observeLine(line);
+        }
+      }
       stream.lines.push(...chunkLines);
       if (managed.isBusy || stream.waiter !== null) {
         const w = stream.waiter;
@@ -100,6 +107,7 @@ export function getOrStartLineStream(
     } finally {
       reader.releaseLock();
       stream.ended = true;
+      getExistingClaudeTaskRegistry(managed)?.processExited();
       const w = stream.waiter;
       stream.waiter = null;
       w?.();

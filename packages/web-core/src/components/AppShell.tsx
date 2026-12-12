@@ -76,6 +76,7 @@ export function AppShell() {
           void queryClient.invalidateQueries({ queryKey: ["pending-input-requests"] });
           void queryClient.invalidateQueries({ queryKey: ["active-runs"] });
           void queryClient.invalidateQueries({ queryKey: ["queued-prompts"] });
+          void queryClient.invalidateQueries({ queryKey: ["background-tasks"] });
         }
         connectedOnce = true;
       };

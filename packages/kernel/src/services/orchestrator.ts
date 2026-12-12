@@ -1,22 +1,30 @@
 import type { Disposer, PluginEngine } from "@agentx/core";
-import type { BackgroundTurnOfferOptions, ConversationType, Message } from "@agentx/protocol";
+import type {
+  BackgroundTask,
+  BackgroundTaskOutput,
+  BackgroundTurnOfferOptions,
+  ConversationType,
+  Message,
+} from "@agentx/protocol";
 import type { ChatService } from "./chat.ts";
 import type { ResolvedConversationMember } from "./chat-records.ts";
 import { BackgroundTurnCoordinator } from "./orchestrator-background.ts";
+import {
+  BackgroundTaskCoordinator,
+  type BackgroundTaskDeps,
+} from "./orchestrator-background-tasks.ts";
+import { dispatchIncomingMessage } from "./orchestrator-events.ts";
 import {
   type ActiveRun,
   type ActiveRunView,
   buildActiveRunViews,
   buildPendingInputRequestViews,
   cancelRunTargets,
-  dispatchSlashCommand,
-  isAgentEnabled,
   type PendingInputRequestView,
   type PendingQuestion,
   runKey,
   runTrackedAgentExecution,
   type SendMessageInput,
-  selectTargetMembers,
   submitInputRequestAnswer,
 } from "./orchestrator-helpers.ts";
 import {
@@ -32,8 +40,7 @@ import {
   performDeleteQueuedPrompt,
   runTrackedSteerQueuedPrompt,
 } from "./orchestrator-steer.ts";
-import { launchDiscussTeam, TeamCoordinator } from "./orchestrator-team-coordinator.ts";
-import { parseDiscussCommand } from "./orchestrator-team-protocol.ts";
+import { TeamCoordinator } from "./orchestrator-team-coordinator.ts";
 import type { CommandRegistry, RuntimeRegistry } from "./registries.ts";
 
 export {
@@ -59,11 +66,14 @@ export class OrchestratorService {
   private readonly inFlightPromises = new Set<Promise<void>>();
   private readonly teamCoordinator = new TeamCoordinator();
   private readonly backgroundCoordinator = new BackgroundTurnCoordinator();
+  private readonly backgroundTaskCoordinator = new BackgroundTaskCoordinator();
   private readonly shutdownAbort = new AbortController();
   private readonly steerTimeoutMs: number;
   private readonly steerGraceAfterRunEndMs: number;
   private readonly backgroundTurnReserveTimeoutMs: number;
+  private readonly backgroundTaskOpTimeoutMs: number;
   private backgroundHandlerDisposer?: Disposer;
+  private backgroundTasksDisposer?: Disposer;
   private shuttingDown = false;
   private dbClosed = false;
 
@@ -75,6 +85,7 @@ export class OrchestratorService {
     steerTimeoutMs?: number;
     steerGraceAfterRunEndMs?: number;
     backgroundTurnReserveTimeoutMs?: number;
+    backgroundTaskOpTimeoutMs?: number;
   }) {
     this.engine = deps.engine;
     this.chat = deps.chat;
@@ -83,18 +94,21 @@ export class OrchestratorService {
     this.steerTimeoutMs = deps.steerTimeoutMs ?? 10_000;
     this.steerGraceAfterRunEndMs = deps.steerGraceAfterRunEndMs ?? 500;
     this.backgroundTurnReserveTimeoutMs = deps.backgroundTurnReserveTimeoutMs ?? 10_000;
+    this.backgroundTaskOpTimeoutMs = deps.backgroundTaskOpTimeoutMs ?? 5_000;
     this.queue = new PromptQueueManager(deps.engine);
-    this.backgroundHandlerDisposer = this.runtimes.setBackgroundTurnHandler((key, kind, opts) =>
-      this.handleBackgroundTurnOffer(key, kind, opts),
+    this.backgroundHandlerDisposer = this.runtimes.setBackgroundTurnHandler((k, kind, opts) =>
+      this.handleBackgroundTurnOffer(k, kind, opts),
+    );
+    this.backgroundTasksDisposer = this.runtimes.setBackgroundTasksHandler(
+      (k, kind, tasks) => this.backgroundTaskCoordinator.report(this.bgTaskDeps(), k, kind, tasks),
+      (kind) => this.backgroundTaskCoordinator.clearRuntime(this.bgTaskDeps(), kind),
     );
   }
 
-  /** Marks SQLite closed during shutdown so late-settling tasks never touch a closed DB. */
   markDatabaseClosed(): void {
     this.dbClosed = true;
   }
 
-  /** Stops accepting new runs and cancels queued prompts while letting active runs drain. */
   quiesce(): void {
     this.shuttingDown = true;
     if (!this.shutdownAbort.signal.aborted) {
@@ -103,6 +117,9 @@ export class OrchestratorService {
     this.lastTerminalStatus.clear();
     this.backgroundHandlerDisposer?.();
     this.backgroundHandlerDisposer = undefined;
+    this.backgroundTasksDisposer?.();
+    this.backgroundTasksDisposer = undefined;
+    this.backgroundTaskCoordinator.clearAll();
     this.backgroundCoordinator.abortAll();
     this.teamCoordinator.abortAll();
     this.queue.clearAll("canceled");
@@ -117,110 +134,47 @@ export class OrchestratorService {
     );
   }
 
-  async sendMessage(input: SendMessageInput): Promise<Message> {
-    if (this.shuttingDown) {
-      throw new Error("Orchestrator is shutting down; refusing new message");
-    }
-
-    const beforeSend = await this.engine.hooks.run("message.beforeSend", {
-      orgId: input.orgId,
-      conversationType: input.conversationType,
-      conversationId: input.conversationId,
-      senderId: input.senderId,
-      body: input.body,
+  sendMessage(input: SendMessageInput): Promise<Message> {
+    return dispatchIncomingMessage({
+      engine: this.engine,
+      chat: this.chat,
+      commands: this.commands,
+      teamCoordinator: this.teamCoordinator,
+      inFlightPromises: this.inFlightPromises,
+      shutdownSignal: this.shutdownAbort.signal,
+      isShuttingDown: () => this.shuttingDown,
+      isTeamSlotBusy: (k) =>
+        this.activeRuns.has(k) ||
+        this.backgroundCoordinator.isSlotReserved(k) ||
+        (this.inFlightSteers.get(k) ?? 0) > 0,
+      onBeforeTeamStart: (k, msgId) => {
+        this.lastTerminalStatus.delete(k);
+        this.queue.recordDeliveredMessage(msgId);
+      },
+      onReleaseSlot: (k) => this.releaseRunSlot(k),
+      executeRun: (k, msg, member, opts, sig) => this.executeAgentRun(k, msg, member, opts, sig),
+      enqueueExternal: (msg, member) => this.enqueueExternal(msg, member),
+      onDirectDelivery: (msgId) => this.queue.recordDeliveredMessage(msgId),
+      input,
     });
-
-    const trimmed = beforeSend.body.trim();
-    const discuss = parseDiscussCommand(beforeSend.body);
-    if (discuss.isDiscuss) {
-      return launchDiscussTeam({
-        engine: this.engine,
-        chat: this.chat,
-        teamCoordinator: this.teamCoordinator,
-        inFlightPromises: this.inFlightPromises,
-        shutdownSignal: this.shutdownAbort.signal,
-        isShuttingDown: () => this.shuttingDown,
-        isSlotBusy: (k) =>
-          this.activeRuns.has(k) ||
-          this.backgroundCoordinator.isSlotReserved(k) ||
-          (this.inFlightSteers.get(k) ?? 0) > 0,
-        onBeforeStart: (k, msgId) => {
-          this.lastTerminalStatus.delete(k);
-          this.queue.recordDeliveredMessage(msgId);
-        },
-        onReleaseSlot: (k) => this.releaseRunSlot(k),
-        executeRun: (k, msg, member, opts, sig) => this.executeAgentRun(k, msg, member, opts, sig),
-        input,
-        targetHandles: discuss.targetHandles,
-        prompt: discuss.prompt,
-        startsOnNewLine: discuss.startsOnNewLine,
-      });
-    }
-    if (trimmed.startsWith("/")) {
-      const cmdResult = await dispatchSlashCommand({
-        engine: this.engine,
-        chat: this.chat,
-        commands: this.commands,
-        input,
-        trimmed,
-      });
-      if (cmdResult) return cmdResult;
-    }
-
-    const message = this.chat.createMessage({
-      orgId: input.orgId,
-      conversationType: input.conversationType,
-      conversationId: input.conversationId,
-      senderType: "user",
-      senderId: input.senderId,
-      body: beforeSend.body,
-      replyToId: input.replyToId ?? null,
-    });
-
-    const { orgId, conversationType, conversationId } = message;
-    await this.engine.events.emit("message.created", {
-      orgId,
-      conversationType,
-      conversationId,
-      message,
-    });
-    const members = this.chat
-      .resolveConversationMembers(conversationType, conversationId)
-      .filter((m) => isAgentEnabled(m.agent));
-    let deliveredDirectly = false;
-    for (const member of selectTargetMembers(members, beforeSend.body)) {
-      if (this.enqueueExternal(message, member)) deliveredDirectly = true;
-    }
-    if (deliveredDirectly) this.queue.recordDeliveredMessage(message.id);
-    return message;
   }
 
-  listActiveRuns(conversationType: ConversationType, conversationId: string): ActiveRunView[] {
-    return buildActiveRunViews(this.activeRuns, conversationType, conversationId);
+  listActiveRuns(type: ConversationType, id: string): ActiveRunView[] {
+    return buildActiveRunViews(this.activeRuns, type, id);
   }
 
-  listPendingInputRequests(
-    conversationType: ConversationType,
-    conversationId: string,
-  ): PendingInputRequestView[] {
-    return buildPendingInputRequestViews(this.pendingQuestions, conversationType, conversationId);
+  listPendingInputRequests(type: ConversationType, id: string): PendingInputRequestView[] {
+    return buildPendingInputRequestViews(this.pendingQuestions, type, id);
   }
 
-  listQueuedPrompts(
-    conversationType: ConversationType,
-    conversationId: string,
-  ): QueuedPromptView[] {
-    return this.queue.list(conversationType, conversationId, (item) =>
+  listQueuedPrompts(type: ConversationType, id: string): QueuedPromptView[] {
+    return this.queue.list(type, id, (item) =>
       isQueuedPromptSteerable(item, this.activeRuns.get(item.key), this.shuttingDown),
     );
   }
 
-  async steerQueuedPrompt(
-    conversationType: ConversationType,
-    conversationId: string,
-    queueId: string,
-  ): Promise<void> {
-    await runTrackedSteerQueuedPrompt({
+  steerQueuedPrompt(type: ConversationType, id: string, queueId: string): Promise<void> {
+    return runTrackedSteerQueuedPrompt({
       engine: this.engine,
       queue: this.queue,
       activeRuns: this.activeRuns,
@@ -231,61 +185,45 @@ export class OrchestratorService {
       steerTimeoutMs: this.steerTimeoutMs,
       steerGraceAfterRunEndMs: this.steerGraceAfterRunEndMs,
       onSettleKey: (key) => this.settleQueueAfterSteer(key),
-      conversationType,
-      conversationId,
+      conversationType: type,
+      conversationId: id,
       queueId,
     });
   }
 
-  async deleteQueuedPrompt(
-    conversationType: ConversationType,
-    conversationId: string,
-    queueId: string,
-  ): Promise<void> {
-    await performDeleteQueuedPrompt({
+  deleteQueuedPrompt(type: ConversationType, id: string, queueId: string): Promise<void> {
+    return performDeleteQueuedPrompt({
       engine: this.engine,
       chat: this.chat,
       queue: this.queue,
       activeRuns: this.activeRuns,
       isDbClosed: () => this.dbClosed,
-      conversationType,
-      conversationId,
+      conversationType: type,
+      conversationId: id,
       queueId,
     });
   }
 
-  async respondToInputRequest(
-    conversationType: ConversationType,
-    conversationId: string,
+  respondToInputRequest(
+    type: ConversationType,
+    id: string,
     questionId: string,
     answer: string,
   ): Promise<void> {
-    await submitInputRequestAnswer(
-      this.pendingQuestions,
-      conversationType,
-      conversationId,
-      questionId,
-      answer,
-    );
+    return submitInputRequestAnswer(this.pendingQuestions, type, id, questionId, answer);
   }
 
-  async cancelRun(
-    conversationType: ConversationType,
-    conversationId: string,
-    agentId?: string,
-  ): Promise<number> {
+  async cancelRun(type: ConversationType, id: string, agentId?: string): Promise<number> {
     // Snapshot ONLY runs already active when cancel is invoked so newly-dispatched queued runs
     // started during an async interrupt() never get swept into the same cancel call.
     const targets = Array.from(this.activeRuns.values()).filter(
       (run) =>
-        run.conversationType === conversationType &&
-        run.conversationId === conversationId &&
+        run.conversationType === type &&
+        run.conversationId === id &&
         (!agentId || run.agentId === agentId),
     );
-    this.backgroundCoordinator.cancelMatching(conversationType, conversationId, agentId);
-    if (!agentId) {
-      this.teamCoordinator.abortConversation(conversationType, conversationId);
-    }
+    this.backgroundCoordinator.cancelMatching(type, id, agentId);
+    if (!agentId) this.teamCoordinator.abortConversation(type, id);
     return cancelRunTargets(targets, "Canceled by user", 1_000);
   }
 
@@ -294,10 +232,60 @@ export class OrchestratorService {
     while (this.inFlightPromises.size > 0) {
       const remaining = deadline - Date.now();
       if (remaining <= 0) return false;
-      const snapshot = Array.from(this.inFlightPromises);
-      await Promise.race([Promise.allSettled(snapshot), Bun.sleep(remaining)]);
+      await Promise.race([
+        Promise.allSettled(Array.from(this.inFlightPromises)),
+        Bun.sleep(remaining),
+      ]);
     }
     return true;
+  }
+
+  listBackgroundTasks(type: ConversationType, id: string): BackgroundTask[] {
+    return this.backgroundTaskCoordinator.list(type, id);
+  }
+
+  readBackgroundTaskOutput(
+    type: ConversationType,
+    id: string,
+    agentId: string,
+    taskId: string,
+  ): Promise<BackgroundTaskOutput> {
+    const d = this.bgTaskDeps();
+    return this.backgroundTaskCoordinator.readOutput(
+      d,
+      type,
+      id,
+      agentId,
+      taskId,
+      this.backgroundTaskOpTimeoutMs,
+    );
+  }
+
+  stopBackgroundTask(
+    type: ConversationType,
+    id: string,
+    agentId: string,
+    taskId: string,
+  ): Promise<void> {
+    const d = this.bgTaskDeps();
+    return this.backgroundTaskCoordinator.stop(
+      d,
+      type,
+      id,
+      agentId,
+      taskId,
+      this.backgroundTaskOpTimeoutMs,
+    );
+  }
+
+  private bgTaskDeps(): BackgroundTaskDeps {
+    return {
+      engine: this.engine,
+      chat: this.chat,
+      runtimes: this.runtimes,
+      isShuttingDown: () => this.shuttingDown,
+      isDbClosed: () => this.dbClosed,
+    };
   }
 
   private notifySteerReady(key: string, runId: string): void {
@@ -313,15 +301,11 @@ export class OrchestratorService {
   ): boolean {
     return this.backgroundCoordinator.tryOffer(
       {
-        engine: this.engine,
-        chat: this.chat,
-        runtimes: this.runtimes,
+        ...this.bgTaskDeps(),
         activeRuns: this.activeRuns,
         pendingQuestions: this.pendingQuestions,
         inFlightPromises: this.inFlightPromises,
         shutdownSignal: this.shutdownAbort.signal,
-        isShuttingDown: () => this.shuttingDown,
-        isDbClosed: () => this.dbClosed,
         isSlotBusy: (k) =>
           this.activeRuns.has(k) ||
           this.teamCoordinator.isSlotReserved(k) ||

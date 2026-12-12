@@ -3,12 +3,26 @@ import {
   type AgentSessionHandle,
   type ConversationType,
   IdPrefix,
+  type Message,
   newId,
   type ProcessItem,
   type RuntimeEvent,
   type TeamMetadata,
 } from "@agentx/protocol";
-import type { ActiveRun, PendingQuestion } from "./orchestrator-helpers.ts";
+import type { ChatService } from "./chat.ts";
+import type { ResolvedConversationMember } from "./chat-records.ts";
+import {
+  type ActiveRun,
+  dispatchSlashCommand,
+  isAgentEnabled,
+  type PendingQuestion,
+  type SendMessageInput,
+  selectTargetMembers,
+} from "./orchestrator-helpers.ts";
+import type { TurnExecutionOptions } from "./orchestrator-runner.ts";
+import { launchDiscussTeam, type TeamCoordinator } from "./orchestrator-team-coordinator.ts";
+import { parseDiscussCommand } from "./orchestrator-team-protocol.ts";
+import type { CommandRegistry } from "./registries.ts";
 
 export interface RunEventScope {
   orgId: string;
@@ -124,4 +138,93 @@ export async function handleInputRequestEvent(params: {
     options: ev.request.options,
     ...(runTeam ? { team: runTeam } : {}),
   });
+}
+
+export async function dispatchIncomingMessage(params: {
+  engine: PluginEngine;
+  chat: ChatService;
+  commands: CommandRegistry;
+  teamCoordinator: TeamCoordinator;
+  inFlightPromises: Set<Promise<void>>;
+  shutdownSignal: AbortSignal;
+  isShuttingDown: () => boolean;
+  isTeamSlotBusy: (key: string) => boolean;
+  onBeforeTeamStart: (key: string, msgId: string) => void;
+  onReleaseSlot: (key: string) => void;
+  executeRun: (
+    key: string,
+    msg: Message,
+    member: ResolvedConversationMember,
+    opts?: TurnExecutionOptions,
+    sig?: AbortSignal,
+  ) => Promise<{ status: "completed" | "canceled" | "failed"; messageId?: string; body: string }>;
+  enqueueExternal: (message: Message, member: ResolvedConversationMember) => boolean;
+  onDirectDelivery: (messageId: string) => void;
+  input: SendMessageInput;
+}): Promise<Message> {
+  const { engine, chat, input } = params;
+  if (params.isShuttingDown()) {
+    throw new Error("Orchestrator is shutting down; refusing new message");
+  }
+
+  const beforeSend = await engine.hooks.run("message.beforeSend", {
+    orgId: input.orgId,
+    conversationType: input.conversationType,
+    conversationId: input.conversationId,
+    senderId: input.senderId,
+    body: input.body,
+  });
+
+  const discuss = parseDiscussCommand(beforeSend.body);
+  if (discuss.isDiscuss) {
+    return launchDiscussTeam({
+      engine,
+      chat,
+      teamCoordinator: params.teamCoordinator,
+      inFlightPromises: params.inFlightPromises,
+      shutdownSignal: params.shutdownSignal,
+      isShuttingDown: params.isShuttingDown,
+      isSlotBusy: params.isTeamSlotBusy,
+      onBeforeStart: params.onBeforeTeamStart,
+      onReleaseSlot: params.onReleaseSlot,
+      executeRun: params.executeRun,
+      input,
+      targetHandles: discuss.targetHandles,
+      prompt: discuss.prompt,
+      startsOnNewLine: discuss.startsOnNewLine,
+    });
+  }
+
+  const trimmed = beforeSend.body.trim();
+  if (trimmed.startsWith("/")) {
+    const cmdResult = await dispatchSlashCommand({
+      engine,
+      chat,
+      commands: params.commands,
+      input,
+      trimmed,
+    });
+    if (cmdResult) return cmdResult;
+  }
+
+  const message = chat.createMessage({
+    orgId: input.orgId,
+    conversationType: input.conversationType,
+    conversationId: input.conversationId,
+    senderType: "user",
+    senderId: input.senderId,
+    body: beforeSend.body,
+    replyToId: input.replyToId ?? null,
+  });
+  const { orgId, conversationType, conversationId } = message;
+  await engine.events.emit("message.created", { orgId, conversationType, conversationId, message });
+  const members = chat
+    .resolveConversationMembers(conversationType, conversationId)
+    .filter((m) => isAgentEnabled(m.agent));
+  let deliveredDirectly = false;
+  for (const member of selectTargetMembers(members, beforeSend.body)) {
+    if (params.enqueueExternal(message, member)) deliveredDirectly = true;
+  }
+  if (deliveredDirectly) params.onDirectDelivery(message.id);
+  return message;
 }

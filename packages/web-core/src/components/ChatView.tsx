@@ -10,6 +10,7 @@ import {
   selectRunsForConversation,
   useStreamStore,
 } from "../stores/streamStore.ts";
+import { BackgroundTasksPanel } from "./BackgroundTasksPanel.tsx";
 
 const PAGE_SIZE = 100;
 
@@ -341,6 +342,14 @@ export function ChatView() {
           </div>
         ))}
       </div>
+
+      <BackgroundTasksPanel
+        api={api}
+        userId={userId}
+        token={token}
+        convType={convType}
+        convId={convId}
+      />
 
       <form
         onSubmit={(e) => {

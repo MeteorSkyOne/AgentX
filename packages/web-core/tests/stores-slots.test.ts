@@ -7,6 +7,7 @@ import { useNavStore } from "../src/stores/navStore.ts";
 import { destroyClientSession } from "../src/stores/sessionLifecycle.ts";
 import { useSlotStore } from "../src/stores/slotStore.ts";
 import {
+  selectBackgroundTasksForConversation,
   selectQuestionsForConversation,
   selectQueueForConversation,
   selectRunsForConversation,
@@ -636,5 +637,154 @@ describe("@agentx/web-core Zustand stores & UI Slot Registry (TDD)", () => {
     );
     expect(useStreamStore.getState().runs.run_t2?.team?.phase).toBe("summary");
     expect(useStreamStore.getState().runs.run_t2?.team?.turn).toBe(2);
+  });
+
+  test("M2 Batch 3d: useStreamStore isolates background_tasks.updated across channels/agents and merges reconnect hydration without resurrecting stopped tasks", () => {
+    useStreamStore.getState().reset();
+    const store = useStreamStore.getState();
+
+    // Live WS adds tasks across ch1 (agent 1 & 2) and ch2 (agent 1)
+    store.applyEvent(
+      "background_tasks.updated",
+      {
+        agentId: "agt_1",
+        tasks: [
+          {
+            id: "t_old",
+            agentId: "agt_1",
+            kind: "shell",
+            description: "Old dev server",
+            status: "running",
+            hasOutput: true,
+            startedAt: 1000,
+            endedAt: null,
+          },
+          {
+            id: "t_done",
+            agentId: "agt_1",
+            kind: "shell",
+            status: "completed",
+            hasOutput: false,
+            startedAt: 900,
+            endedAt: 1100,
+          },
+        ],
+      },
+      { conversationType: "channel", conversationId: "ch_bg1" },
+    );
+    store.applyEvent(
+      "background_tasks.updated",
+      {
+        agentId: "agt_1",
+        tasks: [
+          {
+            id: "t_ch2",
+            agentId: "agt_1",
+            kind: "monitor",
+            status: "running",
+            hasOutput: false,
+            startedAt: 1200,
+            endedAt: null,
+          },
+        ],
+      },
+      { conversationType: "channel", conversationId: "ch_bg2" },
+    );
+
+    // Completed task filtered out; ch_bg1 and ch_bg2 strictly isolated
+    expect(
+      selectBackgroundTasksForConversation(
+        useStreamStore.getState().backgroundTasks,
+        "channel",
+        "ch_bg1",
+      ).map((t) => t.id),
+    ).toEqual(["t_old"]);
+    expect(
+      selectBackgroundTasksForConversation(
+        useStreamStore.getState().backgroundTasks,
+        "channel",
+        "ch_bg2",
+      ).map((t) => t.id),
+    ).toEqual(["t_ch2"]);
+
+    // Reconnect snapshot starts at seqBefore, while live WS updates agt_2 AND user stops t_old!
+    const seqBefore = useStreamStore.getState().getConversationSeq("channel", "ch_bg1");
+    store.removeBackgroundTask("channel", "ch_bg1", "agt_1", "t_old");
+    store.applyEvent(
+      "background_tasks.updated",
+      {
+        agentId: "agt_2",
+        tasks: [
+          {
+            id: "t_live_a2",
+            agentId: "agt_2",
+            kind: "agent",
+            status: "running",
+            hasOutput: false,
+            startedAt: 2000,
+            endedAt: null,
+          },
+        ],
+      },
+      { conversationType: "channel", conversationId: "ch_bg1" },
+    );
+
+    // Delayed snapshot still has t_old for agt_1 + missed t_offline_a3 for agt_3:
+    // -> t_old MUST NOT resurrect, t_live_a2 MUST stay, t_offline_a3 MUST merge, ch_bg2 untouched!
+    store.hydrateBackgroundTasks(
+      "channel",
+      "ch_bg1",
+      [
+        {
+          id: "t_old",
+          agentId: "agt_1",
+          kind: "shell",
+          status: "running",
+          hasOutput: true,
+          startedAt: 1000,
+          endedAt: null,
+        },
+        {
+          id: "t_offline_a3",
+          agentId: "agt_3",
+          kind: "shell",
+          status: "running",
+          hasOutput: true,
+          startedAt: 1500,
+          endedAt: null,
+        },
+      ],
+      seqBefore,
+    );
+
+    expect(
+      selectBackgroundTasksForConversation(
+        useStreamStore.getState().backgroundTasks,
+        "channel",
+        "ch_bg1",
+      ).map((t) => t.id),
+    ).toEqual(["t_offline_a3", "t_live_a2"]);
+    expect(
+      selectBackgroundTasksForConversation(
+        useStreamStore.getState().backgroundTasks,
+        "channel",
+        "ch_bg2",
+      ).map((t) => t.id),
+    ).toEqual(["t_ch2"]);
+
+    // Fresh empty snapshot at current seq clears tasks that ended while offline
+    const seqNow = useStreamStore.getState().getConversationSeq("channel", "ch_bg1");
+    store.hydrateBackgroundTasks("channel", "ch_bg1", [], seqNow);
+    expect(
+      selectBackgroundTasksForConversation(
+        useStreamStore.getState().backgroundTasks,
+        "channel",
+        "ch_bg1",
+      ),
+    ).toEqual([]);
+
+    // Reset clears all background tasks cleanly
+    store.reset();
+    expect(useStreamStore.getState().backgroundTasks).toEqual({});
   });
 });

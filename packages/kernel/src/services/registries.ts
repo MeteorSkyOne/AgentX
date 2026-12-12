@@ -2,6 +2,7 @@ import type { Disposer } from "@agentx/core";
 import type {
   Agent,
   AgentRuntimeProvider,
+  BackgroundTask,
   BackgroundTurnOfferOptions,
   ConversationType,
   McpToolDescriptor,
@@ -31,10 +32,21 @@ export type BackgroundTurnHandler = (
   options?: BackgroundTurnOfferOptions,
 ) => boolean;
 
+export type BackgroundTasksHandler = (
+  sessionKey: string,
+  runtimeKind: string,
+  tasks: BackgroundTask[],
+) => void;
+
+export type RuntimeUnregisteredHandler = (runtimeKind: string) => void;
+
 export class RuntimeRegistry {
   private readonly runtimes = new Map<string, AgentRuntimeProvider>();
   private readonly bgDisposers = new Map<string, () => void>();
+  private readonly bgTaskDisposers = new Map<string, () => void>();
   private bgHandler: BackgroundTurnHandler | null = null;
+  private bgTasksHandler: BackgroundTasksHandler | null = null;
+  private onUnregisteredHandler: RuntimeUnregisteredHandler | null = null;
 
   register(provider: AgentRuntimeProvider): Disposer {
     if (this.runtimes.has(provider.kind)) {
@@ -43,7 +55,10 @@ export class RuntimeRegistry {
     this.runtimes.set(provider.kind, provider);
     try {
       this.bindBackgroundHandler(provider);
+      this.bindBackgroundTasksHandler(provider);
     } catch (err) {
+      this.unbindBackgroundHandler(provider.kind);
+      this.unbindBackgroundTasksHandler(provider.kind);
       this.runtimes.delete(provider.kind);
       throw err;
     }
@@ -53,7 +68,13 @@ export class RuntimeRegistry {
       active = false;
       if (this.runtimes.get(provider.kind) === provider) {
         this.unbindBackgroundHandler(provider.kind);
+        this.unbindBackgroundTasksHandler(provider.kind);
         this.runtimes.delete(provider.kind);
+        try {
+          this.onUnregisteredHandler?.(provider.kind);
+        } catch {
+          // Ignore host cleanup errors during runtime unload/reload.
+        }
       }
     };
   }
@@ -75,6 +96,32 @@ export class RuntimeRegistry {
       if (this.bgHandler === handler) {
         this.bgHandler = null;
         this.clearAllBackgroundHandlers();
+      }
+    };
+  }
+
+  /**
+   * Binds a host background-tasks handler to all currently registered runtimes and any runtimes
+   * registered/reloaded in the future. Also notifies `onUnregistered` when a runtime unloads.
+   */
+  setBackgroundTasksHandler(
+    handler: BackgroundTasksHandler,
+    onUnregistered?: RuntimeUnregisteredHandler,
+  ): Disposer {
+    this.clearAllBackgroundTaskHandlers();
+    this.bgTasksHandler = handler;
+    this.onUnregisteredHandler = onUnregistered ?? null;
+    for (const provider of this.runtimes.values()) {
+      this.bindBackgroundTasksHandler(provider);
+    }
+    let active = true;
+    return () => {
+      if (!active) return;
+      active = false;
+      if (this.bgTasksHandler === handler) {
+        this.bgTasksHandler = null;
+        this.onUnregisteredHandler = null;
+        this.clearAllBackgroundTaskHandlers();
       }
     };
   }
@@ -103,6 +150,33 @@ export class RuntimeRegistry {
   private clearAllBackgroundHandlers(): void {
     for (const kind of Array.from(this.bgDisposers.keys())) {
       this.unbindBackgroundHandler(kind);
+    }
+  }
+
+  private bindBackgroundTasksHandler(provider: AgentRuntimeProvider): void {
+    if (!this.bgTasksHandler || !provider.onBackgroundTasks) return;
+    this.unbindBackgroundTasksHandler(provider.kind);
+    const handler = this.bgTasksHandler;
+    const dispose = provider.onBackgroundTasks((sessionKey, tasks) =>
+      handler(sessionKey, provider.kind, tasks),
+    );
+    this.bgTaskDisposers.set(provider.kind, dispose);
+  }
+
+  private unbindBackgroundTasksHandler(kind: string): void {
+    const dispose = this.bgTaskDisposers.get(kind);
+    if (!dispose) return;
+    this.bgTaskDisposers.delete(kind);
+    try {
+      dispose();
+    } catch {
+      // Ignore disposer errors during runtime unload/reload.
+    }
+  }
+
+  private clearAllBackgroundTaskHandlers(): void {
+    for (const kind of Array.from(this.bgTaskDisposers.keys())) {
+      this.unbindBackgroundTasksHandler(kind);
     }
   }
 
