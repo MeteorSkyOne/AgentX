@@ -1,0 +1,114 @@
+import { z } from "zod";
+
+export const PermissionSchema = z.enum([
+  "chat:read",
+  "chat:write",
+  "agents:read",
+  "agents:write",
+  "orchestrator:run",
+  "orchestrator:intercept",
+  "events:subscribe",
+  "events:emit",
+  "workspace:read",
+  "workspace:write",
+  "terminal:exec",
+  "http:routes",
+  "http:public_webhook",
+  "runtime:register",
+  "mcp:register",
+  "storage:kv",
+  "storage:secrets",
+  "db:tables",
+  "system:read",
+]);
+export type Permission = z.infer<typeof PermissionSchema>;
+
+export const PluginLifecycleStateSchema = z.enum([
+  "registered",
+  "starting",
+  "active",
+  "draining",
+  "stopped",
+  "failed",
+]);
+export type PluginLifecycleState = z.infer<typeof PluginLifecycleStateSchema>;
+
+export const PluginSourceSchema = z.enum(["builtin", "local", "npm", "git"]);
+export type PluginSource = z.infer<typeof PluginSourceSchema>;
+
+export const PluginModeSchema = z.enum(["in-process", "out-of-process"]);
+export type PluginMode = z.infer<typeof PluginModeSchema>;
+
+export const PluginConfigScopeTypeSchema = z.enum(["global", "org", "project", "channel"]);
+export type PluginConfigScopeType = z.infer<typeof PluginConfigScopeTypeSchema>;
+
+export const PluginConfigScopeSchema = z.object({
+  orgId: z.string().optional(),
+  projectId: z.string().optional(),
+  channelId: z.string().optional(),
+});
+export type PluginConfigScope = z.infer<typeof PluginConfigScopeSchema>;
+
+export const UiSlotIdSchema = z.enum([
+  "nav.projectViews",
+  "conversation.headerActions",
+  "conversation.rightPanels",
+  "composer.actions",
+  "composer.banners",
+  "message.renderers",
+  "markdown.codeBlocks",
+  "settings.sections",
+]);
+export type UiSlotId = z.infer<typeof UiSlotIdSchema>;
+
+export const PluginManifestSchema = z.object({
+  id: z
+    .string()
+    .regex(/^(@[a-z0-9-]+\/)?[a-z0-9-]+$/, "Plugin ID must be lowercase kebab-case or scoped"),
+  name: z.string().min(1),
+  version: z.string().min(1),
+  description: z.string().optional(),
+  engineVersion: z.string().default("^2.0.0"),
+  mode: PluginModeSchema.default("in-process"),
+  inject: z
+    .object({
+      required: z.array(z.string()).default([]),
+      optional: z.array(z.string()).default([]),
+    })
+    .default({}),
+  provides: z.array(z.string()).default([]),
+  permissions: z.array(PermissionSchema).default([]),
+  entry: z
+    .object({
+      server: z.string().optional(),
+      web: z.string().optional(),
+    })
+    .optional(),
+  configJsonSchema: z.record(z.unknown()).optional(),
+  contributes: z
+    .object({
+      commands: z.array(z.string()).optional(),
+      runtimes: z.array(z.string()).optional(),
+      uiSlots: z.array(UiSlotIdSchema).optional(),
+      mcpTools: z.array(z.string()).optional(),
+    })
+    .optional(),
+});
+export type PluginManifest = z.infer<typeof PluginManifestSchema>;
+
+export const SlashCommandDescriptorSchema = z.object({
+  name: z.string().regex(/^[a-z0-9][a-z0-9_-]*$/),
+  description: z.string(),
+  usage: z.string().optional(),
+  supportsTargets: z.boolean().default(true),
+  pluginId: z.string(),
+});
+export type SlashCommandDescriptor = z.infer<typeof SlashCommandDescriptorSchema>;
+
+export const McpToolDescriptorSchema = z.object({
+  name: z.string().regex(/^[a-zA-Z0-9_.-]+$/),
+  description: z.string(),
+  inputJsonSchema: z.record(z.unknown()),
+  pluginId: z.string(),
+});
+export type McpToolDescriptor = z.infer<typeof McpToolDescriptorSchema>;

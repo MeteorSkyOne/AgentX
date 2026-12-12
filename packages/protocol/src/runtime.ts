@@ -1,0 +1,131 @@
+import { z } from "zod";
+import {
+  AgentGoalSchema,
+  AgentPlanSchema,
+  type BackgroundTaskSchema,
+  ContextUsageSchema,
+  ProcessItemSchema,
+  SystemPromptModeSchema,
+} from "./domain.ts";
+import { InputRequestOptionSchema } from "./events.ts";
+
+export const RuntimeAttachmentSchema = z.object({
+  id: z.string(),
+  filename: z.string(),
+  contentType: z.string(),
+  kind: z.enum(["image", "text", "file"]),
+  sizeBytes: z.number().int().nonnegative(),
+  localPath: z.string(),
+});
+export type RuntimeAttachment = z.infer<typeof RuntimeAttachmentSchema>;
+
+export const StartSessionRequestSchema = z.object({
+  agentId: z.string(),
+  workspacePath: z.string(),
+  instructionWorkspacePath: z.string().optional(),
+  model: z.string().default(""),
+  effort: z.string().default(""),
+  systemPrompt: z.string().default(""),
+  systemPromptMode: SystemPromptModeSchema.default("append"),
+  permissionMode: z.string().default("acceptEdits"),
+  fastMode: z.boolean().default(false),
+  yoloMode: z.boolean().default(false),
+  env: z.record(z.string()).default({}),
+  sessionKey: z.string(),
+  previousSessionId: z.string().optional(),
+  runtimeConfig: z.record(z.unknown()).default({}),
+});
+export type StartSessionRequest = z.infer<typeof StartSessionRequestSchema>;
+
+export const RuntimeInputSchema = z.object({
+  prompt: z.string(),
+  context: z.string().optional(),
+  attachments: z.array(RuntimeAttachmentSchema).default([]),
+});
+export type RuntimeInput = z.infer<typeof RuntimeInputSchema>;
+
+export const RuntimeUsageSchema = z.object({
+  model: z.string().optional(),
+  inputTokens: z.number().int().nonnegative().optional(),
+  cachedInputTokens: z.number().int().nonnegative().optional(),
+  cacheCreationInputTokens: z.number().int().nonnegative().optional(),
+  cacheReadInputTokens: z.number().int().nonnegative().optional(),
+  outputTokens: z.number().int().nonnegative().optional(),
+  reasoningOutputTokens: z.number().int().nonnegative().optional(),
+  totalTokens: z.number().int().nonnegative().optional(),
+  totalCostUsd: z.number().nonnegative().optional(),
+  durationMs: z.number().nonnegative().optional(),
+  durationApiMs: z.number().nonnegative().optional(),
+  firstTokenAt: z.number().int().nonnegative().optional(),
+  generationDurationMs: z.number().nonnegative().optional(),
+  context: ContextUsageSchema.optional(),
+  raw: z.unknown().optional(),
+});
+export type RuntimeUsage = z.infer<typeof RuntimeUsageSchema>;
+
+export const RuntimeInputRequestSchema = z.object({
+  questionId: z.string(),
+  question: z.string(),
+  toolCallId: z.string().optional(),
+  options: z.array(InputRequestOptionSchema).default([]),
+});
+export type RuntimeInputRequest = z.infer<typeof RuntimeInputRequestSchema>;
+
+export const RuntimeEventSchema = z.discriminatedUnion("type", [
+  z.object({
+    type: z.literal("delta"),
+    text: z.string().default(""),
+    thinking: z.string().optional(),
+    process: z.array(ProcessItemSchema).optional(),
+    clearText: z.boolean().optional(),
+    goal: AgentGoalSchema.optional(),
+    plan: AgentPlanSchema.optional(),
+  }),
+  z.object({
+    type: z.literal("input_request"),
+    request: RuntimeInputRequestSchema,
+  }),
+  z.object({
+    type: z.literal("completed"),
+    text: z.string().optional(),
+    usage: RuntimeUsageSchema.optional(),
+    goal: AgentGoalSchema.optional(),
+    plan: AgentPlanSchema.optional(),
+  }),
+  z.object({
+    type: z.literal("failed"),
+    error: z.string(),
+    staleSession: z.boolean().optional(),
+  }),
+  z.object({
+    type: z.literal("canceled"),
+  }),
+]);
+export type RuntimeEvent = z.infer<typeof RuntimeEventSchema>;
+
+export interface AgentSessionHandle {
+  send(input: RuntimeInput, signal?: AbortSignal): Promise<void>;
+  events(): AsyncIterable<RuntimeEvent>;
+  currentSessionId(): string;
+  isAlive(): boolean;
+  close(): Promise<void>;
+  respondToInputRequest(questionId: string, answer: string): Promise<void>;
+  steer?(input: RuntimeInput): Promise<void>;
+  interrupt?(): Promise<void>;
+  stopSubagent?(toolCallId: string): Promise<void>;
+  adoptBackgroundTurn?(signal?: AbortSignal): Promise<void>;
+  getContextUsage?(): Promise<z.infer<typeof ContextUsageSchema> | null>;
+}
+
+export interface AgentRuntimeProvider {
+  readonly kind: string;
+  readonly displayName: string;
+  startSession(req: StartSessionRequest, signal?: AbortSignal): Promise<AgentSessionHandle>;
+  onBackgroundTurn?(handler: (sessionKey: string) => boolean): () => void;
+  onBackgroundTasks?(
+    handler: (sessionKey: string, tasks: z.infer<typeof BackgroundTaskSchema>[]) => void,
+  ): () => void;
+  stopBackgroundTask?(sessionKey: string, taskId: string): Promise<void>;
+  readBackgroundTaskOutput?(sessionKey: string, taskId: string): Promise<string>;
+  shutdown?(): Promise<void>;
+}

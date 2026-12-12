@@ -1,0 +1,213 @@
+import { describe, expect, test } from "bun:test";
+import { z } from "zod";
+import {
+  createPluginRouter,
+  definePlugin,
+  Hono,
+  hc,
+  PluginRouterRegistry,
+  ProcessPool,
+} from "../src/index.ts";
+import { createTestHost } from "../src/testing.ts";
+
+describe("@agentx/plugin-sdk HTTP dynamic router + per-plugin Hono RPC", () => {
+  test("mounts and unmounts plugin sub-apps dynamically while preserving typed Hono RPC", async () => {
+    const host = createTestHost();
+
+    // Plugin defines its own isolated Hono RPC routes — zero changes to @agentx/protocol or kernel!
+    const demoRoutes = createPluginRouter()
+      .get("/ping", (c) => c.json({ pong: true as const, version: 2 }))
+      .post("/echo", async (c) => {
+        const body = (await c.req.json()) as { text: string };
+        return c.json({ echoed: body.text.toUpperCase() });
+      });
+
+    type DemoRoutes = typeof demoRoutes;
+
+    const ConfigSchema = z.object({
+      greeting: z.string().default("hi"),
+    });
+
+    const demoPlugin = definePlugin({
+      manifest: {
+        id: "@agentx/plugin-demo",
+        name: "Demo Plugin",
+        version: "1.0.0",
+        inject: { required: ["httpRouterRegistry"], optional: [] },
+        permissions: ["http:routes"],
+      },
+      configSchema: ConfigSchema,
+      async setup(ctx) {
+        const cfg = ctx.getConfig();
+        expect(cfg.greeting).toBe("hello-v2");
+        const registry = ctx.service("httpRouterRegistry") as PluginRouterRegistry;
+        await ctx.effect(() => registry.register(ctx.pluginId, demoRoutes));
+      },
+    });
+
+    host.setConfig("@agentx/plugin-demo", { greeting: "hello-v2" });
+    host.register(demoPlugin);
+    const startRes = await host.start();
+    expect(startRes.failed).toEqual([]);
+
+    // Call via typed Hono RPC client pointed at the dynamic dispatcher
+    const client = hc<DemoRoutes>("http://localhost/api/plugins/demo", {
+      fetch: (input: string | Request | URL, init?: RequestInit) =>
+        Promise.resolve(host.httpApp.request(input, init)),
+    });
+
+    const pingRes = await client.ping.$get();
+    expect(pingRes.status).toBe(200);
+    const pingJson = await pingRes.json();
+    expect(pingJson).toEqual({ pong: true, version: 2 });
+
+    const rawEcho = await host.request("/api/plugins/demo/echo", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ text: "agentx" }),
+    });
+    expect(await rawEcho.json()).toEqual({ echoed: "AGENTX" });
+
+    // Unload plugin: route MUST immediately vanish via LIFO effect cleanup
+    await host.engine.stopPlugin("@agentx/plugin-demo");
+    const afterStop = await host.request("/api/plugins/demo/ping");
+    expect(afterStop.status).toBe(404);
+
+    await host.close();
+  });
+
+  test("enforces auth middleware for private plugin routes while allowing public webhooks", async () => {
+    const routers = new PluginRouterRegistry();
+    const app = new Hono();
+    app.route(
+      "/api/plugins",
+      routers.createDispatcher(async (c, next) => {
+        if (c.req.header("authorization") !== "Bearer secret") {
+          return c.json({ error: "unauthorized" }, 401);
+        }
+        await next();
+      }),
+    );
+
+    const priv = createPluginRouter().get("/data", (c) => c.json({ secret: 42 }));
+    const pub = createPluginRouter().post("/hook", (c) => c.json({ accepted: true }));
+
+    const d1 = routers.register("private-mod", priv);
+    const d2 = routers.register("webhook-mod", pub, { isPublic: true });
+
+    expect((await app.request("/api/plugins/private-mod/data")).status).toBe(401);
+    expect(
+      (
+        await app.request("/api/plugins/private-mod/data", {
+          headers: { authorization: "Bearer secret" },
+        })
+      ).status,
+    ).toBe(200);
+    expect((await app.request("/api/plugins/webhook-mod/hook", { method: "POST" })).status).toBe(
+      200,
+    );
+
+    d1();
+    d2();
+    expect((await app.request("/api/plugins/webhook-mod/hook", { method: "POST" })).status).toBe(
+      404,
+    );
+  });
+});
+
+describe("@agentx/plugin-sdk ProcessPool", () => {
+  test("serializes turns, recycles idle process on signature change, and cleans process groups", async () => {
+    const pool = new ProcessPool({
+      idleTimeoutMs: 5_000,
+      reaperIntervalMs: 0,
+      gracefulKillTimeoutMs: 200,
+    });
+
+    try {
+      const p1 = await pool.getOrCreate("sess:1", {
+        cmd: ["/bin/sh", "-c", "sleep 30 & echo CHILD=$!; wait"],
+        signature: "sig-v1",
+      });
+
+      // Read grandchild PID
+      const reader = p1.proc.stdout.getReader();
+      const chunk = await reader.read();
+      const text = new TextDecoder().decode(chunk.value);
+      reader.releaseLock();
+      const childPid = Number(text.match(/CHILD=(\d+)/)?.[1]);
+      expect(childPid).toBeGreaterThan(0);
+
+      // Turn serialization: second acquire waits for first release
+      const release1 = await p1.acquireTurn();
+      expect(p1.tryClaimTurn()).toBeNull();
+
+      let secondAcquired = false;
+      const acquire2 = p1.acquireTurn().then((rel) => {
+        secondAcquired = true;
+        return rel;
+      });
+      await Bun.sleep(15);
+      expect(secondAcquired).toBe(false);
+
+      release1();
+      const release2 = await acquire2;
+      expect(secondAcquired).toBe(true);
+      release2();
+
+      // Config signature changed while idle -> should recycle process and kill entire old group
+      const p2 = await pool.getOrCreate("sess:1", {
+        cmd: ["/bin/sh", "-c", "sleep 30"],
+        signature: "sig-v2",
+      });
+      expect(p2.pid).not.toBe(p1.pid);
+
+      await Bun.sleep(80);
+      let grandchildAlive = true;
+      try {
+        process.kill(childPid, 0);
+      } catch {
+        grandchildAlive = false;
+      }
+      expect(grandchildAlive).toBe(false);
+    } finally {
+      await pool.shutdown();
+      expect(pool.size).toBe(0);
+    }
+  });
+
+  test("reaps idle processes and drains busy processes gracefully", async () => {
+    const pool = new ProcessPool({
+      idleTimeoutMs: 30,
+      reaperIntervalMs: 0,
+      gracefulKillTimeoutMs: 200,
+    });
+
+    try {
+      const proc = await pool.getOrCreate("sess:idle", {
+        cmd: ["/bin/sh", "-c", "sleep 30"],
+      });
+      const release = await proc.acquireTurn();
+      await Bun.sleep(45);
+      // Still busy -> must NOT be reaped
+      expect(await pool.reapIdle()).toBe(0);
+
+      // Start graceful drain while busy
+      let drainDone = false;
+      const drainPromise = pool.drain().then(() => {
+        drainDone = true;
+      });
+      await Bun.sleep(30);
+      expect(drainDone).toBe(false);
+
+      release();
+      await drainPromise;
+      expect(drainDone).toBe(true);
+
+      await Bun.sleep(45);
+      expect(await pool.reapIdle()).toBe(1);
+      expect(pool.size).toBe(0);
+    } finally {
+      await pool.shutdown();
+    }
+  });
+});

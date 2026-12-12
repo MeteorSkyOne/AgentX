@@ -22,7 +22,7 @@
 | v1 真实表名 | v2 目标表名 | 关键字段转换与边界处理 |
 | :--- | :--- | :--- |
 | `users` | `users` | 直接映射 `id`, `username`, `display_name`, `password_hash`, `password_updated_at`, `created_at`；`updated_at` 缺省回填 `created_at` |
-| `api_sessions` | `api_sessions` | 仅导入未过期会话（`expires_at > now`）；兼容早期无 `token_hash` 的旧记录直接跳过并提示重新登录 |
+| `api_sessions` | 跳过（不导入） | 历史会话令牌不迁移，导入后用户重新登录 |
 | `user_preferences` | `user_preferences` | `show_ttft`, `show_tps`, `hide_avatars` 聚合写入 `preferences_json` |
 | `organizations` | `organizations` | 直接映射 `id`, `name`, `created_at` |
 | `memberships` | `org_members` | 映射 `org_id`, `user_id`, `role`, `created_at`（修正 v1 表名为 `memberships`） |
@@ -34,7 +34,7 @@
 | `channel_agents` + `thread_agents` + `conversation_bindings` | `conversation_members` | 按优先级合并去重：(1) `channel_agents` → `('channel', channel_id, agent_id, run_workspace_id)`；(2) `thread_agents` → `('thread', thread_id, agent_id, null)`；(3) `conversation_bindings` 仅当目标会话尚无成员记录时作为兜底补录 |
 | `messages` | `messages` | 关键身份转换：`sender_type='user'` 保留；`sender_type='bot'` 通过 `botUserIdToAgentId` 转为 `sender_type='agent'` + `sender_id=agent.id`（若对应 Agent 已删则降级 `system` 并在 `metadata_json.legacy_bot_name` 保留原名）；`reply_to_message_id` → `reply_to_id`；`metadata_json` 原样保留 |
 | `message_attachments` | `attachments` | 直接映射；若传入 `--attachments-dir`，同步复制附件文件并校验相对路径 |
-| `agent_sessions` | `agent_sessions` | 直接映射 `agent_id`, `conversation_type`, `conversation_id`, `provider_session_id`, `status`, `context_started_at`, `context_usage_json`, `updated_at` |
+| `agent_sessions` | 跳过（不导入） | 历史消息完整可读，下一次运行自然新建干净的模型会话，避免跨版本 provider session 冲突 |
 
 ---
 
@@ -59,10 +59,10 @@
 | :--- | :--- | :--- |
 | `roadmap_stages` | `p_roadmap_stages` | 直接映射（时间转毫秒整数） |
 | `roadmap_tasks` | `p_roadmap_tasks` | 直接映射（`completed` 转为 boolean/0-1） |
-| `scheduled_tasks` | `p_scheduler_tasks` | 直接映射，保留 cron、timezone、kind、fresh_context、notify |
+| `scheduled_tasks` | `p_scheduler_tasks` | 直接映射，保留 cron、timezone、kind、fresh_context、notify；**导入后默认 `enabled = false`**，避免测试期间误触发重复执行 |
 | `scheduled_task_runs` | `p_scheduler_runs` | 直接映射历史执行记录与关联 `message_id` / `thread_id` |
 | `agent_run_metrics` | `p_metrics_runs` | 直接映射 token / ttft / tps / cost / duration 统计 |
-| `notification_settings` | `p_notifications_channels` | 每条启用的组织 Webhook 转换为一条 `type = 'webhook'` 的通知渠道记录 |
+| `notification_settings` | `p_notifications_channels` | 每条启用的组织 Webhook 转换为一条 `type = 'webhook'` 的通知渠道记录；**导入后默认 `enabled = false`**，避免测试期间重复外发通知 |
 
 ---
 

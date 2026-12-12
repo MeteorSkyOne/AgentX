@@ -1,0 +1,132 @@
+import type {
+  KernelEventPayloads,
+  KernelEventType,
+  Permission,
+  PluginConfigScope,
+  PluginLifecycleState,
+  PluginManifest,
+} from "@agentx/protocol";
+
+export type Disposer = () => void | Promise<void>;
+
+export type DrainHandler = (options: {
+  force: boolean;
+  signal: AbortSignal;
+}) => void | Promise<void>;
+
+export interface Logger {
+  debug(message: string, meta?: Record<string, unknown>): void;
+  info(message: string, meta?: Record<string, unknown>): void;
+  warn(message: string, meta?: Record<string, unknown>): void;
+  error(message: string, meta?: Record<string, unknown>): void;
+}
+
+/**
+ * Extension point for typed services via TypeScript declaration merging:
+ *
+ * ```ts
+ * declare module "@agentx/core" {
+ *   interface ServiceMap {
+ *     http: HttpService;
+ *   }
+ * }
+ * ```
+ */
+// biome-ignore lint/suspicious/noEmptyInterface: intentionally augmented by kernel and plugins
+export interface ServiceMap {}
+
+export type ServiceName = keyof ServiceMap | (string & {});
+
+export type ServiceType<K extends string> = K extends keyof ServiceMap ? ServiceMap[K] : unknown;
+
+export interface HookControl {
+  abort(reason: string): never;
+}
+
+export type HookHandler<TPayload> = (
+  payload: TPayload,
+  control: HookControl,
+  // biome-ignore lint/suspicious/noConfusingVoidType: allows void-returning hook callbacks alongside mutating callbacks
+) => TPayload | undefined | void | Promise<TPayload | undefined>;
+
+export interface HookRegistrationOptions {
+  priority?: number;
+  timeoutMs?: number;
+  onError?: "fail_open" | "fail_closed";
+}
+
+export interface EventBusView {
+  on<K extends KernelEventType>(
+    type: K,
+    handler: (payload: KernelEventPayloads[K]) => void | Promise<void>,
+  ): Disposer;
+  onCustom(eventName: string, handler: (payload: unknown) => void | Promise<void>): Disposer;
+  emit<K extends KernelEventType>(type: K, payload: KernelEventPayloads[K]): Promise<void>;
+  emitCustom(eventName: string, payload: unknown): Promise<void>;
+}
+
+export interface HookPipelineView {
+  use<TPayload>(
+    hookName: string,
+    handler: HookHandler<TPayload>,
+    options?: HookRegistrationOptions,
+  ): Disposer;
+  run<TPayload>(hookName: string, initialPayload: TPayload): Promise<TPayload>;
+}
+
+export interface ConfigReader {
+  get<T = Record<string, unknown>>(pluginId: string, scope?: PluginConfigScope): T;
+}
+
+export interface PluginContext<TConfig = Record<string, unknown>> {
+  readonly pluginId: string;
+  readonly manifest: PluginManifest;
+  readonly logger: Logger;
+  readonly events: EventBusView;
+  readonly hooks: HookPipelineView;
+
+  /** Register a side-effect whose returned disposer runs automatically in LIFO order on stop. */
+  // biome-ignore lint/suspicious/noConfusingVoidType: allows side-effect callbacks that do not return a disposer
+  effect(fn: () => Disposer | undefined | void | Promise<Disposer | undefined>): Promise<void>;
+
+  /** Register a drain handler invoked before LIFO cleanup when stopping/reloading. */
+  onDrain(handler: DrainHandler): void;
+
+  /** Provide a named service; automatically unregistered when this plugin stops. */
+  provide<K extends string>(name: K, service: ServiceType<K>): void;
+
+  /** Retrieve an injected service (throws if missing). */
+  service<K extends string>(name: K): ServiceType<K>;
+
+  /** Retrieve an optional service if active. */
+  optionalService<K extends string>(name: K): ServiceType<K> | undefined;
+
+  /** Guardrail check verifying this plugin declared the given permission in its manifest. */
+  assertPermission(permission: Permission): void;
+
+  /** Read merged configuration for this plugin at an optional org/project/channel scope. */
+  getConfig(scope?: PluginConfigScope): TConfig;
+}
+
+export interface PluginDefinition<TConfig = Record<string, unknown>> {
+  manifest: PluginManifest;
+  setup(ctx: PluginContext<TConfig>): void | Promise<void>;
+}
+
+export interface PluginSnapshot {
+  id: string;
+  name: string;
+  version: string;
+  state: PluginLifecycleState;
+  provides: string[];
+  requiredServices: string[];
+  optionalServices: string[];
+  permissions: Permission[];
+  error?: string;
+}
+
+export interface StopPluginOptions {
+  force?: boolean;
+  drainTimeoutMs?: number;
+  disposeTimeoutMs?: number;
+}
