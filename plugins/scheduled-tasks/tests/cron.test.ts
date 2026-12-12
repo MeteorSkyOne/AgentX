@@ -51,6 +51,34 @@ describe("@agentx/plugin-scheduled-tasks Cron + Timezone + DST (TDD)", () => {
     expect(new Date(nextLeap).toISOString()).toBe("2028-02-29T00:00:00.000Z");
   });
 
+  test("matches v1 robfig/cron/v3 wildcard semantics for */1 without falsely enabling DOM/DOW OR", () => {
+    // 2026-05-04 00:00 UTC is Monday.
+    const base = Date.UTC(2026, 4, 4, 0, 0, 0);
+
+    // `*` and `*/1` MUST both treat DOM as wildcard (AND with MON -> next Monday 2026-05-11)
+    expect(new Date(nextCronRunMs("0 0 * * MON", "UTC", base)).toISOString()).toBe(
+      "2026-05-11T00:00:00.000Z",
+    );
+    expect(new Date(nextCronRunMs("0 0 */1 * MON", "UTC", base)).toISOString()).toBe(
+      "2026-05-11T00:00:00.000Z",
+    );
+    expect(parseCronExpression("0 0 */1 * MON").domWildcard).toBe(true);
+
+    // `*/1` on DOW with impossible DOM (Feb 31) MUST reject just like `*`
+    expect(() => nextCronRunMs("0 0 31 2 *", "UTC", base)).toThrow(/no upcoming run/i);
+    expect(() => nextCronRunMs("0 0 31 2 */1", "UTC", base)).toThrow(/no upcoming run/i);
+    expect(parseCronExpression("0 0 31 2 */1").dowWildcard).toBe(true);
+
+    // Non-1 step like `*/2` is restricted (NOT wildcard), so DOM || DOW OR applies (next odd day May 5)
+    expect(parseCronExpression("0 0 */2 * MON").domWildcard).toBe(false);
+    expect(new Date(nextCronRunMs("0 0 */2 * MON", "UTC", base)).toISOString()).toBe(
+      "2026-05-05T00:00:00.000Z",
+    );
+
+    // Explicit numeric range `1-31` is restricted (NOT wildcard)
+    expect(parseCronExpression("0 0 1-31 * MON").domWildcard).toBe(false);
+  });
+
   test("handles America/New_York DST spring-forward gap without firing nonexistent local times", () => {
     // 2026-03-08 in America/New_York: 01:59 EST (06:59Z) -> 03:00 EDT (07:00Z). 02:30 does not exist!
     expect(resolveWallClockToFirstUtcMs(2026, 3, 8, 2, 30, "America/New_York")).toBeNull();

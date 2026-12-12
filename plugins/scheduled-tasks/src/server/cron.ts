@@ -92,7 +92,7 @@ function parseCronField(
   }
   const size = max + 1;
   const table = new Array<boolean>(size).fill(false);
-  const isWildcard = field === "*";
+  let isWildcard = false;
 
   for (const segment of field.split(",")) {
     if (!segment) {
@@ -124,6 +124,9 @@ function parseCronField(
     if (rangeExpr === "*") {
       start = min;
       end = max;
+      if (step === 1) {
+        isWildcard = true;
+      }
     } else if (rangeExpr.includes("-")) {
       const bounds = rangeExpr.split("-");
       if (bounds.length !== 2 || !bounds[0] || !bounds[1]) {
