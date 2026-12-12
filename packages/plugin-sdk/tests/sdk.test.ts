@@ -876,7 +876,7 @@ describe("@agentx/plugin-sdk ProcessPool", () => {
       const sqlite2 = new Database(dbPath, { create: true });
       const db2 = new SqlitePluginDatabase(sqlite2);
       try {
-        expect(() => db2.forPlugin("demo-notes")).toThrow(/already owned/);
+        expect(() => db2.forPlugin("demo-notes")).toThrow(/already owned|overlaps/);
         const reopened = db2.forPlugin("@demo/notes");
         expect(reopened.all("SELECT id FROM p_demo_notes_entries ORDER BY id")).toEqual([
           { id: "1" },
@@ -886,6 +886,175 @@ describe("@agentx/plugin-sdk ProcessPool", () => {
         db2.markClosed();
         sqlite2.close();
       }
+    } finally {
+      rmSync(base, { recursive: true, force: true });
+    }
+  });
+
+  test("M3 Batch 1 R2 DB P1 regressions: overlapping SQL prefix containment (both directions & persisted) and SQLite ON CONFLICT ROLLBACK outer tx invalidation", async () => {
+    const { Database } = await import("bun:sqlite");
+    const { SqlitePluginDatabase } = await import("../src/plugin-db.ts");
+    const base = mkdtempSync(join(tmpdir(), "agentx-sdk-db-r2-"));
+
+    try {
+      // 1a. Prefix containment direction A -> B (team -> team-notes) across restart
+      const dbPathAB = join(base, "ab.db");
+      {
+        const s = new Database(dbPathAB, { create: true });
+        const db = new SqlitePluginDatabase(s);
+        const team = db.forPlugin("team");
+        expect(team.tablePrefix).toBe("p_team_");
+        team.migrate([
+          {
+            version: 1,
+            name: "init",
+            upSql: "CREATE TABLE IF NOT EXISTS p_team_notes_entries (value TEXT NOT NULL);",
+          },
+        ]);
+        team.run("INSERT INTO p_team_notes_entries (value) VALUES (?)", "team");
+        // Non-overlapping sibling (teamwork -> p_teamwork_, other -> p_other_) MUST still succeed
+        expect(db.forPlugin("teamwork").tablePrefix).toBe("p_teamwork_");
+        expect(db.forPlugin("other").tablePrefix).toBe("p_other_");
+        db.markClosed();
+        s.close();
+      }
+      {
+        const s = new Database(dbPathAB, { create: true });
+        const db = new SqlitePluginDatabase(s);
+        expect(() => db.forPlugin("team-notes")).toThrow(/overlaps/i);
+        expect(() => db.forPlugin("custom-sub", { tablePrefix: "p_team_notes_" })).toThrow(
+          /overlaps/i,
+        );
+        db.markClosed();
+        s.close();
+      }
+
+      // 1b. Prefix containment direction B -> A (team-notes -> team) across restart
+      const dbPathBA = join(base, "ba.db");
+      {
+        const s = new Database(dbPathBA, { create: true });
+        const db = new SqlitePluginDatabase(s);
+        const teamNotes = db.forPlugin("team-notes");
+        expect(teamNotes.tablePrefix).toBe("p_team_notes_");
+        teamNotes.migrate([
+          {
+            version: 1,
+            name: "init",
+            upSql: "CREATE TABLE IF NOT EXISTS p_team_notes_entries (value TEXT NOT NULL);",
+          },
+        ]);
+        teamNotes.run("INSERT INTO p_team_notes_entries (value) VALUES (?)", "team-notes");
+        db.markClosed();
+        s.close();
+      }
+      {
+        const s = new Database(dbPathBA, { create: true });
+        const db = new SqlitePluginDatabase(s);
+        expect(() => db.forPlugin("team")).toThrow(/overlaps/i);
+        expect(() => db.forPlugin("custom-parent", { tablePrefix: "p_team_" })).toThrow(
+          /overlaps/i,
+        );
+        db.markClosed();
+        s.close();
+      }
+
+      // 1c. Pre-existing persisted overlap in plugin_sql_namespaces is detected on open
+      const dbPathLegacy = join(base, "legacy-overlap.db");
+      {
+        const s = new Database(dbPathLegacy, { create: true });
+        const db = new SqlitePluginDatabase(s);
+        s.query(
+          "INSERT INTO plugin_sql_namespaces (plugin_id, table_prefix, created_at) VALUES (?, ?, ?)",
+        ).run("team", "p_team_", Date.now());
+        s.query(
+          "INSERT INTO plugin_sql_namespaces (plugin_id, table_prefix, created_at) VALUES (?, ?, ?)",
+        ).run("team-notes", "p_team_notes_", Date.now());
+        expect(() => db.forPlugin("team")).toThrow(/overlaps/i);
+        expect(() => db.forPlugin("team-notes")).toThrow(/overlaps/i);
+        db.markClosed();
+        s.close();
+      }
+
+      // 2. P1 #2: SQLite ON CONFLICT ROLLBACK invalidates outer transaction immediately (zero autocommit leaks!)
+      const sqliteTx = new Database(":memory:");
+      const dbTx = new SqlitePluginDatabase(sqliteTx);
+      const demo = dbTx.forPlugin("demo");
+      demo.migrate([
+        {
+          version: 1,
+          name: "events",
+          upSql: `
+            CREATE TABLE p_demo_events_rollback (value TEXT UNIQUE ON CONFLICT ROLLBACK);
+            CREATE TABLE p_demo_events_abort (value TEXT UNIQUE ON CONFLICT ABORT);
+          `,
+        },
+      ]);
+
+      // Control: ON CONFLICT ABORT keeps outer transaction active & rolls back only inner savepoint
+      expect(() =>
+        demo.transaction((tx) => {
+          tx.run("INSERT INTO p_demo_events_abort (value) VALUES (?)", "first");
+          expect(() =>
+            tx.transaction((inner) => {
+              inner.run("INSERT INTO p_demo_events_abort (value) VALUES (?)", "first");
+            }),
+          ).toThrow();
+          expect(tx.isActive).toBe(true);
+          tx.run("INSERT INTO p_demo_events_abort (value) VALUES (?)", "after");
+          throw new Error("outer failure");
+        }),
+      ).toThrow("outer failure");
+      expect(demo.all("SELECT value FROM p_demo_events_abort")).toEqual([]);
+
+      // Regression A: ON CONFLICT ROLLBACK invalidates outer tx AND blocks tx.run / demo.run autocommit writes!
+      let outerActiveAfterInnerRollback = true;
+      expect(() =>
+        demo.transaction((tx) => {
+          tx.run("INSERT INTO p_demo_events_rollback (value) VALUES (?)", "first");
+          expect(() =>
+            tx.transaction((inner) => {
+              inner.run("INSERT INTO p_demo_events_rollback (value) VALUES (?)", "first");
+            }),
+          ).toThrow();
+          outerActiveAfterInnerRollback = tx.isActive;
+          // Attempting to write via tx OR via handle MUST throw instead of auto-committing!
+          expect(() =>
+            demo.run("INSERT INTO p_demo_events_rollback (value) VALUES (?)", "via-handle"),
+          ).toThrow(/rolled back/i);
+          tx.run("INSERT INTO p_demo_events_rollback (value) VALUES (?)", "after");
+        }),
+      ).toThrow(/rolled back/i);
+      expect(outerActiveAfterInnerRollback).toBe(false);
+      expect(demo.all("SELECT value FROM p_demo_events_rollback")).toEqual([]);
+
+      // Regression B: Outer catches inner ON CONFLICT ROLLBACK and returns normally -> MUST still throw rolled-back error & leave zero rows!
+      expect(() =>
+        demo.transaction((tx) => {
+          tx.run("INSERT INTO p_demo_events_rollback (value) VALUES (?)", "first");
+          try {
+            tx.transaction((inner) => {
+              inner.run("INSERT INTO p_demo_events_rollback (value) VALUES (?)", "first");
+            });
+          } catch {
+            // Swallow inner error and attempt normal return
+          }
+          expect(tx.isActive).toBe(false);
+          return "should-not-succeed";
+        }),
+      ).toThrow(/rolled back/i);
+      expect(demo.all("SELECT value FROM p_demo_events_rollback")).toEqual([]);
+
+      // Subsequent independent transaction MUST work normally after savepointDepth unwinds!
+      const committed = demo.transaction((tx) => {
+        expect(tx.isActive).toBe(true);
+        tx.run("INSERT INTO p_demo_events_rollback (value) VALUES (?)", "fresh-ok");
+        return "done";
+      });
+      expect(committed).toBe("done");
+      expect(demo.all("SELECT value FROM p_demo_events_rollback")).toEqual([{ value: "fresh-ok" }]);
+
+      dbTx.markClosed();
+      sqliteTx.close();
     } finally {
       rmSync(base, { recursive: true, force: true });
     }

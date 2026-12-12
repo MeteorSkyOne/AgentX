@@ -87,6 +87,7 @@ export class SqlitePluginDatabase implements PluginDatabaseContract {
   private readonly sqlite: Database;
   private closed = false;
   private savepointSeq = 0;
+  private savepointDepth = 0;
 
   constructor(sqlite: Database) {
     this.sqlite = sqlite;
@@ -107,12 +108,19 @@ export class SqlitePluginDatabase implements PluginDatabaseContract {
     }
   }
 
+  private assertOperational(): void {
+    this.assertOpen();
+    if (this.savepointDepth > 0 && !this.sqlite.inTransaction) {
+      throw new Error("SQLite rolled back the enclosing plugin transaction");
+    }
+  }
+
   private runInSavepoint<T>(
     pluginId: string,
     tablePrefix: string,
     fn: (tx: PluginSqlTxHandle) => SyncTransactionResult<T>,
   ): T {
-    this.assertOpen();
+    this.assertOperational();
     if (types.isAsyncFunction(fn)) {
       throw new TypeError(
         "Plugin database transaction() only supports synchronous callbacks; async functions are not allowed",
@@ -121,11 +129,12 @@ export class SqlitePluginDatabase implements PluginDatabaseContract {
 
     const sp = `ax_sp_${++this.savepointSeq}`;
     this.sqlite.exec(`SAVEPOINT ${sp}`);
+    this.savepointDepth += 1;
     let txActive = true;
     let rolledBack = false;
 
     const assertTxActive = () => {
-      this.assertOpen();
+      this.assertOperational();
       if (!txActive) {
         throw new Error("Plugin database transaction handle is no longer active");
       }
@@ -135,7 +144,7 @@ export class SqlitePluginDatabase implements PluginDatabaseContract {
       pluginId,
       tablePrefix,
       get isActive() {
-        return txActive && !db.isClosed;
+        return txActive && !db.isClosed && db.sqlite.inTransaction;
       },
       run: (sql, ...params) => {
         assertTxActive();
@@ -164,11 +173,14 @@ export class SqlitePluginDatabase implements PluginDatabaseContract {
       txActive = false;
       if (rolledBack) return;
       rolledBack = true;
+      if (!this.sqlite.inTransaction) {
+        return;
+      }
       try {
         this.sqlite.exec(`ROLLBACK TO SAVEPOINT ${sp}`);
         this.sqlite.exec(`RELEASE SAVEPOINT ${sp}`);
       } catch {
-        // Ignore rollback errors if connection is already closing.
+        // Ignore rollback errors if connection is already closing or aborted.
       }
     };
 
@@ -182,6 +194,9 @@ export class SqlitePluginDatabase implements PluginDatabaseContract {
           "Plugin database transaction() only supports synchronous callbacks; Promises are not allowed",
         );
       }
+      if (!this.sqlite.inTransaction) {
+        throw new Error("SQLite rolled back the enclosing plugin transaction");
+      }
       txActive = false;
       this.sqlite.exec(`RELEASE SAVEPOINT ${sp}`);
       return value as T;
@@ -190,6 +205,7 @@ export class SqlitePluginDatabase implements PluginDatabaseContract {
       throw err;
     } finally {
       txActive = false;
+      this.savepointDepth -= 1;
     }
   }
 
@@ -200,24 +216,34 @@ export class SqlitePluginDatabase implements PluginDatabaseContract {
           "SELECT table_prefix FROM plugin_sql_namespaces WHERE plugin_id = ?",
         )
         .get(pluginId);
-      if (byPlugin) {
-        if (byPlugin.table_prefix !== tablePrefix) {
-          throw new Error(
-            `Plugin "${pluginId}" is already bound to SQL table prefix "${byPlugin.table_prefix}" and cannot rebind to "${tablePrefix}"`,
-          );
-        }
-        return;
+      if (byPlugin && byPlugin.table_prefix !== tablePrefix) {
+        throw new Error(
+          `Plugin "${pluginId}" is already bound to SQL table prefix "${byPlugin.table_prefix}" and cannot rebind to "${tablePrefix}"`,
+        );
       }
 
-      const byPrefix = this.sqlite
-        .query<{ plugin_id: string }, [string]>(
-          "SELECT plugin_id FROM plugin_sql_namespaces WHERE table_prefix = ?",
+      const conflict = this.sqlite
+        .query<{ plugin_id: string; table_prefix: string }, [string, string, string]>(
+          `SELECT plugin_id, table_prefix
+           FROM plugin_sql_namespaces
+           WHERE plugin_id != ?
+             AND (instr(table_prefix, ?) = 1 OR instr(?, table_prefix) = 1)
+           LIMIT 1`,
         )
-        .get(tablePrefix);
-      if (byPrefix && byPrefix.plugin_id !== pluginId) {
+        .get(pluginId, tablePrefix, tablePrefix);
+      if (conflict) {
+        if (conflict.table_prefix === tablePrefix) {
+          throw new Error(
+            `SQL table prefix "${tablePrefix}" is already owned by plugin "${conflict.plugin_id}" and cannot be claimed by "${pluginId}"`,
+          );
+        }
         throw new Error(
-          `SQL table prefix "${tablePrefix}" is already owned by plugin "${byPrefix.plugin_id}" and cannot be claimed by "${pluginId}"`,
+          `SQL table prefix "${tablePrefix}" for plugin "${pluginId}" overlaps with prefix "${conflict.table_prefix}" owned by plugin "${conflict.plugin_id}"`,
         );
+      }
+
+      if (byPlugin) {
+        return;
       }
 
       this.sqlite
@@ -229,7 +255,7 @@ export class SqlitePluginDatabase implements PluginDatabaseContract {
   }
 
   forPlugin(pluginId: string, options: { tablePrefix?: string } = {}): PluginSqlHandle {
-    this.assertOpen();
+    this.assertOperational();
     if (!pluginId.trim()) {
       throw new Error("Plugin ID cannot be empty");
     }
@@ -250,7 +276,7 @@ export class SqlitePluginDatabase implements PluginDatabaseContract {
         return db.isClosed;
       },
       migrate(migrations: readonly PluginSqlMigration[]): void {
-        db.assertOpen();
+        db.assertOperational();
         const seen = new Set<number>();
         for (const m of migrations) {
           if (!Number.isInteger(m.version) || m.version <= 0) {
@@ -287,18 +313,18 @@ export class SqlitePluginDatabase implements PluginDatabaseContract {
         }
       },
       run(sql: string, ...params: PluginSqlParam[]) {
-        db.assertOpen();
+        db.assertOperational();
         assertSafeQuerySql(sql);
         return db.sqlite.query(sql).run(...params);
       },
       get<T = Record<string, unknown>>(sql: string, ...params: PluginSqlParam[]): T | null {
-        db.assertOpen();
+        db.assertOperational();
         assertSafeQuerySql(sql);
         const row = db.sqlite.query(sql).get(...params);
         return (row ?? null) as T | null;
       },
       all<T = Record<string, unknown>>(sql: string, ...params: PluginSqlParam[]): T[] {
-        db.assertOpen();
+        db.assertOperational();
         assertSafeQuerySql(sql);
         return db.sqlite.query(sql).all(...params) as T[];
       },
