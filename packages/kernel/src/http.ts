@@ -74,7 +74,7 @@ const MessageCreateSchema = z.object({
   replyToId: z.string().nullable().optional(),
 });
 const InputResponseSchema = z.object({ questionId: z.string().min(1), answer: z.string() });
-const CancelBodySchema = z.object({ agentId: z.string().optional() }).optional();
+const CancelBodySchema = z.object({ agentId: z.string().min(1).optional() });
 
 export function createKernelHttpApp(deps: KernelHttpDeps) {
   const { engine, auth, chat, orchestrator, runtimes, commands, pluginRouters, staticHandler } =
@@ -290,6 +290,14 @@ export function createKernelHttpApp(deps: KernelHttpDeps) {
       });
       return c.json(msg, 201);
     })
+    .get("/conversations/:type/:id/active-runs", (c) => {
+      const type = ConversationTypeSchema.parse(c.req.param("type"));
+      const convId = c.req.param("id");
+      const orgId = chat.resolveConversationOrgId(type, convId);
+      if (!orgId) throw new HttpError(404, "conversation_not_found");
+      requireOrgMember(c.get("user").id, orgId);
+      return c.json(orchestrator.listActiveRuns(type, convId));
+    })
     .get("/conversations/:type/:id/input-requests", (c) => {
       const type = ConversationTypeSchema.parse(c.req.param("type"));
       const convId = c.req.param("id");
@@ -308,14 +316,14 @@ export function createKernelHttpApp(deps: KernelHttpDeps) {
       await orchestrator.respondToInputRequest(type, convId, body.questionId, body.answer);
       return c.json({ ok: true });
     })
-    .post("/conversations/:type/:id/cancel", async (c) => {
+    .post("/conversations/:type/:id/cancel", zJson(CancelBodySchema), async (c) => {
       const type = ConversationTypeSchema.parse(c.req.param("type"));
       const convId = c.req.param("id");
       const orgId = chat.resolveConversationOrgId(type, convId);
       if (!orgId) throw new HttpError(404, "conversation_not_found");
       requireOrgMember(c.get("user").id, orgId);
-      const body = CancelBodySchema.parse(await c.req.json().catch(() => undefined));
-      const canceled = await orchestrator.cancelRun(type, convId, body?.agentId);
+      const body = c.req.valid("json");
+      const canceled = await orchestrator.cancelRun(type, convId, body.agentId);
       return c.json({ canceled });
     })
     .get("/commands", (c) => c.json(commands.list()))

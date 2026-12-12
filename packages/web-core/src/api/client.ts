@@ -129,6 +129,10 @@ export function createApiClient(
           json: { body },
         }),
       ),
+    activeRuns: async (type: ConversationType, id: string) =>
+      unwrapJson(
+        await core.conversations[":type"][":id"]["active-runs"].$get({ param: { type, id } }),
+      ),
     pendingInputRequests: async (type: ConversationType, id: string) =>
       unwrapJson(
         await core.conversations[":type"][":id"]["input-requests"].$get({ param: { type, id } }),
@@ -145,8 +149,13 @@ export function createApiClient(
           json: { questionId, answer },
         }),
       ),
-    cancelRun: async (type: ConversationType, id: string) =>
-      unwrapJson(await core.conversations[":type"][":id"].cancel.$post({ param: { type, id } })),
+    cancelRun: async (type: ConversationType, id: string, agentId?: string) =>
+      unwrapJson(
+        await core.conversations[":type"][":id"].cancel.$post({
+          param: { type, id },
+          json: agentId ? { agentId } : {},
+        }),
+      ),
     runtimes: async () => unwrapJson(await core.runtimes.$get()),
     commands: async () => unwrapJson(await core.commands.$get()),
   };

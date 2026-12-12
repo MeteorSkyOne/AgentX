@@ -10,6 +10,7 @@ export interface NavState {
   selectChannel(projectId: string, channelId: string): void;
   selectThread(threadId: string | null): void;
   setActiveView(viewId: string): void;
+  reset(): void;
 }
 
 export const useNavStore = create<NavState>((set) => ({
@@ -23,4 +24,5 @@ export const useNavStore = create<NavState>((set) => ({
     set({ projectId, channelId, threadId: null, activeViewId: "chat" }),
   selectThread: (threadId) => set({ threadId, activeViewId: "chat" }),
   setActiveView: (activeViewId) => set({ activeViewId }),
+  reset: () => set({ projectId: null, channelId: null, threadId: null, activeViewId: "chat" }),
 }));

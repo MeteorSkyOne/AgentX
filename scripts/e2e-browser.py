@@ -1,0 +1,330 @@
+#!/usr/bin/env python3
+"""
+End-to-end Chromium Playwright test suite against the compiled single binary (`dist/agentx`).
+Verifies:
+  1. Single-binary embedded SPA serving from an isolated working directory (/tmp).
+  2. First-run admin setup + dual-account sign-out/sign-in cache & credential isolation (P0 #1).
+  3. Dual concurrent agents + single-agent Cancel button (P1 #7).
+  4. WebSocket disconnect + auto-reconnect recovering missed InputRequests (P1 #8).
+  5. 105-message history + "Load earlier messages" + new message with zero pagination gap (P1 #9).
+"""
+
+import json
+import os
+import re
+import signal
+import socket
+import sqlite3
+import subprocess
+import tempfile
+import time
+import urllib.request
+from playwright.sync_api import sync_playwright
+
+BINARY = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "dist", "agentx"))
+
+
+def find_free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def api_req(base_url: str, path: str, token: str, method: str = "GET", body=None):
+    data = json.dumps(body).encode("utf-8") if body is not None else None
+    headers = {"authorization": f"Bearer {token}"}
+    if data is not None:
+        headers["content-type"] = "application/json"
+    req = urllib.request.Request(f"{base_url}{path}", data=data, headers=headers, method=method)
+    with urllib.request.urlopen(req) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def main() -> None:
+    if not os.path.exists(BINARY):
+        raise RuntimeError(f"Compiled binary not found at {BINARY}. Run `bun run build:bin` first.")
+
+    port = find_free_port()
+    tmp_dir = tempfile.mkdtemp(prefix="agentx-v2-r2-e2e-")
+    db_path = os.path.join(tmp_dir, "agentx.db")
+
+    proc = subprocess.Popen(
+        [BINARY, "start", "--port", str(port), "--host", "127.0.0.1", "--db", db_path],
+        cwd="/tmp",
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        bufsize=1,
+    )
+
+    setup_token = ""
+    try:
+        deadline = time.time() + 10
+        assert proc.stdout is not None
+        while time.time() < deadline:
+            line = proc.stdout.readline()
+            if not line:
+                break
+            m = re.search(r"Initial admin setup token:\s*(\S+)", line)
+            if m:
+                setup_token = m.group(1)
+            if "listening on http://" in line:
+                break
+
+        if not setup_token:
+            raise RuntimeError("Failed to capture setup token from single binary stdout")
+
+        base_url = f"http://127.0.0.1:{port}"
+        page_errors: list[str] = []
+        console_errors: list[str] = []
+
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            context = browser.new_context()
+            # Track WebSocket instances on window.__testSockets so we can force a real disconnect for P1 #8
+            context.add_init_script(
+                """
+                (() => {
+                  const OrigWS = window.WebSocket;
+                  window.__testSockets = [];
+                  window.WebSocket = function(...args) {
+                    const ws = new OrigWS(...args);
+                    window.__testSockets.push(ws);
+                    return ws;
+                  };
+                  window.WebSocket.prototype = OrigWS.prototype;
+                  window.WebSocket.OPEN = OrigWS.OPEN;
+                  window.WebSocket.CLOSED = OrigWS.CLOSED;
+                  window.WebSocket.CONNECTING = OrigWS.CONNECTING;
+                  window.WebSocket.CLOSING = OrigWS.CLOSING;
+                })();
+                """
+            )
+            page = context.new_page()
+            page.on("pageerror", lambda err: page_errors.append(str(err)))
+            page.on(
+                "console",
+                lambda msg: console_errors.append(msg.text) if msg.type == "error" else None,
+            )
+
+            # 1. Alice initial setup
+            resp = page.goto(base_url, wait_until="networkidle")
+            assert resp is not None and resp.status == 200
+            page.get_by_text("AgentX v2 Initial Setup").wait_for(timeout=5000)
+            page.locator('input[name="setupToken"]').fill(setup_token)
+            page.locator('input[name="orgName"]').fill("Alice Org")
+            page.locator('input[name="displayName"]').fill("Alice")
+            page.locator('input[name="username"]').fill("alice")
+            page.locator('input[name="password"]').fill("alicepass")
+            page.get_by_role("button", name="Create Admin & Start").click()
+            page.get_by_role("button", name="Sign Out").wait_for(timeout=5000)
+
+            alice_token = page.evaluate("() => localStorage.getItem('agentx_v2_token')")
+            assert alice_token
+
+            # Create Alice's project & channel & send a secret message
+            page.get_by_placeholder("New project name").fill("AliceProject")
+            page.get_by_placeholder("Workspace path (e.g. /tmp)").fill("/tmp")
+            page.get_by_role("button", name="+ Project").click()
+            page.get_by_placeholder("Channel name").wait_for(timeout=5000)
+            page.get_by_placeholder("Channel name").fill("alice-secret")
+            page.locator("form").filter(has=page.get_by_placeholder("Channel name")).get_by_role(
+                "button", name="+"
+            ).click()
+            page.get_by_role("button", name="# alice-secret").wait_for(timeout=5000)
+
+            composer = page.get_by_placeholder("Message or /command...")
+            composer.fill("ALICE_PRIVATE_MSG")
+            page.get_by_role("button", name="Send").click()
+            page.get_by_text("ALICE_PRIVATE_MSG").wait_for(timeout=5000)
+
+            # Seed independent user Bob + Org B directly in SQLite (copying Alice's valid bcrypt hash so Bob logs in with "alicepass")
+            conn = sqlite3.connect(db_path)
+            alice_hash = conn.execute("SELECT password_hash FROM users WHERE username = 'alice'").fetchone()[0]
+            now = int(time.time() * 1000)
+            conn.execute(
+                "INSERT INTO users (id, username, display_name, password_hash, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
+                ("usr_bob", "bob", "Bob", alice_hash, now, now),
+            )
+            conn.execute(
+                "INSERT INTO organizations (id, name, created_at, updated_at) VALUES (?, ?, ?, ?)",
+                ("org_bob", "Bob Org", now, now),
+            )
+            conn.execute(
+                "INSERT INTO org_members (org_id, user_id, role, created_at) VALUES (?, ?, ?, ?)",
+                ("org_bob", "usr_bob", "owner", now),
+            )
+            conn.commit()
+            conn.close()
+
+            # P0 #1: Sign Out Alice -> verify password input cleared -> Sign In Bob -> verify ZERO Alice data visible!
+            page.get_by_role("button", name="Sign Out").click()
+            page.get_by_text("AgentX v2 Sign In").wait_for(timeout=5000)
+            pw_val = page.locator('input[name="password"]').input_value()
+            assert pw_val == "", f"Password input leaked previous password: {pw_val!r}"
+
+            page.locator('input[name="username"]').fill("bob")
+            page.locator('input[name="password"]').fill("alicepass")
+            page.get_by_role("button", name="Sign In").click()
+            page.get_by_role("button", name="Sign Out").wait_for(timeout=5000)
+            page.wait_for_timeout(300)
+            assert page.get_by_text("alice-secret").count() == 0, "Bob saw Alice's channel!"
+            assert page.get_by_text("ALICE_PRIVATE_MSG").count() == 0, "Bob saw Alice's message!"
+            print("[e2e] P0 #1 PASSED: Sign Out cleared credentials & cache; Bob sees zero Alice data")
+
+            # Sign back in as Alice for P1 #7, #8, #9
+            page.get_by_role("button", name="Sign Out").click()
+            page.get_by_text("AgentX v2 Sign In").wait_for(timeout=5000)
+            page.locator('input[name="username"]').fill("alice")
+            page.locator('input[name="password"]').fill("alicepass")
+            page.get_by_role("button", name="Sign In").click()
+            page.get_by_role("button", name="# alice-secret").wait_for(timeout=5000)
+            page.get_by_role("button", name="# alice-secret").click()
+            alice_token = page.evaluate("() => localStorage.getItem('agentx_v2_token')")
+
+            # P1 #7: Dual Fake Agents -> cancel ONLY bot1 -> bot2 stays interactive and completes
+            orgs = api_req(base_url, "/api/core/orgs", alice_token)
+            org_id = orgs[0]["id"]
+            projects = api_req(base_url, f"/api/core/orgs/{org_id}/projects", alice_token)
+            project_id = projects[0]["id"]
+            workspaces = api_req(base_url, f"/api/core/orgs/{org_id}/workspaces", alice_token)
+            ws_id = workspaces[0]["id"]
+
+            dual_ch = api_req(
+                base_url,
+                f"/api/core/projects/{project_id}/channels",
+                alice_token,
+                method="POST",
+                body={"name": "dual-agents", "type": "text"},
+            )
+            bot1 = api_req(
+                base_url,
+                f"/api/core/orgs/{org_id}/agents",
+                alice_token,
+                method="POST",
+                body={"kind": "fake", "name": "Bot1", "handle": "bot1", "configWorkspaceId": ws_id},
+            )
+            bot2 = api_req(
+                base_url,
+                f"/api/core/orgs/{org_id}/agents",
+                alice_token,
+                method="POST",
+                body={"kind": "fake", "name": "Bot2", "handle": "bot2", "configWorkspaceId": ws_id},
+            )
+            api_req(
+                base_url,
+                f"/api/core/channels/{dual_ch['id']}/members",
+                alice_token,
+                method="PUT",
+                body={"members": [{"agentId": bot1["id"]}, {"agentId": bot2["id"]}]},
+            )
+
+            page.reload(wait_until="networkidle")
+            page.get_by_role("button", name="# dual-agents").wait_for(timeout=5000)
+            page.get_by_role("button", name="# dual-agents").click()
+
+            composer = page.get_by_placeholder("Message or /command...")
+            composer.fill("[ask] dual question")
+            page.get_by_role("button", name="Send").click()
+            page.locator(f'button[aria-label="Cancel {bot1["id"]}"]').wait_for(timeout=5000)
+            page.locator(f'button[aria-label="Cancel {bot2["id"]}"]').wait_for(timeout=5000)
+
+            # Cancel ONLY bot1
+            page.locator(f'button[aria-label="Cancel {bot1["id"]}"]').click()
+            page.locator(f'button[aria-label="Cancel {bot1["id"]}"]').wait_for(
+                state="detached", timeout=5000
+            )
+            # bot2 must STILL be active and have its question card!
+            assert page.locator(f'button[aria-label="Cancel {bot2["id"]}"]').is_visible()
+            page.get_by_role("button", name="proceed").click()
+            page.get_by_text("Fake received answer: proceed").wait_for(timeout=5000)
+            print("[e2e] P1 #7 PASSED: Single-agent Cancel stopped only bot1 while bot2 completed")
+
+            # P1 #8: WebSocket disconnect -> missed InputRequest -> automatic reconnect recovers card!
+            ws_ch = api_req(
+                base_url,
+                f"/api/core/projects/{project_id}/channels",
+                alice_token,
+                method="POST",
+                body={"name": "ws-reconnect", "type": "text"},
+            )
+            api_req(
+                base_url,
+                f"/api/core/channels/{ws_ch['id']}/members",
+                alice_token,
+                method="PUT",
+                body={"members": [{"agentId": bot1["id"]}]},
+            )
+            page.reload(wait_until="networkidle")
+            page.get_by_role("button", name="# ws-reconnect").wait_for(timeout=5000)
+            page.get_by_role("button", name="# ws-reconnect").click()
+            page.wait_for_timeout(200)
+
+            # Close active WS client-side to force reconnect window, immediately send [ask] via API
+            page.evaluate("() => { for (const s of window.__testSockets) { try { s.close(4000, 'sim_drop'); } catch {} } }")
+            api_req(
+                base_url,
+                f"/api/core/conversations/channel/{ws_ch['id']}/messages",
+                alice_token,
+                method="POST",
+                body={"body": "[ask] missed-while-offline"},
+            )
+            # Without manual page reload, automatic WS reconnect must recover the pending question!
+            page.get_by_text("missed-while-offline", exact=True).wait_for(timeout=5000)
+            page.get_by_role("button", name="proceed").click()
+            page.get_by_text("Fake received answer: proceed").wait_for(timeout=5000)
+            print("[e2e] P1 #8 PASSED: WS auto-reconnect recovered missed InputRequest without reload")
+
+            # P1 #9: 105 messages -> Load earlier -> send 106th -> ZERO gap (msg-1, msg-6, msg-106 all present!)
+            pag_ch = api_req(
+                base_url,
+                f"/api/core/projects/{project_id}/channels",
+                alice_token,
+                method="POST",
+                body={"name": "pagination", "type": "text"},
+            )
+            for i in range(1, 106):
+                api_req(
+                    base_url,
+                    f"/api/core/conversations/channel/{pag_ch['id']}/messages",
+                    alice_token,
+                    method="POST",
+                    body={"body": f"PAG-MSG-{i}"},
+                )
+
+            page.reload(wait_until="networkidle")
+            page.get_by_role("button", name="# pagination").wait_for(timeout=5000)
+            page.get_by_role("button", name="# pagination").click()
+            page.get_by_text("PAG-MSG-105", exact=True).wait_for(timeout=5000)
+            page.get_by_role("button", name="Load earlier messages").click()
+            page.get_by_text("PAG-MSG-1", exact=True).wait_for(timeout=5000)
+            page.get_by_text("PAG-MSG-6", exact=True).wait_for(timeout=5000)
+
+            # Now send #106 and verify #6 does NOT disappear!
+            composer = page.get_by_placeholder("Message or /command...")
+            composer.fill("PAG-MSG-106")
+            page.get_by_role("button", name="Send").click()
+            page.get_by_text("PAG-MSG-106", exact=True).wait_for(timeout=5000)
+            assert page.get_by_text("PAG-MSG-1", exact=True).is_visible()
+            assert page.get_by_text("PAG-MSG-5", exact=True).is_visible()
+            assert page.get_by_text("PAG-MSG-6", exact=True).is_visible(), "Gap detected: PAG-MSG-6 disappeared!"
+            assert page.get_by_text("PAG-MSG-7", exact=True).is_visible()
+            print("[e2e] P1 #9 PASSED: 105 + Load earlier + 106th message rendered with ZERO pagination gap")
+
+            browser.close()
+
+        assert not page_errors, f"Page errors: {page_errors}"
+        assert not console_errors, f"Console errors: {console_errors}"
+        print("[e2e] ALL ROUND-2 SINGLE-BINARY CHROMIUM E2E CHECKS PASSED (0 console/page errors)!")
+    finally:
+        proc.send_signal(signal.SIGTERM)
+        try:
+            code = proc.wait(timeout=5)
+            print(f"[e2e] single binary exited cleanly with code {code}")
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            raise RuntimeError("Single binary did not exit cleanly on SIGTERM")
+
+
+if __name__ == "__main__":
+    main()

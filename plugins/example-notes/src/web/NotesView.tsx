@@ -18,7 +18,7 @@ export function NotesView({ token, orgId }: NotesViewProps) {
   );
 
   const notesQuery = useQuery({
-    queryKey: ["plugin-notes", orgId],
+    queryKey: ["plugin-notes", orgId, token],
     enabled: Boolean(token),
     queryFn: async () => {
       const res = await client.notes.$get();
@@ -36,7 +36,7 @@ export function NotesView({ token, orgId }: NotesViewProps) {
     onSuccess: () => {
       setTitle("");
       setBody("");
-      void queryClient.invalidateQueries({ queryKey: ["plugin-notes", orgId] });
+      void queryClient.invalidateQueries({ queryKey: ["plugin-notes", orgId, token] });
     },
   });
 
@@ -47,7 +47,7 @@ export function NotesView({ token, orgId }: NotesViewProps) {
       return res.json();
     },
     onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: ["plugin-notes", orgId] });
+      void queryClient.invalidateQueries({ queryKey: ["plugin-notes", orgId, token] });
     },
   });
 

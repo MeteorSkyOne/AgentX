@@ -32,3 +32,36 @@ jobs:
 
       - name: Run full check gate
         run: bun run check
+
+  e2e:
+    name: Single-Binary Build & Browser E2E
+    runs-on: ubuntu-latest
+    needs: check
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.3.8"
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Build single binary with embedded SPA
+        run: bun run build:bin
+
+      - name: Install Playwright Chromium
+        run: |
+          pip install playwright
+          playwright install chromium --with-deps
+
+      - name: Run Chromium E2E against dist/agentx
+        run: bun run e2e:browser

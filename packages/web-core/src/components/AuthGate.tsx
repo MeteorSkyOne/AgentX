@@ -1,13 +1,14 @@
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useState } from "react";
 import { createApiClient } from "../api/client.ts";
 import { useAuthStore } from "../stores/authStore.ts";
+import { destroyClientSession, resetClientUserState } from "../stores/sessionLifecycle.ts";
 
 export function AuthGate({ children }: { children: React.ReactNode }) {
   const token = useAuthStore((s) => s.token);
   const user = useAuthStore((s) => s.user);
   const setSession = useAuthStore((s) => s.setSession);
-  const clearSession = useAuthStore((s) => s.clearSession);
+  const queryClient = useQueryClient();
 
   const [setupToken, setSetupToken] = useState("");
   const [username, setUsername] = useState("admin");
@@ -40,9 +41,9 @@ export function AuthGate({ children }: { children: React.ReactNode }) {
 
   useEffect(() => {
     if (token && meQuery.isError) {
-      clearSession();
+      void destroyClientSession(queryClient);
     }
-  }, [token, meQuery.isError, clearSession]);
+  }, [token, meQuery.isError, queryClient]);
 
   if (token) {
     if (!user && meQuery.isLoading) {
@@ -87,9 +88,14 @@ export function AuthGate({ children }: { children: React.ReactNode }) {
                 password,
                 orgName,
               });
+              setPassword("");
+              setSetupToken("");
+              resetClientUserState(queryClient);
               setSession(res.token, res.user, res.org.id);
             } else {
               const res = await api.login(username, password);
+              setPassword("");
+              resetClientUserState(queryClient);
               setSession(res.token, res.user);
             }
           } catch (err) {

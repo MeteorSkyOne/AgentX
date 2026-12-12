@@ -21,8 +21,11 @@ export interface CreateKernelOptions {
 interface WsClientData {
   userId: string;
   tokenHash: string;
-  orgIds: string[];
+  expiresAt: number;
+  orgIds: Set<string>;
 }
+
+const MAX_TIMEOUT_MS = 2_147_483_647;
 
 export interface AgentXKernel {
   readonly db: KernelDatabase;
@@ -112,8 +115,45 @@ export function createKernel(options: CreateKernelOptions): AgentXKernel {
   let wsDisposers: Array<() => void> = [];
   let logoutDisposer: (() => void) | undefined;
   const socketsByToken = new Map<string, Set<ServerWebSocket<WsClientData>>>();
+  const activeSockets = new Set<ServerWebSocket<WsClientData>>();
+  const expiryTimers = new Map<ServerWebSocket<WsClientData>, ReturnType<typeof setTimeout>>();
   let shutdownPromise: Promise<void> | undefined;
   const shutdownDrainTimeoutMs = options.shutdownDrainTimeoutMs ?? 2_000;
+
+  const untrackSocket = (ws: ServerWebSocket<WsClientData>) => {
+    activeSockets.delete(ws);
+    const timer = expiryTimers.get(ws);
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      expiryTimers.delete(ws);
+    }
+    const bucket = socketsByToken.get(ws.data.tokenHash);
+    if (bucket) {
+      bucket.delete(ws);
+      if (bucket.size === 0) socketsByToken.delete(ws.data.tokenHash);
+    }
+  };
+
+  const armExpiryTimer = (ws: ServerWebSocket<WsClientData>) => {
+    const remaining = ws.data.expiresAt - Date.now();
+    if (remaining <= 0) {
+      untrackSocket(ws);
+      try {
+        ws.close(4002, "session_expired");
+      } catch {
+        // ignore
+      }
+      return;
+    }
+    const delay = Math.min(remaining, MAX_TIMEOUT_MS);
+    const timer = setTimeout(() => {
+      expiryTimers.delete(ws);
+      if (!activeSockets.has(ws)) return;
+      armExpiryTimer(ws);
+    }, delay);
+    timer.unref?.();
+    expiryTimers.set(ws, timer);
+  };
 
   return {
     db,
@@ -148,12 +188,13 @@ export function createKernel(options: CreateKernelOptions): AgentXKernel {
             if (!session) {
               return new Response(JSON.stringify({ error: "unauthorized" }), { status: 401 });
             }
-            const orgIds = auth.listOrganizationsForUser(session.user.id).map((o) => o.id);
+            const orgIds = new Set(auth.listOrganizationsForUser(session.user.id).map((o) => o.id));
             if (
               srv.upgrade(req, {
                 data: {
                   userId: session.user.id,
                   tokenHash: session.tokenHash,
+                  expiresAt: session.expiresAt,
                   orgIds,
                 },
               })
@@ -166,22 +207,17 @@ export function createKernel(options: CreateKernelOptions): AgentXKernel {
         },
         websocket: {
           open(ws) {
+            activeSockets.add(ws);
             let bucket = socketsByToken.get(ws.data.tokenHash);
             if (!bucket) {
               bucket = new Set();
               socketsByToken.set(ws.data.tokenHash, bucket);
             }
             bucket.add(ws);
-            for (const orgId of ws.data.orgIds) {
-              ws.subscribe(`org:${orgId}`);
-            }
+            armExpiryTimer(ws);
           },
           close(ws) {
-            const bucket = socketsByToken.get(ws.data.tokenHash);
-            if (bucket) {
-              bucket.delete(ws);
-              if (bucket.size === 0) socketsByToken.delete(ws.data.tokenHash);
-            }
+            untrackSocket(ws);
           },
           message() {},
         },
@@ -191,20 +227,13 @@ export function createKernel(options: CreateKernelOptions): AgentXKernel {
         const bucket = socketsByToken.get(tokenHash);
         if (!bucket) return;
         for (const ws of Array.from(bucket)) {
-          for (const orgId of ws.data.orgIds) {
-            try {
-              ws.unsubscribe(`org:${orgId}`);
-            } catch {
-              // ignore
-            }
-          }
+          untrackSocket(ws);
           try {
             ws.close(4001, "logged_out");
           } catch {
             // ignore
           }
         }
-        socketsByToken.delete(tokenHash);
       });
 
       const broadcastEvents = [
@@ -228,7 +257,7 @@ export function createKernel(options: CreateKernelOptions): AgentXKernel {
           const scope = extractEventScope(payload);
           if (!scope.orgId) return;
           const now = Date.now();
-          const envelope = {
+          const serialized = JSON.stringify({
             id: newId(IdPrefix.event),
             type: evtName,
             orgId: scope.orgId,
@@ -237,8 +266,29 @@ export function createKernel(options: CreateKernelOptions): AgentXKernel {
             payload,
             createdAt: now,
             ts: now,
-          };
-          server.publish(`org:${scope.orgId}`, JSON.stringify(envelope));
+          });
+          for (const ws of Array.from(activeSockets)) {
+            if (!ws.data.orgIds.has(scope.orgId)) continue;
+            const status = auth.checkActiveSessionOrg(ws.data.tokenHash, scope.orgId);
+            if (status === "session_expired") {
+              untrackSocket(ws);
+              try {
+                ws.close(4002, "session_expired");
+              } catch {
+                // ignore
+              }
+              continue;
+            }
+            if (status === "not_member") {
+              ws.data.orgIds.delete(scope.orgId);
+              continue;
+            }
+            try {
+              ws.send(serialized);
+            } catch {
+              untrackSocket(ws);
+            }
+          }
         }),
       );
 
@@ -265,13 +315,12 @@ export function createKernel(options: CreateKernelOptions): AgentXKernel {
         logoutDisposer = undefined;
         for (const dispose of wsDisposers) dispose();
         wsDisposers = [];
-        for (const bucket of socketsByToken.values()) {
-          for (const ws of bucket) {
-            try {
-              ws.close(1001, "shutdown");
-            } catch {
-              // ignore
-            }
+        for (const ws of Array.from(activeSockets)) {
+          untrackSocket(ws);
+          try {
+            ws.close(1001, "shutdown");
+          } catch {
+            // ignore
           }
         }
         socketsByToken.clear();

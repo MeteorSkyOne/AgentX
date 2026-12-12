@@ -1,9 +1,10 @@
 import type { ConversationType } from "@agentx/protocol";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect } from "react";
+import { useEffect, useMemo } from "react";
 import { createApiClient } from "../api/client.ts";
 import { useAuthStore } from "../stores/authStore.ts";
 import { useNavStore } from "../stores/navStore.ts";
+import { destroyClientSession } from "../stores/sessionLifecycle.ts";
 import { useSlotStore } from "../stores/slotStore.ts";
 import { useStreamStore } from "../stores/streamStore.ts";
 import { ChatView } from "./ChatView.tsx";
@@ -19,23 +20,22 @@ interface WsEnvelope {
 
 export function AppShell() {
   const token = useAuthStore((s) => s.token);
+  const userId = useAuthStore((s) => s.user?.id ?? null);
   const orgId = useAuthStore((s) => s.orgId);
   const setOrgId = useAuthStore((s) => s.setOrgId);
-  const clearSession = useAuthStore((s) => s.clearSession);
   const projectId = useNavStore((s) => s.projectId);
   const activeViewId = useNavStore((s) => s.activeViewId);
   const selectProject = useNavStore((s) => s.selectProject);
   const setActiveView = useNavStore((s) => s.setActiveView);
   const projectViews = useSlotStore((s) => s.slots["nav.projectViews"]);
   const applyEvent = useStreamStore((s) => s.applyEvent);
-  const resetStreams = useStreamStore((s) => s.reset);
   const queryClient = useQueryClient();
 
-  const api = createApiClient(() => token);
+  const api = useMemo(() => createApiClient(() => token), [token]);
 
   const orgsQuery = useQuery({
-    queryKey: ["orgs"],
-    enabled: Boolean(token),
+    queryKey: ["orgs", userId],
+    enabled: Boolean(token && userId),
     queryFn: () => api.orgs(),
   });
 
@@ -45,8 +45,8 @@ export function AppShell() {
   }, [orgId, orgsQuery.data, setOrgId]);
 
   const projectsQuery = useQuery({
-    queryKey: ["projects", orgId],
-    enabled: Boolean(token && orgId),
+    queryKey: ["projects", userId, orgId],
+    enabled: Boolean(token && userId && orgId),
     queryFn: () => (orgId ? api.projects(orgId) : Promise.resolve([])),
   });
 
@@ -55,20 +55,28 @@ export function AppShell() {
     if (!projectId && firstProject) selectProject(firstProject);
   }, [projectId, projectsQuery.data, selectProject]);
 
-  // Live WebSocket bridge with envelope scoping and automatic reconnect
+  // Live WebSocket bridge with envelope scoping, reconnect recovery, and expiry handling
   useEffect(() => {
     if (!token) return;
     let disposed = false;
     let ws: WebSocket | undefined;
     let retryTimer: ReturnType<typeof setTimeout> | undefined;
-    let backoffMs = 300;
+    let backoffMs = 250;
+    let connectedOnce = false;
 
     const connect = () => {
       if (disposed) return;
       const proto = location.protocol === "https:" ? "wss:" : "ws:";
       ws = new WebSocket(`${proto}//${location.host}/api/ws?token=${encodeURIComponent(token)}`);
       ws.onopen = () => {
-        backoffMs = 300;
+        backoffMs = 250;
+        // On reconnect (and initial connect), re-sync messages, pending questions, and active runs
+        if (connectedOnce) {
+          void queryClient.invalidateQueries({ queryKey: ["messages"] });
+          void queryClient.invalidateQueries({ queryKey: ["pending-input-requests"] });
+          void queryClient.invalidateQueries({ queryKey: ["active-runs"] });
+        }
+        connectedOnce = true;
       };
       ws.onmessage = (ev) => {
         try {
@@ -80,14 +88,26 @@ export function AppShell() {
           if (env.type === "message.created" || env.type === "run.completed") {
             void queryClient.invalidateQueries({ queryKey: ["messages"] });
           }
+          if (
+            env.type === "run.completed" ||
+            env.type === "run.canceled" ||
+            env.type === "run.failed"
+          ) {
+            void queryClient.invalidateQueries({ queryKey: ["pending-input-requests"] });
+            void queryClient.invalidateQueries({ queryKey: ["active-runs"] });
+          }
         } catch {
           // ignore malformed frames
         }
       };
       ws.onclose = (ev) => {
-        if (disposed || ev.code === 4001) return;
+        if (disposed) return;
+        if (ev.code === 4001 || ev.code === 4002) {
+          void destroyClientSession(queryClient);
+          return;
+        }
         retryTimer = setTimeout(connect, backoffMs);
-        backoffMs = Math.min(backoffMs * 2, 5_000);
+        backoffMs = Math.min(backoffMs * 2, 3_000);
       };
     };
 
@@ -121,8 +141,7 @@ export function AppShell() {
             type="button"
             onClick={async () => {
               await api.logout().catch(() => {});
-              resetStreams();
-              clearSession();
+              await destroyClientSession(queryClient);
             }}
           >
             Sign Out

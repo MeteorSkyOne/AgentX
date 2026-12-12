@@ -1,7 +1,10 @@
 import { describe, expect, test } from "bun:test";
+import { QueryClient } from "@tanstack/react-query";
+import { flattenMessagePages } from "../src/components/ChatView.tsx";
 import { useAuthStore } from "../src/stores/authStore.ts";
 import { useLayoutStore } from "../src/stores/layoutStore.ts";
 import { useNavStore } from "../src/stores/navStore.ts";
+import { destroyClientSession } from "../src/stores/sessionLifecycle.ts";
 import { useSlotStore } from "../src/stores/slotStore.ts";
 import {
   selectQuestionsForConversation,
@@ -168,5 +171,100 @@ describe("@agentx/web-core Zustand stores & UI Slot Registry (TDD)", () => {
 
     useAuthStore.getState().clearSession();
     expect(useAuthStore.getState().token).toBeNull();
+  });
+
+  test("P0 #1 (R2): destroyClientSession clears QueryClient cache, navStore, streamStore, and authStore across account switches", async () => {
+    const qc = new QueryClient();
+    qc.setQueryData(["messages", "usr_alice", "channel", "chn_a"], [{ id: "msg_secret" }]);
+    useAuthStore
+      .getState()
+      .setSession(
+        "tok_alice",
+        { id: "usr_alice", username: "alice", displayName: "Alice", createdAt: 1, updatedAt: 1 },
+        "org_alice",
+      );
+    useNavStore.getState().selectChannel("prj_alice", "chn_alice");
+    useNavStore.getState().selectThread("thr_alice");
+    useStreamStore
+      .getState()
+      .applyEvent(
+        "run.started",
+        { runId: "run_alice", agentId: "agt_alice" },
+        { conversationType: "channel", conversationId: "chn_alice" },
+      );
+
+    await destroyClientSession(qc);
+
+    expect(qc.getQueryCache().getAll()).toHaveLength(0);
+    expect(useAuthStore.getState().token).toBeNull();
+    expect(useAuthStore.getState().user).toBeNull();
+    expect(useAuthStore.getState().orgId).toBeNull();
+    expect(useNavStore.getState().projectId).toBeNull();
+    expect(useNavStore.getState().channelId).toBeNull();
+    expect(useNavStore.getState().threadId).toBeNull();
+    expect(useNavStore.getState().activeViewId).toBe("chat");
+    expect(Object.keys(useStreamStore.getState().runs)).toHaveLength(0);
+    expect(Object.keys(useStreamStore.getState().pendingQuestions)).toHaveLength(0);
+  });
+
+  test("P1 #8 & #9 (R2): hydrateActiveRuns reconciles stale runs on reconnect and infinite query page flattening has zero gaps", () => {
+    useStreamStore.getState().reset();
+    // Local store still thinks run_old is running in chn_1 and run_other is running in chn_2
+    useStreamStore
+      .getState()
+      .applyEvent(
+        "run.started",
+        { runId: "run_old", agentId: "agt_1" },
+        { conversationType: "channel", conversationId: "chn_1" },
+      );
+    useStreamStore
+      .getState()
+      .applyEvent(
+        "run.started",
+        { runId: "run_other", agentId: "agt_2" },
+        { conversationType: "channel", conversationId: "chn_2" },
+      );
+
+    // After WS reconnect, server reports only run_new active in chn_1
+    useStreamStore.getState().hydrateActiveRuns("channel", "chn_1", [
+      {
+        runId: "run_new",
+        agentId: "agt_1",
+        conversationType: "channel",
+        conversationId: "chn_1",
+        text: "synced",
+        thinking: "",
+        process: [],
+      },
+    ]);
+
+    const ch1Runs = selectRunsForConversation(useStreamStore.getState().runs, "channel", "chn_1");
+    const ch2Runs = selectRunsForConversation(useStreamStore.getState().runs, "channel", "chn_2");
+    expect(ch1Runs.map((r) => r.runId)).toEqual(["run_new"]);
+    expect(ch2Runs.map((r) => r.runId)).toEqual(["run_other"]);
+
+    // Verify gapless infinite query pagination when page 0 shifts from [6..105] to [7..106] and page 1 refetches [1..6]
+    const makeMsg = (n: number) => ({
+      id: `msg_${n}`,
+      orgId: "org_1",
+      conversationType: "channel" as const,
+      conversationId: "chn_1",
+      senderType: "user" as const,
+      senderId: "usr_1",
+      kind: "text",
+      body: `msg-${n}`,
+      metadata: {},
+      replyToId: null,
+      attachments: [],
+      createdAt: n,
+      updatedAt: n,
+    });
+    const page0AfterNew = Array.from({ length: 100 }, (_, i) => makeMsg(i + 7)); // 7..106
+    const page1Refetched = Array.from({ length: 6 }, (_, i) => makeMsg(i + 1)); // 1..6
+    const flattened = flattenMessagePages([page0AfterNew, page1Refetched]);
+    expect(flattened).toHaveLength(106);
+    expect(flattened.map((m) => m.body)).toEqual(
+      Array.from({ length: 106 }, (_, i) => `msg-${i + 1}`),
+    );
   });
 });

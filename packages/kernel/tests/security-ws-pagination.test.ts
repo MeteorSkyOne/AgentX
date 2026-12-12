@@ -1,7 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import { definePlugin } from "@agentx/plugin-sdk";
 import { type AgentRuntimeProvider, IdPrefix, newId, type RuntimeEvent } from "@agentx/protocol";
-import { attachments, organizations, orgMembers, users } from "../src/db/schema.ts";
+import { eq } from "drizzle-orm";
+import { apiSessions, attachments, organizations, orgMembers, users } from "../src/db/schema.ts";
 import { createKernel } from "../src/kernel.ts";
 import type { RuntimeRegistry } from "../src/services/registries.ts";
 
@@ -324,6 +325,259 @@ describe("Kernel Org Isolation, WS Scoping, Auth Concurrency, and Pagination (TD
       expect(oldestPage).toHaveLength(25);
       expect(oldestPage[0]?.body).toBe("msg-1");
       expect(oldestPage[24]?.body).toBe("msg-25");
+    } finally {
+      await kernel.shutdown();
+    }
+  });
+
+  test("P2 #10: WebSocket immediately stops delivering events and closes when session expires or org membership is revoked", async () => {
+    const kernel = createKernel({ dbPath: ":memory:", setupToken: "exp-tok" });
+    await kernel.start();
+    const server = kernel.listen(0, "127.0.0.1");
+
+    try {
+      const { token, org, user } = await kernel.auth.setupAdmin({
+        setupToken: "exp-tok",
+        username: "alice",
+        displayName: "Alice",
+        password: "password123",
+      });
+      const ws = kernel.chat.createWorkspace({
+        orgId: org.id,
+        name: "W",
+        path: "/tmp",
+        createdBy: user.id,
+      });
+      const prj = kernel.chat.createProject({
+        orgId: org.id,
+        name: "P",
+        workspaceId: ws.id,
+        createdBy: user.id,
+      });
+      const ch = kernel.chat.createChannel({
+        orgId: org.id,
+        projectId: prj.id,
+        type: "text",
+        name: "general",
+      });
+
+      const received: string[] = [];
+      let closeCode = 0;
+      const sock = new WebSocket(`ws://127.0.0.1:${server.port}/api/ws?token=${token}`);
+      await new Promise<void>((r) => {
+        sock.onopen = () => r();
+      });
+      sock.onmessage = (e) => {
+        const env = JSON.parse(String(e.data)) as { type: string };
+        received.push(env.type);
+      };
+      sock.onclose = (e) => {
+        closeCode = e.code;
+      };
+
+      // Expire the session directly in SQLite (simulates natural session expiry)
+      kernel.db.db
+        .update(apiSessions)
+        .set({ expiresAt: Date.now() - 1_000 })
+        .where(eq(apiSessions.userId, user.id))
+        .run();
+
+      expect(kernel.auth.authenticate(token)).toBeNull();
+
+      await kernel.orchestrator.sendMessage({
+        orgId: org.id,
+        conversationType: "channel",
+        conversationId: ch.id,
+        senderId: user.id,
+        body: "after expiry",
+      });
+      await Bun.sleep(50);
+
+      expect(received).toEqual([]);
+      expect(closeCode).toBe(4002);
+    } finally {
+      await kernel.shutdown();
+    }
+  });
+
+  test("P1 #7 & #8 backend: active-runs snapshot lists concurrent agents and cancel with agentId cancels ONLY that agent", async () => {
+    const kernel = createKernel({ dbPath: ":memory:", setupToken: "dual-tok" });
+    const answerResolvers = new Map<string, (ans: string | null) => void>();
+
+    kernel.engine.register(
+      definePlugin({
+        manifest: {
+          id: "@agentx/test-dual-cancel",
+          name: "Dual Cancel",
+          version: "1.0.0",
+          inject: { required: ["runtimes"], optional: [] },
+          permissions: ["runtime:register"],
+        },
+        async setup(ctx) {
+          const runtimes = ctx.service("runtimes") as RuntimeRegistry;
+          await ctx.effect(() =>
+            runtimes.register({
+              kind: "waiter",
+              displayName: "Waiter",
+              async startSession(req) {
+                const queue: RuntimeEvent[] = [];
+                let done = false;
+                let waiter: (() => void) | null = null;
+                const push = (ev: RuntimeEvent) => {
+                  if (done) return;
+                  queue.push(ev);
+                  if (ev.type === "completed" || ev.type === "failed" || ev.type === "canceled") {
+                    done = true;
+                  }
+                  const w = waiter;
+                  waiter = null;
+                  w?.();
+                };
+                return {
+                  async send(_input, signal) {
+                    push({ type: "delta", text: `working:${req.agentId}` });
+                    push({
+                      type: "input_request",
+                      request: { questionId: "q", question: `Ask ${req.agentId}`, options: [] },
+                    });
+                    const ans = await new Promise<string | null>((resolve) => {
+                      const onAbort = () => resolve(null);
+                      signal?.addEventListener("abort", onAbort, { once: true });
+                      answerResolvers.set(req.agentId, (v) => {
+                        signal?.removeEventListener("abort", onAbort);
+                        resolve(v);
+                      });
+                    });
+                    if (ans === null) {
+                      push({ type: "canceled" });
+                    } else {
+                      push({ type: "completed", text: `DONE:${req.agentId}:${ans}` });
+                    }
+                  },
+                  async *events() {
+                    while (!done || queue.length > 0) {
+                      if (queue.length === 0) {
+                        await new Promise<void>((r) => {
+                          waiter = r;
+                        });
+                      }
+                      const ev = queue.shift();
+                      if (ev) yield ev;
+                    }
+                  },
+                  currentSessionId: () => `w_${req.agentId}`,
+                  isAlive: () => !done,
+                  async close() {
+                    answerResolvers.get(req.agentId)?.(null);
+                    done = true;
+                    waiter?.();
+                  },
+                  async respondToInputRequest(_qid, answer) {
+                    answerResolvers.get(req.agentId)?.(answer);
+                  },
+                };
+              },
+            }),
+          );
+        },
+      }),
+    );
+
+    await kernel.start();
+    try {
+      const { token, org, user } = await kernel.auth.setupAdmin({
+        setupToken: "dual-tok",
+        username: "dual",
+        displayName: "Dual",
+        password: "password123",
+      });
+      const ws = kernel.chat.createWorkspace({
+        orgId: org.id,
+        name: "W",
+        path: "/tmp",
+        createdBy: user.id,
+      });
+      const prj = kernel.chat.createProject({
+        orgId: org.id,
+        name: "P",
+        workspaceId: ws.id,
+        createdBy: user.id,
+      });
+      const ch = kernel.chat.createChannel({
+        orgId: org.id,
+        projectId: prj.id,
+        type: "text",
+        name: "dual",
+      });
+      const a1 = kernel.chat.createAgent({
+        orgId: org.id,
+        kind: "waiter",
+        name: "A1",
+        handle: "a1",
+        configWorkspaceId: ws.id,
+      });
+      const a2 = kernel.chat.createAgent({
+        orgId: org.id,
+        kind: "waiter",
+        name: "A2",
+        handle: "a2",
+        configWorkspaceId: ws.id,
+      });
+      kernel.chat.setConversationMembers("channel", ch.id, [
+        { agentId: a1.id },
+        { agentId: a2.id },
+      ]);
+
+      await kernel.orchestrator.sendMessage({
+        orgId: org.id,
+        conversationType: "channel",
+        conversationId: ch.id,
+        senderId: user.id,
+        body: "both run",
+      });
+      await Bun.sleep(30);
+
+      // Active runs snapshot should include both agents
+      const activeRes = await kernel.httpApp.request(
+        `/api/core/conversations/channel/${ch.id}/active-runs`,
+        { headers: { authorization: `Bearer ${token}` } },
+      );
+      expect(activeRes.status).toBe(200);
+      const activeRuns = (await activeRes.json()) as Array<{ agentId: string; text: string }>;
+      expect(activeRuns.map((r) => r.agentId).sort()).toEqual([a1.id, a2.id].sort());
+
+      // Cancel ONLY a1
+      const cancelRes = await kernel.httpApp.request(
+        `/api/core/conversations/channel/${ch.id}/cancel`,
+        {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({ agentId: a1.id }),
+        },
+      );
+      expect(cancelRes.status).toBe(200);
+      expect(await cancelRes.json()).toEqual({ canceled: 1 });
+      await Bun.sleep(30);
+
+      // a2 must STILL be pending and answerable!
+      const pending = kernel.orchestrator.listPendingInputRequests("channel", ch.id);
+      expect(pending).toHaveLength(1);
+      expect(pending[0]?.agentId).toBe(a2.id);
+
+      await kernel.orchestrator.respondToInputRequest(
+        "channel",
+        ch.id,
+        pending[0]?.questionId ?? "",
+        "go",
+      );
+      await kernel.orchestrator.waitForIdle(1_000);
+
+      const msgs = kernel.chat.listMessages("channel", ch.id);
+      expect(msgs.some((m) => m.body === `DONE:${a2.id}:go`)).toBe(true);
+      expect(msgs.some((m) => m.body.includes(a1.id))).toBe(false);
     } finally {
       await kernel.shutdown();
     }

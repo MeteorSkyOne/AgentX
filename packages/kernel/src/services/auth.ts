@@ -153,7 +153,9 @@ export class AuthService {
     return this.authenticateSession(rawToken)?.user ?? null;
   }
 
-  authenticateSession(rawToken: string): { user: User; tokenHash: string } | null {
+  authenticateSession(
+    rawToken: string,
+  ): { user: User; tokenHash: string; expiresAt: number } | null {
     const token = rawToken.trim();
     if (!token) return null;
     const tokenHash = hashToken(token);
@@ -171,6 +173,7 @@ export class AuthService {
 
     return {
       tokenHash,
+      expiresAt: session.expiresAt,
       user: {
         id: row.id,
         username: row.username,
@@ -179,6 +182,17 @@ export class AuthService {
         updatedAt: row.updatedAt,
       },
     };
+  }
+
+  checkActiveSessionOrg(tokenHash: string, orgId: string): "ok" | "session_expired" | "not_member" {
+    const now = Date.now();
+    const session = this.kdb.db
+      .select({ userId: apiSessions.userId })
+      .from(apiSessions)
+      .where(and(eq(apiSessions.tokenHash, tokenHash), gt(apiSessions.expiresAt, now)))
+      .get();
+    if (!session) return "session_expired";
+    return this.isOrgMember(session.userId, orgId) ? "ok" : "not_member";
   }
 
   logout(rawToken: string): void {

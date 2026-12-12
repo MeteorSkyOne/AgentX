@@ -7,5 +7,6 @@ export * from "./components/SidebarPanels.tsx";
 export * from "./stores/authStore.ts";
 export * from "./stores/layoutStore.ts";
 export * from "./stores/navStore.ts";
+export * from "./stores/sessionLifecycle.ts";
 export * from "./stores/slotStore.ts";
 export * from "./stores/streamStore.ts";

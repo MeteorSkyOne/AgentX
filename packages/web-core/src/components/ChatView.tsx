@@ -1,5 +1,5 @@
 import type { Message } from "@agentx/protocol";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useMemo, useState } from "react";
 import { createApiClient } from "../api/client.ts";
 import { useAuthStore } from "../stores/authStore.ts";
@@ -10,43 +10,69 @@ import {
   useStreamStore,
 } from "../stores/streamStore.ts";
 
+const PAGE_SIZE = 100;
+
+export function flattenMessagePages(pages: Message[][] | undefined): Message[] {
+  if (!pages || pages.length === 0) return [];
+  const chronological = [...pages].reverse().flat();
+  const seen = new Set<string>();
+  const result: Message[] = [];
+  for (const msg of chronological) {
+    if (seen.has(msg.id)) continue;
+    seen.add(msg.id);
+    result.push(msg);
+  }
+  return result;
+}
+
 export function ChatView() {
   const token = useAuthStore((s) => s.token);
+  const userId = useAuthStore((s) => s.user?.id ?? null);
   const channelId = useNavStore((s) => s.channelId);
   const threadId = useNavStore((s) => s.threadId);
   const allRuns = useStreamStore((s) => s.runs);
   const allPendingQuestions = useStreamStore((s) => s.pendingQuestions);
+  const hydrateActiveRuns = useStreamStore((s) => s.hydrateActiveRuns);
   const hydratePendingQuestions = useStreamStore((s) => s.hydratePendingQuestions);
   const resolveQuestion = useStreamStore((s) => s.resolveQuestion);
   const queryClient = useQueryClient();
 
   const [draft, setDraft] = useState("");
-  const [olderState, setOlderState] = useState<{
-    convKey: string;
-    items: Message[];
-    hasMore: boolean;
-  }>({ convKey: "", items: [], hasMore: true });
   const api = useMemo(() => createApiClient(() => token), [token]);
 
   const convType = threadId ? "thread" : "channel";
   const convId = threadId ?? channelId;
-  const convKey = `${convType}:${convId ?? ""}`;
-  const olderMessages = olderState.convKey === convKey ? olderState.items : [];
-  const hasMoreOlder = olderState.convKey === convKey ? olderState.hasMore : true;
 
-  const messagesQuery = useQuery({
-    queryKey: ["messages", convType, convId],
-    enabled: Boolean(convId && token),
+  const messagesQuery = useInfiniteQuery({
+    queryKey: ["messages", userId, convType, convId],
+    enabled: Boolean(convId && token && userId),
+    initialPageParam: undefined as string | undefined,
+    queryFn: ({ pageParam }) => {
+      if (!convId) return Promise.resolve([] as Message[]);
+      return api.messages(convType, convId, { limit: PAGE_SIZE, before: pageParam });
+    },
+    getNextPageParam: (lastPage) => (lastPage.length >= PAGE_SIZE ? lastPage[0]?.id : undefined),
+  });
+
+  // Recover active runs & pending InputRequests on mount, conversation switch, or WS reconnect
+  const activeRunsQuery = useQuery({
+    queryKey: ["active-runs", userId, convType, convId],
+    enabled: Boolean(convId && token && userId),
     queryFn: () => {
       if (!convId) return Promise.resolve([]);
-      return api.messages(convType, convId, { limit: 100 });
+      return api.activeRuns(convType, convId);
     },
   });
 
-  // Recover pending InputRequests on page load / conversation switch
+  useEffect(() => {
+    if (convId && activeRunsQuery.data) {
+      hydrateActiveRuns(convType, convId, activeRunsQuery.data);
+    }
+  }, [convType, convId, activeRunsQuery.data, hydrateActiveRuns]);
+
   const pendingQuery = useQuery({
-    queryKey: ["pending-input-requests", convType, convId],
-    enabled: Boolean(convId && token),
+    queryKey: ["pending-input-requests", userId, convType, convId],
+    enabled: Boolean(convId && token && userId),
     queryFn: () => {
       if (!convId) return Promise.resolve([]);
       return api.pendingInputRequests(convType, convId);
@@ -66,14 +92,14 @@ export function ChatView() {
     },
     onSuccess: () => {
       setDraft("");
-      void queryClient.invalidateQueries({ queryKey: ["messages", convType, convId] });
+      void queryClient.invalidateQueries({ queryKey: ["messages", userId, convType, convId] });
     },
   });
 
   const cancelMutation = useMutation({
-    mutationFn: () => {
+    mutationFn: (agentId: string) => {
       if (!convId) throw new Error("No active conversation");
-      return api.cancelRun(convType, convId);
+      return api.cancelRun(convType, convId, agentId);
     },
   });
 
@@ -85,36 +111,20 @@ export function ChatView() {
     );
   }
 
-  const latestMessages = messagesQuery.data ?? [];
-  const combined = [...olderMessages, ...latestMessages];
-  const seenIds = new Set<string>();
-  const messages = combined.filter((m) => {
-    if (seenIds.has(m.id)) return false;
-    seenIds.add(m.id);
-    return true;
-  });
-
+  const messages = flattenMessagePages(messagesQuery.data?.pages);
   const runs = selectRunsForConversation(allRuns, convType, convId);
   const pendingQuestions = selectQuestionsForConversation(allPendingQuestions, convType, convId);
 
   return (
     <div style={{ display: "flex", flexDirection: "column", height: "100%" }}>
       <div style={{ flex: 1, overflowY: "auto", padding: 16, display: "grid", gap: 10 }}>
-        {messages.length >= 100 && hasMoreOlder && (
+        {messagesQuery.hasNextPage && (
           <button
             type="button"
-            onClick={async () => {
-              const oldest = messages[0];
-              if (!oldest) return;
-              const page = await api.messages(convType, convId, { limit: 100, before: oldest.id });
-              if (page.length === 0) {
-                setOlderState({ convKey, items: olderMessages, hasMore: false });
-              } else {
-                setOlderState({ convKey, items: [...page, ...olderMessages], hasMore: true });
-              }
-            }}
+            disabled={messagesQuery.isFetchingNextPage}
+            onClick={() => void messagesQuery.fetchNextPage()}
           >
-            Load earlier messages
+            {messagesQuery.isFetchingNextPage ? "Loading..." : "Load earlier messages"}
           </button>
         )}
 
@@ -147,11 +157,16 @@ export function ChatView() {
         {runs.map((run) => (
           <div
             key={run.runId}
+            data-agent-id={run.agentId}
             style={{ padding: 10, borderRadius: 8, border: "1px dashed #3b82f6" }}
           >
             <div style={{ display: "flex", justifyContent: "space-between", fontSize: 12 }}>
               <span style={{ color: "#2563eb" }}>Streaming ({run.agentId})...</span>
-              <button type="button" onClick={() => cancelMutation.mutate()}>
+              <button
+                type="button"
+                aria-label={`Cancel ${run.agentId}`}
+                onClick={() => cancelMutation.mutate(run.agentId)}
+              >
                 Cancel
               </button>
             </div>

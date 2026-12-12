@@ -6,6 +6,7 @@ import { useNavStore } from "../stores/navStore.ts";
 
 export function SidebarPanels() {
   const token = useAuthStore((s) => s.token);
+  const userId = useAuthStore((s) => s.user?.id ?? null);
   const orgId = useAuthStore((s) => s.orgId);
   const projectId = useNavStore((s) => s.projectId);
   const channelId = useNavStore((s) => s.channelId);
@@ -28,46 +29,46 @@ export function SidebarPanels() {
   const [newAgentKind, setNewAgentKind] = useState("fake");
 
   const projectsQuery = useQuery({
-    queryKey: ["projects", orgId],
-    enabled: Boolean(token && orgId),
+    queryKey: ["projects", userId, orgId],
+    enabled: Boolean(token && userId && orgId),
     queryFn: () => (orgId ? api.projects(orgId) : Promise.resolve([])),
   });
 
   const workspacesQuery = useQuery({
-    queryKey: ["workspaces", orgId],
-    enabled: Boolean(token && orgId),
+    queryKey: ["workspaces", userId, orgId],
+    enabled: Boolean(token && userId && orgId),
     queryFn: () => (orgId ? api.workspaces(orgId) : Promise.resolve([])),
   });
 
   const channelsQuery = useQuery({
-    queryKey: ["channels", projectId],
-    enabled: Boolean(token && projectId),
+    queryKey: ["channels", userId, projectId],
+    enabled: Boolean(token && userId && projectId),
     queryFn: () => (projectId ? api.channels(projectId) : Promise.resolve([])),
   });
 
   const activeChannel = (channelsQuery.data ?? []).find((c) => c.id === channelId);
 
   const threadsQuery = useQuery({
-    queryKey: ["threads", channelId],
-    enabled: Boolean(token && channelId && activeChannel?.type === "forum"),
+    queryKey: ["threads", userId, channelId],
+    enabled: Boolean(token && userId && channelId && activeChannel?.type === "forum"),
     queryFn: () => (channelId ? api.threads(channelId) : Promise.resolve([])),
   });
 
   const agentsQuery = useQuery({
-    queryKey: ["agents", orgId],
-    enabled: Boolean(token && orgId),
+    queryKey: ["agents", userId, orgId],
+    enabled: Boolean(token && userId && orgId),
     queryFn: () => (orgId ? api.agents(orgId) : Promise.resolve([])),
   });
 
   const runtimesQuery = useQuery({
-    queryKey: ["runtimes"],
-    enabled: Boolean(token),
+    queryKey: ["runtimes", userId],
+    enabled: Boolean(token && userId),
     queryFn: () => api.runtimes(),
   });
 
   const membersQuery = useQuery({
-    queryKey: ["channel-members", channelId],
-    enabled: Boolean(token && channelId),
+    queryKey: ["channel-members", userId, channelId],
+    enabled: Boolean(token && userId && channelId),
     queryFn: () => (channelId ? api.channelMembers(channelId) : Promise.resolve([])),
   });
 
@@ -82,8 +83,8 @@ export function SidebarPanels() {
     },
     onSuccess: (prj) => {
       setNewPrjName("");
-      void queryClient.invalidateQueries({ queryKey: ["workspaces", orgId] });
-      void queryClient.invalidateQueries({ queryKey: ["projects", orgId] });
+      void queryClient.invalidateQueries({ queryKey: ["workspaces", userId, orgId] });
+      void queryClient.invalidateQueries({ queryKey: ["projects", userId, orgId] });
       selectProject(prj.id);
     },
   });
@@ -95,7 +96,7 @@ export function SidebarPanels() {
     },
     onSuccess: (ch) => {
       setNewChName("");
-      void queryClient.invalidateQueries({ queryKey: ["channels", projectId] });
+      void queryClient.invalidateQueries({ queryKey: ["channels", userId, projectId] });
       if (projectId) selectChannel(projectId, ch.id);
     },
   });
@@ -107,7 +108,7 @@ export function SidebarPanels() {
     },
     onSuccess: (thr) => {
       setNewThreadTitle("");
-      void queryClient.invalidateQueries({ queryKey: ["threads", channelId] });
+      void queryClient.invalidateQueries({ queryKey: ["threads", userId, channelId] });
       selectThread(thr.id);
     },
   });
@@ -131,8 +132,8 @@ export function SidebarPanels() {
     onSuccess: () => {
       setNewAgentName("");
       setNewAgentHandle("");
-      void queryClient.invalidateQueries({ queryKey: ["agents", orgId] });
-      void queryClient.invalidateQueries({ queryKey: ["workspaces", orgId] });
+      void queryClient.invalidateQueries({ queryKey: ["agents", userId, orgId] });
+      void queryClient.invalidateQueries({ queryKey: ["workspaces", userId, orgId] });
     },
   });
 
@@ -151,12 +152,12 @@ export function SidebarPanels() {
       const targetAgent = (agentsQuery.data ?? []).find((a) => a.id === vars.agentId);
       if (exists) {
         queryClient.setQueryData(
-          ["channel-members", channelId],
+          ["channel-members", userId, channelId],
           prev.filter((m) => m.agent.id !== vars.agentId),
         );
       } else if (targetAgent) {
         queryClient.setQueryData(
-          ["channel-members", channelId],
+          ["channel-members", userId, channelId],
           [...prev, { agent: targetAgent, runWorkspaceId: null }],
         );
       }
@@ -164,11 +165,11 @@ export function SidebarPanels() {
     },
     onError: (_err, _vars, ctx) => {
       if (channelId && ctx?.prev) {
-        queryClient.setQueryData(["channel-members", channelId], ctx.prev);
+        queryClient.setQueryData(["channel-members", userId, channelId], ctx.prev);
       }
     },
     onSettled: () => {
-      void queryClient.invalidateQueries({ queryKey: ["channel-members", channelId] });
+      void queryClient.invalidateQueries({ queryKey: ["channel-members", userId, channelId] });
     },
   });
 

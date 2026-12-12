@@ -39,6 +39,11 @@ export interface StreamState {
     payload: KernelEventPayloads[K],
     scope?: ConversationScope,
   ): void;
+  hydrateActiveRuns(
+    conversationType: ConversationType,
+    conversationId: string,
+    items: ActiveStreamRun[],
+  ): void;
   hydratePendingQuestions(
     conversationType: ConversationType,
     conversationId: string,
@@ -154,6 +159,24 @@ export const useStreamStore = create<StreamState>((set) => ({
         return { runs: nextRuns, pendingQuestions: nextQuestions };
       }
       return state;
+    });
+  },
+  hydrateActiveRuns(conversationType, conversationId, items) {
+    set((state) => {
+      const next: Record<string, ActiveStreamRun> = {};
+      for (const [rid, run] of Object.entries(state.runs)) {
+        if (run.conversationType !== conversationType || run.conversationId !== conversationId) {
+          next[rid] = run;
+        }
+      }
+      for (const item of items) {
+        next[item.runId] = {
+          ...item,
+          conversationType,
+          conversationId,
+        };
+      }
+      return { runs: next };
     });
   },
   hydratePendingQuestions(conversationType, conversationId, items) {
