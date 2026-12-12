@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import exampleNotesPlugin from "@agentx/plugin-example-notes";
 import claudeRuntimePlugin from "@agentx/plugin-runtime-claude";
+import codexRuntimePlugin from "@agentx/plugin-runtime-codex";
 import fakeRuntimePlugin from "@agentx/plugin-runtime-fake";
 import type { PluginDefinition } from "@agentx/plugin-sdk";
 
@@ -10,6 +11,7 @@ export function getBuiltinPlugins(): PluginDefinition<unknown>[] {
   return [
     fakeRuntimePlugin as PluginDefinition<unknown>,
     claudeRuntimePlugin as PluginDefinition<unknown>,
+    codexRuntimePlugin as PluginDefinition<unknown>,
     exampleNotesPlugin as PluginDefinition<unknown>,
   ];
 }

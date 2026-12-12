@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createKernel } from "@agentx/kernel";
 import { createClaudeRuntimePlugin } from "@agentx/plugin-runtime-claude";
+import { createCodexRuntimePlugin } from "@agentx/plugin-runtime-codex";
 import { createFakeRuntimePlugin } from "@agentx/plugin-runtime-fake";
 import { definePlugin } from "@agentx/plugin-sdk";
 
@@ -1007,6 +1008,224 @@ for await (const chunk of Bun.stdin.stream()) {
         } catch {
           // ignore
         }
+      }
+    }
+  });
+
+  test("M2 Batch 1: Codex runtime end-to-end with Kernel (session resume, stale thread recovery, hook abort turn-lock release, and shutdown kill)", async () => {
+    const mockScript = join(tmpdir(), `mock-codex-int-${Date.now()}.ts`);
+    await Bun.write(
+      mockScript,
+      `
+const decoder = new TextDecoder();
+let buf = "";
+let turnSeq = 0;
+
+function send(obj) {
+  console.log(JSON.stringify({ jsonrpc: "2.0", ...obj }));
+}
+
+for await (const chunk of Bun.stdin.stream()) {
+  buf += decoder.decode(chunk);
+  let idx;
+  while ((idx = buf.indexOf("\\n")) >= 0) {
+    const line = buf.slice(0, idx).trim();
+    buf = buf.slice(idx + 1);
+    if (!line) continue;
+    const msg = JSON.parse(line);
+    if (msg.method === "initialize") {
+      send({ id: msg.id, result: {} });
+    } else if (msg.method === "thread/start") {
+      send({ id: msg.id, result: { thread: { id: "thr_codex_fresh_" + process.pid }, model: "gpt-5.3-codex" } });
+    } else if (msg.method === "turn/start") {
+      const tid = msg.params?.threadId;
+      const prompt = msg.params?.input?.[0]?.text ?? "";
+      if (tid === "thr_stale_dead") {
+        send({ id: msg.id, error: { code: -32602, message: "thread not found" } });
+        continue;
+      }
+      turnSeq++;
+      const turnId = "turn_" + turnSeq;
+      send({ id: msg.id, result: { turn: { id: turnId } } });
+      send({ method: "turn/started", params: { threadId: tid, turn: { id: turnId } } });
+
+      if (prompt.includes("ASK_ABORT")) {
+        send({
+          id: "req_" + turnSeq,
+          method: "item/tool/requestUserInput",
+          params: { questions: [{ id: "q1", question: "Blocked by hook?", options: [{ label: "yes" }] }] },
+        });
+      } else if (prompt.includes("HANG_SHUTDOWN")) {
+        send({ method: "item/agentMessage/delta", params: { threadId: tid, itemId: "m", delta: "PID=" + process.pid } });
+      } else {
+        const text = "CODEX_OK:" + prompt + ":TID=" + tid;
+        send({ method: "item/completed", params: { threadId: tid, item: { type: "agentMessage", id: "m", text } } });
+        send({ method: "turn/completed", params: { threadId: tid, turn: { id: turnId, status: "completed" } } });
+      }
+    }
+  }
+}
+`,
+    );
+
+    const kernel = createKernel({
+      dbPath: ":memory:",
+      setupToken: "tok-codex-int",
+      shutdownDrainTimeoutMs: 100,
+    });
+    kernel.engine.register(
+      createCodexRuntimePlugin({
+        command: process.execPath,
+        prefixArgs: ["run", mockScript],
+        interruptTimeoutMs: 120,
+      }),
+    );
+    kernel.engine.register(
+      definePlugin({
+        manifest: {
+          id: "@agentx/test-codex-abort-hook",
+          name: "Codex Abort Hook",
+          version: "1.0.0",
+          permissions: ["orchestrator:intercept"],
+        },
+        setup(ctx) {
+          ctx.hooks.use("inputRequest.beforeAsk", (_payload, control) => {
+            control.abort("Policy denied input request");
+          });
+        },
+      }),
+    );
+
+    let hangPid = 0;
+    const isPidAlive = (pid: number): boolean => {
+      try {
+        process.kill(pid, 0);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+
+    try {
+      await kernel.start();
+      const { org, user } = await kernel.auth.setupAdmin({
+        setupToken: "tok-codex-int",
+        username: "admin",
+        displayName: "Admin",
+        password: "password123",
+      });
+      const ws = kernel.chat.createWorkspace({
+        orgId: org.id,
+        name: "Repo",
+        path: tmpdir(),
+        createdBy: user.id,
+      });
+      const prj = kernel.chat.createProject({
+        orgId: org.id,
+        name: "App",
+        workspaceId: ws.id,
+        createdBy: user.id,
+      });
+      const ch = kernel.chat.createChannel({
+        orgId: org.id,
+        projectId: prj.id,
+        type: "text",
+        name: "codex-room",
+      });
+      const agent = kernel.chat.createAgent({
+        orgId: org.id,
+        kind: "codex",
+        name: "Codex",
+        handle: "codex",
+        configWorkspaceId: ws.id,
+      });
+      kernel.chat.setConversationMembers("channel", ch.id, [{ agentId: agent.id }]);
+
+      // 1. Pre-seed stale thread ID -> orchestrator must clear, recycle, and retry once with fresh thread/start!
+      kernel.chat.upsertAgentSession({
+        agentId: agent.id,
+        conversationType: "channel",
+        conversationId: ch.id,
+        providerSessionId: "thr_stale_dead",
+        status: "idle",
+      });
+      await kernel.orchestrator.sendMessage({
+        orgId: org.id,
+        conversationType: "channel",
+        conversationId: ch.id,
+        senderId: user.id,
+        body: "first",
+      });
+      expect(await kernel.orchestrator.waitForIdle(2_000)).toBe(true);
+      const savedSess = kernel.chat.getAgentSession(agent.id, "channel", ch.id);
+      expect(savedSess?.providerSessionId.startsWith("thr_codex_fresh_")).toBe(true);
+
+      // 2. Hook aborting inputRequest must release Codex turn lock so follow-up turn succeeds!
+      await kernel.orchestrator.sendMessage({
+        orgId: org.id,
+        conversationType: "channel",
+        conversationId: ch.id,
+        senderId: user.id,
+        body: "ASK_ABORT",
+      });
+      expect(await kernel.orchestrator.waitForIdle(2_000)).toBe(true);
+
+      await kernel.orchestrator.sendMessage({
+        orgId: org.id,
+        conversationType: "channel",
+        conversationId: ch.id,
+        senderId: user.id,
+        body: "after-hook-abort",
+      });
+      expect(await kernel.orchestrator.waitForIdle(2_000)).toBe(true);
+      const msgs = kernel.chat.listMessages("channel", ch.id);
+      expect(msgs.some((m) => m.body.includes("CODEX_OK:after-hook-abort"))).toBe(true);
+
+      // 3. Unresponsive Codex subprocess force-killed on shutdown with single run.canceled terminal!
+      let resolveDelta!: () => void;
+      const gotDelta = new Promise<void>((r) => {
+        resolveDelta = r;
+      });
+      const terminals: string[] = [];
+      kernel.engine.events.subscribe("run.delta", "test-codex-sd", (raw) => {
+        const m = (raw as { text?: string }).text?.match(/PID=(\d+)/);
+        if (m?.[1]) {
+          hangPid = Number(m[1]);
+          resolveDelta();
+        }
+      });
+      for (const evt of ["run.completed", "run.canceled", "run.failed"] as const) {
+        kernel.engine.events.subscribe(evt, "test-codex-sd", () => {
+          terminals.push(evt);
+        });
+      }
+
+      await kernel.orchestrator.sendMessage({
+        orgId: org.id,
+        conversationType: "channel",
+        conversationId: ch.id,
+        senderId: user.id,
+        body: "HANG_SHUTDOWN",
+      });
+      await gotDelta;
+      expect(hangPid).toBeGreaterThan(0);
+
+      await kernel.shutdown();
+      expect(isPidAlive(hangPid)).toBe(false);
+      expect(kernel.orchestrator.listActiveRuns("channel", ch.id)).toEqual([]);
+      expect(terminals).toEqual(["run.canceled"]);
+    } finally {
+      if (hangPid > 0) {
+        try {
+          process.kill(-hangPid, "SIGKILL");
+        } catch {
+          // ignore
+        }
+      }
+      try {
+        unlinkSync(mockScript);
+      } catch {
+        // ignore
       }
     }
   });

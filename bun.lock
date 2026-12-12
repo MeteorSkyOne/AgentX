@@ -17,6 +17,7 @@
         "@agentx/kernel": "workspace:*",
         "@agentx/plugin-example-notes": "workspace:*",
         "@agentx/plugin-runtime-claude": "workspace:*",
+        "@agentx/plugin-runtime-codex": "workspace:*",
         "@agentx/plugin-runtime-fake": "workspace:*",
         "@agentx/plugin-sdk": "workspace:*",
         "@agentx/web-core": "workspace:*",
@@ -114,6 +115,15 @@
         "zod": "^3.24.4",
       },
     },
+    "plugins/runtime-codex": {
+      "name": "@agentx/plugin-runtime-codex",
+      "version": "2.0.0",
+      "dependencies": {
+        "@agentx/plugin-sdk": "workspace:*",
+        "@agentx/protocol": "workspace:*",
+        "zod": "^3.24.4",
+      },
+    },
     "plugins/runtime-fake": {
       "name": "@agentx/plugin-runtime-fake",
       "version": "2.0.0",
@@ -133,6 +143,8 @@
     "@agentx/plugin-example-notes": ["@agentx/plugin-example-notes@workspace:plugins/example-notes"],
 
     "@agentx/plugin-runtime-claude": ["@agentx/plugin-runtime-claude@workspace:plugins/runtime-claude"],
+
+    "@agentx/plugin-runtime-codex": ["@agentx/plugin-runtime-codex@workspace:plugins/runtime-codex"],
 
     "@agentx/plugin-runtime-fake": ["@agentx/plugin-runtime-fake@workspace:plugins/runtime-fake"],
 

@@ -10,7 +10,7 @@ import { assembleAgentX, runCli } from "../src/cli.ts";
 import { createStaticWebHandler } from "../src/web-assets.ts";
 
 describe("@agentx/cli (TDD)", () => {
-  test("assembles kernel with all builtin plugins (fake, claude, example-notes) end-to-end", async () => {
+  test("assembles kernel with all builtin plugins (fake, claude, codex, example-notes) end-to-end", async () => {
     const kernel = await assembleAgentX({ dbPath: ":memory:", setupToken: "cli-tok" });
     try {
       const startRes = await kernel.start();
@@ -27,7 +27,7 @@ describe("@agentx/cli (TDD)", () => {
         headers: { authorization: `Bearer ${setup.token}` },
       });
       const runtimes = (await rtRes.json()) as Array<{ kind: string }>;
-      expect(runtimes.map((r) => r.kind).sort()).toEqual(["claude", "fake"]);
+      expect(runtimes.map((r) => r.kind).sort()).toEqual(["claude", "codex", "fake"]);
 
       // Verify builtin example-notes plugin is live over dynamic plugin router
       const notesRes = await kernel.httpApp.request("/api/plugins/example-notes/notes", {
