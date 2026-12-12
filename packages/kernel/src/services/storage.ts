@@ -1,0 +1,140 @@
+import type { PluginConfigScope, PluginConfigScopeType } from "@agentx/protocol";
+import { and, eq, like } from "drizzle-orm";
+import type { KernelDatabase } from "../db/database.ts";
+import { pluginConfigs, pluginKv } from "../db/schema.ts";
+
+export class PluginStorageService {
+  private readonly kdb: KernelDatabase;
+
+  constructor(kdb: KernelDatabase) {
+    this.kdb = kdb;
+  }
+
+  setKv(
+    pluginId: string,
+    scopeKey: string,
+    key: string,
+    value: unknown,
+    options: { ttlMs?: number } = {},
+  ): void {
+    const now = Date.now();
+    const expiresAt = options.ttlMs !== undefined ? now + options.ttlMs : null;
+    const valueJson = JSON.stringify(value);
+
+    this.kdb.db
+      .insert(pluginKv)
+      .values({ pluginId, scopeKey, key, valueJson, expiresAt, updatedAt: now })
+      .onConflictDoUpdate({
+        target: [pluginKv.pluginId, pluginKv.scopeKey, pluginKv.key],
+        set: { valueJson, expiresAt, updatedAt: now },
+      })
+      .run();
+  }
+
+  getKv<T = unknown>(pluginId: string, scopeKey: string, key: string): T | undefined {
+    const row = this.kdb.db
+      .select()
+      .from(pluginKv)
+      .where(
+        and(
+          eq(pluginKv.pluginId, pluginId),
+          eq(pluginKv.scopeKey, scopeKey),
+          eq(pluginKv.key, key),
+        ),
+      )
+      .get();
+
+    if (!row) return undefined;
+    if (row.expiresAt !== null && row.expiresAt <= Date.now()) {
+      this.deleteKv(pluginId, scopeKey, key);
+      return undefined;
+    }
+    return JSON.parse(row.valueJson) as T;
+  }
+
+  deleteKv(pluginId: string, scopeKey: string, key: string): void {
+    this.kdb.db
+      .delete(pluginKv)
+      .where(
+        and(
+          eq(pluginKv.pluginId, pluginId),
+          eq(pluginKv.scopeKey, scopeKey),
+          eq(pluginKv.key, key),
+        ),
+      )
+      .run();
+  }
+
+  listKv<T = unknown>(
+    pluginId: string,
+    scopeKey: string,
+    prefix = "",
+  ): Array<{ key: string; value: T }> {
+    const now = Date.now();
+    const rows = this.kdb.db
+      .select()
+      .from(pluginKv)
+      .where(
+        and(
+          eq(pluginKv.pluginId, pluginId),
+          eq(pluginKv.scopeKey, scopeKey),
+          prefix ? like(pluginKv.key, `${prefix}%`) : eq(pluginKv.scopeKey, scopeKey),
+        ),
+      )
+      .all();
+
+    const results: Array<{ key: string; value: T }> = [];
+    for (const row of rows) {
+      if (row.expiresAt !== null && row.expiresAt <= now) {
+        this.deleteKv(pluginId, scopeKey, row.key);
+        continue;
+      }
+      results.push({ key: row.key, value: JSON.parse(row.valueJson) as T });
+    }
+    return results;
+  }
+
+  setConfig(
+    pluginId: string,
+    scopeType: PluginConfigScopeType,
+    scopeId: string,
+    config: Record<string, unknown>,
+  ): void {
+    const now = Date.now();
+    const configJson = JSON.stringify(config);
+    this.kdb.db
+      .insert(pluginConfigs)
+      .values({ pluginId, scopeType, scopeId, configJson, secretsJson: "{}", updatedAt: now })
+      .onConflictDoUpdate({
+        target: [pluginConfigs.pluginId, pluginConfigs.scopeType, pluginConfigs.scopeId],
+        set: { configJson, updatedAt: now },
+      })
+      .run();
+  }
+
+  getMergedConfig(pluginId: string, scope?: PluginConfigScope): Record<string, unknown> {
+    const layers: Array<[PluginConfigScopeType, string]> = [["global", ""]];
+    if (scope?.orgId) layers.push(["org", scope.orgId]);
+    if (scope?.projectId) layers.push(["project", scope.projectId]);
+    if (scope?.channelId) layers.push(["channel", scope.channelId]);
+
+    let merged: Record<string, unknown> = {};
+    for (const [scopeType, scopeId] of layers) {
+      const row = this.kdb.db
+        .select()
+        .from(pluginConfigs)
+        .where(
+          and(
+            eq(pluginConfigs.pluginId, pluginId),
+            eq(pluginConfigs.scopeType, scopeType),
+            eq(pluginConfigs.scopeId, scopeId),
+          ),
+        )
+        .get();
+      if (row) {
+        merged = { ...merged, ...(JSON.parse(row.configJson) as Record<string, unknown>) };
+      }
+    }
+    return merged;
+  }
+}

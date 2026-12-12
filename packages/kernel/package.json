@@ -1,0 +1,19 @@
+{
+  "name": "@agentx/kernel",
+  "version": "2.0.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./http": "./src/http.ts",
+    "./migrate-v1": "./src/migrate-v1.ts"
+  },
+  "dependencies": {
+    "@agentx/core": "workspace:*",
+    "@agentx/plugin-sdk": "workspace:*",
+    "@agentx/protocol": "workspace:*",
+    "drizzle-orm": "^0.41.0",
+    "hono": "^4.7.10",
+    "zod": "^3.24.4"
+  }
+}
