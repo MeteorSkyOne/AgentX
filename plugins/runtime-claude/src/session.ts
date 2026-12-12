@@ -6,10 +6,12 @@ import type {
 } from "@agentx/plugin-sdk";
 import {
   type ClaudeBackgroundTurnOffer,
+  clearPendingClaimForForegroundTurn,
   type DetachedBackgroundQueue,
   drainIdleBufferedLines,
   getOrStartLineStream,
   type LineReadResult,
+  offerPendingBackgroundTurns,
   readNextStreamLine,
   type SharedLineStream,
 } from "./background.ts";
@@ -81,7 +83,9 @@ export class ClaudePersistentSession implements AgentSessionHandle {
   }
 
   async interrupt(): Promise<void> {
-    if (this.interruptSent || !this.managed.isAlive) return;
+    if (this.interruptSent || this.turnDone || !this.activeSendPromise || !this.managed.isAlive) {
+      return;
+    }
     this.interruptSent = true;
     try {
       this.managed.proc.stdin.write(
@@ -114,6 +118,7 @@ export class ClaudePersistentSession implements AgentSessionHandle {
     const detachedLines = this.options.detachedTurns?.adopt(this.managed.key) ?? null;
     if (detachedLines !== null) {
       if (combinedSignal.aborted) {
+        this.options.detachedTurns?.clearKey(this.managed.key);
         throw new Error("Background turn adoption aborted");
       }
       // Defer by one microtask so host adoption state commits before any next-turn offer fires.
@@ -132,7 +137,9 @@ export class ClaudePersistentSession implements AgentSessionHandle {
     if (!releaseTurn) {
       throw new Error("No claimed Claude background turn to adopt");
     }
+    this.stream.streamingOfferDeferred = false;
     if (combinedSignal.aborted) {
+      this.options.detachedTurns?.clearKey(this.managed.key);
       this.stream.lines.length = 0;
       releaseTurn();
       await this.onRecycle(this.managed);
@@ -152,10 +159,12 @@ export class ClaudePersistentSession implements AgentSessionHandle {
 
   private async consumeDetachedTurnLines(lines: string[], signal: AbortSignal): Promise<void> {
     this.turnDone = false;
+    let canceled = false;
     try {
       for (const line of lines) {
         if (this.turnDone) break;
         if (signal.aborted) {
+          canceled = true;
           this.pushEvent({ type: "canceled" });
           return;
         }
@@ -173,14 +182,16 @@ export class ClaudePersistentSession implements AgentSessionHandle {
         }
       }
       if (!this.turnDone) {
-        this.pushEvent({ type: signal.aborted ? "canceled" : "completed" });
+        canceled = signal.aborted;
+        this.pushEvent({ type: canceled ? "canceled" : "completed" });
       }
     } finally {
-      this.options.detachedTurns?.offerNextIfIdle(
-        this.managed.key,
-        this.stream.offerBackgroundTurn,
-      );
-      drainIdleBufferedLines(this.managed, this.stream);
+      if (canceled || signal.aborted) {
+        this.options.detachedTurns?.clearKey(this.managed.key);
+      } else {
+        offerPendingBackgroundTurns(this.managed, this.stream);
+        drainIdleBufferedLines(this.managed, this.stream);
+      }
     }
   }
 
@@ -309,11 +320,16 @@ export class ClaudePersistentSession implements AgentSessionHandle {
     } finally {
       this.pendingControls.clear();
       releaseTurn();
-      drainIdleBufferedLines(this.managed, this.stream);
+      if (signal.aborted) {
+        this.options.detachedTurns?.clearKey(this.managed.key);
+      } else {
+        drainIdleBufferedLines(this.managed, this.stream);
+      }
     }
   }
 
   private async acquireTurnWithReacquire(signal: AbortSignal): Promise<() => void> {
+    clearPendingClaimForForegroundTurn(this.managed, this.stream);
     try {
       return await this.managed.acquireTurn(signal);
     } catch (err) {

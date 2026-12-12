@@ -301,6 +301,79 @@ rl.on("line", (raw) => {
     return;
   }
 
+  if (text.includes("BATCH_COMPLETE_AND_STREAMING")) {
+    // R3 P1: Complete BG1 + unfinished streaming BG2 arrive in a SINGLE stdout.write, BG2 result 60ms later!
+    emit({ type: "assistant", message: { content: [{ type: "text", text: "FG:mix_batch" }] } });
+    emit({ type: "result", subtype: "success", result: "FG:mix_batch", session_id: sid });
+    setTimeout(() => {
+      const batch = [
+        JSON.stringify({
+          type: "assistant",
+          message: { content: [{ type: "text", text: "BG_MIX_1" }] },
+        }),
+        JSON.stringify({ type: "result", subtype: "success", result: "BG_MIX_1", session_id: sid }),
+        JSON.stringify({
+          type: "assistant",
+          message: { content: [{ type: "text", text: "BG_MIX_2_STREAM" }] },
+        }),
+      ].join("\\n") + "\\n";
+      process.stdout.write(batch);
+      bgTimer = setTimeout(() => {
+        emit({
+          type: "result",
+          subtype: "success",
+          result: "BG_MIX_2_STREAM",
+          session_id: sid,
+        });
+      }, 60);
+    }, 30);
+    return;
+  }
+
+  if (text.includes("BATCH_TWO_STALE_FOR_REMOVAL")) {
+    // R3 P2a: FG finishes, then BG_STALE_1 + BG_STALE_2 arrive in a single batch while FG run.completed sleeps!
+    emit({ type: "assistant", message: { content: [{ type: "text", text: "FG:stale_rm" }] } });
+    emit({ type: "result", subtype: "success", result: "FG:stale_rm", session_id: sid });
+    setTimeout(() => {
+      const batch = [
+        JSON.stringify({
+          type: "assistant",
+          message: { content: [{ type: "text", text: "BG_STALE_1" }] },
+        }),
+        JSON.stringify({ type: "result", subtype: "success", result: "BG_STALE_1", session_id: sid }),
+        JSON.stringify({
+          type: "assistant",
+          message: { content: [{ type: "text", text: "BG_STALE_2" }] },
+        }),
+        JSON.stringify({ type: "result", subtype: "success", result: "BG_STALE_2", session_id: sid }),
+      ].join("\\n") + "\\n";
+      process.stdout.write(batch);
+    }, 30);
+    return;
+  }
+
+  if (text.includes("BATCH_TWO_STALE_FOR_CANCEL")) {
+    // R3 P2b: FG finishes, then BG_CANCEL_1 + BG_CANCEL_2 arrive in a single batch while FG run.completed sleeps!
+    emit({ type: "assistant", message: { content: [{ type: "text", text: "FG:stale_cancel" }] } });
+    emit({ type: "result", subtype: "success", result: "FG:stale_cancel", session_id: sid });
+    setTimeout(() => {
+      const batch = [
+        JSON.stringify({
+          type: "assistant",
+          message: { content: [{ type: "text", text: "BG_CANCEL_1" }] },
+        }),
+        JSON.stringify({ type: "result", subtype: "success", result: "BG_CANCEL_1", session_id: sid }),
+        JSON.stringify({
+          type: "assistant",
+          message: { content: [{ type: "text", text: "BG_CANCEL_2" }] },
+        }),
+        JSON.stringify({ type: "result", subtype: "success", result: "BG_CANCEL_2", session_id: sid }),
+      ].join("\\n") + "\\n";
+      process.stdout.write(batch);
+    }, 30);
+    return;
+  }
+
   emit({
     type: "assistant",
     message: { content: [{ type: "text", text: "FG_ECHO:" + text }] },
@@ -958,6 +1031,181 @@ describe("M2 Batch 3c: Kernel + Claude persistent Background Turns integration (
       expect(finalMsgs.find((m) => m.body === "FG_ECHO:THIRD_P1")?.replyToId).toBe(mThirdP1.id);
       expect(finalMsgs.find((m) => m.body === "FG_ECHO:NEXT_P2")?.replyToId).toBe(mNextP2.id);
       expect(finalMsgs.find((m) => m.body === "FG_ECHO:THIRD_P2")?.replyToId).toBe(mThirdP2.id);
+    } finally {
+      await kernel.shutdown().catch(() => {});
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  test("Batch 3c R3 regressions: complete+streaming mixed batch preserves both in order, and member removal / cancel clears all queued detached turns", async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), "agentx-claude-bg-r3-"));
+    const logFile = join(tmpDir, "claude-bg-r3.log");
+    const mockCmd = writeMockClaudeBgScript(tmpDir, logFile);
+    const kernel = createKernel({ dbPath: ":memory:", setupToken: "tok-cbg-r3" });
+    kernel.engine.register(
+      createClaudeRuntimePlugin({
+        command: mockCmd,
+        interruptTimeoutMs: 500,
+      }),
+    );
+
+    try {
+      await kernel.start();
+      const { user, org, token } = await kernel.auth.setupAdmin({
+        setupToken: "tok-cbg-r3",
+        username: "admin",
+        displayName: "Admin",
+        password: "password123",
+      });
+      const headers = { authorization: `Bearer ${token}`, "content-type": "application/json" };
+      const ws = kernel.chat.createWorkspace({
+        orgId: org.id,
+        name: "WS",
+        path: tmpDir,
+        createdBy: user.id,
+      });
+      const prj = kernel.chat.createProject({
+        orgId: org.id,
+        name: "Prj",
+        workspaceId: ws.id,
+        createdBy: user.id,
+      });
+      const ch = kernel.chat.createChannel({
+        orgId: org.id,
+        projectId: prj.id,
+        type: "text",
+        name: "claude-bg-r3",
+      });
+      const agent = kernel.chat.createAgent({
+        orgId: org.id,
+        kind: "claude",
+        name: "ClaudeR3",
+        handle: "clauder3",
+        configWorkspaceId: ws.id,
+        defaultWorkspaceId: ws.id,
+      });
+      kernel.chat.setConversationMembers("channel", ch.id, [{ agentId: agent.id }]);
+
+      const sendMsg = async (body: string): Promise<{ id: string }> => {
+        const res = await kernel.httpApp.request(
+          `/api/core/conversations/channel/${ch.id}/messages`,
+          { method: "POST", headers, body: JSON.stringify({ body }) },
+        );
+        expect(res.status).toBe(201);
+        return (await res.json()) as { id: string };
+      };
+
+      const waitForMsgBody = (body: string) =>
+        new Promise<void>((resolve, reject) => {
+          const timer = setTimeout(
+            () => reject(new Error(`Timed out waiting for "${body}"`)),
+            3_000,
+          );
+          const unsub = kernel.engine.events.subscribe("message.created", `r3-${body}`, (raw) => {
+            const msg = (raw as { message?: { body?: string } }).message;
+            if (msg?.body === body) {
+              clearTimeout(timer);
+              unsub();
+              resolve();
+            }
+          });
+        });
+
+      // 1. R3 P1: Complete BG1 + unfinished streaming BG2 in a SINGLE stdout.write -> BOTH delivered in order on SAME PID!
+      const mix2Seen = waitForMsgBody("BG_MIX_2_STREAM");
+      await sendMsg("BATCH_COMPLETE_AND_STREAMING");
+      await mix2Seen;
+      expect(await kernel.orchestrator.waitForIdle(2_000)).toBe(true);
+
+      const msgsMix = kernel.chat.listMessages("channel", ch.id);
+      const idx1 = msgsMix.findIndex((m) => m.body === "BG_MIX_1");
+      const idx2 = msgsMix.findIndex((m) => m.body === "BG_MIX_2_STREAM");
+      expect(idx1).toBeGreaterThanOrEqual(0);
+      expect(idx2).toBeGreaterThan(idx1);
+      expect(msgsMix[idx1]?.replyToId).toBeNull();
+      expect(msgsMix[idx2]?.replyToId).toBeNull();
+      expect(
+        (msgsMix[idx1]?.metadata as { backgroundTurn?: boolean } | undefined)?.backgroundTurn,
+      ).toBe(true);
+      expect(
+        (msgsMix[idx2]?.metadata as { backgroundTurn?: boolean } | undefined)?.backgroundTurn,
+      ).toBe(true);
+
+      // 2. R3 P2a: Member removed while [BG_STALE_1, BG_STALE_2] are queued behind slow FG run.completed
+      //    -> BOTH dropped and NEVER resurrect after agent is re-added!
+      const unsubSlowRm = kernel.engine.events.subscribe(
+        "run.completed",
+        "r3-slow-rm",
+        async (raw) => {
+          const msgId = (raw as { messageId?: string }).messageId;
+          const msg = msgId
+            ? kernel.chat.listMessages("channel", ch.id).find((m) => m.id === msgId)
+            : undefined;
+          if (msg?.body === "FG:stale_rm") {
+            await Bun.sleep(100);
+            // Both BG_STALE_1 and BG_STALE_2 have already arrived at 30ms into DetachedBackgroundQueue!
+            kernel.chat.setConversationMembers("channel", ch.id, []);
+          }
+        },
+      );
+      await sendMsg("BATCH_TWO_STALE_FOR_REMOVAL");
+      expect(await kernel.orchestrator.waitForIdle(2_000)).toBe(true);
+      unsubSlowRm();
+
+      // Re-add agent and send a normal foreground turn -> neither BG_STALE_1 nor BG_STALE_2 may appear!
+      kernel.chat.setConversationMembers("channel", ch.id, [{ agentId: agent.id }]);
+      const mAfterReadd = await sendMsg("NEXT_AFTER_READD");
+      expect(await kernel.orchestrator.waitForIdle(2_000)).toBe(true);
+      const msgsAfterReadd = kernel.chat.listMessages("channel", ch.id);
+      expect(msgsAfterReadd.find((m) => m.body === "FG_ECHO:NEXT_AFTER_READD")?.replyToId).toBe(
+        mAfterReadd.id,
+      );
+      expect(msgsAfterReadd.some((m) => m.body === "BG_STALE_1")).toBe(false);
+      expect(msgsAfterReadd.some((m) => m.body === "BG_STALE_2")).toBe(false);
+
+      // 3. R3 P2b: Cancel invoked while [BG_CANCEL_1, BG_CANCEL_2] are queued behind slow FG run.completed
+      //    -> BOTH cleared and NEVER resurrect after next foreground turn!
+      const unsubSlowCancel = kernel.engine.events.subscribe(
+        "run.completed",
+        "r3-slow-cancel",
+        async (raw) => {
+          const msgId = (raw as { messageId?: string }).messageId;
+          const msg = msgId
+            ? kernel.chat.listMessages("channel", ch.id).find((m) => m.id === msgId)
+            : undefined;
+          if (msg?.body === "FG:stale_cancel") {
+            await Bun.sleep(100);
+            await kernel.httpApp.request(`/api/core/conversations/channel/${ch.id}/cancel`, {
+              method: "POST",
+              headers,
+              body: JSON.stringify({ agentId: agent.id }),
+            });
+          }
+        },
+      );
+      await sendMsg("BATCH_TWO_STALE_FOR_CANCEL");
+      expect(await kernel.orchestrator.waitForIdle(2_000)).toBe(true);
+      unsubSlowCancel();
+
+      const mAfterCancel = await sendMsg("NEXT_AFTER_DETACHED_CANCEL");
+      expect(await kernel.orchestrator.waitForIdle(2_000)).toBe(true);
+      const msgsAfterCancel = kernel.chat.listMessages("channel", ch.id);
+      expect(
+        msgsAfterCancel.find((m) => m.body === "FG_ECHO:NEXT_AFTER_DETACHED_CANCEL")?.replyToId,
+      ).toBe(mAfterCancel.id);
+      expect(msgsAfterCancel.some((m) => m.body === "BG_CANCEL_1")).toBe(false);
+      expect(msgsAfterCancel.some((m) => m.body === "BG_CANCEL_2")).toBe(false);
+
+      // Entire R3 test reused a single persistent Claude PID!
+      const pidsR3 = new Set(
+        readFileSync(logFile, "utf8")
+          .trim()
+          .split("\n")
+          .map((l) => JSON.parse(l) as { pid: number; kind: string })
+          .filter((e) => e.kind === "user")
+          .map((e) => e.pid),
+      );
+      expect(pidsR3.size).toBe(1);
     } finally {
       await kernel.shutdown().catch(() => {});
       rmSync(tmpDir, { recursive: true, force: true });

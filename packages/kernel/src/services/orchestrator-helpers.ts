@@ -179,7 +179,7 @@ export function interruptActiveRun(run: ActiveRun, reason: string): Promise<void
   if (!run.abortController.signal.aborted) {
     run.abortController.abort(new Error(reason));
   }
-  if (!run.session?.interrupt) return undefined;
+  if (run.terminalEmitted || !run.session?.interrupt) return undefined;
   if (!run.interruptPromise) {
     run.interruptPromise = Promise.resolve()
       .then(() => run.session?.interrupt?.())

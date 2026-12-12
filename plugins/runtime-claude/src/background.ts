@@ -1,142 +1,17 @@
-import type { BackgroundTurnOfferOptions, ManagedProcess } from "@agentx/plugin-sdk";
+import type { ManagedProcess } from "@agentx/plugin-sdk";
+import type {
+  ClaudeBackgroundTurnOffer,
+  DetachedBackgroundQueue,
+  SharedLineStream,
+} from "./stream.ts";
 
-export type ClaudeBackgroundTurnOffer = (
-  sessionKey: string,
-  options?: BackgroundTurnOfferOptions,
-) => boolean;
-
-const MAX_DETACHED_TURNS_PER_KEY = 32;
-
-/**
- * Holds already-completed Claude background turns (raw stream-json lines up through `result`)
- * decoupled from `ManagedProcess`'s turn lock so a preparing foreground run never deadlocks
- * and completed background replies are preserved across foreground turns on the same PID.
- */
-export class DetachedBackgroundQueue {
-  private readonly queues = new Map<string, string[][]>();
-  private readonly offered = new Set<string>();
-
-  enqueue(sessionKey: string, lines: string[]): void {
-    let list = this.queues.get(sessionKey);
-    if (!list) {
-      list = [];
-      this.queues.set(sessionKey, list);
-    }
-    if (list.length >= MAX_DETACHED_TURNS_PER_KEY) {
-      list.shift();
-    }
-    list.push(lines);
-  }
-
-  hasPending(sessionKey: string): boolean {
-    return this.offered.has(sessionKey) || (this.queues.get(sessionKey)?.length ?? 0) > 0;
-  }
-
-  offerNextIfIdle(sessionKey: string, offer: ClaudeBackgroundTurnOffer): void {
-    if (this.offered.has(sessionKey)) return;
-    const list = this.queues.get(sessionKey);
-    if (!list || list.length === 0) return;
-
-    this.offered.add(sessionKey);
-    let accepted = false;
-    try {
-      accepted = offer(sessionKey, { detached: true });
-    } catch {
-      accepted = false;
-    }
-    if (!accepted) {
-      this.offered.delete(sessionKey);
-      // Host explicitly declined (e.g. member removed or shutting down): drop stale detached turns.
-      this.queues.delete(sessionKey);
-    }
-  }
-
-  adopt(sessionKey: string): string[] | null {
-    if (!this.offered.has(sessionKey)) return null;
-    this.offered.delete(sessionKey);
-    const list = this.queues.get(sessionKey);
-    const lines = list?.shift() ?? null;
-    if (list && list.length === 0) {
-      this.queues.delete(sessionKey);
-    }
-    return lines;
-  }
-
-  abandon(sessionKey: string): void {
-    if (!this.offered.has(sessionKey)) return;
-    this.offered.delete(sessionKey);
-    const list = this.queues.get(sessionKey);
-    list?.shift();
-    if (list && list.length === 0) {
-      this.queues.delete(sessionKey);
-    }
-  }
-
-  clearAll(): void {
-    this.queues.clear();
-    this.offered.clear();
-  }
-}
-
-export type LineReadResult =
-  | { kind: "line"; line: string }
-  | { kind: "eof" }
-  | { kind: "aborted" }
-  | { kind: "timeout" };
-
-export async function readNextStreamLine(
-  stream: SharedLineStream,
-  signal?: AbortSignal,
-  timeoutMs?: number,
-): Promise<LineReadResult> {
-  if (signal?.aborted) return { kind: "aborted" };
-  while (stream.lines.length === 0) {
-    if (signal?.aborted) return { kind: "aborted" };
-    if (stream.ended) return { kind: "eof" };
-
-    const outcome = await new Promise<"wake" | "aborted" | "timeout">((resolve) => {
-      let settled = false;
-      let timer: ReturnType<typeof setTimeout> | undefined;
-
-      const finish = (result: "wake" | "aborted" | "timeout") => {
-        if (settled) return;
-        settled = true;
-        if (timer !== undefined) clearTimeout(timer);
-        signal?.removeEventListener("abort", onAbort);
-        if (stream.waiter === onWake) {
-          stream.waiter = null;
-        }
-        resolve(result);
-      };
-
-      const onAbort = () => finish("aborted");
-      const onWake = () => finish("wake");
-
-      stream.waiter = onWake;
-      signal?.addEventListener("abort", onAbort, { once: true });
-      if (timeoutMs !== undefined) {
-        timer = setTimeout(() => finish("timeout"), Math.max(0, timeoutMs));
-      }
-    });
-
-    if (outcome === "aborted") return { kind: "aborted" };
-    if (outcome === "timeout") return { kind: "timeout" };
-  }
-
-  const line = stream.lines.shift();
-  return line !== undefined ? { kind: "line", line } : { kind: "eof" };
-}
-
-export interface SharedLineStream {
-  lines: string[];
-  ended: boolean;
-  waiter: (() => void) | null;
-  sessionId: string;
-  claimTimeoutMs: number;
-  offerBackgroundTurn: ClaudeBackgroundTurnOffer;
-  detachedTurns?: DetachedBackgroundQueue;
-  onRecycle: () => Promise<void>;
-}
+export {
+  type ClaudeBackgroundTurnOffer,
+  DetachedBackgroundQueue,
+  type LineReadResult,
+  readNextStreamLine,
+  type SharedLineStream,
+} from "./stream.ts";
 
 export interface LineStreamOptions {
   fallbackSessionId: string;
@@ -185,6 +60,7 @@ export function getOrStartLineStream(
     claimTimeoutMs,
     offerBackgroundTurn: offer,
     detachedTurns: options.detachedTurns,
+    streamingOfferDeferred: false,
     onRecycle: options.onRecycle,
   };
   managed.userData.set(STREAM_KEY, stream);
@@ -281,23 +157,91 @@ export function drainIdleBufferedLines(managed: ManagedProcess, stream: SharedLi
       handleIdleClaudeLine(managed, stream, line);
     }
   }
-  stream.detachedTurns?.offerNextIfIdle(managed.key, stream.offerBackgroundTurn);
+  offerPendingBackgroundTurns(managed, stream);
+}
+
+/**
+ * Offers queued detached turns first (in strict arrival order), then offers any deferred
+ * in-flight streaming claim once detached turns ahead of it are drained.
+ */
+export function offerPendingBackgroundTurns(
+  managed: ManagedProcess,
+  stream: SharedLineStream,
+): void {
+  const detached = stream.detachedTurns;
+  if (detached?.hasPending(managed.key)) {
+    // Do not offer a detached turn while an already-offered streaming claim owns pendingOffers.
+    if (managed.hasPendingBackgroundClaim && !stream.streamingOfferDeferred) return;
+    const accepted = detached.offerNextIfIdle(managed.key, stream.offerBackgroundTurn);
+    if (accepted) return;
+  }
+  if (stream.streamingOfferDeferred && managed.hasPendingBackgroundClaim) {
+    stream.streamingOfferDeferred = false;
+    // If the streaming turn already finished while waiting behind BG1, detach & re-offer cleanly!
+    const resultIdx = findFirstTerminalResultIndex(stream.lines);
+    if (resultIdx >= 0 && detached) {
+      managed.abandonBackgroundClaim();
+      drainIdleBufferedLines(managed, stream);
+      return;
+    }
+    let accepted = false;
+    try {
+      accepted = stream.offerBackgroundTurn(managed.key);
+    } catch {
+      accepted = false;
+    }
+    if (!accepted) {
+      discardOrRecycleUnadoptedTurn(managed, stream);
+      managed.abandonBackgroundClaim();
+    }
+  }
+}
+
+/**
+ * Resolves a pending background claim when a foreground turn is about to acquire the process:
+ * detaches any already-completed buffered turn so it is preserved, or recycles an unfinished stream.
+ */
+export function clearPendingClaimForForegroundTurn(
+  managed: ManagedProcess,
+  stream: SharedLineStream,
+): void {
+  if (!managed.hasPendingBackgroundClaim) return;
+  stream.streamingOfferDeferred = false;
+  const resultIdx = findFirstTerminalResultIndex(stream.lines);
+  if (resultIdx >= 0 && stream.detachedTurns) {
+    const completedLines = stream.lines.splice(0, resultIdx + 1);
+    stream.detachedTurns.enqueue(managed.key, completedLines);
+    managed.abandonBackgroundClaim();
+    if (stream.lines.length > 0 && findFirstTerminalResultIndex(stream.lines) < 0) {
+      // Another unfinished turn remains behind it: recycle to keep foreground stdout clean.
+      stream.lines.length = 0;
+      void managed.kill();
+      void stream.onRecycle();
+    }
+    return;
+  }
+  discardOrRecycleUnadoptedTurn(managed, stream);
+  managed.abandonBackgroundClaim();
 }
 
 /**
  * Immediately releases or recycles a pending (not yet adopted) background claim on a process
- * when the host cancels, times out, or drops adoption.
+ * when the host cancels, times out, or drops adoption. Never re-offers abandoned turns.
  */
 export function abandonPendingClaudeBackgroundTurn(managed: ManagedProcess): void {
   if (!managed.hasPendingBackgroundClaim) return;
   const stream = getExistingLineStream(managed);
   if (stream) {
-    discardOrRecycleUnadoptedTurn(managed, stream);
+    stream.streamingOfferDeferred = false;
+    while (findFirstTerminalResultIndex(stream.lines) >= 0) {
+      const idx = findFirstTerminalResultIndex(stream.lines);
+      stream.lines.splice(0, idx + 1);
+    }
+    if (stream.lines.length > 0) {
+      discardOrRecycleUnadoptedTurn(managed, stream);
+    }
   }
   managed.abandonBackgroundClaim();
-  if (stream && managed.isAlive && stream.lines.length > 0) {
-    drainIdleBufferedLines(managed, stream);
-  }
 }
 
 /**
@@ -356,6 +300,7 @@ export function handleIdleClaudeLine(
     stream.lines.shift();
 
     const claimed = managed.claimBackgroundTurn(stream.claimTimeoutMs, () => {
+      stream.streamingOfferDeferred = false;
       // Unadopted claim expired: splice completed turn or recycle if Claude is still mid-turn.
       discardOrRecycleUnadoptedTurn(managed, stream);
       if (managed.isAlive && stream.lines.length > 0) {
@@ -365,6 +310,12 @@ export function handleIdleClaudeLine(
     if (claimed) {
       // Unshift (not push) so lines shifted from a multi-turn batch stay ahead of their own result.
       stream.lines.unshift(line);
+      // If an earlier completed detached turn is queued ahead of this streaming turn, defer offering
+      // this streaming turn until the detached turn(s) finish so arrival order is strictly preserved.
+      if (stream.detachedTurns?.hasPending(managed.key)) {
+        stream.streamingOfferDeferred = true;
+        return;
+      }
       let accepted = false;
       try {
         accepted = stream.offerBackgroundTurn(managed.key);

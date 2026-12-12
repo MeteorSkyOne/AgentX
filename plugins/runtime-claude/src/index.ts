@@ -59,7 +59,7 @@ export function createClaudeRuntimePlugin(options: ClaudeRuntimeOptions = {}) {
           };
         },
         abandonBackgroundTurn(sessionKey) {
-          detachedTurns.abandon(sessionKey);
+          detachedTurns.clearKey(sessionKey);
           const managed = pool.get(sessionKey);
           if (managed) abandonPendingClaudeBackgroundTurn(managed);
         },
