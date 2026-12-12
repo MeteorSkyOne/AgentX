@@ -6,11 +6,22 @@
   "exports": {
     ".": "./src/cli.ts"
   },
+  "scripts": {
+    "build:web": "vite build"
+  },
   "dependencies": {
     "@agentx/kernel": "workspace:*",
     "@agentx/plugin-example-notes": "workspace:*",
     "@agentx/plugin-runtime-claude": "workspace:*",
     "@agentx/plugin-runtime-fake": "workspace:*",
-    "@agentx/plugin-sdk": "workspace:*"
+    "@agentx/plugin-sdk": "workspace:*",
+    "@agentx/web-core": "workspace:*"
+  },
+  "devDependencies": {
+    "@tanstack/react-query": "^5.74.0",
+    "@vitejs/plugin-react": "^4.4.1",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0",
+    "vite": "^6.3.5"
   }
 }

@@ -15,7 +15,8 @@ function walk(dir: string): string[] {
     return results;
   }
   for (const name of entries) {
-    if (name === "node_modules" || name === "dist" || name === ".git") continue;
+    if (name === "node_modules" || name === "dist" || name === "dist-web" || name === ".git")
+      continue;
     const full = join(dir, name);
     const st = statSync(full);
     if (st.isDirectory()) {
@@ -125,6 +126,15 @@ for (const file of files) {
       !spec.startsWith("@agentx/protocol")
     ) {
       violations.push(`[boundary] ${rel} may only import @agentx/protocol, found "${spec}"`);
+    }
+    if (
+      rel.startsWith("packages/web-core/") &&
+      spec.startsWith("@agentx/plugin-") &&
+      !spec.startsWith("@agentx/plugin-sdk")
+    ) {
+      violations.push(
+        `[boundary] ${rel} must not statically import business plugin "${spec}" (use UI Slot registry)`,
+      );
     }
   }
 }

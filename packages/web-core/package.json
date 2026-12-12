@@ -10,7 +10,6 @@
     "build": "vite build"
   },
   "dependencies": {
-    "@agentx/plugin-example-notes": "workspace:*",
     "@agentx/plugin-sdk": "workspace:*",
     "@agentx/protocol": "workspace:*",
     "@tanstack/react-query": "^5.74.0",
@@ -20,6 +19,7 @@
     "zustand": "^5.0.4"
   },
   "devDependencies": {
+    "@agentx/kernel": "workspace:*",
     "@types/react": "^19.1.0",
     "@types/react-dom": "^19.1.0",
     "@vitejs/plugin-react": "^4.4.1",

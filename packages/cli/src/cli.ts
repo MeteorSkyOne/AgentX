@@ -3,6 +3,7 @@ import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { type AgentXKernel, createKernel, migrateV1DatabaseFile } from "@agentx/kernel";
 import { getBuiltinPlugins, loadLocalDirectoryPlugins } from "./builtins.ts";
+import { createStaticWebHandler } from "./web-assets.ts";
 
 export const AGENTX_VERSION = "2.0.0";
 
@@ -19,6 +20,7 @@ export async function assembleAgentX(options: AssembleOptions): Promise<AgentXKe
   const kernel = createKernel({
     dbPath: options.dbPath,
     setupToken: options.setupToken,
+    staticHandler: createStaticWebHandler(),
   });
 
   for (const plugin of getBuiltinPlugins()) {

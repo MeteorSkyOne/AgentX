@@ -1,67 +1,153 @@
-import type {
-  Agent,
-  Channel,
-  Message,
-  Organization,
-  Project,
-  SlashCommandDescriptor,
-  User,
-} from "@agentx/protocol";
+import type { KernelApiRoutes } from "@agentx/kernel";
+import type { ConversationType } from "@agentx/protocol";
+import { hc } from "hono/client";
 
-export function createApiClient(getToken: () => string | null, baseUrl = "") {
-  async function request<T>(path: string, init?: RequestInit): Promise<T> {
-    const headers = new Headers(init?.headers);
-    const token = getToken();
-    if (token) headers.set("authorization", `Bearer ${token}`);
-    if (init?.body && !headers.has("content-type")) {
-      headers.set("content-type", "application/json");
-    }
-    const res = await fetch(`${baseUrl}${path}`, { ...init, headers });
-    if (!res.ok) {
-      const errBody = await res.text();
-      throw new Error(`HTTP ${res.status}: ${errBody}`);
-    }
-    return (await res.json()) as T;
+async function unwrapJson<T>(res: {
+  ok: boolean;
+  status: number;
+  text(): Promise<string>;
+  json(): Promise<T>;
+}): Promise<T> {
+  if (!res.ok) {
+    const errText = await res.text();
+    throw new Error(`HTTP ${res.status}: ${errText}`);
   }
+  return res.json();
+}
+
+function defaultBaseUrl(): string {
+  if (typeof window !== "undefined" && window.location?.origin) {
+    return window.location.origin;
+  }
+  return "http://localhost";
+}
+
+/**
+ * Strongly-typed Kernel API client backed directly by Hono RPC (`hc<KernelApiRoutes>`).
+ * All endpoint paths, JSON request bodies, query parameters, and response types are
+ * inferred end-to-end from `@agentx/kernel`'s Hono route tree with zero manual casts.
+ */
+export function createApiClient(
+  getToken: () => string | null,
+  baseUrl = defaultBaseUrl(),
+  customFetch?: typeof fetch,
+) {
+  const fetcher = customFetch ?? fetch;
+  const rpc = hc<KernelApiRoutes>(baseUrl, {
+    fetch: (input: string | Request | URL, init?: RequestInit) => {
+      const headers = new Headers(init?.headers);
+      const token = getToken();
+      if (token) headers.set("authorization", `Bearer ${token}`);
+      return fetcher(input, { ...init, headers });
+    },
+  });
+
+  const core = rpc.api.core;
 
   return {
-    authStatus: () => request<{ needsSetup: boolean }>("/api/core/auth/status"),
-    setupAdmin: (body: {
+    rpc,
+    authStatus: async () => unwrapJson(await core.auth.status.$get()),
+    setupAdmin: async (body: {
       setupToken: string;
       username: string;
       displayName: string;
       password: string;
-    }) =>
-      request<{ user: User; token: string; org: Organization }>("/api/core/auth/setup", {
-        method: "POST",
-        body: JSON.stringify(body),
-      }),
-    login: (username: string, password: string) =>
-      request<{ user: User; token: string }>("/api/core/auth/login", {
-        method: "POST",
-        body: JSON.stringify({ username, password }),
-      }),
-    orgs: () => request<Organization[]>("/api/core/orgs"),
-    projects: (orgId: string) => request<Project[]>(`/api/core/orgs/${orgId}/projects`),
-    agents: (orgId: string) => request<Agent[]>(`/api/core/orgs/${orgId}/agents`),
-    channels: (projectId: string) => request<Channel[]>(`/api/core/projects/${projectId}/channels`),
-    messages: (type: "channel" | "thread", id: string) =>
-      request<Message[]>(`/api/core/conversations/${type}/${id}/messages`),
-    sendMessage: (type: "channel" | "thread", id: string, body: string) =>
-      request<Message>(`/api/core/conversations/${type}/${id}/messages`, {
-        method: "POST",
-        body: JSON.stringify({ body }),
-      }),
-    respondToQuestion: (
-      type: "channel" | "thread",
+      orgName?: string;
+    }) => unwrapJson(await core.auth.setup.$post({ json: body })),
+    login: async (username: string, password: string) =>
+      unwrapJson(await core.auth.login.$post({ json: { username, password } })),
+    logout: async () => unwrapJson(await core.auth.logout.$post()),
+    me: async () => unwrapJson(await core.me.$get()),
+    orgs: async () => unwrapJson(await core.orgs.$get()),
+    workspaces: async (orgId: string) =>
+      unwrapJson(await core.orgs[":orgId"].workspaces.$get({ param: { orgId } })),
+    createWorkspace: async (orgId: string, body: { name: string; path: string; type?: string }) =>
+      unwrapJson(await core.orgs[":orgId"].workspaces.$post({ param: { orgId }, json: body })),
+    projects: async (orgId: string) =>
+      unwrapJson(await core.orgs[":orgId"].projects.$get({ param: { orgId } })),
+    createProject: async (orgId: string, body: { name: string; workspaceId: string }) =>
+      unwrapJson(await core.orgs[":orgId"].projects.$post({ param: { orgId }, json: body })),
+    agents: async (orgId: string) =>
+      unwrapJson(await core.orgs[":orgId"].agents.$get({ param: { orgId } })),
+    createAgent: async (
+      orgId: string,
+      body: {
+        kind: string;
+        name: string;
+        handle: string;
+        configWorkspaceId: string;
+        defaultWorkspaceId?: string | null;
+        description?: string;
+        systemPrompt?: string;
+      },
+    ) => unwrapJson(await core.orgs[":orgId"].agents.$post({ param: { orgId }, json: body })),
+    channels: async (projectId: string) =>
+      unwrapJson(await core.projects[":projectId"].channels.$get({ param: { projectId } })),
+    createChannel: async (projectId: string, body: { name: string; type: "text" | "forum" }) =>
+      unwrapJson(
+        await core.projects[":projectId"].channels.$post({ param: { projectId }, json: body }),
+      ),
+    threads: async (channelId: string) =>
+      unwrapJson(await core.channels[":channelId"].threads.$get({ param: { channelId } })),
+    createThread: async (channelId: string, title: string) =>
+      unwrapJson(
+        await core.channels[":channelId"].threads.$post({
+          param: { channelId },
+          json: { title },
+        }),
+      ),
+    channelMembers: async (channelId: string) =>
+      unwrapJson(await core.channels[":channelId"].members.$get({ param: { channelId } })),
+    setChannelMembers: async (
+      channelId: string,
+      members: Array<{ agentId: string; runWorkspaceId?: string | null }>,
+    ) =>
+      unwrapJson(
+        await core.channels[":channelId"].members.$put({
+          param: { channelId },
+          json: { members },
+        }),
+      ),
+    messages: async (
+      type: ConversationType,
+      id: string,
+      query?: { limit?: number; before?: string },
+    ) =>
+      unwrapJson(
+        await core.conversations[":type"][":id"].messages.$get({
+          param: { type, id },
+          query: {
+            ...(query?.limit !== undefined ? { limit: query.limit } : {}),
+            ...(query?.before ? { before: query.before } : {}),
+          },
+        }),
+      ),
+    sendMessage: async (type: ConversationType, id: string, body: string) =>
+      unwrapJson(
+        await core.conversations[":type"][":id"].messages.$post({
+          param: { type, id },
+          json: { body },
+        }),
+      ),
+    pendingInputRequests: async (type: ConversationType, id: string) =>
+      unwrapJson(
+        await core.conversations[":type"][":id"]["input-requests"].$get({ param: { type, id } }),
+      ),
+    respondToQuestion: async (
+      type: ConversationType,
       id: string,
       questionId: string,
       answer: string,
     ) =>
-      request<{ ok: boolean }>(`/api/core/conversations/${type}/${id}/input-response`, {
-        method: "POST",
-        body: JSON.stringify({ questionId, answer }),
-      }),
-    commands: () => request<SlashCommandDescriptor[]>("/api/core/commands"),
+      unwrapJson(
+        await core.conversations[":type"][":id"]["input-response"].$post({
+          param: { type, id },
+          json: { questionId, answer },
+        }),
+      ),
+    cancelRun: async (type: ConversationType, id: string) =>
+      unwrapJson(await core.conversations[":type"][":id"].cancel.$post({ param: { type, id } })),
+    runtimes: async () => unwrapJson(await core.runtimes.$get()),
+    commands: async () => unwrapJson(await core.commands.$get()),
   };
 }

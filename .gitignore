@@ -4,6 +4,7 @@
 /agentx.old
 /bin/
 dist/
+dist-web/
 *.tsbuildinfo
 /internal/webdist/dist/
 /legacy/internal/webdist/dist/

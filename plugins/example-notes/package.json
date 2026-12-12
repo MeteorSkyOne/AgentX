@@ -14,5 +14,14 @@
     "@agentx/protocol": "workspace:*",
     "hono": "^4.7.10",
     "zod": "^3.24.4"
+  },
+  "peerDependencies": {
+    "@tanstack/react-query": "^5.74.0",
+    "react": "^19.1.0"
+  },
+  "devDependencies": {
+    "@tanstack/react-query": "^5.74.0",
+    "@types/react": "^19.1.0",
+    "react": "^19.1.0"
   }
 }

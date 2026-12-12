@@ -3,7 +3,11 @@ import { describe, expect, test } from "bun:test";
 import { existsSync, unlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createKernel } from "@agentx/kernel";
+import { registerExampleNotesWebPlugin } from "@agentx/plugin-example-notes/web";
+import { createApiClient, useSlotStore } from "@agentx/web-core";
 import { assembleAgentX, runCli } from "../src/cli.ts";
+import { createStaticWebHandler } from "../src/web-assets.ts";
 
 describe("@agentx/cli (TDD)", () => {
   test("assembles kernel with all builtin plugins (fake, claude, example-notes) end-to-end", async () => {
@@ -86,6 +90,80 @@ describe("@agentx/cli (TDD)", () => {
           // ignore
         }
       }
+    }
+  });
+
+  test("P1 #13 & P2 #14: serves embedded SPA assets, runs typed Hono RPC client end-to-end, and registers Notes web plugin via UI Slot", async () => {
+    const embedded = {
+      "/index.html": {
+        contentType: "text/html; charset=utf-8",
+        base64: Buffer.from("<!doctype html><div id='root'>AgentX v2</div>").toString("base64"),
+      },
+      "/assets/app.js": {
+        contentType: "application/javascript; charset=utf-8",
+        base64: Buffer.from("console.log('ok');").toString("base64"),
+      },
+    };
+
+    const kernel = createKernel({
+      dbPath: ":memory:",
+      setupToken: "rpc-tok",
+      staticHandler: createStaticWebHandler({ assets: embedded }),
+    });
+
+    try {
+      const rootRes = await kernel.httpApp.request("/");
+      expect(rootRes.status).toBe(200);
+      expect(rootRes.headers.get("content-type")).toContain("text/html");
+      expect(await rootRes.text()).toContain("AgentX v2");
+
+      const jsRes = await kernel.httpApp.request("/assets/app.js");
+      expect(jsRes.status).toBe(200);
+      expect(jsRes.headers.get("content-type")).toContain("application/javascript");
+
+      // SPA fallback for client routes, but 404 for unknown /api/* routes
+      expect((await kernel.httpApp.request("/projects/123")).status).toBe(200);
+      expect((await kernel.httpApp.request("/api/does-not-exist")).status).toBe(404);
+
+      // Typed Hono RPC client from @agentx/web-core
+      let currentToken: string | null = null;
+      const client = createApiClient(() => currentToken, "http://localhost", ((
+        input: string | Request | URL,
+        init?: RequestInit,
+      ) => Promise.resolve(kernel.httpApp.request(input, init))) as typeof fetch);
+
+      expect(await client.authStatus()).toEqual({ needsSetup: true });
+      const setup = await client.setupAdmin({
+        setupToken: "rpc-tok",
+        username: "rpcadmin",
+        displayName: "RPC Admin",
+        password: "password123",
+      });
+      currentToken = setup.token;
+
+      const orgs = await client.orgs();
+      expect(orgs).toHaveLength(1);
+      const ws = await client.createWorkspace(setup.org.id, { name: "W", path: "/tmp" });
+      const prj = await client.createProject(setup.org.id, { name: "P", workspaceId: ws.id });
+      const ch = await client.createChannel(prj.id, { name: "forum", type: "forum" });
+      const thr = await client.createThread(ch.id, "First post");
+      expect(thr.title).toBe("First post");
+
+      // Autonomous Notes plugin registers itself into web-core generic UI Slot registry
+      useSlotStore.getState().clear();
+      const dispose = registerExampleNotesWebPlugin({
+        registerSlot: (slotId, entry) => useSlotStore.getState().register(slotId, entry),
+      });
+      expect(
+        useSlotStore
+          .getState()
+          .getSlot("nav.projectViews")
+          .map((s) => s.id),
+      ).toEqual(["example-notes"]);
+      await dispose();
+      expect(useSlotStore.getState().getSlot("nav.projectViews")).toEqual([]);
+    } finally {
+      await kernel.shutdown();
     }
   });
 });

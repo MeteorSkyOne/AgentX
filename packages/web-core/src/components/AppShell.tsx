@@ -1,3 +1,4 @@
+import type { ConversationType } from "@agentx/protocol";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect } from "react";
 import { createApiClient } from "../api/client.ts";
@@ -6,19 +7,28 @@ import { useNavStore } from "../stores/navStore.ts";
 import { useSlotStore } from "../stores/slotStore.ts";
 import { useStreamStore } from "../stores/streamStore.ts";
 import { ChatView } from "./ChatView.tsx";
+import { SidebarPanels } from "./SidebarPanels.tsx";
+
+interface WsEnvelope {
+  type: string;
+  orgId?: string;
+  conversationType?: ConversationType;
+  conversationId?: string;
+  payload: unknown;
+}
 
 export function AppShell() {
   const token = useAuthStore((s) => s.token);
   const orgId = useAuthStore((s) => s.orgId);
   const setOrgId = useAuthStore((s) => s.setOrgId);
+  const clearSession = useAuthStore((s) => s.clearSession);
   const projectId = useNavStore((s) => s.projectId);
-  const channelId = useNavStore((s) => s.channelId);
   const activeViewId = useNavStore((s) => s.activeViewId);
   const selectProject = useNavStore((s) => s.selectProject);
-  const selectChannel = useNavStore((s) => s.selectChannel);
   const setActiveView = useNavStore((s) => s.setActiveView);
   const projectViews = useSlotStore((s) => s.slots["nav.projectViews"]);
   const applyEvent = useStreamStore((s) => s.applyEvent);
+  const resetStreams = useStreamStore((s) => s.reset);
   const queryClient = useQueryClient();
 
   const api = createApiClient(() => token);
@@ -45,31 +55,48 @@ export function AppShell() {
     if (!projectId && firstProject) selectProject(firstProject);
   }, [projectId, projectsQuery.data, selectProject]);
 
-  const channelsQuery = useQuery({
-    queryKey: ["channels", projectId],
-    enabled: Boolean(token && projectId),
-    queryFn: () => (projectId ? api.channels(projectId) : Promise.resolve([])),
-  });
-
-  // Live WebSocket bridge to useStreamStore + TanStack Query invalidation
+  // Live WebSocket bridge with envelope scoping and automatic reconnect
   useEffect(() => {
     if (!token) return;
-    const proto = location.protocol === "https:" ? "wss:" : "ws:";
-    const ws = new WebSocket(
-      `${proto}//${location.host}/api/ws?token=${encodeURIComponent(token)}`,
-    );
-    ws.onmessage = (ev) => {
-      try {
-        const msg = JSON.parse(String(ev.data)) as { type: string; payload: unknown };
-        applyEvent(msg.type as never, msg.payload as never);
-        if (msg.type === "message.created" || msg.type === "run.completed") {
-          void queryClient.invalidateQueries({ queryKey: ["messages"] });
+    let disposed = false;
+    let ws: WebSocket | undefined;
+    let retryTimer: ReturnType<typeof setTimeout> | undefined;
+    let backoffMs = 300;
+
+    const connect = () => {
+      if (disposed) return;
+      const proto = location.protocol === "https:" ? "wss:" : "ws:";
+      ws = new WebSocket(`${proto}//${location.host}/api/ws?token=${encodeURIComponent(token)}`);
+      ws.onopen = () => {
+        backoffMs = 300;
+      };
+      ws.onmessage = (ev) => {
+        try {
+          const env = JSON.parse(String(ev.data)) as WsEnvelope;
+          applyEvent(env.type as never, env.payload as never, {
+            conversationType: env.conversationType,
+            conversationId: env.conversationId,
+          });
+          if (env.type === "message.created" || env.type === "run.completed") {
+            void queryClient.invalidateQueries({ queryKey: ["messages"] });
+          }
+        } catch {
+          // ignore malformed frames
         }
-      } catch {
-        // ignore malformed frames
-      }
+      };
+      ws.onclose = (ev) => {
+        if (disposed || ev.code === 4001) return;
+        retryTimer = setTimeout(connect, backoffMs);
+        backoffMs = Math.min(backoffMs * 2, 5_000);
+      };
     };
-    return () => ws.close();
+
+    connect();
+    return () => {
+      disposed = true;
+      if (retryTimer !== undefined) clearTimeout(retryTimer);
+      ws?.close();
+    };
   }, [token, applyEvent, queryClient]);
 
   const activePluginView = projectViews.find((v) => v.id === activeViewId);
@@ -77,9 +104,32 @@ export function AppShell() {
 
   return (
     <div style={{ display: "flex", height: "100vh", fontFamily: "system-ui, sans-serif" }}>
-      <aside style={{ width: 240, borderRight: "1px solid #e5e7eb", padding: 12 }}>
-        <h3 style={{ margin: "0 0 12px" }}>AgentX v2</h3>
-        <div style={{ display: "grid", gap: 6, marginBottom: 16 }}>
+      <aside
+        style={{
+          width: 260,
+          borderRight: "1px solid #e5e7eb",
+          padding: 12,
+          overflowY: "auto",
+          display: "flex",
+          flexDirection: "column",
+          gap: 12,
+        }}
+      >
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+          <h3 style={{ margin: 0 }}>AgentX v2</h3>
+          <button
+            type="button"
+            onClick={async () => {
+              await api.logout().catch(() => {});
+              resetStreams();
+              clearSession();
+            }}
+          >
+            Sign Out
+          </button>
+        </div>
+
+        <div style={{ display: "grid", gap: 6 }}>
           <button
             type="button"
             onClick={() => setActiveView("chat")}
@@ -99,26 +149,15 @@ export function AppShell() {
           ))}
         </div>
 
-        <div style={{ fontSize: 12, color: "#6b7280", marginBottom: 6 }}>Channels</div>
-        <div style={{ display: "grid", gap: 4 }}>
-          {(channelsQuery.data ?? []).map((ch) => (
-            <button
-              key={ch.id}
-              type="button"
-              onClick={() => projectId && selectChannel(projectId, ch.id)}
-              style={{
-                textAlign: "left",
-                fontWeight: channelId === ch.id && activeViewId === "chat" ? 700 : 400,
-              }}
-            >
-              # {ch.name}
-            </button>
-          ))}
-        </div>
+        <SidebarPanels />
       </aside>
 
       <main style={{ flex: 1, minWidth: 0 }}>
-        {ActivePluginComponent ? <ActivePluginComponent /> : <ChatView />}
+        {ActivePluginComponent ? (
+          <ActivePluginComponent token={token} orgId={orgId} projectId={projectId} />
+        ) : (
+          <ChatView />
+        )}
       </main>
     </div>
   );
