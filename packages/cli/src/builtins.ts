@@ -8,6 +8,7 @@ import codexRuntimePlugin from "@agentx/plugin-runtime-codex";
 import fakeRuntimePlugin from "@agentx/plugin-runtime-fake";
 import piRuntimePlugin from "@agentx/plugin-runtime-pi";
 import type { PluginDefinition } from "@agentx/plugin-sdk";
+import terminalPlugin from "@agentx/plugin-terminal";
 import workspaceFilesPlugin from "@agentx/plugin-workspace-files";
 
 export function getBuiltinPlugins(): PluginDefinition<unknown>[] {
@@ -19,6 +20,7 @@ export function getBuiltinPlugins(): PluginDefinition<unknown>[] {
     agyRuntimePlugin as PluginDefinition<unknown>,
     exampleNotesPlugin as PluginDefinition<unknown>,
     workspaceFilesPlugin as PluginDefinition<unknown>,
+    terminalPlugin as PluginDefinition<unknown>,
   ];
 }
 

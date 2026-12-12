@@ -18,6 +18,7 @@
     "@agentx/plugin-runtime-fake": "workspace:*",
     "@agentx/plugin-runtime-pi": "workspace:*",
     "@agentx/plugin-sdk": "workspace:*",
+    "@agentx/plugin-terminal": "workspace:*",
     "@agentx/plugin-workspace-files": "workspace:*",
     "@agentx/web-core": "workspace:*"
   },

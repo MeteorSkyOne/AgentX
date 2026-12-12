@@ -22,6 +22,7 @@
         "@agentx/plugin-runtime-fake": "workspace:*",
         "@agentx/plugin-runtime-pi": "workspace:*",
         "@agentx/plugin-sdk": "workspace:*",
+        "@agentx/plugin-terminal": "workspace:*",
         "@agentx/plugin-workspace-files": "workspace:*",
         "@agentx/web-core": "workspace:*",
       },
@@ -152,6 +153,23 @@
         "zod": "^3.24.4",
       },
     },
+    "plugins/terminal": {
+      "name": "@agentx/plugin-terminal",
+      "version": "2.0.0",
+      "dependencies": {
+        "@agentx/plugin-sdk": "workspace:*",
+        "@agentx/protocol": "workspace:*",
+        "hono": "^4.7.10",
+        "zod": "^3.24.4",
+      },
+      "devDependencies": {
+        "@types/react": "^19.1.0",
+        "react": "^19.1.0",
+      },
+      "peerDependencies": {
+        "react": "^19.1.0",
+      },
+    },
     "plugins/workspace-files": {
       "name": "@agentx/plugin-workspace-files",
       "version": "2.0.0",
@@ -190,6 +208,8 @@
     "@agentx/plugin-runtime-pi": ["@agentx/plugin-runtime-pi@workspace:plugins/runtime-pi"],
 
     "@agentx/plugin-sdk": ["@agentx/plugin-sdk@workspace:packages/plugin-sdk"],
+
+    "@agentx/plugin-terminal": ["@agentx/plugin-terminal@workspace:plugins/terminal"],
 
     "@agentx/plugin-workspace-files": ["@agentx/plugin-workspace-files@workspace:plugins/workspace-files"],
 

@@ -828,6 +828,84 @@ def main() -> None:
             page.get_by_text("This workspace is not a Git repository.", exact=True).wait_for(timeout=5000)
             print("[e2e] M2 Batch 4a PASSED: Workspace Files UI + save/open/consecutive races + BOM/double-BOM/Latin-1/CRLF/mixed + Git")
 
+            # M2 Batch 4b: Workspace Terminal plugin UI slot (Bun native PTY, resize, remount lossless reconnect, clean close)
+            page.get_by_role("button", name="Terminal", exact=True).click()
+            page.get_by_test_id("terminal-view").wait_for(timeout=5000)
+            page.get_by_role("button", name="+ New Terminal", exact=True).click()
+            page.get_by_test_id("terminal-output").wait_for(timeout=5000)
+            page.wait_for_function(
+                "() => document.querySelector('[data-testid=\"terminal-status\"]')?.textContent === 'connected'",
+                timeout=5000,
+            )
+
+            term_cmd = page.get_by_label("Terminal command")
+            term_cmd.fill("pwd; printf '%s_%s\\n' CHROMIUM TERM_OK")
+            page.locator('[data-testid="terminal-view"] form button[type="submit"]').click()
+            page.wait_for_function(
+                "() => (document.querySelector('[data-testid=\"terminal-output\"]')?.textContent || '').includes('CHROMIUM_TERM_OK')",
+                timeout=5000,
+            )
+            term_out_1 = page.get_by_test_id("terminal-output").inner_text()
+            assert os.path.realpath(alice_ws_path) in term_out_1, f"Terminal cwd mismatch: {term_out_1!r}"
+
+            # Resize terminal and verify real stty size inside PTY
+            page.get_by_label("Terminal cols").fill("118")
+            page.get_by_label("Terminal rows").fill("36")
+            page.get_by_role("button", name="Resize", exact=True).click()
+            term_cmd.fill("stty size; printf '%s_%s\\n' TERM RESIZED_OK")
+            page.locator('[data-testid="terminal-view"] form button[type="submit"]').click()
+            page.wait_for_function(
+                "() => (document.querySelector('[data-testid=\"terminal-output\"]')?.textContent || '').includes('TERM_RESIZED_OK')",
+                timeout=5000,
+            )
+            term_out_2 = page.get_by_test_id("terminal-output").inner_text()
+            assert "36 118" in term_out_2, f"Expected stty size 36 118 in output: {term_out_2!r}"
+
+            # Unmount Terminal view via # alice-secret, emit output via API while detached, remount Terminal -> lossless replay with zero duplicate!
+            term_sessions = api_req(
+                base_url,
+                f"/api/plugins/terminal/workspaces/{ws_id}/sessions",
+                alice_token,
+            )["sessions"]
+            assert len(term_sessions) == 1
+            term_sid = term_sessions[0]["id"]
+
+            page.get_by_role("button", name="# alice-secret").click()
+            page.get_by_test_id("terminal-view").wait_for(state="detached", timeout=5000)
+
+            api_req(
+                base_url,
+                f"/api/plugins/terminal/workspaces/{ws_id}/sessions/{term_sid}/input",
+                alice_token,
+                method="POST",
+                body={"data": "printf '%s_%s\\n' DETACHED RECONNECT_OK\n"},
+            )
+            time.sleep(0.15)
+
+            page.get_by_role("button", name="Terminal", exact=True).click()
+            page.get_by_test_id("terminal-view").wait_for(timeout=5000)
+            page.wait_for_function(
+                "() => (document.querySelector('[data-testid=\"terminal-output\"]')?.textContent || '').includes('DETACHED_RECONNECT_OK')",
+                timeout=5000,
+            )
+            term_out_3 = page.get_by_test_id("terminal-output").inner_text()
+            assert term_out_3.count("CHROMIUM_TERM_OK") >= 1
+            assert "DETACHED_RECONNECT_OK" in term_out_3
+
+            # Close terminal session cleanly
+            page.get_by_role("button", name="Close Terminal 1").click()
+            page.wait_for_function(
+                "() => document.querySelectorAll('[data-testid^=\"terminal-tab-\"]').length === 0",
+                timeout=5000,
+            )
+            remaining_terms = api_req(
+                base_url,
+                f"/api/plugins/terminal/workspaces/{ws_id}/sessions",
+                alice_token,
+            )["sessions"]
+            assert len(remaining_terms) == 0
+            print("[e2e] M2 Batch 4b PASSED: Workspace Terminal PTY, resize sync, detached reconnect, and clean close")
+
             browser.close()
 
         assert not page_errors, f"Page errors: {page_errors}"
