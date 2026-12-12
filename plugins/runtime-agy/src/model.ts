@@ -32,7 +32,7 @@ function escapeRegExp(raw: string): string {
 }
 
 const FAILED_READ_ID_RE =
-  /^failed to read session\s+([^\s;:,)]+)(?:[\s;:,)]|$).*(?:not found|no such file|enoent|does not exist|load it with session\/load)/i;
+  /^failed to read session\s+([^\s;,)]+)(?:[\s;,)]|$).*(?:not found|no such file|enoent|does not exist|load it with session\/load)/i;
 
 function unquoteSessionToken(raw: string): string {
   const trimmed = raw.trim();
@@ -75,11 +75,13 @@ export function isMissingAgySessionError(err: unknown, targetSessionId?: string)
 
   const failedReadMatch = FAILED_READ_ID_RE.exec(msg);
   if (!failedReadMatch?.[1]) return false;
-  const extracted = unquoteSessionToken(failedReadMatch[1]).toLowerCase();
+  const rawToken = failedReadMatch[1].trim();
   const targetLower = target.toLowerCase();
-  return (
-    extracted === targetLower || (extracted.endsWith(".") && extracted.slice(0, -1) === targetLower)
-  );
+  const candidates = [rawToken];
+  if (rawToken.endsWith(":") || rawToken.endsWith(".")) {
+    candidates.push(rawToken.slice(0, -1));
+  }
+  return candidates.some((c) => unquoteSessionToken(c).toLowerCase() === targetLower);
 }
 
 export function parseAgyContextUsage(update: AgyRecord | undefined): ContextUsage | undefined {

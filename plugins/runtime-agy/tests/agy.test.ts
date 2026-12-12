@@ -214,6 +214,21 @@ describe("plugins/runtime-agy (M2 Batch 2b TDD)", () => {
           "old",
         ),
       ).toBe(false);
+      expect(
+        isMissingAgySessionError(
+          mkErr("Failed to read session old:2; retry, or load it with session/load"),
+          "old",
+        ),
+      ).toBe(false);
+      expect(
+        isMissingAgySessionError(
+          mkErr("Failed to read session old:2; retry, or load it with session/load"),
+          "old:2",
+        ),
+      ).toBe(true);
+      expect(
+        isMissingAgySessionError(mkErr("Failed to read session 'old': no such file"), "old"),
+      ).toBe(true);
       expect(isMissingAgySessionError(mkErr("Failed to read session old. Not found"), "old")).toBe(
         true,
       );
