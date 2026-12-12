@@ -613,4 +613,118 @@ describe("Kernel Workspace Resolution, Graceful Shutdown, and InputRequest Isola
       await kernel.shutdown();
     }
   });
+
+  test("P1 #6 (R2): kernel.shutdown() completes within bounded deadline even when a runtime interrupt() hangs", async () => {
+    const kernel = createKernel({
+      dbPath: ":memory:",
+      setupToken: "tok-stuck-int",
+      shutdownDrainTimeoutMs: 30,
+    });
+
+    let releaseStuckInterrupt: (() => void) | undefined;
+    kernel.engine.register(
+      definePlugin({
+        manifest: {
+          id: "@agentx/test-stuck-interrupt",
+          name: "Stuck Interrupt",
+          version: "1.0.0",
+          inject: { required: ["runtimes"], optional: [] },
+          permissions: ["runtime:register"],
+        },
+        async setup(ctx) {
+          const runtimes = ctx.service("runtimes") as RuntimeRegistry;
+          await ctx.effect(() =>
+            runtimes.register({
+              kind: "stuck",
+              displayName: "Stuck",
+              async startSession() {
+                let done = false;
+                let waiter: (() => void) | null = null;
+                return {
+                  async send() {
+                    await new Promise<void>((r) => {
+                      releaseStuckInterrupt = r;
+                    });
+                  },
+                  async *events() {
+                    while (!done) {
+                      await new Promise<void>((r) => {
+                        waiter = r;
+                      });
+                    }
+                  },
+                  currentSessionId: () => "stuck_1",
+                  isAlive: () => !done,
+                  async interrupt() {
+                    // Intentionally hang until explicitly released
+                    await new Promise<void>((r) => {
+                      const prev = releaseStuckInterrupt;
+                      releaseStuckInterrupt = () => {
+                        prev?.();
+                        r();
+                      };
+                    });
+                  },
+                  async close() {
+                    done = true;
+                    waiter?.();
+                  },
+                  async respondToInputRequest() {},
+                };
+              },
+            }),
+          );
+        },
+      }),
+    );
+
+    await kernel.start();
+    const { org, user } = await kernel.auth.setupAdmin({
+      setupToken: "tok-stuck-int",
+      username: "admin",
+      displayName: "Admin",
+      password: "password123",
+    });
+    const ws = kernel.chat.createWorkspace({
+      orgId: org.id,
+      name: "W",
+      path: "/tmp",
+      createdBy: user.id,
+    });
+    const prj = kernel.chat.createProject({
+      orgId: org.id,
+      name: "P",
+      workspaceId: ws.id,
+      createdBy: user.id,
+    });
+    const ch = kernel.chat.createChannel({
+      orgId: org.id,
+      projectId: prj.id,
+      type: "text",
+      name: "stuck",
+    });
+    const agent = kernel.chat.createAgent({
+      orgId: org.id,
+      kind: "stuck",
+      name: "StuckBot",
+      handle: "stuckbot",
+      configWorkspaceId: ws.id,
+    });
+    kernel.chat.setConversationMembers("channel", ch.id, [{ agentId: agent.id }]);
+
+    await kernel.orchestrator.sendMessage({
+      orgId: org.id,
+      conversationType: "channel",
+      conversationId: ch.id,
+      senderId: user.id,
+      body: "hang",
+    });
+    await Bun.sleep(20);
+
+    const t0 = Date.now();
+    await kernel.shutdown();
+    const elapsed = Date.now() - t0;
+    releaseStuckInterrupt?.();
+    expect(elapsed).toBeLessThan(800);
+  });
 });

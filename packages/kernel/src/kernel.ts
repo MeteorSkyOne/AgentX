@@ -248,13 +248,19 @@ export function createKernel(options: CreateKernelOptions): AgentXKernel {
     shutdown() {
       if (shutdownPromise) return shutdownPromise;
       shutdownPromise = (async () => {
+        const totalDeadline = Date.now() + shutdownDrainTimeoutMs + 450;
+        const remaining = () => Math.max(0, totalDeadline - Date.now());
+
         orchestrator.quiesce();
         const drained = await orchestrator.waitForIdle(shutdownDrainTimeoutMs);
         if (!drained) {
-          await orchestrator.cancelAllRuns();
-          await orchestrator.waitForIdle(500);
+          await orchestrator.cancelAllRuns(Math.min(150, Math.max(20, remaining())));
+          await orchestrator.waitForIdle(Math.min(150, Math.max(20, remaining())));
         }
-        await engine.shutdownAll();
+        await Promise.race([
+          engine.shutdownAll().catch(() => {}),
+          Bun.sleep(Math.min(250, Math.max(50, remaining()))),
+        ]);
         logoutDisposer?.();
         logoutDisposer = undefined;
         for (const dispose of wsDisposers) dispose();

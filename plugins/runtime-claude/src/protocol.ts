@@ -224,11 +224,20 @@ export function parseClaudeStreamLine(line: string): ParsedClaudeLine | null {
 
   if (type === "result") {
     const isError = Boolean(obj.is_error) || obj.subtype === "error";
-    const resultText = typeof obj.result === "string" ? obj.result : undefined;
+    const errorsList = Array.isArray(obj.errors)
+      ? obj.errors.filter((e): e is string => typeof e === "string").join("; ")
+      : "";
+    const resultText =
+      typeof obj.result === "string" && obj.result ? obj.result : errorsList || undefined;
     if (isError) {
+      const errorMsg = resultText || "Claude turn failed";
       return {
         sessionId,
-        event: { type: "failed", error: resultText || "Claude turn failed" },
+        event: {
+          type: "failed",
+          error: errorMsg,
+          staleSession: isClaudeStaleSessionError(errorMsg) || undefined,
+        },
       };
     }
     const usageObj = asRecord(obj.usage);
@@ -251,6 +260,18 @@ export function parseClaudeStreamLine(line: string): ParsedClaudeLine | null {
   }
 
   return sessionId ? { sessionId } : null;
+}
+
+const STALE_SESSION_PATTERNS = [
+  /no conversation found with session id/i,
+  /session\s+[^\s]+\s+not found/i,
+  /could not find session/i,
+  /invalid session(\s+id)?/i,
+  /unknown session(\s+id)?/i,
+];
+
+export function isClaudeStaleSessionError(message: string): boolean {
+  return STALE_SESSION_PATTERNS.some((re) => re.test(message));
 }
 
 function asRecord(v: unknown): Record<string, unknown> | undefined {

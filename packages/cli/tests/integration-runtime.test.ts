@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { createKernel } from "@agentx/kernel";
 import { createClaudeRuntimePlugin } from "@agentx/plugin-runtime-claude";
 import { createFakeRuntimePlugin } from "@agentx/plugin-runtime-fake";
+import { definePlugin } from "@agentx/plugin-sdk";
 
 describe("Kernel + Real Runtimes Integration (M1 Review TDD)", () => {
   test("P0 #1 & P1 #3: Claude cancel prevents cross-turn leakage AND persists/resumes agent_sessions", async () => {
@@ -240,6 +241,273 @@ for await (const chunk of Bun.stdin.stream()) {
     } finally {
       await kernel.shutdown();
       process.off("unhandledRejection", onUnhandled);
+    }
+  });
+
+  test("P1 #4: plugin inputRequest.beforeAsk control.abort() cleanly releases Claude turn lock so subsequent turns succeed", async () => {
+    const mockScript = join(tmpdir(), `mock-claude-hook-abort-${Date.now()}.ts`);
+    await Bun.write(
+      mockScript,
+      `
+const decoder = new TextDecoder();
+let buf = "";
+console.log(JSON.stringify({ type: "system", subtype: "init", session_id: "sess_hook_1" }));
+for await (const chunk of Bun.stdin.stream()) {
+  buf += decoder.decode(chunk);
+  let idx;
+  while ((idx = buf.indexOf("\\n")) >= 0) {
+    const line = buf.slice(0, idx).trim();
+    buf = buf.slice(idx + 1);
+    if (!line) continue;
+    const msg = JSON.parse(line);
+    if (msg.type === "user") {
+      const text = msg.message?.content ?? "";
+      if (text === "ask") {
+        console.log(JSON.stringify({
+          type: "control_request",
+          request_id: "ctrl_abort_1",
+          request: { subtype: "can_use_tool", tool_name: "Bash", input: { command: "rm -rf /" } }
+        }));
+      } else {
+        console.log(JSON.stringify({ type: "result", subtype: "success", result: "ok " + text }));
+      }
+    }
+  }
+}
+`,
+    );
+
+    const kernel = createKernel({ dbPath: ":memory:", setupToken: "tok-ha" });
+    kernel.engine.register(
+      createClaudeRuntimePlugin({
+        command: process.execPath,
+        prefixArgs: ["run", mockScript],
+        interruptTimeoutMs: 100,
+      }),
+    );
+    kernel.engine.register(
+      definePlugin({
+        manifest: {
+          id: "@agentx/test-policy-abort",
+          name: "Policy Abort",
+          version: "1.0.0",
+          inject: { required: [], optional: [] },
+          permissions: ["orchestrator:intercept"],
+        },
+        setup(ctx) {
+          ctx.hooks.use("inputRequest.beforeAsk", (_payload, control) => {
+            control.abort("Blocked by policy");
+          });
+        },
+      }),
+    );
+
+    try {
+      await kernel.start();
+      const { org, user } = await kernel.auth.setupAdmin({
+        setupToken: "tok-ha",
+        username: "admin",
+        displayName: "Admin",
+        password: "password123",
+      });
+      const ws = kernel.chat.createWorkspace({
+        orgId: org.id,
+        name: "Repo",
+        path: tmpdir(),
+        createdBy: user.id,
+      });
+      const prj = kernel.chat.createProject({
+        orgId: org.id,
+        name: "App",
+        workspaceId: ws.id,
+        createdBy: user.id,
+      });
+      const ch = kernel.chat.createChannel({
+        orgId: org.id,
+        projectId: prj.id,
+        type: "text",
+        name: "general",
+      });
+      const agent = kernel.chat.createAgent({
+        orgId: org.id,
+        kind: "claude",
+        name: "Claude",
+        handle: "claude",
+        configWorkspaceId: ws.id,
+      });
+      kernel.chat.setConversationMembers("channel", ch.id, [{ agentId: agent.id }]);
+
+      await kernel.orchestrator.sendMessage({
+        orgId: org.id,
+        conversationType: "channel",
+        conversationId: ch.id,
+        senderId: user.id,
+        body: "first",
+      });
+      expect(await kernel.orchestrator.waitForIdle(2_000)).toBe(true);
+
+      await kernel.orchestrator.sendMessage({
+        orgId: org.id,
+        conversationType: "channel",
+        conversationId: ch.id,
+        senderId: user.id,
+        body: "ask",
+      });
+      expect(await kernel.orchestrator.waitForIdle(2_000)).toBe(true);
+
+      await kernel.orchestrator.sendMessage({
+        orgId: org.id,
+        conversationType: "channel",
+        conversationId: ch.id,
+        senderId: user.id,
+        body: "next",
+      });
+      expect(await kernel.orchestrator.waitForIdle(2_000)).toBe(true);
+
+      const bodies = kernel.chat.listMessages("channel", ch.id).map((m) => m.body);
+      expect(bodies).toContain("ok first");
+      expect(bodies).toContain("ok next");
+    } finally {
+      await kernel.shutdown();
+      try {
+        unlinkSync(mockScript);
+      } catch {
+        // ignore
+      }
+    }
+  });
+
+  test("P1 #5: stale Claude session ID clears persisted session, recycles process, and retries once cleanly while ordinary errors preserve session", async () => {
+    const mockScript = join(tmpdir(), `mock-claude-stale-${Date.now()}.ts`);
+    await Bun.write(
+      mockScript,
+      `
+const decoder = new TextDecoder();
+let buf = "";
+const resumeIdx = process.argv.indexOf("--resume");
+const resumed = resumeIdx >= 0 ? process.argv[resumeIdx + 1] : "";
+if (resumed !== "old-missing-id") {
+  console.log(JSON.stringify({ type: "system", subtype: "init", session_id: resumed || "fresh_sess_99" }));
+}
+for await (const chunk of Bun.stdin.stream()) {
+  buf += decoder.decode(chunk);
+  let idx;
+  while ((idx = buf.indexOf("\\n")) >= 0) {
+    const line = buf.slice(0, idx).trim();
+    buf = buf.slice(idx + 1);
+    if (!line) continue;
+    const msg = JSON.parse(line);
+    if (msg.type === "user") {
+      const text = msg.message?.content ?? "";
+      if (resumed === "old-missing-id") {
+        console.log(JSON.stringify({
+          type: "result",
+          subtype: "error",
+          is_error: true,
+          result: "No conversation found with session ID old-missing-id"
+        }));
+      } else if (text === "TRANSIENT_ERR") {
+        console.log(JSON.stringify({
+          type: "result",
+          subtype: "error",
+          is_error: true,
+          result: "Temporary upstream rate limit"
+        }));
+      } else {
+        console.log(JSON.stringify({ type: "result", subtype: "success", result: "RECOVERED:" + text + ":RES=" + resumed }));
+      }
+    }
+  }
+}
+`,
+    );
+
+    const kernel = createKernel({ dbPath: ":memory:", setupToken: "tok-stale" });
+    kernel.engine.register(
+      createClaudeRuntimePlugin({
+        command: process.execPath,
+        prefixArgs: ["run", mockScript],
+      }),
+    );
+
+    try {
+      await kernel.start();
+      const { org, user } = await kernel.auth.setupAdmin({
+        setupToken: "tok-stale",
+        username: "admin",
+        displayName: "Admin",
+        password: "password123",
+      });
+      const ws = kernel.chat.createWorkspace({
+        orgId: org.id,
+        name: "Repo",
+        path: tmpdir(),
+        createdBy: user.id,
+      });
+      const prj = kernel.chat.createProject({
+        orgId: org.id,
+        name: "App",
+        workspaceId: ws.id,
+        createdBy: user.id,
+      });
+      const ch = kernel.chat.createChannel({
+        orgId: org.id,
+        projectId: prj.id,
+        type: "text",
+        name: "general",
+      });
+      const agent = kernel.chat.createAgent({
+        orgId: org.id,
+        kind: "claude",
+        name: "Claude",
+        handle: "claude",
+        configWorkspaceId: ws.id,
+      });
+      kernel.chat.setConversationMembers("channel", ch.id, [{ agentId: agent.id }]);
+
+      // Seed a stale provider session ID
+      kernel.chat.upsertAgentSession({
+        agentId: agent.id,
+        conversationType: "channel",
+        conversationId: ch.id,
+        providerSessionId: "old-missing-id",
+        status: "idle",
+      });
+
+      await kernel.orchestrator.sendMessage({
+        orgId: org.id,
+        conversationType: "channel",
+        conversationId: ch.id,
+        senderId: user.id,
+        body: "hello",
+      });
+      expect(await kernel.orchestrator.waitForIdle(2_000)).toBe(true);
+
+      const msgs = kernel.chat.listMessages("channel", ch.id);
+      expect(msgs.some((m) => m.body === "RECOVERED:hello:RES=")).toBe(true);
+      expect(kernel.chat.getAgentSession(agent.id, "channel", ch.id)?.providerSessionId).toBe(
+        "fresh_sess_99",
+      );
+
+      // Ordinary transient error must NOT wipe the valid provider session ID!
+      await kernel.orchestrator.sendMessage({
+        orgId: org.id,
+        conversationType: "channel",
+        conversationId: ch.id,
+        senderId: user.id,
+        body: "TRANSIENT_ERR",
+      });
+      expect(await kernel.orchestrator.waitForIdle(2_000)).toBe(true);
+      expect(kernel.chat.getAgentSession(agent.id, "channel", ch.id)?.providerSessionId).toBe(
+        "fresh_sess_99",
+      );
+    } finally {
+      await kernel.shutdown();
+      try {
+        unlinkSync(mockScript);
+      } catch {
+        // ignore
+      }
     }
   });
 });

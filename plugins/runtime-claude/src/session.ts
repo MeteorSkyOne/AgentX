@@ -97,9 +97,11 @@ export class ClaudePersistentSession implements AgentSessionHandle {
   private readonly interruptTimeoutMs: number;
   private readonly onRecycle: () => Promise<void>;
   private readonly eventQueue: RuntimeEvent[] = [];
+  private readonly closeAbort = new AbortController();
   private eventWaiter: (() => void) | null = null;
   private turnDone = false;
   private interruptSent = false;
+  private activeSendPromise: Promise<void> | null = null;
   private readonly pendingControls = new Map<string, Record<string, unknown>>();
 
   constructor(managed: ManagedProcess, options: ClaudeSessionOptions) {
@@ -133,8 +135,21 @@ export class ClaudePersistentSession implements AgentSessionHandle {
     }
   }
 
-  async send(input: RuntimeInput, signal?: AbortSignal): Promise<void> {
-    if (signal?.aborted) {
+  send(input: RuntimeInput, signal?: AbortSignal): Promise<void> {
+    const combinedSignal = signal
+      ? AbortSignal.any([signal, this.closeAbort.signal])
+      : this.closeAbort.signal;
+    const promise = this.runTurn(input, combinedSignal).finally(() => {
+      if (this.activeSendPromise === promise) {
+        this.activeSendPromise = null;
+      }
+    });
+    this.activeSendPromise = promise;
+    return promise;
+  }
+
+  private async runTurn(input: RuntimeInput, signal: AbortSignal): Promise<void> {
+    if (signal.aborted) {
       this.pushEvent({ type: "canceled" });
       return;
     }
@@ -143,7 +158,7 @@ export class ClaudePersistentSession implements AgentSessionHandle {
     try {
       releaseTurn = await this.managed.acquireTurn(signal);
     } catch (err) {
-      if (signal?.aborted) {
+      if (signal.aborted) {
         this.pushEvent({ type: "canceled" });
       } else {
         this.pushEvent({
@@ -158,7 +173,7 @@ export class ClaudePersistentSession implements AgentSessionHandle {
     this.interruptSent = false;
 
     try {
-      if (signal?.aborted) {
+      if (signal.aborted) {
         this.pushEvent({ type: "canceled" });
         return;
       }
@@ -176,7 +191,7 @@ export class ClaudePersistentSession implements AgentSessionHandle {
           return;
         }
         if (read.kind === "eof") {
-          if (signal?.aborted) {
+          if (signal.aborted) {
             this.pushEvent({ type: "canceled" });
           } else {
             this.pushEvent({
@@ -199,11 +214,14 @@ export class ClaudePersistentSession implements AgentSessionHandle {
           this.pendingControls.set(parsed.controlRequestId, parsed.controlToolInput ?? {});
         }
         if (parsed.event) {
+          if (parsed.event.type === "failed" && parsed.event.staleSession) {
+            await this.onRecycle();
+          }
           this.pushEvent(parsed.event);
         }
       }
     } catch (err) {
-      if (signal?.aborted) {
+      if (signal.aborted) {
         await this.cancelActiveTurnAndSynchronize();
       } else {
         this.pushEvent({
@@ -281,10 +299,19 @@ export class ClaudePersistentSession implements AgentSessionHandle {
   }
 
   async close(): Promise<void> {
+    if (!this.closeAbort.signal.aborted) {
+      this.closeAbort.abort(new Error("Claude session closed"));
+    }
     this.turnDone = true;
     const w = this.eventWaiter;
     this.eventWaiter = null;
     w?.();
+    if (this.activeSendPromise) {
+      await Promise.race([
+        this.activeSendPromise.catch(() => {}),
+        Bun.sleep(this.interruptTimeoutMs + 500),
+      ]);
+    }
   }
 
   async respondToInputRequest(questionId: string, answer: string): Promise<void> {

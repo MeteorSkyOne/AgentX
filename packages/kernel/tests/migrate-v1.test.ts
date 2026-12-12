@@ -156,9 +156,9 @@ describe("migrateV1Core (RFC-002 TDD)", () => {
       const v1NamedAsWal = `${walBaseTarget}-wal`;
       createV1FixtureDb(v1NamedAsWal);
       try {
-        expect(() => migrateV1DatabaseFile({ v1Path: v1NamedAsWal, toPath: walBaseTarget })).toThrow(
-          /conflict|same file|auxiliary/i,
-        );
+        expect(() =>
+          migrateV1DatabaseFile({ v1Path: v1NamedAsWal, toPath: walBaseTarget }),
+        ).toThrow(/conflict|same file|auxiliary/i);
         expect(existsSync(v1NamedAsWal)).toBe(true);
       } finally {
         for (const p of [v1NamedAsWal, walBaseTarget, `${walBaseTarget}-shm`]) {

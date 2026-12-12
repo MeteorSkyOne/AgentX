@@ -1,9 +1,12 @@
 import type {
   Agent,
+  AgentGoal,
+  AgentPlan,
   AgentSessionHandle,
   ConversationType,
   InputRequestOption,
   Message,
+  ProcessItem,
 } from "@agentx/protocol";
 import type { ChatService } from "./chat.ts";
 import type { ResolvedConversationMember } from "./chat-records.ts";
@@ -41,12 +44,20 @@ export interface QueuedPrompt {
   member: ResolvedConversationMember;
 }
 
-export interface ActiveRun {
+export interface ActiveRunView {
   runId: string;
   agentId: string;
-  orgId: string;
   conversationType: ConversationType;
   conversationId: string;
+  text: string;
+  thinking: string;
+  process: ProcessItem[];
+  goal?: AgentGoal;
+  plan?: AgentPlan;
+}
+
+export interface ActiveRun extends ActiveRunView {
+  orgId: string;
   abortController: AbortController;
   session?: AgentSessionHandle;
 }

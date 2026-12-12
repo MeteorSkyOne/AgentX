@@ -4,6 +4,7 @@ import type { ChatService } from "./chat.ts";
 import type { ResolvedConversationMember } from "./chat-records.ts";
 import {
   type ActiveRun,
+  type ActiveRunView,
   isAgentEnabled,
   type PendingInputRequestView,
   type PendingQuestion,
@@ -15,7 +16,7 @@ import {
 import { runAgentTurn } from "./orchestrator-runner.ts";
 import type { CommandRegistry, RuntimeRegistry } from "./registries.ts";
 
-export type { PendingInputRequestView, SendMessageInput };
+export type { ActiveRunView, PendingInputRequestView, SendMessageInput };
 
 export class OrchestratorService {
   private readonly engine: PluginEngine;
@@ -58,7 +59,7 @@ export class OrchestratorService {
     }
   }
 
-  async cancelAllRuns(): Promise<number> {
+  async cancelAllRuns(timeoutMs = 300): Promise<number> {
     this.quiesce();
     let canceled = 0;
     const interrupts: Promise<void>[] = [];
@@ -69,7 +70,9 @@ export class OrchestratorService {
       }
       canceled++;
     }
-    await Promise.allSettled(interrupts);
+    if (interrupts.length > 0) {
+      await Promise.race([Promise.allSettled(interrupts), Bun.sleep(Math.max(10, timeoutMs))]);
+    }
     return canceled;
   }
 
@@ -119,6 +122,26 @@ export class OrchestratorService {
     }
 
     return message;
+  }
+
+  listActiveRuns(conversationType: ConversationType, conversationId: string): ActiveRunView[] {
+    const result: ActiveRunView[] = [];
+    for (const run of this.activeRuns.values()) {
+      if (run.conversationType === conversationType && run.conversationId === conversationId) {
+        result.push({
+          runId: run.runId,
+          agentId: run.agentId,
+          conversationType: run.conversationType,
+          conversationId: run.conversationId,
+          text: run.text,
+          thinking: run.thinking,
+          process: [...run.process],
+          goal: run.goal,
+          plan: run.plan,
+        });
+      }
+    }
+    return result;
   }
 
   listPendingInputRequests(
@@ -308,6 +331,9 @@ export class OrchestratorService {
       orgId: message.orgId,
       conversationType: message.conversationType,
       conversationId: message.conversationId,
+      text: "",
+      thinking: "",
+      process: [],
       abortController: new AbortController(),
     };
     this.activeRuns.set(key, activeRun);
