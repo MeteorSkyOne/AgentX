@@ -1,13 +1,15 @@
 import type { PluginEngine } from "@agentx/core";
-import type {
-  Agent,
-  AgentGoal,
-  AgentPlan,
-  AgentSessionHandle,
-  ConversationType,
-  InputRequestOption,
-  Message,
-  ProcessItem,
+import {
+  type Agent,
+  type AgentGoal,
+  type AgentPlan,
+  type AgentSessionHandle,
+  type ConversationType,
+  IdPrefix,
+  type InputRequestOption,
+  type Message,
+  newId,
+  type ProcessItem,
 } from "@agentx/protocol";
 import type { ChatService } from "./chat.ts";
 import type { ResolvedConversationMember } from "./chat-records.ts";
@@ -57,6 +59,7 @@ export interface ActiveRun extends ActiveRunView {
   messageId: string;
   abortController: AbortController;
   runEndedAbort: AbortController;
+  recycledForSteerRecovery?: boolean;
   terminalEmitted: boolean;
   terminalStatus?: "completed" | "canceled" | "failed";
   session?: AgentSessionHandle;
@@ -139,6 +142,41 @@ export function resolveRunWorkspaces(
 
 export function isAgentEnabled(agent: Agent): boolean {
   return agent.flags.enabled;
+}
+
+export function createActiveRun(message: Message, member: ResolvedConversationMember): ActiveRun {
+  return {
+    runId: newId(IdPrefix.run),
+    agentId: member.agent.id,
+    orgId: message.orgId,
+    messageId: message.id,
+    conversationType: message.conversationType,
+    conversationId: message.conversationId,
+    text: "",
+    thinking: "",
+    process: [],
+    abortController: new AbortController(),
+    runEndedAbort: new AbortController(),
+    terminalEmitted: false,
+  };
+}
+
+export async function cancelRunTargets(
+  targets: ActiveRun[],
+  reason: string,
+  timeoutMs: number,
+): Promise<number> {
+  const interrupts: Promise<void>[] = [];
+  for (const run of targets) {
+    run.abortController.abort(new Error(reason));
+    if (run.session?.interrupt) {
+      interrupts.push(run.session.interrupt().catch(() => {}));
+    }
+  }
+  if (interrupts.length > 0) {
+    await Promise.race([Promise.allSettled(interrupts), Bun.sleep(Math.max(10, timeoutMs))]);
+  }
+  return targets.length;
 }
 
 export function buildActiveRunViews(

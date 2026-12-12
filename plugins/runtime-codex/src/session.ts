@@ -47,6 +47,7 @@ export class CodexPersistentSession implements AgentSessionHandle {
   private activeTurnId = "";
   private turnDone = false;
   private interruptSent = false;
+  private recycledForSteer = false;
   private activeSendPromise: Promise<void> | null = null;
   private lastGoal: AgentGoal | null = null;
 
@@ -120,6 +121,7 @@ export class CodexPersistentSession implements AgentSessionHandle {
       if (err instanceof JsonRpcError) {
         throw err;
       }
+      this.recycledForSteer = true;
       await this.onRecycle().catch(() => {});
       const detail = err instanceof Error ? err.message : String(err);
       throw new RuntimeSteerUncertainError(`Codex steer delivery uncertain: ${detail}`);
@@ -162,6 +164,7 @@ export class CodexPersistentSession implements AgentSessionHandle {
 
     this.turnDone = false;
     this.interruptSent = false;
+    this.recycledForSteer = false;
     this.activeTurnId = "";
     let turnStartSent = false;
 
@@ -235,6 +238,7 @@ export class CodexPersistentSession implements AgentSessionHandle {
         await this.cancelActiveTurnAndSynchronize(turnStartSent);
         return;
       }
+      if (this.activeTurnId) this.pushEvent({ type: "steer_ready" });
 
       while (!this.turnDone) {
         const read = await this.rpc.nextNotification(signal);
@@ -243,7 +247,7 @@ export class CodexPersistentSession implements AgentSessionHandle {
           return;
         }
         if (read.kind === "eof") {
-          if (signal.aborted) {
+          if (signal.aborted || this.recycledForSteer) {
             this.pushEvent({ type: "canceled" });
           } else {
             const detail = this.rpc.stderrText

@@ -98,6 +98,9 @@ export const RuntimeEventSchema = z.discriminatedUnion("type", [
     staleSession: z.boolean().optional(),
   }),
   z.object({
+    type: z.literal("steer_ready"),
+  }),
+  z.object({
     type: z.literal("canceled"),
   }),
 ]);
@@ -120,6 +123,11 @@ export interface AgentSessionHandle {
   close(): Promise<void>;
   respondToInputRequest(questionId: string, answer: string): Promise<void>;
   canSteer?(): boolean;
+  /**
+   * Injects a follow-up prompt into the currently active turn. Implementations MUST honor `signal`
+   * and throw `RuntimeSteerUncertainError` (after recycling the session/process) if the request
+   * times out, is aborted after dispatch, or loses transport before an explicit acknowledgment.
+   */
   steer?(input: RuntimeInput, signal?: AbortSignal): Promise<void>;
   interrupt?(): Promise<void>;
   stopSubagent?(toolCallId: string): Promise<void>;

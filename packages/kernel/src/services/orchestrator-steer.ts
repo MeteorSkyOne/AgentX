@@ -59,11 +59,13 @@ export async function performSteerQueuedPrompt(params: {
   const key = item.key;
 
   let steerDispatched = false;
+  let targetRun: ActiveRun | undefined;
   let targetSession: ActiveRun["session"];
   const steerAbort = new AbortController();
   let hardTimer: ReturnType<typeof setTimeout> | undefined;
   let graceTimer: ReturnType<typeof setTimeout> | undefined;
   let runEndedSignal: AbortSignal | undefined;
+  const settleGraceMs = Math.min(300, Math.max(120, steerGraceAfterRunEndMs));
 
   const onShutdown = () => {
     if (!steerAbort.signal.aborted) {
@@ -124,6 +126,7 @@ export async function performSteerQueuedPrompt(params: {
       throw new QueuedPromptNotSteerableError("Active run ended before steer could be delivered");
     }
 
+    targetRun = currentRun;
     targetSession = session;
     runEndedSignal = currentRun.runEndedAbort.signal;
     if (shutdownSignal.aborted) {
@@ -139,6 +142,11 @@ export async function performSteerQueuedPrompt(params: {
     if (steerTimeoutMs > 0) {
       hardTimer = setTimeout(() => {
         if (!steerAbort.signal.aborted) {
+          // Mark BEFORE aborting so the subprocess recycle triggered by steerAbort is NEVER
+          // misclassified as a normal run.failed that wipes subsequent queued prompts.
+          if (targetRun && !targetRun.terminalEmitted) {
+            targetRun.recycledForSteerRecovery = true;
+          }
           steerAbort.abort(new Error(`Steer timed out after ${steerTimeoutMs}ms`));
         }
       }, steerTimeoutMs);
@@ -146,7 +154,11 @@ export async function performSteerQueuedPrompt(params: {
     }
 
     steerDispatched = true;
-    await session.steer({ prompt: promptCtx.prompt, attachments: [] }, steerAbort.signal);
+    await awaitSteerBounded(
+      session.steer({ prompt: promptCtx.prompt, attachments: [] }, steerAbort.signal),
+      steerAbort.signal,
+      settleGraceMs,
+    );
 
     queue.recordDeliveredMessage(item.message.id);
     queue.completeSteer(item.queueId);
@@ -155,15 +167,23 @@ export async function performSteerQueuedPrompt(params: {
       err instanceof RuntimeSteerUncertainError || (steerDispatched && steerAbort.signal.aborted);
     if (deliveryUnknown) {
       // Delivery outcome is unknown after writing steer RPC: preserve message, DO NOT re-execute
-      // automatically (avoids duplicate side effects), close/recycle session, and advance next item.
+      // automatically (avoids duplicate side effects), isolate old run/session, and advance next item.
+      if (targetRun && !targetRun.terminalEmitted) {
+        targetRun.recycledForSteerRecovery = true;
+        if (!targetRun.abortController.signal.aborted) {
+          targetRun.abortController.abort(new Error("Session recycled after uncertain steer"));
+        }
+      }
       queue.recordDeliveredMessage(item.message.id);
       queue.removeUncertainSteer(item.queueId);
       if (targetSession?.isAlive()) {
-        await targetSession.close().catch(() => {});
+        await Promise.race([targetSession.close().catch(() => {}), Bun.sleep(settleGraceMs)]);
       }
-    } else {
-      queue.abortSteer(item.queueId);
+      if (err instanceof RuntimeSteerUncertainError) throw err;
+      const detail = err instanceof Error ? err.message : String(err);
+      throw new RuntimeSteerUncertainError(`Steer delivery uncertain: ${detail}`);
     }
+    queue.abortSteer(item.queueId);
     throw err;
   } finally {
     if (hardTimer !== undefined) clearTimeout(hardTimer);
@@ -171,6 +191,64 @@ export async function performSteerQueuedPrompt(params: {
     shutdownSignal.removeEventListener("abort", onShutdown);
     runEndedSignal?.removeEventListener("abort", onRunEnded);
   }
+}
+
+/**
+ * Awaits a runtime `steer()` promise with a bounded post-abort escape hatch so uncooperative
+ * third-party runtimes that ignore `AbortSignal` cannot permanently wedge the queue, while
+ * cooperative runtimes (Codex/Pi) still finish subprocess recycle cleanly before returning.
+ */
+async function awaitSteerBounded(
+  steerPromise: Promise<void>,
+  signal: AbortSignal,
+  settleGraceMs: number,
+): Promise<void> {
+  // Suppress unhandled rejection if an uncooperative steerPromise settles after we escape.
+  void steerPromise.catch(() => {});
+
+  return new Promise<void>((resolve, reject) => {
+    let settled = false;
+    let escapeTimer: ReturnType<typeof setTimeout> | undefined;
+
+    const cleanup = () => {
+      if (escapeTimer !== undefined) clearTimeout(escapeTimer);
+      signal.removeEventListener("abort", onAbort);
+    };
+
+    const startEscapeTimer = () => {
+      if (settled || escapeTimer !== undefined) return;
+      escapeTimer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        const reason = signal.reason instanceof Error ? signal.reason.message : "Steer aborted";
+        reject(new RuntimeSteerUncertainError(`Runtime ignored steer abort: ${reason}`));
+      }, settleGraceMs);
+      escapeTimer.unref?.();
+    };
+
+    const onAbort = () => startEscapeTimer();
+    if (signal.aborted) {
+      startEscapeTimer();
+    } else {
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+
+    steerPromise.then(
+      () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve();
+      },
+      (err: unknown) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(err);
+      },
+    );
+  });
 }
 
 export async function performDeleteQueuedPrompt(params: {
@@ -189,7 +267,7 @@ export async function performDeleteQueuedPrompt(params: {
   if (isDbClosed()) return;
 
   const msgId = removed.message.id;
-  if (queue.isMessageDelivered(msgId)) return;
+  if (removed.deliveredBySibling || queue.isMessageDelivered(msgId)) return;
   if (queue.hasMessageReference(msgId)) return;
   for (const run of activeRuns.values()) {
     if (run.messageId === msgId) return;

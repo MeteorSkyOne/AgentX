@@ -18,6 +18,7 @@ interface ControlledTurn {
   steered: string[];
   resolveTurn: (outcome: "completed" | "failed" | "canceled", text?: string) => void;
   emitDelta: (text: string) => void;
+  emitSteerReady: () => void;
   setSteerable: (ready: boolean) => void;
   setSteerGate: (fn: ((input: RuntimeInput, signal?: AbortSignal) => Promise<void>) | null) => void;
   setInterruptDelayMs: (ms: number) => void;
@@ -98,6 +99,9 @@ function createControlledRuntime(
               resolveTurn: finish,
               emitDelta: (text) => {
                 push({ type: "delta", text });
+              },
+              emitSteerReady: () => {
+                push({ type: "steer_ready" } as RuntimeEvent);
               },
               setSteerable: (ready) => {
                 steerable = ready;
@@ -1105,6 +1109,285 @@ describe("M2 Batch 3a: Orchestrator Steer & Queue Management (TDD)", () => {
       slowTurn2.resolveTurn("completed", "slow-2-done");
       expect(await kernel.orchestrator.waitForIdle(2_000)).toBe(true);
       uReady();
+    } finally {
+      await kernel.shutdown();
+      rmSync(wsDir, { recursive: true, force: true });
+    }
+  });
+
+  test("M2 Batch 3a R2 fixes: uncooperative steer runtime escapes bounded timeout, delivered sibling survives >10k deliveries, and cross-turn steer_ready re-broadcasts", async () => {
+    const wsDir = mkdtempSync(join(tmpdir(), "agentx-steer-r2-ws-"));
+    const rtA = createControlledRuntime("rtA", { supportsSteer: true, initialSteerable: true });
+    const rtB = createControlledRuntime("rtB", { supportsSteer: true, initialSteerable: true });
+    const rtSlow = createControlledRuntime("rtSlow", {
+      supportsSteer: true,
+      initialSteerable: false,
+    });
+    const kernel = createKernel({
+      dbPath: ":memory:",
+      setupToken: "tok-steer-r2",
+      steerTimeoutMs: 100,
+      steerGraceAfterRunEndMs: 60,
+    });
+    kernel.runtimes.register(rtA.provider);
+    kernel.runtimes.register(rtB.provider);
+    kernel.runtimes.register(rtSlow.provider);
+
+    try {
+      await kernel.start();
+      const { user, org, token } = await kernel.auth.setupAdmin({
+        setupToken: "tok-steer-r2",
+        username: "admin",
+        displayName: "Admin",
+        password: "password123",
+      });
+      const ws = kernel.chat.createWorkspace({
+        orgId: org.id,
+        name: "WS",
+        path: wsDir,
+        createdBy: user.id,
+      });
+      const prj = kernel.chat.createProject({
+        orgId: org.id,
+        name: "Prj",
+        workspaceId: ws.id,
+        createdBy: user.id,
+      });
+      const botA = kernel.chat.createAgent({
+        orgId: org.id,
+        kind: "rtA",
+        name: "BotA",
+        handle: "bota",
+        configWorkspaceId: ws.id,
+      });
+      const botB = kernel.chat.createAgent({
+        orgId: org.id,
+        kind: "rtB",
+        name: "BotB",
+        handle: "botb",
+        configWorkspaceId: ws.id,
+      });
+      const botSlow = kernel.chat.createAgent({
+        orgId: org.id,
+        kind: "rtSlow",
+        name: "BotSlow",
+        handle: "botslow",
+        configWorkspaceId: ws.id,
+      });
+      const authHdr = { authorization: `Bearer ${token}`, "content-type": "application/json" };
+
+      // 1. P2 #1: Uncooperative runtime ignoring AbortSignal during steer() MUST still unblock in bounded time (HTTP 504),
+      // isolate old run, preserve message without re-execution, dispatch NEXT, and ignore late resolve!
+      const chUncoop = kernel.chat.createChannel({
+        orgId: org.id,
+        projectId: prj.id,
+        type: "text",
+        name: "uncoop",
+      });
+      kernel.chat.setConversationMembers("channel", chUncoop.id, [{ agentId: botA.id }]);
+
+      await kernel.orchestrator.sendMessage({
+        orgId: org.id,
+        conversationType: "channel",
+        conversationId: chUncoop.id,
+        senderId: user.id,
+        body: "uncoop-base",
+      });
+      const baseTurn = await rtA.waitForTurn(0);
+      let releaseLateSteer!: () => void;
+      let sawSignalAborted = false;
+      baseTurn.setSteerGate(
+        (_input, signal) =>
+          new Promise<void>((resolve) => {
+            signal?.addEventListener("abort", () => {
+              sawSignalAborted = true;
+            });
+            // Intentionally ignore signal to simulate an uncooperative third-party runtime!
+            releaseLateSteer = resolve;
+          }),
+      );
+      const uncoopMsg = await kernel.orchestrator.sendMessage({
+        orgId: org.id,
+        conversationType: "channel",
+        conversationId: chUncoop.id,
+        senderId: user.id,
+        body: "UNCOOP_STEER",
+      });
+      await kernel.orchestrator.sendMessage({
+        orgId: org.id,
+        conversationType: "channel",
+        conversationId: chUncoop.id,
+        senderId: user.id,
+        body: "UNCOOP_NEXT",
+      });
+      const uq = kernel.orchestrator.listQueuedPrompts("channel", chUncoop.id);
+      const t0 = Date.now();
+      const resUncoop = await kernel.httpApp.request(
+        `/api/core/conversations/channel/${chUncoop.id}/queue/${uq[0]?.queueId}/steer`,
+        { method: "POST", headers: authHdr },
+      );
+      const elapsed = Date.now() - t0;
+      expect(resUncoop.status).toBe(504);
+      expect(sawSignalAborted).toBe(true);
+      expect(elapsed).toBeLessThan(800);
+
+      // Next dispatched turn MUST be UNCOOP_NEXT (NOT UNCOOP_STEER), even though old run died due to steer recovery!
+      const nextTurn = await rtA.waitForTurn(1);
+      expect(nextTurn.prompt).toBe("UNCOOP_NEXT");
+      // Late resolution of old uncooperative steer promise MUST NOT corrupt anything.
+      releaseLateSteer();
+      await Bun.sleep(15);
+      nextTurn.resolveTurn("completed", "uncoop-next-done");
+      expect(await kernel.orchestrator.waitForIdle(2_000)).toBe(true);
+      expect(
+        kernel.chat.listMessages("channel", chUncoop.id).some((m) => m.id === uncoopMsg.id),
+      ).toBe(true);
+
+      // 2. P2 #2: Sibling delivered-message protection MUST NOT evict after >10,000 other deliveries!
+      const { PromptQueueManager } = await import("../src/services/orchestrator-queue.ts");
+      const qm = new PromptQueueManager(kernel.engine);
+      const chEvict = kernel.chat.createChannel({
+        orgId: org.id,
+        projectId: prj.id,
+        type: "text",
+        name: "evict",
+      });
+      kernel.chat.setConversationMembers("channel", chEvict.id, [
+        { agentId: botA.id },
+        { agentId: botB.id },
+      ]);
+      const resolvedMembers = kernel.chat.resolveConversationMembers("channel", chEvict.id);
+      const pivotMsg = kernel.chat.createMessage({
+        orgId: org.id,
+        conversationType: "channel",
+        conversationId: chEvict.id,
+        senderType: "user",
+        senderId: user.id,
+        body: "PIVOT_SURVIVES_10K",
+      });
+      const mA = resolvedMembers[0];
+      const mB = resolvedMembers[1];
+      if (!mA || !mB) throw new Error("missing members");
+      const itemA = qm.enqueue(`channel:${chEvict.id}:${mA.agent.id}`, pivotMsg, mA, true);
+      const itemB = qm.enqueue(`channel:${chEvict.id}:${mB.agent.id}`, pivotMsg, mB, true);
+      qm.beginSteer("channel", chEvict.id, itemA.queueId);
+      qm.recordDeliveredMessage(pivotMsg.id);
+      qm.completeSteer(itemA.queueId);
+      // Simulate 10,500 unrelated message deliveries while itemB is still waiting in queue!
+      for (let i = 0; i < 10_500; i++) {
+        qm.recordDeliveredMessage(`msg_other_${i}`);
+      }
+      const removedB = qm.deleteById("channel", chEvict.id, itemB.queueId);
+      expect(removedB.deliveredBySibling || qm.isMessageDelivered(pivotMsg.id)).toBe(true);
+
+      // Also verify live Kernel case where Agent A is IDLE (starts immediately) while Agent B is BUSY (queues):
+      // deleting Agent B's queued item MUST preserve the shared message in SQLite!
+      await kernel.orchestrator.sendMessage({
+        orgId: org.id,
+        conversationType: "channel",
+        conversationId: chEvict.id,
+        senderId: user.id,
+        body: "@botb busy-b",
+      });
+      const bBusy = await rtB.waitForTurn(0);
+      const sharedDirect = await kernel.orchestrator.sendMessage({
+        orgId: org.id,
+        conversationType: "channel",
+        conversationId: chEvict.id,
+        senderId: user.id,
+        body: "SHARED_DIRECT_A_QUEUED_B",
+      });
+      const aDirect = await rtA.waitForTurn(2);
+      aDirect.resolveTurn("completed", "a-direct-done");
+      await Bun.sleep(15);
+      const evictQ = kernel.orchestrator.listQueuedPrompts("channel", chEvict.id);
+      expect(evictQ).toHaveLength(1);
+      const delShared = await kernel.httpApp.request(
+        `/api/core/conversations/channel/${chEvict.id}/queue/${evictQ[0]?.queueId}`,
+        { method: "DELETE", headers: authHdr },
+      );
+      expect(delShared.status).toBe(200);
+      expect(
+        kernel.chat.listMessages("channel", chEvict.id).some((m) => m.id === sharedDirect.id),
+      ).toBe(true);
+      bBusy.resolveTurn("completed", "b-busy-done");
+      expect(await kernel.orchestrator.waitForIdle(2_000)).toBe(true);
+
+      // 3. P2 #3: Cross-turn canSteer re-broadcast + immediate steer_ready before any delta!
+      const chCross = kernel.chat.createChannel({
+        orgId: org.id,
+        projectId: prj.id,
+        type: "text",
+        name: "cross-ready",
+      });
+      kernel.chat.setConversationMembers("channel", chCross.id, [{ agentId: botSlow.id }]);
+
+      const crossEvents: Array<{ queueId: string; body: string; canSteer: boolean }> = [];
+      const uCross = kernel.engine.events.subscribe("queue.added", "test-cross-ready", (p) => {
+        const rec = p as {
+          conversationId?: string;
+          queueId: string;
+          body: string;
+          canSteer: boolean;
+        };
+        if (rec.conversationId === chCross.id) {
+          crossEvents.push({ queueId: rec.queueId, body: rec.body, canSteer: rec.canSteer });
+        }
+      });
+
+      await kernel.orchestrator.sendMessage({
+        orgId: org.id,
+        conversationType: "channel",
+        conversationId: chCross.id,
+        senderId: user.id,
+        body: "run1",
+      });
+      const slow1 = await rtSlow.waitForTurn(0);
+      await kernel.orchestrator.sendMessage({
+        orgId: org.id,
+        conversationType: "channel",
+        conversationId: chCross.id,
+        senderId: user.id,
+        body: "second",
+      });
+      await kernel.orchestrator.sendMessage({
+        orgId: org.id,
+        conversationType: "channel",
+        conversationId: chCross.id,
+        senderId: user.id,
+        body: "third",
+      });
+
+      // Run 1 becomes steerable via steer_ready (NO delta needed!)
+      slow1.setSteerable(true);
+      slow1.emitSteerReady();
+      await Bun.sleep(20);
+      const thirdTrueRun1 = crossEvents.filter((e) => e.body === "third" && e.canSteer).length;
+      expect(thirdTrueRun1).toBe(1);
+
+      // Cancel Run 1 -> Run 2 ("second") starts with initialSteerable = false!
+      const cancelR = await kernel.orchestrator.cancelRun("channel", chCross.id);
+      expect(cancelR).toBe(1);
+      const slow2 = await rtSlow.waitForTurn(1);
+      expect(slow2.prompt).toBe("second");
+      // Snapshot during Run 2 startup sees third.canSteer === false
+      const midSnap = kernel.orchestrator.listQueuedPrompts("channel", chCross.id);
+      expect(midSnap).toHaveLength(1);
+      expect(midSnap[0]?.body).toBe("third");
+      expect(midSnap[0]?.canSteer).toBe(false);
+
+      // Run 2 becomes steerable via steer_ready (before any delta!) -> MUST re-broadcast queue.added(canSteer: true) for third!
+      slow2.setSteerable(true);
+      slow2.emitSteerReady();
+      await Bun.sleep(20);
+      const thirdTrueAfterRun2 = crossEvents.filter((e) => e.body === "third" && e.canSteer).length;
+      expect(thirdTrueAfterRun2).toBe(2);
+
+      slow2.resolveTurn("completed", "second-done");
+      const slow3 = await rtSlow.waitForTurn(2);
+      slow3.resolveTurn("completed", "third-done");
+      expect(await kernel.orchestrator.waitForIdle(2_000)).toBe(true);
+      uCross();
     } finally {
       await kernel.shutdown();
       rmSync(wsDir, { recursive: true, force: true });

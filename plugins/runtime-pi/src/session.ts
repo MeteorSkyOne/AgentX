@@ -52,6 +52,7 @@ export class PiPersistentSession implements AgentSessionHandle {
   private phase: PiTurnPhase = "idle";
   private turnDone = false;
   private interruptSent = false;
+  private recycledForSteer = false;
   private activeSendPromise: Promise<void> | null = null;
 
   constructor(managed: ManagedProcess, rpc: PiRpcClient, options: PiSessionOptions) {
@@ -117,6 +118,7 @@ export class PiPersistentSession implements AgentSessionHandle {
       if (err instanceof PiRpcError) {
         throw err;
       }
+      this.recycledForSteer = true;
       await this.opts.onRecycle().catch(() => {});
       const detail = err instanceof Error ? err.message : String(err);
       throw new RuntimeSteerUncertainError(`pi steer delivery uncertain: ${detail}`);
@@ -173,6 +175,7 @@ export class PiPersistentSession implements AgentSessionHandle {
 
     this.turnDone = false;
     this.interruptSent = false;
+    this.recycledForSteer = false;
     this.phase = "preparing";
 
     try {
@@ -289,6 +292,7 @@ export class PiPersistentSession implements AgentSessionHandle {
       await this.finishTurn(state, earlySettled.aborted);
       return;
     }
+    this.pushEvent({ type: "steer_ready" });
 
     while (!this.turnDone) {
       const read = await this.rpc.nextEvent(signal);
@@ -298,7 +302,7 @@ export class PiPersistentSession implements AgentSessionHandle {
       }
       if (read.kind === "eof") {
         this.pushEvent(
-          signal.aborted
+          signal.aborted || this.recycledForSteer
             ? { type: "canceled" }
             : { type: "failed", error: this.exitDetail("pi exited before completing turn") },
         );

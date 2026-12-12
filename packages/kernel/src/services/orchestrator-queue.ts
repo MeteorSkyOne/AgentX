@@ -23,7 +23,8 @@ export interface QueuedPrompt {
   member: ResolvedConversationMember;
   createdAt: number;
   steering: boolean;
-  canSteerNotified: boolean;
+  canSteerNotifiedRunId: string | null;
+  deliveredBySibling: boolean;
 }
 
 export interface QueuedPromptView {
@@ -39,34 +40,41 @@ export interface QueuedPromptView {
 
 export type QueueRemoveStatus = "dispatched" | "steered" | "canceled";
 
-const MAX_DELIVERED_MESSAGE_IDS = 10_000;
-
 /**
  * Manages per-(conversation, agent) FIFO prompt queues with in-flight steer locking,
- * scope validation, delivered-message retention, and ordered `queue.added`/`queue.removed` events.
+ * scope validation, sibling-scoped delivered-message retention, and ordered `queue.added`/`queue.removed` events.
  */
 export class PromptQueueManager {
   private readonly queues = new Map<string, QueuedPrompt[]>();
   private readonly byId = new Map<string, QueuedPrompt>();
-  private readonly deliveredMessageIds = new Set<string>();
+  private readonly byMessageId = new Map<string, Set<QueuedPrompt>>();
   private readonly engine: PluginEngine;
 
   constructor(engine: PluginEngine) {
     this.engine = engine;
   }
 
+  /**
+   * Marks every still-queued sibling item referencing `messageId` as delivered so deleting
+   * remaining sibling queue items will never erase the already-consumed user message from SQLite.
+   * Lifecycle is bound to the queued siblings themselves (zero fixed-size eviction, zero leak).
+   */
   recordDeliveredMessage(messageId: string): void {
     if (!messageId) return;
-    if (this.deliveredMessageIds.has(messageId)) return;
-    this.deliveredMessageIds.add(messageId);
-    if (this.deliveredMessageIds.size > MAX_DELIVERED_MESSAGE_IDS) {
-      const oldest = this.deliveredMessageIds.values().next().value;
-      if (oldest !== undefined) this.deliveredMessageIds.delete(oldest);
+    const siblings = this.byMessageId.get(messageId);
+    if (!siblings) return;
+    for (const item of siblings) {
+      item.deliveredBySibling = true;
     }
   }
 
   isMessageDelivered(messageId: string): boolean {
-    return this.deliveredMessageIds.has(messageId);
+    const siblings = this.byMessageId.get(messageId);
+    if (!siblings) return false;
+    for (const item of siblings) {
+      if (item.deliveredBySibling) return true;
+    }
+    return false;
   }
 
   enqueue(
@@ -74,6 +82,7 @@ export class PromptQueueManager {
     message: Message,
     member: ResolvedConversationMember,
     canSteer: boolean,
+    activeRunId?: string,
   ): QueuedPrompt {
     const item: QueuedPrompt = {
       queueId: newId(IdPrefix.queue),
@@ -82,27 +91,38 @@ export class PromptQueueManager {
       member,
       createdAt: Date.now(),
       steering: false,
-      canSteerNotified: canSteer,
+      canSteerNotifiedRunId: canSteer && activeRunId ? activeRunId : null,
+      deliveredBySibling: false,
     };
     const list = this.queues.get(key) ?? [];
     list.push(item);
     this.queues.set(key, list);
     this.byId.set(item.queueId, item);
+    let msgSet = this.byMessageId.get(message.id);
+    if (!msgSet) {
+      msgSet = new Set<QueuedPrompt>();
+      this.byMessageId.set(message.id, msgSet);
+    }
+    msgSet.add(item);
     this.emitAdded(item, canSteer);
     return item;
   }
 
   /**
    * Re-emits idempotent `queue.added` updates for queued items on `key` whose `canSteer`
-   * flipped from `false` to `true` once the runtime session became ready.
+   * flipped to `true` for the current `activeRunId` once the runtime session became ready.
    */
-  notifySteerReady(key: string, computeCanSteer: (item: QueuedPrompt) => boolean): void {
+  notifySteerReady(
+    key: string,
+    activeRunId: string,
+    computeCanSteer: (item: QueuedPrompt) => boolean,
+  ): void {
     const list = this.queues.get(key);
     if (!list || list.length === 0) return;
     for (const item of list) {
-      if (item.canSteerNotified) continue;
+      if (item.canSteerNotifiedRunId === activeRunId) continue;
       if (computeCanSteer(item)) {
-        item.canSteerNotified = true;
+        item.canSteerNotifiedRunId = activeRunId;
         this.emitAdded(item, true);
       }
     }
@@ -143,17 +163,18 @@ export class PromptQueueManager {
   }
 
   /**
-   * Pops the next non-steering head prompt for `key`. If the head item is currently
-   * mid-`steer()`, returns `undefined` so later items never jump ahead of it.
+   * Pops the next head prompt for `key`. If ANY item on `key` is currently mid-`steer()`,
+   * returns `undefined` so no prompt starts before an in-flight steer (and any process recycle) settles.
    */
   dequeueNext(key: string): QueuedPrompt | undefined {
     const list = this.queues.get(key);
     if (!list || list.length === 0) return undefined;
+    if (list.some((item) => item.steering)) return undefined;
     const head = list[0];
-    if (!head || head.steering) return undefined;
+    if (!head) return undefined;
     list.shift();
     if (list.length === 0) this.queues.delete(key);
-    this.byId.delete(head.queueId);
+    this.untrackItem(head);
     this.emitRemoved(head, "dispatched");
     return head;
   }
@@ -225,7 +246,7 @@ export class PromptQueueManager {
       if (item.steering) {
         kept.push(item);
       } else {
-        this.byId.delete(item.queueId);
+        this.untrackItem(item);
         removed.push(item);
       }
     }
@@ -245,7 +266,7 @@ export class PromptQueueManager {
     for (const [key, list] of Array.from(this.queues.entries())) {
       this.queues.delete(key);
       for (const item of list) {
-        this.byId.delete(item.queueId);
+        this.untrackItem(item);
         removed.push(item);
       }
     }
@@ -256,16 +277,23 @@ export class PromptQueueManager {
   }
 
   hasMessageReference(messageId: string): boolean {
-    for (const item of this.byId.values()) {
-      if (item.message.id === messageId) return true;
+    const set = this.byMessageId.get(messageId);
+    return Boolean(set && set.size > 0);
+  }
+
+  private untrackItem(item: QueuedPrompt): void {
+    this.byId.delete(item.queueId);
+    const set = this.byMessageId.get(item.message.id);
+    if (set) {
+      set.delete(item);
+      if (set.size === 0) this.byMessageId.delete(item.message.id);
     }
-    return false;
   }
 
   private removeById(queueId: string, status: QueueRemoveStatus): QueuedPrompt | undefined {
     const item = this.byId.get(queueId);
     if (!item) return undefined;
-    this.byId.delete(queueId);
+    this.untrackItem(item);
     const list = this.queues.get(item.key);
     if (list) {
       const idx = list.findIndex((c) => c.queueId === queueId);

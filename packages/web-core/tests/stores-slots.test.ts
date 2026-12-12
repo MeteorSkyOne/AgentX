@@ -544,5 +544,41 @@ describe("@agentx/web-core Zustand stores & UI Slot Registry (TDD)", () => {
       "ch_q",
     );
     expect(visible.map((q) => q.queueId).sort()).toEqual(["que_live_new", "que_offline_kept"]);
+
+    // Cross-turn reconnect: Run 2 startup snapshot sets canSteer=false, then Run 2 steer_ready
+    // re-emits queue.added(canSteer=true) and restores the Steer button cleanly.
+    const seqBeforeRun2Snap = useStreamStore.getState().getConversationSeq("channel", "ch_q");
+    store.hydrateQueuedPrompts(
+      "channel",
+      "ch_q",
+      [
+        {
+          queueId: "que_offline_kept",
+          messageId: "msg_4",
+          agentId: "agt_1",
+          conversationType: "channel",
+          conversationId: "ch_q",
+          body: "missed while offline",
+          canSteer: false,
+          createdAt: 2500,
+        },
+      ],
+      seqBeforeRun2Snap,
+    );
+    expect(useStreamStore.getState().queuedPrompts.que_offline_kept?.canSteer).toBe(false);
+
+    store.applyEvent(
+      "queue.added",
+      {
+        queueId: "que_offline_kept",
+        messageId: "msg_4",
+        agentId: "agt_1",
+        body: "missed while offline",
+        canSteer: true,
+        createdAt: 2500,
+      },
+      { conversationType: "channel", conversationId: "ch_q" },
+    );
+    expect(useStreamStore.getState().queuedPrompts.que_offline_kept?.canSteer).toBe(true);
   });
 });

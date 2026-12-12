@@ -22,7 +22,7 @@ export interface TurnRunnerDeps {
   runtimes: RuntimeRegistry;
   pendingQuestions: Map<string, PendingQuestion>;
   isDbClosed: () => boolean;
-  onSteerReady?: (key: string) => void;
+  onSteerReady?: (key: string, runId: string) => void;
 }
 
 interface RunScope {
@@ -229,7 +229,7 @@ async function executeSessionAttempt(params: {
     if (notifiedSteerReady || !session.steer) return;
     if (!session.canSteer || session.canSteer()) {
       notifiedSteerReady = true;
-      onSteerReady?.(key);
+      onSteerReady?.(key, runId);
     }
   };
   checkSteerReady();
@@ -253,6 +253,10 @@ async function executeSessionAttempt(params: {
 
   try {
     for await (const ev of session.events()) {
+      if (ev.type === "steer_ready") {
+        checkSteerReady();
+        continue;
+      }
       if (ev.type === "delta") {
         checkSteerReady();
         if (ev.text || ev.thinking || ev.process?.length) sawAssistantOutput = true;
