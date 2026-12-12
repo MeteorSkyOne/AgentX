@@ -470,12 +470,27 @@ def main() -> None:
             assert page.get_by_text("PAG-MSG-7", exact=True).is_visible()
             print("[e2e] P1 #9 PASSED: 105 + Load earlier + 106th message rendered with ZERO pagination gap")
 
-            # M2 Batch 4a: Workspace Files plugin UI slot (browse, open, edit & save, search, git tab)
+            # M2 Batch 4a: Workspace Files plugin UI slot (browse, open, edit & save, save/open race, BOM/Latin-1/CRLF, git tab)
             ws_list = api_req(base_url, f"/api/core/orgs/{org_id}/workspaces", alice_token)
             alice_ws_path = ws_list[0]["path"]
             sample_file = os.path.join(alice_ws_path, "e2e-hello.txt")
+            a_file = os.path.join(alice_ws_path, "a.txt")
+            b_file = os.path.join(alice_ws_path, "b.txt")
+            bom_file = os.path.join(alice_ws_path, "bom.txt")
+            latin1_file = os.path.join(alice_ws_path, "latin1.txt")
+            crlf_file = os.path.join(alice_ws_path, "crlf.txt")
             with open(sample_file, "w", encoding="utf-8") as fh:
                 fh.write("initial-e2e-content\n")
+            with open(a_file, "wb") as fh:
+                fh.write(b"A0")
+            with open(b_file, "wb") as fh:
+                fh.write(b"B0")
+            with open(bom_file, "wb") as fh:
+                fh.write(b"\xef\xbb\xbfbom-hello\n")
+            with open(latin1_file, "wb") as fh:
+                fh.write(b"caf\xe9\n")
+            with open(crlf_file, "wb") as fh:
+                fh.write(b"line1\r\nline2\r\n")
 
             page.get_by_role("button", name="Files", exact=True).click()
             page.get_by_test_id("workspace-files-view").wait_for(timeout=5000)
@@ -489,9 +504,125 @@ def main() -> None:
             page.get_by_text("Saved e2e-hello.txt", exact=True).wait_for(timeout=5000)
             with open(sample_file, "r", encoding="utf-8") as fh:
                 assert fh.read() == "edited-in-chromium-e2e\n"
+
+            # Batch 4a R1 P1 #1: Delayed PUT for a.txt arrives after switching to & editing b.txt
+            page.evaluate(
+                """
+                () => {
+                  const origFetch = window.fetch.bind(window);
+                  window.__holdPutResolve = null;
+                  window.__holdPutStarted = false;
+                  window.__holdGetResolve = null;
+                  window.__holdGetStarted = false;
+                  window.__restoreWsFetch = () => { window.fetch = origFetch; };
+                  window.fetch = async (input, init) => {
+                    const url = typeof input === 'string' ? input : input.url;
+                    const method = (init?.method || (typeof input !== 'string' ? input.method : 'GET') || 'GET').toUpperCase();
+                    if (method === 'PUT' && url.includes('/api/plugins/workspace-files/workspaces/') && url.endsWith('/files')) {
+                      const bodyText = typeof init?.body === 'string' ? init.body : '';
+                      if (bodyText.includes('"path":"a.txt"') && !window.__holdPutStarted) {
+                        window.__holdPutStarted = true;
+                        const res = await origFetch(input, init);
+                        await new Promise((resolve) => { window.__holdPutResolve = resolve; });
+                        return res;
+                      }
+                    }
+                    if (method === 'GET' && url.includes('/api/plugins/workspace-files/workspaces/') && url.includes('/files?path=a.txt')) {
+                      if (window.__armHoldGetA && !window.__holdGetStarted) {
+                        window.__holdGetStarted = true;
+                        const res = await origFetch(input, init);
+                        await new Promise((resolve) => { window.__holdGetResolve = resolve; });
+                        return res;
+                      }
+                    }
+                    return origFetch(input, init);
+                  };
+                }
+                """
+            )
+            page.get_by_test_id("ws-entry-a.txt").click()
+            page.get_by_test_id("ws-selected-file-path").wait_for(timeout=5000)
+            assert page.get_by_test_id("ws-selected-file-path").inner_text() == "a.txt"
+            editor.wait_for(timeout=5000)
+            assert editor.input_value() == "A0"
+            editor.fill("A1")
+            page.get_by_role("button", name="Save", exact=True).click()
+            page.wait_for_function("() => window.__holdPutResolve !== null", timeout=5000)
+
+            # Switch to b.txt while a.txt PUT is still in-flight, edit b.txt, then release a.txt PUT
+            page.get_by_test_id("ws-entry-b.txt").click()
+            page.wait_for_function(
+                "() => document.querySelector('[data-testid=\"ws-selected-file-path\"]')?.textContent === 'b.txt'",
+                timeout=5000,
+            )
+            assert editor.input_value() == "B0"
+            editor.fill("B1")
+            page.evaluate("() => { window.__holdPutResolve(); }")
+            page.wait_for_timeout(150)
+            assert page.get_by_test_id("ws-selected-file-path").inner_text() == "b.txt", (
+                "Delayed PUT for a.txt overwrote selectedFile while editing b.txt!"
+            )
+            assert editor.input_value() == "B1"
+            page.get_by_role("button", name="Save", exact=True).click()
+            page.get_by_text("Saved b.txt", exact=True).wait_for(timeout=5000)
+            with open(a_file, "rb") as fh:
+                assert fh.read() == b"A1", "a.txt was corrupted by b.txt save!"
+            with open(b_file, "rb") as fh:
+                assert fh.read() == b"B1", "b.txt was not saved cleanly!"
+
+            # Out-of-order GET: click a.txt (delayed GET) -> immediately click b.txt -> release a.txt GET
+            page.evaluate("() => { window.__armHoldGetA = true; }")
+            page.get_by_test_id("ws-entry-a.txt").click()
+            page.wait_for_function("() => window.__holdGetResolve !== null", timeout=5000)
+            page.get_by_test_id("ws-entry-b.txt").click()
+            page.wait_for_function(
+                "() => document.querySelector('[data-testid=\"ws-selected-file-path\"]')?.textContent === 'b.txt'",
+                timeout=5000,
+            )
+            page.evaluate("() => { window.__holdGetResolve(); window.__restoreWsFetch(); }")
+            page.wait_for_timeout(150)
+            assert page.get_by_test_id("ws-selected-file-path").inner_text() == "b.txt"
+            assert editor.input_value() == "B1"
+
+            # Batch 4a R1 P1 #3: UTF-8 BOM preserved, Latin-1 read-only, CRLF preserved across browser save
+            page.get_by_test_id("ws-entry-bom.txt").click()
+            page.wait_for_function(
+                "() => document.querySelector('[data-testid=\"ws-selected-file-path\"]')?.textContent === 'bom.txt'",
+                timeout=5000,
+            )
+            assert editor.input_value() == "bom-hello\n"
+            page.get_by_role("button", name="Save", exact=True).click()
+            page.get_by_text("Saved bom.txt", exact=True).wait_for(timeout=5000)
+            with open(bom_file, "rb") as fh:
+                assert fh.read() == b"\xef\xbb\xbfbom-hello\n", "UTF-8 BOM was stripped on browser Save!"
+
+            page.get_by_test_id("ws-entry-latin1.txt").click()
+            page.wait_for_function(
+                "() => document.querySelector('[data-testid=\"ws-selected-file-path\"]')?.textContent === 'latin1.txt'",
+                timeout=5000,
+            )
+            page.get_by_test_id("ws-file-readonly").wait_for(timeout=5000)
+            assert "Unsupported text encoding" in page.get_by_test_id("ws-file-readonly").inner_text()
+            assert page.get_by_role("button", name="Save", exact=True).count() == 0
+            assert editor.count() == 0
+            with open(latin1_file, "rb") as fh:
+                assert fh.read() == b"caf\xe9\n"
+
+            page.get_by_test_id("ws-entry-crlf.txt").click()
+            page.wait_for_function(
+                "() => document.querySelector('[data-testid=\"ws-selected-file-path\"]')?.textContent === 'crlf.txt'",
+                timeout=5000,
+            )
+            assert editor.input_value() == "line1\nline2\n"
+            editor.fill("line1X\nline2\n")
+            page.get_by_role("button", name="Save", exact=True).click()
+            page.get_by_text("Saved crlf.txt", exact=True).wait_for(timeout=5000)
+            with open(crlf_file, "rb") as fh:
+                assert fh.read() == b"line1X\r\nline2\r\n", "CRLF line endings were converted to LF on Save!"
+
             page.get_by_role("button", name="Git", exact=True).click()
             page.get_by_text("This workspace is not a Git repository.", exact=True).wait_for(timeout=5000)
-            print("[e2e] M2 Batch 4a PASSED: Workspace Files plugin UI slot browsed, edited, saved, and checked Git")
+            print("[e2e] M2 Batch 4a PASSED: Workspace Files plugin UI slot + save/open race + BOM/Latin-1/CRLF + Git")
 
             browser.close()
 

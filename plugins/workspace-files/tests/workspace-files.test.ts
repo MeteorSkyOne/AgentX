@@ -566,4 +566,265 @@ describe("@agentx/plugin-workspace-files (North Star #1 TDD)", () => {
       rmSync(base, { recursive: true, force: true });
     }
   });
+
+  test("Batch 4a R1 regressions: whitespace filenames, strict UTF-8/BOM/CRLF preservation, time-sliced abortable search, and Git literal pathspecs", async () => {
+    const base = mkdtempSync(join(tmpdir(), "agentx-wsfiles-r1-"));
+    const wsDir = join(base, "ws");
+    const bigSearchDir = join(base, "big-search");
+    mkdirSync(wsDir, { recursive: true });
+    mkdirSync(bigSearchDir, { recursive: true });
+
+    // 1. P1 #2: Leading/trailing whitespace filenames alongside trimmed siblings
+    writeFileSync(join(wsDir, "read.txt"), "PLAIN_READ");
+    writeFileSync(join(wsDir, " read.txt"), "SPACED_READ");
+    writeFileSync(join(wsDir, "write.txt"), "PLAIN_WRITE");
+    writeFileSync(join(wsDir, " write.txt"), "SPACED_WRITE");
+    writeFileSync(join(wsDir, "move.txt"), "PLAIN_MOVE");
+    writeFileSync(join(wsDir, " move.txt"), "SPACED_MOVE");
+    writeFileSync(join(wsDir, "delete.txt"), "PLAIN_DELETE");
+    writeFileSync(join(wsDir, " delete.txt"), "SPACED_DELETE");
+
+    // 2. P1 #3: UTF-8 BOM, Latin-1 (non-UTF-8), and CRLF files
+    const bomBytes = Buffer.from([0xef, 0xbb, 0xbf, ...Buffer.from("bom-line1\n", "utf8")]);
+    writeFileSync(join(wsDir, "bom.txt"), bomBytes);
+    const latin1Bytes = Buffer.from([0x63, 0x61, 0x66, 0xe9, 0x0a]); // "café\n" in Latin-1
+    writeFileSync(join(wsDir, "latin1.txt"), latin1Bytes);
+    const crlfBytes = Buffer.from("line1\r\nline2\r\n", "utf8");
+    writeFileSync(join(wsDir, "crlf.txt"), crlfBytes);
+
+    // 3. P2: Git literal pathspecs ([id].tsx vs i.tsx)
+    mkdirSync(join(wsDir, "pages"), { recursive: true });
+    gitExec(wsDir, ["init", "-b", "main"]);
+    writeFileSync(join(wsDir, "pages", "i.tsx"), "export const index = 1;\n");
+    gitExec(wsDir, ["add", "pages/i.tsx"]);
+    gitExec(wsDir, ["commit", "-m", "index page"]);
+    const iCommit = Bun.spawnSync(["git", "rev-parse", "HEAD"], { cwd: wsDir })
+      .stdout.toString()
+      .trim();
+    writeFileSync(join(wsDir, "pages", "[id].tsx"), "export const detail = 1;\n");
+    gitExec(wsDir, ["add", "pages/[id].tsx"]);
+    gitExec(wsDir, ["commit", "-m", "detail page"]);
+    // Modify both unstaged
+    writeFileSync(join(wsDir, "pages", "i.tsx"), "export const index = 2;\n");
+    writeFileSync(join(wsDir, "pages", "[id].tsx"), "export const detail = 2;\n");
+
+    // 4. P1 #4: Large multi-file corpus to verify time-sliced yielding & prompt cancellation
+    const chunk = "ordinary log line without match here 0123456789\n".repeat(16_000); // ~736KB, 16k lines each
+    for (let i = 0; i < 40; i++) {
+      writeFileSync(join(bigSearchDir, `file-${String(i).padStart(3, "0")}.log`), chunk);
+    }
+
+    const now = Date.now();
+    const orgA: Organization = { id: "org_r1", name: "Org R1", createdAt: now, updatedAt: now };
+    const userA: User = {
+      id: "usr_r1",
+      username: "alice",
+      displayName: "Alice",
+      createdAt: now,
+      updatedAt: now,
+    };
+    const workspaces = new Map<string, Workspace>([
+      [
+        "ws_r1",
+        {
+          id: "ws_r1",
+          orgId: orgA.id,
+          type: "local",
+          name: "WS R1",
+          path: wsDir,
+          config: {},
+          createdBy: userA.id,
+          createdAt: now,
+          updatedAt: now,
+        },
+      ],
+      [
+        "ws_big",
+        {
+          id: "ws_big",
+          orgId: orgA.id,
+          type: "local",
+          name: "WS Big",
+          path: bigSearchDir,
+          config: {},
+          createdBy: userA.id,
+          createdAt: now,
+          updatedAt: now,
+        },
+      ],
+    ]);
+
+    const authSvc: AuthServiceContract = {
+      isOrgMember: (uid, oid) => uid === userA.id && oid === orgA.id,
+      listOrganizationsForUser: () => [orgA],
+    };
+    const chatSvc: ChatServiceContract = {
+      getWorkspace: (id) => workspaces.get(id) ?? null,
+      listWorkspaces: () => Array.from(workspaces.values()),
+      getProject: () => null,
+      listProjects: () => [],
+      getChannel: () => null,
+      listChannels: () => [],
+      getThread: () => null,
+      listThreads: () => [],
+      resolveConversationOrgId: () => null,
+      resolveConversationProject: () => null,
+    };
+
+    const host = createTestHost();
+    host.engine.provideHostService("auth", authSvc);
+    host.engine.provideHostService("chat", chatSvc);
+    host.engine.register(workspaceFilesPlugin);
+
+    const app = new Hono();
+    app.route(
+      "/api/plugins",
+      host.routers.createDispatcher(async (c, next) => {
+        (c as unknown as { set: (k: string, v: unknown) => void }).set("user", userA);
+        await next();
+      }),
+    );
+    const headers = { "content-type": "application/json" };
+
+    try {
+      await host.engine.startAll();
+
+      // --- P1 #2: Leading-space filenames must hit exact file, never trimmed sibling! ---
+      const readSpaced = await app.request(
+        `/api/plugins/workspace-files/workspaces/ws_r1/files?path=${encodeURIComponent(" read.txt")}`,
+      );
+      expect(readSpaced.status).toBe(200);
+      expect(((await readSpaced.json()) as WorkspaceFileResponse).content).toBe("SPACED_READ");
+
+      const putSpaced = await app.request("/api/plugins/workspace-files/workspaces/ws_r1/files", {
+        method: "PUT",
+        headers,
+        body: JSON.stringify({ path: " write.txt", content: "SPACED_WRITE_V2" }),
+      });
+      expect(putSpaced.status).toBe(200);
+      expect(readFileSync(join(wsDir, "write.txt"), "utf8")).toBe("PLAIN_WRITE");
+      expect(readFileSync(join(wsDir, " write.txt"), "utf8")).toBe("SPACED_WRITE_V2");
+
+      const moveSpaced = await app.request(
+        "/api/plugins/workspace-files/workspaces/ws_r1/entries",
+        {
+          method: "PATCH",
+          headers,
+          body: JSON.stringify({ fromPath: " move.txt", toPath: " moved.txt" }),
+        },
+      );
+      expect(moveSpaced.status).toBe(200);
+      expect(existsSync(join(wsDir, "move.txt"))).toBe(true);
+      expect(existsSync(join(wsDir, " move.txt"))).toBe(false);
+      expect(readFileSync(join(wsDir, " moved.txt"), "utf8")).toBe("SPACED_MOVE");
+
+      const delSpaced = await app.request(
+        `/api/plugins/workspace-files/workspaces/ws_r1/entries?path=${encodeURIComponent(" delete.txt")}`,
+        { method: "DELETE" },
+      );
+      expect(delSpaced.status).toBe(200);
+      expect(existsSync(join(wsDir, "delete.txt"))).toBe(true);
+      expect(existsSync(join(wsDir, " delete.txt"))).toBe(false);
+
+      // --- P1 #3: Strict UTF-8 / BOM / Latin-1 / CRLF byte-level preservation ---
+      const latin1Res = await app.request(
+        "/api/plugins/workspace-files/workspaces/ws_r1/files?path=latin1.txt",
+      );
+      expect(latin1Res.status).toBe(200);
+      const latin1Body = (await latin1Res.json()) as WorkspaceFileResponse;
+      expect(latin1Body.isBinary).toBe(false);
+      expect(latin1Body.editable).toBe(false);
+      expect(latin1Body.encoding).toBe("unsupported");
+      expect(latin1Body.content).toBe("");
+      expect(readFileSync(join(wsDir, "latin1.txt")).equals(latin1Bytes)).toBe(true);
+
+      const bomRes = await app.request(
+        "/api/plugins/workspace-files/workspaces/ws_r1/files?path=bom.txt",
+      );
+      expect(bomRes.status).toBe(200);
+      const bomBody = (await bomRes.json()) as WorkspaceFileResponse;
+      expect(bomBody.editable).toBe(true);
+      expect(bomBody.hasBom).toBe(true);
+      expect(bomBody.content).toBe("bom-line1\n");
+      const bomSave = await app.request("/api/plugins/workspace-files/workspaces/ws_r1/files", {
+        method: "PUT",
+        headers,
+        body: JSON.stringify({
+          path: "bom.txt",
+          content: bomBody.content,
+          hasBom: bomBody.hasBom,
+          lineEnding: bomBody.lineEnding,
+        }),
+      });
+      expect(bomSave.status).toBe(200);
+      expect(readFileSync(join(wsDir, "bom.txt")).equals(bomBytes)).toBe(true);
+
+      const crlfRes = await app.request(
+        "/api/plugins/workspace-files/workspaces/ws_r1/files?path=crlf.txt",
+      );
+      expect(crlfRes.status).toBe(200);
+      const crlfBody = (await crlfRes.json()) as WorkspaceFileResponse;
+      expect(crlfBody.editable).toBe(true);
+      expect(crlfBody.lineEnding).toBe("crlf");
+      const crlfSave = await app.request("/api/plugins/workspace-files/workspaces/ws_r1/files", {
+        method: "PUT",
+        headers,
+        body: JSON.stringify({
+          path: "crlf.txt",
+          content: crlfBody.content.replace(/\r\n/g, "\n").replace("line1", "line1X"),
+          hasBom: crlfBody.hasBom,
+          lineEnding: crlfBody.lineEnding,
+        }),
+      });
+      expect(crlfSave.status).toBe(200);
+      expect(
+        readFileSync(join(wsDir, "crlf.txt")).equals(Buffer.from("line1X\r\nline2\r\n", "utf8")),
+      ).toBe(true);
+
+      // --- P2: Git literal pathspecs ([id].tsx MUST NOT match i.tsx!) ---
+      const bracketDiffRes = await app.request(
+        `/api/plugins/workspace-files/workspaces/ws_r1/git/diff?path=${encodeURIComponent("pages/[id].tsx")}`,
+      );
+      expect(bracketDiffRes.status).toBe(200);
+      const bracketDiff = (await bracketDiffRes.json()) as WorkspaceGitDiffResponse;
+      expect(bracketDiff.diff).toContain("detail = 2");
+      expect(bracketDiff.diff).not.toContain("i.tsx");
+      expect(bracketDiff.diff).not.toContain("index = 2");
+
+      const bracketHistRes = await app.request(
+        `/api/plugins/workspace-files/workspaces/ws_r1/git/history?path=${encodeURIComponent("pages/[id].tsx")}`,
+      );
+      expect(bracketHistRes.status).toBe(200);
+      const bracketHist = (await bracketHistRes.json()) as WorkspaceGitHistoryResponse;
+      expect(bracketHist.commits.map((c) => c.subject)).toEqual(["detail page"]);
+
+      const commitBracketDiffRes = await app.request(
+        `/api/plugins/workspace-files/workspaces/ws_r1/git/diff?commit=${encodeURIComponent(iCommit)}&path=${encodeURIComponent("pages/[id].tsx")}`,
+      );
+      expect(commitBracketDiffRes.status).toBe(200);
+      expect(((await commitBracketDiffRes.json()) as WorkspaceGitDiffResponse).diff).toBe("");
+
+      // --- P1 #4: Search yields promptly & honors plugin stop/quiesce cancellation quickly ---
+      const tSearchStart = Date.now();
+      let timerFiredAt = 0;
+      const timerPromise = new Promise<void>((resolve) => {
+        setTimeout(() => {
+          timerFiredAt = Date.now() - tSearchStart;
+          void host.engine.stopPlugin("@agentx/plugin-workspace-files");
+          resolve();
+        }, 20);
+      });
+      const searchRes = await app.request(
+        "/api/plugins/workspace-files/workspaces/ws_big/search?q=NEVER_FOUND_NEEDLE_XYZ&mode=content",
+      );
+      await timerPromise;
+      const searchTotalMs = Date.now() - tSearchStart;
+      expect(timerFiredAt).toBeLessThan(250);
+      expect(searchTotalMs).toBeLessThan(400);
+      expect(searchRes.status).toBe(503);
+    } finally {
+      await host.engine.shutdownAll().catch(() => {});
+      rmSync(base, { recursive: true, force: true });
+    }
+  });
 });

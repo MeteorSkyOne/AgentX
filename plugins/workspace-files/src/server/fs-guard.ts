@@ -74,14 +74,14 @@ export function normalizeWorkspaceRelPath(
     throw new WorkspaceFilesError(403, "path_outside_workspace", "Absolute or invalid path");
   }
 
-  const trimmed = raw.trim();
-  if (!trimmed || trimmed === ".") {
+  // Preserve leading/trailing whitespace in POSIX filenames; never silently `.trim()` to a sibling!
+  if (raw === "" || raw === ".") {
     if (options.allowEmpty) return "";
     throw new WorkspaceFilesError(400, "invalid_path", "Path is required");
   }
 
   const parts: string[] = [];
-  for (const seg of trimmed.split("/")) {
+  for (const seg of raw.split("/")) {
     if (!seg || seg === ".") continue;
     if (seg === "..") {
       throw new WorkspaceFilesError(403, "path_outside_workspace", "Path traversal is forbidden");

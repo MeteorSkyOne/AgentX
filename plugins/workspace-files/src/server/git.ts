@@ -96,7 +96,7 @@ async function execGit(
   const timeoutMs = options.timeoutMs ?? DEFAULT_GIT_TIMEOUT_MS;
   const maxBytes = options.maxBytes ?? MAX_GIT_STDOUT_BYTES;
 
-  const proc = Bun.spawn(["git", ...args], {
+  const proc = Bun.spawn(["git", "--literal-pathspecs", ...args], {
     cwd,
     env: { ...process.env, GIT_TERMINAL_PROMPT: "0", LC_ALL: "C" },
     stdout: "pipe",

@@ -152,7 +152,12 @@ export function createWorkspaceFilesRouter(
           c.req.param("workspaceId"),
         );
         const body = c.req.valid("json");
-        return c.json(writeWorkspaceFile(rootReal, workspace.id, body.path, body.content));
+        return c.json(
+          writeWorkspaceFile(rootReal, workspace.id, body.path, body.content, {
+            hasBom: body.hasBom,
+            lineEnding: body.lineEnding,
+          }),
+        );
       },
     )
     .post(

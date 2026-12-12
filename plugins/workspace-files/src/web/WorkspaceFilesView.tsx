@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
   WorkspaceFileResponse,
   WorkspaceGitDiffResponse,
@@ -8,6 +8,7 @@ import type {
   WorkspaceTreeEntry,
 } from "../schema.ts";
 import { createWorkspaceFilesClient } from "./client.ts";
+import { WorkspaceGitPanel, WorkspaceSearchPanel } from "./WorkspacePanels.tsx";
 
 export interface WorkspaceFilesViewProps {
   token?: string | null;
@@ -29,9 +30,16 @@ export function WorkspaceFilesView({ token, projectId }: WorkspaceFilesViewProps
   const [currentDir, setCurrentDir] = useState("");
   const [entries, setEntries] = useState<WorkspaceTreeEntry[]>([]);
   const [selectedFile, setSelectedFile] = useState<WorkspaceFileResponse | null>(null);
+  const [loadingFilePath, setLoadingFilePath] = useState<string | null>(null);
   const [draftContent, setDraftContent] = useState("");
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const activeSelectionRef = useRef<{ workspaceId: string; path: string; seq: number }>({
+    workspaceId: "",
+    path: "",
+    seq: 0,
+  });
+  const treeSeqRef = useRef(0);
 
   const [searchQuery, setSearchQuery] = useState("");
   const [searchMode, setSearchMode] = useState<"content" | "files">("content");
@@ -43,16 +51,19 @@ export function WorkspaceFilesView({ token, projectId }: WorkspaceFilesViewProps
 
   const loadTree = useCallback(
     async (wsId: string, relDir: string) => {
+      const reqSeq = ++treeSeqRef.current;
       setErrorMessage(null);
       const res = await client.workspaces[":workspaceId"].tree.$get({
         param: { workspaceId: wsId },
         query: { path: relDir },
       });
+      if (treeSeqRef.current !== reqSeq) return;
       if (!res.ok) {
         setErrorMessage(`Failed to load directory (${res.status})`);
         return;
       }
       const data = await res.json();
+      if (treeSeqRef.current !== reqSeq) return;
       setCurrentDir(data.path);
       setEntries(data.entries);
     },
@@ -61,22 +72,84 @@ export function WorkspaceFilesView({ token, projectId }: WorkspaceFilesViewProps
 
   const openFile = useCallback(
     async (wsId: string, relPath: string) => {
+      const reqSeq = activeSelectionRef.current.seq + 1;
+      activeSelectionRef.current = { workspaceId: wsId, path: relPath, seq: reqSeq };
+      setLoadingFilePath(relPath);
+      setSelectedFile(null);
+      setDraftContent("");
       setErrorMessage(null);
       setStatusMessage(null);
       const res = await client.workspaces[":workspaceId"].files.$get({
         param: { workspaceId: wsId },
         query: { path: relPath },
       });
+      const isCurrent = () => {
+        const cur = activeSelectionRef.current;
+        return cur.seq === reqSeq && cur.workspaceId === wsId && cur.path === relPath;
+      };
+      if (!isCurrent()) return;
       if (!res.ok) {
+        setLoadingFilePath(null);
         setErrorMessage(`Failed to read file (${res.status})`);
         return;
       }
       const data = await res.json();
+      if (!isCurrent()) return;
+      setLoadingFilePath(null);
       setSelectedFile(data);
-      setDraftContent(data.content);
+      setDraftContent(data.editable ? data.content : "");
     },
     [client],
   );
+
+  const handleSave = useCallback(async () => {
+    if (!workspace || !selectedFile?.editable) return;
+    const saveWsId = workspace.id;
+    const savePath = selectedFile.path;
+    const saveHasBom = selectedFile.hasBom;
+    const saveLineEnding = selectedFile.lineEnding;
+    const saveSeq = activeSelectionRef.current.seq;
+    const saveContent = draftContent;
+    if (
+      activeSelectionRef.current.workspaceId !== saveWsId ||
+      activeSelectionRef.current.path !== savePath
+    ) {
+      return;
+    }
+    const isSameSelection = () => {
+      const cur = activeSelectionRef.current;
+      return cur.seq === saveSeq && cur.workspaceId === saveWsId && cur.path === savePath;
+    };
+    const res = await client.workspaces[":workspaceId"].files.$put({
+      param: { workspaceId: saveWsId },
+      json: {
+        path: savePath,
+        content: saveContent,
+        hasBom: saveHasBom,
+        lineEnding: saveLineEnding,
+      },
+    });
+    if (!res.ok) {
+      if (isSameSelection()) {
+        setErrorMessage(`Save failed (${res.status})`);
+      }
+      return;
+    }
+    const updated = await res.json();
+    if (!isSameSelection()) return;
+    setSelectedFile((prev) =>
+      prev && prev.path === updated.path
+        ? {
+            ...prev,
+            size: updated.size,
+            modifiedAt: updated.modifiedAt,
+            hasBom: updated.hasBom,
+            lineEnding: updated.lineEnding,
+          }
+        : prev,
+    );
+    setStatusMessage(`Saved ${updated.path}`);
+  }, [client, workspace, selectedFile, draftContent]);
 
   const loadGit = useCallback(
     async (wsId: string) => {
@@ -100,9 +173,19 @@ export function WorkspaceFilesView({ token, projectId }: WorkspaceFilesViewProps
   );
 
   useEffect(() => {
+    activeSelectionRef.current = {
+      workspaceId: "",
+      path: "",
+      seq: activeSelectionRef.current.seq + 1,
+    };
+    treeSeqRef.current += 1;
     setWorkspace(null);
     setEntries([]);
     setSelectedFile(null);
+    setLoadingFilePath(null);
+    setDraftContent("");
+    setStatusMessage(null);
+    setErrorMessage(null);
     setSearchResult(null);
     setGitStatus(null);
     setGitHistory(null);
@@ -125,6 +208,12 @@ export function WorkspaceFilesView({ token, projectId }: WorkspaceFilesViewProps
     })();
     return () => {
       cancelled = true;
+      activeSelectionRef.current = {
+        workspaceId: "",
+        path: "",
+        seq: activeSelectionRef.current.seq + 1,
+      };
+      treeSeqRef.current += 1;
     };
   }, [client, token, projectId, loadTree]);
 
@@ -244,30 +333,22 @@ export function WorkspaceFilesView({ token, projectId }: WorkspaceFilesViewProps
                 <div
                   style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}
                 >
-                  <strong>{selectedFile.path}</strong>
-                  {!selectedFile.isBinary ? (
-                    <button
-                      type="button"
-                      onClick={async () => {
-                        const res = await client.workspaces[":workspaceId"].files.$put({
-                          param: { workspaceId: workspace.id },
-                          json: { path: selectedFile.path, content: draftContent },
-                        });
-                        if (res.ok) {
-                          const updated = await res.json();
-                          setSelectedFile(updated);
-                          setStatusMessage(`Saved ${updated.path}`);
-                        } else {
-                          setErrorMessage(`Save failed (${res.status})`);
-                        }
-                      }}
-                    >
+                  <strong data-testid="ws-selected-file-path">{selectedFile.path}</strong>
+                  {selectedFile.editable ? (
+                    <button type="button" onClick={() => void handleSave()}>
                       Save
                     </button>
                   ) : null}
                 </div>
                 {selectedFile.isBinary ? (
-                  <div style={{ color: "#6b7280" }}>Binary file ({selectedFile.size} bytes)</div>
+                  <div data-testid="ws-file-readonly" style={{ color: "#6b7280" }}>
+                    Binary file ({selectedFile.size} bytes)
+                  </div>
+                ) : !selectedFile.editable ? (
+                  <div data-testid="ws-file-readonly" style={{ color: "#6b7280" }}>
+                    Unsupported text encoding (not valid UTF-8); file is read-only (
+                    {selectedFile.size} bytes)
+                  </div>
                 ) : (
                   <textarea
                     value={draftContent}
@@ -276,6 +357,8 @@ export function WorkspaceFilesView({ token, projectId }: WorkspaceFilesViewProps
                   />
                 )}
               </>
+            ) : loadingFilePath ? (
+              <div style={{ color: "#6b7280" }}>Loading {loadingFilePath}…</div>
             ) : (
               <div style={{ color: "#6b7280" }}>Select a file to inspect or edit.</div>
             )}
@@ -284,96 +367,33 @@ export function WorkspaceFilesView({ token, projectId }: WorkspaceFilesViewProps
       ) : null}
 
       {tab === "search" && workspace ? (
-        <div style={{ display: "grid", gap: 8 }}>
-          <form
-            style={{ display: "flex", gap: 8 }}
-            onSubmit={async (e) => {
-              e.preventDefault();
-              if (!searchQuery.trim()) return;
+        <WorkspaceSearchPanel
+          query={searchQuery}
+          mode={searchMode}
+          result={searchResult}
+          onQueryChange={setSearchQuery}
+          onModeChange={setSearchMode}
+          onSubmit={() => {
+            if (!searchQuery.trim()) return;
+            const wsId = workspace.id;
+            void (async () => {
               const res = await client.workspaces[":workspaceId"].search.$get({
-                param: { workspaceId: workspace.id },
+                param: { workspaceId: wsId },
                 query: { q: searchQuery, mode: searchMode },
               });
               if (res.ok) setSearchResult(await res.json());
               else setErrorMessage(`Search failed (${res.status})`);
-            }}
-          >
-            <input
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="Search workspace…"
-              style={{ flex: 1 }}
-            />
-            <select
-              value={searchMode}
-              onChange={(e) => setSearchMode(e.target.value === "files" ? "files" : "content")}
-            >
-              <option value="content">Content</option>
-              <option value="files">Files</option>
-            </select>
-            <button type="submit">Search</button>
-          </form>
-          {searchResult ? (
-            <div style={{ display: "grid", gap: 4, fontSize: 12 }}>
-              {searchResult.results.map((r) => (
-                <button
-                  key={`${r.path}:${r.line ?? 0}:${r.column ?? 0}`}
-                  type="button"
-                  style={{ textAlign: "left" }}
-                  onClick={() => {
-                    setTab("files");
-                    void openFile(workspace.id, r.path);
-                  }}
-                >
-                  <strong>{r.path}</strong>
-                  {r.line ? `:${r.line}` : ""} {r.preview ?? ""}
-                </button>
-              ))}
-            </div>
-          ) : null}
-        </div>
+            })();
+          }}
+          onSelectResult={(path) => {
+            setTab("files");
+            void openFile(workspace.id, path);
+          }}
+        />
       ) : null}
 
       {tab === "git" && workspace ? (
-        <div style={{ display: "grid", gap: 10, overflowY: "auto" }}>
-          {gitStatus?.isGitRepo ? (
-            <>
-              <div style={{ fontSize: 13 }}>
-                Branch: <strong>{gitStatus.branch || "(detached)"}</strong> · Staged:{" "}
-                {gitStatus.staged.length} · Unstaged: {gitStatus.unstaged.length} · Untracked:{" "}
-                {gitStatus.untracked.length}
-              </div>
-              {gitDiff?.diff ? (
-                <pre
-                  style={{
-                    margin: 0,
-                    padding: 8,
-                    background: "#f8fafc",
-                    overflowX: "auto",
-                    fontSize: 12,
-                  }}
-                >
-                  {gitDiff.diff}
-                </pre>
-              ) : (
-                <div style={{ fontSize: 12, color: "#6b7280" }}>Working tree diff is clean.</div>
-              )}
-              {gitHistory?.commits.length ? (
-                <div style={{ display: "grid", gap: 4, fontSize: 12 }}>
-                  {gitHistory.commits.map((c) => (
-                    <div key={c.hash}>
-                      <code>{c.shortHash}</code> {c.subject} — {c.author}
-                    </div>
-                  ))}
-                </div>
-              ) : null}
-            </>
-          ) : (
-            <div style={{ color: "#6b7280", fontSize: 13 }}>
-              This workspace is not a Git repository.
-            </div>
-          )}
-        </div>
+        <WorkspaceGitPanel status={gitStatus} history={gitHistory} diff={gitDiff} />
       ) : null}
     </div>
   );

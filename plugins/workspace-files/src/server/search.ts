@@ -10,6 +10,8 @@ const MAX_SEARCH_QUERY_LEN = 200;
 const MAX_SEARCH_FILE_BYTES = 1024 * 1024;
 const MAX_SEARCH_VISITED = 20_000;
 const SEARCH_TIMEOUT_MS = 3_000;
+const SLICE_BUDGET_MS = 8;
+const LINE_CHECK_STRIDE = 256;
 const PREVIEW_MAX_CHARS = 240;
 
 const DEFAULT_IGNORED_SEARCH_DIRS = new Set([".git", "node_modules"]);
@@ -69,12 +71,23 @@ export async function searchWorkspace(
   let truncated = false;
   let visited = 0;
   const deadline = Date.now() + SEARCH_TIMEOUT_MS;
-  const queue: Array<{ absDir: string; relDir: string }> = [{ absDir: rootReal, relDir: "" }];
-
-  while (queue.length > 0 && !truncated) {
+  let sliceStart = Date.now();
+  const maybeYield = async (): Promise<void> => {
     if (signal?.aborted) {
       throw new WorkspaceFilesError(503, "aborted", "Search aborted");
     }
+    if (Date.now() - sliceStart >= SLICE_BUDGET_MS) {
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      sliceStart = Date.now();
+      if (signal?.aborted) {
+        throw new WorkspaceFilesError(503, "aborted", "Search aborted");
+      }
+    }
+  };
+  const queue: Array<{ absDir: string; relDir: string }> = [{ absDir: rootReal, relDir: "" }];
+
+  while (queue.length > 0 && !truncated) {
+    await maybeYield();
     if (Date.now() > deadline) {
       truncated = true;
       break;
@@ -91,16 +104,11 @@ export async function searchWorkspace(
 
     entries.sort((a, b) => String(a.name).localeCompare(String(b.name)));
     for (const dirent of entries) {
-      if (signal?.aborted) {
-        throw new WorkspaceFilesError(503, "aborted", "Search aborted");
-      }
+      await maybeYield();
       visited += 1;
       if (visited > MAX_SEARCH_VISITED || Date.now() > deadline) {
         truncated = true;
         break;
-      }
-      if (visited % 128 === 0) {
-        await Bun.sleep(0);
       }
 
       const name = String(dirent.name);
@@ -143,6 +151,13 @@ export async function searchWorkspace(
       const text = new TextDecoder("utf-8", { fatal: false }).decode(file.bytes);
       const lines = text.split(/\r?\n/);
       for (let i = 0; i < lines.length; i++) {
+        if ((i & (LINE_CHECK_STRIDE - 1)) === 0) {
+          await maybeYield();
+          if (Date.now() > deadline) {
+            truncated = true;
+            break;
+          }
+        }
         const line = lines[i] ?? "";
         const col = matcher(line);
         if (col > 0) {

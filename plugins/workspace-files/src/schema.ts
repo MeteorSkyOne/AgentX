@@ -23,6 +23,12 @@ export const WorkspaceTreeResponseSchema = z.object({
 });
 export type WorkspaceTreeResponse = z.infer<typeof WorkspaceTreeResponseSchema>;
 
+export const WorkspaceFileEncodingSchema = z.enum(["utf-8", "binary", "unsupported"]);
+export type WorkspaceFileEncoding = z.infer<typeof WorkspaceFileEncodingSchema>;
+
+export const WorkspaceLineEndingSchema = z.enum(["lf", "crlf"]);
+export type WorkspaceLineEnding = z.infer<typeof WorkspaceLineEndingSchema>;
+
 export const WorkspaceFileResponseSchema = z.object({
   workspaceId: z.string(),
   path: z.string(),
@@ -31,6 +37,10 @@ export const WorkspaceFileResponseSchema = z.object({
   modifiedAt: z.number().int().nonnegative(),
   contentType: z.string(),
   isBinary: z.boolean(),
+  editable: z.boolean(),
+  encoding: WorkspaceFileEncodingSchema,
+  hasBom: z.boolean(),
+  lineEnding: WorkspaceLineEndingSchema,
   content: z.string(),
 });
 export type WorkspaceFileResponse = z.infer<typeof WorkspaceFileResponseSchema>;
@@ -38,6 +48,8 @@ export type WorkspaceFileResponse = z.infer<typeof WorkspaceFileResponseSchema>;
 export const PutWorkspaceFileInputSchema = z.object({
   path: z.string().min(1),
   content: z.string(),
+  hasBom: z.boolean().optional(),
+  lineEnding: WorkspaceLineEndingSchema.optional(),
 });
 export type PutWorkspaceFileInput = z.infer<typeof PutWorkspaceFileInputSchema>;
 

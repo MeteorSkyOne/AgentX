@@ -13,6 +13,7 @@ import { basename, join } from "node:path";
 import type {
   CreateWorkspaceEntryInput,
   WorkspaceFileResponse,
+  WorkspaceLineEnding,
   WorkspaceTreeEntry,
   WorkspaceTreeResponse,
 } from "../schema.ts";
@@ -26,9 +27,13 @@ import {
   WorkspaceFilesError,
 } from "./fs-guard.ts";
 import {
+  decodeWorkspaceFileBytes,
+  detectLineEnding,
+  encodeWorkspaceFileBytes,
   inferContentType,
   MAX_FILE_WRITE_BYTES,
   readRegularFileSafely,
+  writeRegularFileBytesSafely,
   writeRegularFileSafely,
 } from "./fs-io.ts";
 
@@ -136,9 +141,7 @@ export function readWorkspaceFile(
   const target = resolveExistingWorkspacePath(rootReal, rawRelPath, { allowRoot: false });
   const file = readRegularFileSafely(target.realPath);
   const contentType = inferContentType(target.relPath, file.isBinary);
-  const content = file.isBinary
-    ? ""
-    : new TextDecoder("utf-8", { fatal: false }).decode(file.bytes);
+  const decoded = decodeWorkspaceFileBytes(file.bytes, file.isBinary);
 
   return {
     workspaceId,
@@ -148,7 +151,11 @@ export function readWorkspaceFile(
     modifiedAt: file.modifiedAt,
     contentType,
     isBinary: file.isBinary,
-    content,
+    editable: decoded.editable,
+    encoding: decoded.encoding,
+    hasBom: decoded.hasBom,
+    lineEnding: decoded.lineEnding,
+    content: decoded.content,
   };
 }
 
@@ -157,8 +164,10 @@ export function writeWorkspaceFile(
   workspaceId: string,
   rawRelPath: string,
   content: string,
+  options: { hasBom?: boolean; lineEnding?: WorkspaceLineEnding } = {},
 ): WorkspaceFileResponse {
-  if (Buffer.byteLength(content, "utf8") > MAX_FILE_WRITE_BYTES) {
+  const bytes = encodeWorkspaceFileBytes(content, options);
+  if (bytes.length > MAX_FILE_WRITE_BYTES) {
     throw new WorkspaceFilesError(
       413,
       "file_too_large",
@@ -166,7 +175,10 @@ export function writeWorkspaceFile(
     );
   }
   const target = resolveWritableTarget(rootReal, rawRelPath, { createParents: true });
-  const written = writeRegularFileSafely(target.fullPath, content);
+  const written = writeRegularFileBytesSafely(target.fullPath, bytes);
+  const effectiveHasBom = Boolean(options.hasBom || content.startsWith("\uFEFF"));
+  const cleanContent = content.startsWith("\uFEFF") ? content.slice(1) : content;
+  const effectiveLineEnding = options.lineEnding ?? detectLineEnding(cleanContent);
   return {
     workspaceId,
     path: target.relPath,
@@ -175,7 +187,11 @@ export function writeWorkspaceFile(
     modifiedAt: written.modifiedAt,
     contentType: inferContentType(target.relPath, false),
     isBinary: false,
-    content,
+    editable: true,
+    encoding: "utf-8",
+    hasBom: effectiveHasBom,
+    lineEnding: effectiveLineEnding,
+    content: cleanContent,
   };
 }
 
