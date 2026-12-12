@@ -1,6 +1,6 @@
 import { createHash, randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { extname } from "node:path";
+import { extname, resolve } from "node:path";
 import type {
   AgentPlan,
   RuntimeAttachment,
@@ -43,13 +43,30 @@ export interface PiModeState {
   yolo: boolean;
 }
 
-export function usablePreviousPiSessionId(id: string | undefined): string {
+const WORKSPACE_SCOPED_SESSION_RE = /^agentx-w([0-9a-f]{8})-/;
+
+export function piWorkspaceTag(workspacePath: string): string {
+  const normalized = workspacePath.trim() ? resolve(workspacePath.trim()) : "";
+  return createHash("sha256").update(normalized).digest("hex").slice(0, 8);
+}
+
+export function usablePreviousPiSessionId(id: string | undefined, workspacePath?: string): string {
   const trimmed = (id ?? "").trim();
   if (!trimmed || trimmed.startsWith("pi:")) return "";
+  if (workspacePath !== undefined) {
+    const match = WORKSPACE_SCOPED_SESSION_RE.exec(trimmed);
+    if (match && match[1] !== piWorkspaceTag(workspacePath)) {
+      // Workspace switched: allocate an explicit new session ID instead of silently forking history under the old ID.
+      return "";
+    }
+  }
   return trimmed;
 }
 
-export function newPiSessionId(): string {
+export function newPiSessionId(workspacePath?: string): string {
+  if (workspacePath !== undefined) {
+    return `agentx-w${piWorkspaceTag(workspacePath)}-${randomBytes(8).toString("hex")}`;
+  }
   return `agentx-${randomBytes(12).toString("hex")}`;
 }
 

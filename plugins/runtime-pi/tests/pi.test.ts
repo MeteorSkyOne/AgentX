@@ -652,4 +652,152 @@ for await (const chunk of Bun.stdin.stream()) {
       }
     }
   });
+
+  test("M2 Batch 2a R1 fixes: new_session veto fails explicitly, pre-prompt-response dialog works without deadlock, and workspace switch allocates new session ID", async () => {
+    const mockScript = join(tmpdir(), `mock-pi-r1-${Date.now()}.ts`);
+    const wsA = mkdtempSync(join(tmpdir(), "pi-wsa-"));
+    const wsB = mkdtempSync(join(tmpdir(), "pi-wsb-"));
+    await Bun.write(
+      mockScript,
+      `
+const decoder = new TextDecoder();
+let buf = "";
+let pendingPreDialog = null;
+let pendingPromptId = null;
+const sidIdx = process.argv.indexOf("--session-id");
+const sessionId = sidIdx >= 0 ? process.argv[sidIdx + 1] : "agentx-r1";
+
+function send(o) {
+  process.stdout.write(JSON.stringify(o) + "\\n");
+}
+
+for await (const chunk of Bun.stdin.stream()) {
+  buf += decoder.decode(chunk);
+  let i;
+  while ((i = buf.indexOf("\\n")) >= 0) {
+    const line = buf.slice(0, i).trim();
+    buf = buf.slice(i + 1);
+    if (!line) continue;
+    const msg = JSON.parse(line);
+
+    if (msg.type === "extension_ui_response") {
+      if (msg.id === pendingPreDialog && pendingPromptId) {
+        pendingPreDialog = null;
+        const pid = pendingPromptId;
+        pendingPromptId = null;
+        // Now complete the prompt RPC with disposition: "handled" (just like /askdemo command!)
+        send({ id: pid, type: "response", command: "prompt", success: true, data: { disposition: "handled" } });
+      }
+      continue;
+    }
+
+    const id = msg.id;
+    if (msg.type === "get_state") {
+      send({ id, type: "response", command: "get_state", success: true, data: { sessionId, model: { provider: "openai", id: "gpt-5.4" }, thinkingLevel: "low" } });
+    } else if (msg.type === "new_session") {
+      // Simulate extension vetoing new_session via session_before_switch { cancel: true }
+      send({ id, type: "response", command: "new_session", success: true, data: { cancelled: true } });
+    } else if (msg.type === "get_session_stats") {
+      send({ id, type: "response", command: "get_session_stats", success: true, data: {} });
+    } else if (msg.type === "prompt") {
+      const prompt = msg.message ?? "";
+      if (prompt === "/askdemo") {
+        // Emit extension_ui_request BEFORE replying to prompt RPC!
+        pendingPreDialog = "pre_ui_1";
+        pendingPromptId = id;
+        send({ type: "extension_ui_request", id: pendingPreDialog, method: "select", title: "Pick color?", options: ["Red", "Blue"] });
+      } else {
+        send({ id, type: "response", command: "prompt", success: true, data: { disposition: "started" } });
+        const reply = "SID=" + sessionId;
+        send({ type: "message_start", message: { role: "assistant" } });
+        send({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: reply } });
+        send({ type: "message_end", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: reply }] } });
+        send({ type: "agent_settled", aborted: false });
+      }
+    }
+  }
+}
+`,
+    );
+
+    const host = createTestHost();
+    const runtimes = new Map<string, AgentRuntimeProvider>();
+    host.engine.provideHostService("runtimes", {
+      register(provider: AgentRuntimeProvider) {
+        runtimes.set(provider.kind, provider);
+        return () => {
+          runtimes.delete(provider.kind);
+        };
+      },
+      get: (k: string) => runtimes.get(k),
+      list: () => [],
+    });
+
+    host.engine.register(
+      createPiRuntimePlugin({
+        command: process.execPath,
+        prefixArgs: ["run", mockScript],
+        interruptTimeoutMs: 150,
+      }),
+    );
+
+    try {
+      await host.start();
+      const provider = runtimes.get("pi");
+      if (!provider) throw new Error("pi provider not registered");
+
+      // 1. Pre-prompt-response dialog (/askdemo) MUST surface input_request and complete without deadlock!
+      const s1 = await provider.startSession(
+        makeBaseReq({ sessionKey: "r1-pi", workspacePath: wsA }),
+      );
+      const ev1: RuntimeEvent[] = [];
+      let answeredPre = false;
+      const p1 = s1.send({ prompt: "/askdemo", attachments: [] });
+      for await (const ev of s1.events()) {
+        ev1.push(ev);
+        if (ev.type === "input_request") {
+          expect(ev.request.question).toBe("Pick color?");
+          answeredPre = true;
+          await s1.respondToInputRequest(ev.request.questionId, "Red");
+        }
+      }
+      await p1;
+      expect(answeredPre).toBe(true);
+      expect(ev1.some((e) => e.type === "completed")).toBe(true);
+      const sidA = s1.currentSessionId();
+
+      // 2. new_session vetoed ({ cancelled: true }) MUST fail explicitly instead of continuing with old history!
+      const sVeto = await provider.startSession(
+        makeBaseReq({ sessionKey: "r1-pi", workspacePath: wsA, previousSessionId: "" }),
+      );
+      const evVeto: RuntimeEvent[] = [];
+      const pVeto = sVeto.send({ prompt: "SHOULD_NOT_RUN", attachments: [] });
+      for await (const ev of sVeto.events()) evVeto.push(ev);
+      await pVeto;
+      const failVeto = evVeto.find((e) => e.type === "failed");
+      expect(failVeto?.type).toBe("failed");
+      if (failVeto?.type === "failed") {
+        expect(failVeto.error.toLowerCase()).toContain("cancel");
+      }
+
+      // 3. Workspace switch (wsA -> wsB) with previousSessionId=sidA MUST allocate a brand-new session ID!
+      const sWsB = await provider.startSession(
+        makeBaseReq({ sessionKey: "r1-pi", workspacePath: wsB, previousSessionId: sidA }),
+      );
+      const evWsB: RuntimeEvent[] = [];
+      const pWsB = sWsB.send({ prompt: "HELLO_B", attachments: [] });
+      for await (const ev of sWsB.events()) evWsB.push(ev);
+      await pWsB;
+      expect(sWsB.currentSessionId()).not.toBe(sidA);
+    } finally {
+      await host.close();
+      rmSync(wsA, { recursive: true, force: true });
+      rmSync(wsB, { recursive: true, force: true });
+      try {
+        unlinkSync(mockScript);
+      } catch {
+        // ignore
+      }
+    }
+  });
 });

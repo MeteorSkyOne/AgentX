@@ -78,8 +78,8 @@ export function createPiRuntimePlugin(options: PiRuntimeOptions = {}) {
               : new Error("Pi startSession aborted");
           }
           const key = req.sessionKey || req.agentId;
-          const prevSessionId = usablePreviousPiSessionId(req.previousSessionId);
-          const startSessionId = prevSessionId || newPiSessionId();
+          const prevSessionId = usablePreviousPiSessionId(req.previousSessionId, req.workspacePath);
+          const startSessionId = prevSessionId || newPiSessionId(req.workspacePath);
           const signature = computePiSignature(req, options, extensionPath);
           const args = buildPiArgs(req, startSessionId, options, extensionPath);
 
