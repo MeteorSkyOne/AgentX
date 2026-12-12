@@ -167,6 +167,112 @@ rl.on("line", (raw) => {
     return;
   }
 
+  if (text.includes("BATCH_FG_AND_BG")) {
+    // P1 #1 Scenario A: FG result + complete BG1 in a SINGLE stdout.write batch!
+    const batch = [
+      JSON.stringify({
+        type: "assistant",
+        message: { content: [{ type: "text", text: "FG:combined" }] },
+      }),
+      JSON.stringify({ type: "result", subtype: "success", result: "FG:combined", session_id: sid }),
+      JSON.stringify({
+        type: "assistant",
+        message: { content: [{ type: "text", text: "BG1_BATCH" }] },
+      }),
+      JSON.stringify({ type: "result", subtype: "success", result: "BG1_BATCH", session_id: sid }),
+    ].join("\\n") + "\\n";
+    process.stdout.write(batch);
+    return;
+  }
+
+  if (text.includes("BATCH_TWO_BG")) {
+    // P1 #1 Scenario B: FG finishes, then BG1 + BG2 arrive in a SINGLE stdout.write batch!
+    emit({ type: "assistant", message: { content: [{ type: "text", text: "FG:two_bg" }] } });
+    emit({ type: "result", subtype: "success", result: "FG:two_bg", session_id: sid });
+    setTimeout(() => {
+      const batch = [
+        JSON.stringify({
+          type: "assistant",
+          message: { content: [{ type: "text", text: "BG_SEQ_1" }] },
+        }),
+        JSON.stringify({ type: "result", subtype: "success", result: "BG_SEQ_1", session_id: sid }),
+        JSON.stringify({
+          type: "assistant",
+          message: { content: [{ type: "text", text: "BG_SEQ_2" }] },
+        }),
+        JSON.stringify({ type: "result", subtype: "success", result: "BG_SEQ_2", session_id: sid }),
+      ].join("\\n") + "\\n";
+      process.stdout.write(batch);
+    }, 30);
+    return;
+  }
+
+  if (text.includes("BATCH_FG_AND_ASK")) {
+    // P1 #1 Scenario C: FG result + idle AskUserQuestion control_request in a SINGLE stdout.write!
+    const batch = [
+      JSON.stringify({
+        type: "assistant",
+        message: { content: [{ type: "text", text: "FG:with_ask" }] },
+      }),
+      JSON.stringify({ type: "result", subtype: "success", result: "FG:with_ask", session_id: sid }),
+      JSON.stringify({
+        type: "control_request",
+        request_id: "batch_idle_ask_1",
+        request: { subtype: "can_use_tool", tool_name: "AskUserQuestion", input: { questions: [] } },
+      }),
+    ].join("\\n") + "\\n";
+    process.stdout.write(batch);
+    return;
+  }
+
+  if (text.includes("PREP_DEADLOCK_STREAMING")) {
+    // P1 #2: FG finishes, then at 80ms an UNFINISHED BG turn wakes up while NEXT is preparing!
+    emit({ type: "assistant", message: { content: [{ type: "text", text: "FG:armed" }] } });
+    emit({ type: "result", subtype: "success", result: "FG:armed", session_id: sid });
+    setTimeout(() => {
+      emit({
+        type: "assistant",
+        message: { content: [{ type: "text", text: "BG_RACE_STREAMING" }] },
+      });
+      bgTimer = setTimeout(() => {
+        emit({ type: "result", subtype: "success", result: "BG_RACE_DONE", session_id: sid });
+      }, 4000);
+    }, 80);
+    return;
+  }
+
+  if (text.includes("PREP_DEADLOCK_COMPLETE")) {
+    // P1 #2 (completed BG variant): FG finishes, then at 80ms a COMPLETE BG turn wakes up while NEXT is preparing!
+    emit({ type: "assistant", message: { content: [{ type: "text", text: "FG:armed_complete" }] } });
+    emit({ type: "result", subtype: "success", result: "FG:armed_complete", session_id: sid });
+    setTimeout(() => {
+      const batch = [
+        JSON.stringify({
+          type: "assistant",
+          message: { content: [{ type: "text", text: "BG_RACE_COMPLETE" }] },
+        }),
+        JSON.stringify({ type: "result", subtype: "success", result: "BG_RACE_COMPLETE", session_id: sid }),
+      ].join("\\n") + "\\n";
+      process.stdout.write(batch);
+    }, 80);
+    return;
+  }
+
+  if (text.includes("SEPARATE_TWO_BG")) {
+    // P1 #3: Two separate-timer BG wakeups (BG1 at 30ms, BG2 at 110ms during BG1's slow run.completed!)
+    emit({ type: "assistant", message: { content: [{ type: "text", text: "FG:sep_bg" }] } });
+    emit({ type: "result", subtype: "success", result: "FG:sep_bg", session_id: sid });
+    setTimeout(() => {
+      emit({ type: "assistant", message: { content: [{ type: "text", text: "SEP_BG_1" }] } });
+      emit({ type: "result", subtype: "success", result: "SEP_BG_1", session_id: sid });
+    }, 30);
+    setTimeout(() => {
+      emit({ type: "assistant", message: { content: [{ type: "text", text: "SEP_BG_2" }] } });
+      emit({ type: "result", subtype: "success", result: "SEP_BG_2", session_id: sid });
+    }, 110);
+    return;
+  }
+
   emit({
     type: "assistant",
     message: { content: [{ type: "text", text: "FG_ECHO:" + text }] },
@@ -534,6 +640,256 @@ describe("M2 Batch 3c: Kernel + Claude persistent Background Turns integration (
       await kernel.shutdown();
       expect(kernel.orchestrator.listActiveRuns("channel", ch.id)).toHaveLength(0);
       expect(isAlive(shutdownPid as number)).toBe(false);
+    } finally {
+      await kernel.shutdown().catch(() => {});
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  test("Batch 3c R1 regressions: same-batch stdout boundaries (FG+BG, BG1+BG2, FG+Ask), preparing-vs-bg deadlock with default 30s timeout, and consecutive BG2 during slow run.completed", async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), "agentx-claude-bg-r1-"));
+    const logFile = join(tmpDir, "claude-bg-r1.log");
+    const mockCmd = writeMockClaudeBgScript(tmpDir, logFile);
+    // Use DEFAULT 30_000ms claimTimeoutMs and DEFAULT 10_000ms reserveTimeoutMs to prove zero deadlock!
+    const kernel = createKernel({ dbPath: ":memory:", setupToken: "tok-cbg-r1" });
+    kernel.engine.register(
+      createClaudeRuntimePlugin({
+        command: mockCmd,
+        interruptTimeoutMs: 500,
+      }),
+    );
+
+    try {
+      await kernel.start();
+      const { user, org, token } = await kernel.auth.setupAdmin({
+        setupToken: "tok-cbg-r1",
+        username: "admin",
+        displayName: "Admin",
+        password: "password123",
+      });
+      const headers = { authorization: `Bearer ${token}`, "content-type": "application/json" };
+      const ws = kernel.chat.createWorkspace({
+        orgId: org.id,
+        name: "WS",
+        path: tmpDir,
+        createdBy: user.id,
+      });
+      const prj = kernel.chat.createProject({
+        orgId: org.id,
+        name: "Prj",
+        workspaceId: ws.id,
+        createdBy: user.id,
+      });
+      const ch = kernel.chat.createChannel({
+        orgId: org.id,
+        projectId: prj.id,
+        type: "text",
+        name: "claude-bg-r1",
+      });
+      const agent = kernel.chat.createAgent({
+        orgId: org.id,
+        kind: "claude",
+        name: "ClaudeR1",
+        handle: "clauder1",
+        configWorkspaceId: ws.id,
+        defaultWorkspaceId: ws.id,
+      });
+      kernel.chat.setConversationMembers("channel", ch.id, [{ agentId: agent.id }]);
+
+      const sendMsg = async (body: string): Promise<{ id: string }> => {
+        const res = await kernel.httpApp.request(
+          `/api/core/conversations/channel/${ch.id}/messages`,
+          { method: "POST", headers, body: JSON.stringify({ body }) },
+        );
+        expect(res.status).toBe(201);
+        return (await res.json()) as { id: string };
+      };
+
+      const waitForMsgBody = (body: string) =>
+        new Promise<void>((resolve, reject) => {
+          const timer = setTimeout(
+            () => reject(new Error(`Timed out waiting for "${body}"`)),
+            3_000,
+          );
+          const unsub = kernel.engine.events.subscribe("message.created", `r1-${body}`, (raw) => {
+            const msg = (raw as { message?: { body?: string } }).message;
+            if (msg?.body === body) {
+              clearTimeout(timer);
+              unsub();
+              resolve();
+            }
+          });
+        });
+
+      // --- P1 #1 Scenario A: FG result + BG1 in single stdout.write ---
+      const bg1Seen = waitForMsgBody("BG1_BATCH");
+      const mCombined = await sendMsg("BATCH_FG_AND_BG");
+      await bg1Seen;
+      expect(await kernel.orchestrator.waitForIdle(2_000)).toBe(true);
+
+      // BG1 must ALREADY be persisted standalone BEFORE NEXT is sent!
+      const preNext = kernel.chat.listMessages("channel", ch.id);
+      const fgCombined = preNext.find((m) => m.body === "FG:combined");
+      const bg1 = preNext.find((m) => m.body === "BG1_BATCH");
+      expect(fgCombined?.replyToId).toBe(mCombined.id);
+      expect(bg1?.replyToId).toBeNull();
+      expect((bg1?.metadata as { backgroundTurn?: boolean } | undefined)?.backgroundTurn).toBe(
+        true,
+      );
+
+      const mNextA = await sendMsg("NEXT_A");
+      expect(await kernel.orchestrator.waitForIdle(2_000)).toBe(true);
+      const fgNextA = kernel.chat
+        .listMessages("channel", ch.id)
+        .find((m) => m.body === "FG_ECHO:NEXT_A");
+      expect(fgNextA?.replyToId).toBe(mNextA.id);
+      expect(
+        (fgNextA?.metadata as { backgroundTurn?: boolean } | undefined)?.backgroundTurn,
+      ).toBeUndefined();
+
+      // --- P1 #1 Scenario B: Consecutive BG1 + BG2 in single stdout.write ---
+      const bgSeq2Seen = waitForMsgBody("BG_SEQ_2");
+      await sendMsg("BATCH_TWO_BG");
+      await bgSeq2Seen;
+      expect(await kernel.orchestrator.waitForIdle(2_000)).toBe(true);
+      const mNextB = await sendMsg("NEXT_B");
+      expect(await kernel.orchestrator.waitForIdle(2_000)).toBe(true);
+
+      const msgsB = kernel.chat.listMessages("channel", ch.id);
+      const seq1 = msgsB.find((m) => m.body === "BG_SEQ_1");
+      const seq2 = msgsB.find((m) => m.body === "BG_SEQ_2");
+      const fgNextB = msgsB.find((m) => m.body === "FG_ECHO:NEXT_B");
+      expect(seq1?.replyToId).toBeNull();
+      expect(seq2?.replyToId).toBeNull();
+      expect((seq1?.metadata as { backgroundTurn?: boolean } | undefined)?.backgroundTurn).toBe(
+        true,
+      );
+      expect((seq2?.metadata as { backgroundTurn?: boolean } | undefined)?.backgroundTurn).toBe(
+        true,
+      );
+      expect(fgNextB?.replyToId).toBe(mNextB.id);
+
+      // --- P1 #1 Scenario C: FG result + idle AskUserQuestion in single stdout.write ---
+      const inputRequests: unknown[] = [];
+      const unsubReq = kernel.engine.events.subscribe("run.input_request", "r1-ask", (ev) => {
+        inputRequests.push(ev);
+      });
+      await sendMsg("BATCH_FG_AND_ASK");
+      expect(await kernel.orchestrator.waitForIdle(2_000)).toBe(true);
+      const mNextC = await sendMsg("NEXT_C");
+      expect(await kernel.orchestrator.waitForIdle(2_000)).toBe(true);
+      unsubReq();
+
+      expect(inputRequests).toHaveLength(0);
+      const fgNextC = kernel.chat
+        .listMessages("channel", ch.id)
+        .find((m) => m.body === "FG_ECHO:NEXT_C");
+      expect(fgNextC?.replyToId).toBe(mNextC.id);
+      const logEntriesC = readFileSync(logFile, "utf8")
+        .trim()
+        .split("\n")
+        .map(
+          (l) =>
+            JSON.parse(l) as {
+              pid: number;
+              kind: string;
+              response?: { request_id?: string; response?: { behavior?: string } };
+            },
+        );
+      const batchAskResp = logEntriesC.find(
+        (e) => e.kind === "control_response" && e.response?.request_id === "batch_idle_ask_1",
+      );
+      expect(batchAskResp?.response?.response?.behavior).toBe("deny");
+
+      // --- P1 #3: Separate-timer BG2 arrives during BG1's slow (160ms) run.completed listener ---
+      let sepBgCompleted = 0;
+      const unsubSlowDone = kernel.engine.events.subscribe(
+        "run.completed",
+        "r1-slow-done",
+        async (raw) => {
+          const msgId = (raw as { messageId?: string }).messageId;
+          const msg = msgId
+            ? kernel.chat.listMessages("channel", ch.id).find((m) => m.id === msgId)
+            : undefined;
+          if (msg?.body === "SEP_BG_1") {
+            sepBgCompleted += 1;
+            await Bun.sleep(160);
+          }
+        },
+      );
+      const sepBg2Seen = waitForMsgBody("SEP_BG_2");
+      await sendMsg("SEPARATE_TWO_BG");
+      await sepBg2Seen;
+      expect(await kernel.orchestrator.waitForIdle(2_000)).toBe(true);
+      unsubSlowDone();
+      expect(sepBgCompleted).toBe(1);
+
+      const mNextSep = await sendMsg("NEXT_AFTER_SEP_BG");
+      expect(await kernel.orchestrator.waitForIdle(2_000)).toBe(true);
+      const msgsSep = kernel.chat.listMessages("channel", ch.id);
+      expect(msgsSep.find((m) => m.body === "SEP_BG_1")?.replyToId).toBeNull();
+      expect(msgsSep.find((m) => m.body === "SEP_BG_2")?.replyToId).toBeNull();
+      expect(msgsSep.find((m) => m.body === "FG_ECHO:NEXT_AFTER_SEP_BG")?.replyToId).toBe(
+        mNextSep.id,
+      );
+      // Scenarios A + B + C + P1 #3 all reused the EXACT SAME single persistent Claude PID!
+      const pidsBeforeDeadlockTest = new Set(
+        readFileSync(logFile, "utf8")
+          .trim()
+          .split("\n")
+          .map((l) => JSON.parse(l) as { pid: number; kind: string })
+          .filter((e) => e.kind === "user")
+          .map((e) => e.pid),
+      );
+      expect(pidsBeforeDeadlockTest.size).toBe(1);
+
+      // --- P1 #2: Foreground run.started listener delays 160ms while BG wakes up at 80ms ---
+      // Test BOTH completed BG (same-batch) and streaming unfinished BG with DEFAULT 30s claim timeout!
+      const failedRuns: unknown[] = [];
+      const unsubFail = kernel.engine.events.subscribe("run.failed", "r1-fail", (ev) => {
+        failedRuns.push(ev);
+      });
+      let delayNextStarted = false;
+      const unsubSlowStart = kernel.engine.events.subscribe(
+        "run.started",
+        "r1-slow-start",
+        async () => {
+          if (delayNextStarted) {
+            delayNextStarted = false;
+            await Bun.sleep(160);
+          }
+        },
+      );
+
+      // Variant 1: Completed BG arrives during slow run.started
+      await sendMsg("PREP_DEADLOCK_COMPLETE");
+      expect(await kernel.orchestrator.waitForIdle(2_000)).toBe(true);
+      delayNextStarted = true;
+      const t0 = Date.now();
+      const mNextP1 = await sendMsg("NEXT_P1");
+      const mThirdP1 = await sendMsg("THIRD_P1");
+      expect(await kernel.orchestrator.waitForIdle(3_000)).toBe(true);
+      expect(Date.now() - t0).toBeLessThan(2_500);
+
+      // Variant 2: Unfinished streaming BG arrives during slow run.started (default 30s claim timeout!)
+      await sendMsg("PREP_DEADLOCK_STREAMING");
+      expect(await kernel.orchestrator.waitForIdle(2_000)).toBe(true);
+      delayNextStarted = true;
+      const t1 = Date.now();
+      const mNextP2 = await sendMsg("NEXT_P2");
+      const mThirdP2 = await sendMsg("THIRD_P2");
+      expect(await kernel.orchestrator.waitForIdle(3_000)).toBe(true);
+      expect(Date.now() - t1).toBeLessThan(2_500);
+
+      unsubSlowStart();
+      unsubFail();
+
+      expect(failedRuns).toHaveLength(0);
+      const finalMsgs = kernel.chat.listMessages("channel", ch.id);
+      expect(finalMsgs.find((m) => m.body === "FG_ECHO:NEXT_P1")?.replyToId).toBe(mNextP1.id);
+      expect(finalMsgs.find((m) => m.body === "FG_ECHO:THIRD_P1")?.replyToId).toBe(mThirdP1.id);
+      expect(finalMsgs.find((m) => m.body === "FG_ECHO:NEXT_P2")?.replyToId).toBe(mNextP2.id);
+      expect(finalMsgs.find((m) => m.body === "FG_ECHO:THIRD_P2")?.replyToId).toBe(mThirdP2.id);
     } finally {
       await kernel.shutdown().catch(() => {});
       rmSync(tmpDir, { recursive: true, force: true });

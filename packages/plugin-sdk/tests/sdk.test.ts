@@ -414,6 +414,31 @@ describe("@agentx/plugin-sdk ProcessPool", () => {
       expect(proc.adoptBackgroundClaim()).toBeNull();
       fgRelease();
       expect(proc.isBusy).toBe(false);
+
+      // P2 #2 (Batch 3c R1): natural process exit and active kill() must reset isBusy to false
+      const exiting = await pool.getOrCreate("sess:bg-exit", {
+        cmd: ["/bin/sh", "-c", "sleep 0.05"],
+      });
+      expect(exiting.claimBackgroundTurn(5_000)).toBe(true);
+      expect(exiting.isBusy).toBe(true);
+      expect(exiting.hasPendingBackgroundClaim).toBe(true);
+      await exiting.proc.exited;
+      await Bun.sleep(15);
+      expect(exiting.isAlive).toBe(false);
+      expect(exiting.isBusy).toBe(false);
+      expect(exiting.hasPendingBackgroundClaim).toBe(false);
+      expect(exiting.claimBackgroundTurn(500)).toBe(false);
+
+      const killed = await pool.getOrCreate("sess:bg-kill", {
+        cmd: ["/bin/sh", "-c", "sleep 30"],
+      });
+      expect(killed.claimBackgroundTurn(5_000)).toBe(true);
+      expect(killed.isBusy).toBe(true);
+      await killed.kill();
+      expect(killed.isAlive).toBe(false);
+      expect(killed.isBusy).toBe(false);
+      expect(killed.hasPendingBackgroundClaim).toBe(false);
+      expect(killed.claimBackgroundTurn(500)).toBe(false);
     } finally {
       await pool.shutdown();
     }

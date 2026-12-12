@@ -63,6 +63,7 @@ export interface ActiveRun extends ActiveRunView {
   messageId: string;
   abortController: AbortController;
   runEndedAbort: AbortController;
+  phase: "preparing" | "executing" | "finishing";
   recycledForSteerRecovery?: boolean;
   terminalEmitted: boolean;
   terminalStatus?: "completed" | "canceled" | "failed";
@@ -169,6 +170,7 @@ export function createActiveRun(
     team,
     abortController: new AbortController(),
     runEndedAbort: new AbortController(),
+    phase: "preparing",
     terminalEmitted: false,
   };
 }

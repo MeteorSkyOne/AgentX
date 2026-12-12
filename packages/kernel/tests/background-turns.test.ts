@@ -23,6 +23,7 @@ function createBackgroundTestRuntime(kind: string) {
   let adoptDelayMs = 0;
   let interruptCalls = 0;
   let fgTurnCount = 0;
+  const abandonedKeys: string[] = [];
   const fgPrompts: string[] = [];
   const fgWorkspaces: string[] = [];
   const bgTurns: ControlledBgTurn[] = [];
@@ -84,6 +85,10 @@ function createBackgroundTestRuntime(kind: string) {
       return () => {
         if (bgHandler === handler) bgHandler = null;
       };
+    },
+    abandonBackgroundTurn(sessionKey) {
+      claimed = false;
+      abandonedKeys.push(sessionKey);
     },
     async startSession(req) {
       const events: RuntimeEvent[] = [];
@@ -201,6 +206,7 @@ function createBackgroundTestRuntime(kind: string) {
     waitForFgTurn,
     bgTurns,
     fgTurns,
+    abandonedKeys,
     fgPrompts,
     fgWorkspaces,
     getFgTurnCount: () => fgTurnCount,
@@ -628,6 +634,8 @@ describe("M2 Batch 3c: Orchestrator Background Turns (TDD)", () => {
       fg0.finish("completed", "fg0 done");
       expect(await kernel.orchestrator.waitForIdle(2_000)).toBe(true);
       expect(rtBg.bgTurns).toHaveLength(0);
+      // Kernel must notify runtime immediately on reserve timeout so claim does not linger!
+      expect(rtBg.abandonedKeys).toContain(key);
 
       // 2. run.beforeStart aborting leaves zero trace (no run.started / no run.failed / no message)
       const eventsAfter: string[] = [];
@@ -641,8 +649,57 @@ describe("M2 Batch 3c: Orchestrator Background Turns (TDD)", () => {
       expect(rtBg.offer(key, true)).toBe(true);
       expect(await kernel.orchestrator.waitForIdle(2_000)).toBe(true);
       expect(eventsAfter).toEqual([]);
+      blockRunStart = false;
       u1();
       u2();
+
+      // 3. P2 #1 (Batch 3c R1): failing onBackgroundTurn() rolls back RuntimeRegistry registration
+      const badRuntime: AgentRuntimeProvider = {
+        kind: "bad_bg_rt",
+        displayName: "Bad BG Runtime",
+        onBackgroundTurn() {
+          throw new Error("boom subscribing background handler");
+        },
+        async startSession() {
+          throw new Error("unused");
+        },
+      };
+      expect(() => kernel.runtimes.register(badRuntime)).toThrow(
+        "boom subscribing background handler",
+      );
+      expect(kernel.runtimes.get("bad_bg_rt")).toBeUndefined();
+      // Fixed provider with the same kind can now register cleanly without duplicate-kind error!
+      const fixedRt = createBackgroundTestRuntime("bad_bg_rt");
+      const disposeFixed = kernel.runtimes.register(fixedRt.provider);
+      expect(kernel.runtimes.get("bad_bg_rt")).toBe(fixedRt.provider);
+      expect(fixedRt.hasHandler()).toBe(true);
+      disposeFixed();
+
+      // 4. P1 #3 (Batch 3c R1): consecutive BG2 offered during BG1's slow run.completed listener is adopted
+      let completedSeen = 0;
+      const unsubSlow = kernel.engine.events.subscribe("run.completed", "t-bg-slow", async () => {
+        completedSeen += 1;
+        if (completedSeen === 1) {
+          await Bun.sleep(35);
+        }
+      });
+      expect(rtBg.offer(key, true)).toBe(true);
+      const bg1 = await rtBg.waitForBgTurn(1);
+      bg1.finish("completed", "BG1_DONE");
+      await Bun.sleep(10);
+      // BG1's run.completed listener is still sleeping, yet BG2 must be accepted (not treated as duplicate)!
+      expect(rtBg.offer(key, true)).toBe(true);
+      const bg2 = await rtBg.waitForBgTurn(2);
+      bg2.finish("completed", "BG2_DONE");
+      expect(await kernel.orchestrator.waitForIdle(2_000)).toBe(true);
+      unsubSlow();
+
+      const chMsgs = kernel.chat.listMessages("channel", ch.id);
+      const m1 = chMsgs.find((m) => m.body === "BG1_DONE");
+      const m2 = chMsgs.find((m) => m.body === "BG2_DONE");
+      expect(m1?.replyToId).toBeNull();
+      expect(m2?.replyToId).toBeNull();
+      expect((m2?.metadata as { backgroundTurn?: boolean } | undefined)?.backgroundTurn).toBe(true);
     } finally {
       await kernel.shutdown();
       rmSync(wsDir, { recursive: true, force: true });

@@ -4,7 +4,11 @@ import type {
   RuntimeEvent,
   RuntimeInput,
 } from "@agentx/plugin-sdk";
-import { getOrStartLineStream, type SharedLineStream } from "./background.ts";
+import {
+  drainIdleBufferedLines,
+  getOrStartLineStream,
+  type SharedLineStream,
+} from "./background.ts";
 import {
   encodeClaudeControlResponse,
   encodeClaudeInterruptRequest,
@@ -18,7 +22,8 @@ export interface ClaudeSessionOptions {
   interruptTimeoutMs: number;
   backgroundTurnClaimTimeoutMs?: number;
   offerBackgroundTurn?: (sessionKey: string) => boolean;
-  onRecycle: () => Promise<void>;
+  onRecycle: (proc: ManagedProcess) => Promise<void>;
+  reacquireManaged?: () => Promise<ManagedProcess>;
 }
 
 type LineReadResult =
@@ -30,11 +35,13 @@ type LineReadResult =
 const TURN_COUNT_KEY = "claude.turnCount";
 
 export class ClaudePersistentSession implements AgentSessionHandle {
-  private readonly managed: ManagedProcess;
-  private readonly stream: SharedLineStream;
+  private managed: ManagedProcess;
+  private stream: SharedLineStream;
+  private readonly options: ClaudeSessionOptions;
   private readonly resumedSessionId?: string;
   private readonly interruptTimeoutMs: number;
-  private readonly onRecycle: () => Promise<void>;
+  private readonly onRecycle: (proc: ManagedProcess) => Promise<void>;
+  private readonly reacquireManaged?: () => Promise<ManagedProcess>;
   private readonly eventQueue: RuntimeEvent[] = [];
   private readonly closeAbort = new AbortController();
   private eventWaiter: (() => void) | null = null;
@@ -45,10 +52,21 @@ export class ClaudePersistentSession implements AgentSessionHandle {
 
   constructor(managed: ManagedProcess, options: ClaudeSessionOptions) {
     this.managed = managed;
+    this.options = options;
     this.resumedSessionId = options.resumedSessionId;
     this.interruptTimeoutMs = options.interruptTimeoutMs;
     this.onRecycle = options.onRecycle;
-    this.stream = getOrStartLineStream(managed, options);
+    this.reacquireManaged = options.reacquireManaged;
+    this.stream = this.bindLineStream(managed);
+  }
+
+  private bindLineStream(managed: ManagedProcess): SharedLineStream {
+    return getOrStartLineStream(managed, {
+      fallbackSessionId: this.options.fallbackSessionId,
+      backgroundTurnClaimTimeoutMs: this.options.backgroundTurnClaimTimeoutMs,
+      offerBackgroundTurn: this.options.offerBackgroundTurn,
+      onRecycle: () => this.onRecycle(managed),
+    });
   }
 
   private pushEvent(ev: RuntimeEvent): void {
@@ -99,7 +117,7 @@ export class ClaudePersistentSession implements AgentSessionHandle {
     if (combinedSignal.aborted) {
       this.stream.lines.length = 0;
       releaseTurn();
-      await this.onRecycle();
+      await this.onRecycle(this.managed);
       throw new Error("Background turn adoption aborted");
     }
 
@@ -119,7 +137,7 @@ export class ClaudePersistentSession implements AgentSessionHandle {
 
     let releaseTurn: (() => void) | undefined;
     try {
-      releaseTurn = await this.managed.acquireTurn(signal);
+      releaseTurn = await this.acquireTurnWithReacquire(signal);
     } catch (err) {
       if (signal.aborted) {
         this.pushEvent({ type: "canceled" });
@@ -213,7 +231,7 @@ export class ClaudePersistentSession implements AgentSessionHandle {
           }
           if (parsed.event.type === "failed" && parsed.event.staleSession) {
             if (isFreshResumeTurn && !sawAssistantOutput) {
-              await this.onRecycle();
+              await this.onRecycle(this.managed);
               this.pushEvent(parsed.event);
             } else {
               // Do not flag staleSession on an already-running process or after assistant output started.
@@ -236,6 +254,22 @@ export class ClaudePersistentSession implements AgentSessionHandle {
     } finally {
       this.pendingControls.clear();
       releaseTurn();
+      drainIdleBufferedLines(this.managed, this.stream);
+    }
+  }
+
+  private async acquireTurnWithReacquire(signal: AbortSignal): Promise<() => void> {
+    try {
+      return await this.managed.acquireTurn(signal);
+    } catch (err) {
+      if (signal.aborted || this.managed.isAlive || !this.reacquireManaged) {
+        throw err;
+      }
+      // Process was recycled before our foreground prompt was written to stdin: transparently respawn.
+      const fresh = await this.reacquireManaged();
+      this.managed = fresh;
+      this.stream = this.bindLineStream(fresh);
+      return await this.managed.acquireTurn(signal);
     }
   }
 
@@ -275,7 +309,7 @@ export class ClaudePersistentSession implements AgentSessionHandle {
     }
 
     if (!boundaryConfirmed) {
-      await this.onRecycle();
+      await this.onRecycle(this.managed);
     }
     this.pushEvent({ type: "canceled" });
   }

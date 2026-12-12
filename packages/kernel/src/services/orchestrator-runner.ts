@@ -59,6 +59,7 @@ export async function runAgentTurn(
   const emitTerminalOnce: TerminalEmitter = async (eventType, extra = {}) => {
     if (activeRun.terminalEmitted) return false;
     activeRun.terminalEmitted = true;
+    activeRun.phase = "finishing";
     activeRun.terminalStatus =
       eventType === "run.completed"
         ? "completed"
@@ -221,6 +222,7 @@ async function executeSessionAttempt(params: {
   } = params;
   const agent = member.agent;
   const { runId, abortController } = activeRun;
+  activeRun.phase = "preparing";
 
   const session = await runtime.startSession(
     {
@@ -270,6 +272,7 @@ async function executeSessionAttempt(params: {
         return { ok: false as const, error: err };
       },
     );
+  activeRun.phase = "executing";
 
   try {
     for await (const ev of session.events()) {

@@ -1,4 +1,5 @@
 import type { Subprocess } from "bun";
+import { isProcessGroupAlive, killProcessGroup } from "./process-kill.ts";
 
 export interface ManagedProcessConfig {
   cmd: string[];
@@ -67,6 +68,10 @@ export class ManagedProcess {
 
   get isBusy(): boolean {
     return this.turnInFlight || this.turnQueue.length > 0;
+  }
+
+  get hasPendingBackgroundClaim(): boolean {
+    return this.pendingClaim !== null;
   }
 
   get idleMs(): number {
@@ -193,7 +198,11 @@ export class ManagedProcess {
     if (!claim) return;
     clearTimeout(claim.timer);
     this.pendingClaim = null;
-    if (releaseTurn) claim.release();
+    if (releaseTurn) {
+      claim.release();
+    } else {
+      this.turnInFlight = false;
+    }
   }
 
   private rejectAllWaiters(error: Error): void {
@@ -349,10 +358,10 @@ export class ProcessPool {
     });
   }
 
-  remove(key: string): Promise<void> {
+  remove(key: string, expected?: ManagedProcess): Promise<void> {
     return this.withKeyLock(key, async () => {
       const proc = this.processes.get(key);
-      if (!proc) return;
+      if (!proc || (expected && proc !== expected)) return;
       this.processes.delete(key);
       await proc.kill();
     });
@@ -420,26 +429,5 @@ export class ProcessPool {
     });
     this.keyLocks.set(key, tracked);
     return run;
-  }
-}
-
-function killProcessGroup(pid: number, signal: NodeJS.Signals): void {
-  try {
-    process.kill(-pid, signal);
-  } catch {
-    try {
-      process.kill(pid, signal);
-    } catch {
-      // Process already exited.
-    }
-  }
-}
-
-function isProcessGroupAlive(pid: number): boolean {
-  try {
-    process.kill(-pid, 0);
-    return true;
-  } catch {
-    return false;
   }
 }

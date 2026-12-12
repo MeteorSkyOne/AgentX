@@ -25,8 +25,9 @@ export async function executeAdoptedBackgroundTurn(params: {
   scope: RunEventScope;
   member: ResolvedConversationMember;
   signal: AbortSignal;
+  onAdopted?: () => void;
 }): Promise<void> {
-  const { deps, key, scope, member, signal } = params;
+  const { deps, key, scope, member, signal, onAdopted } = params;
   const { engine, chat, runtimes, activeRuns, pendingQuestions, isDbClosed, onSteerReady } = deps;
   const agent = member.agent;
   const runtime = runtimes.get(agent.kind);
@@ -80,6 +81,7 @@ export async function executeAdoptedBackgroundTurn(params: {
   ): Promise<boolean> => {
     if (activeRun.terminalEmitted) return false;
     activeRun.terminalEmitted = true;
+    activeRun.phase = "finishing";
     activeRun.terminalStatus =
       eventType === "run.completed"
         ? "completed"
@@ -118,6 +120,7 @@ export async function executeAdoptedBackgroundTurn(params: {
       // Lapsed or unadopted claim: leave zero trace (no run.started, no error, no message).
       return;
     }
+    onAdopted?.();
 
     try {
       await engine.hooks.run("run.beforeStart", {
@@ -132,6 +135,7 @@ export async function executeAdoptedBackgroundTurn(params: {
 
     if (abortController.signal.aborted) return;
 
+    activeRun.phase = "executing";
     activeRun.session = session;
     activeRuns.set(key, activeRun);
     runRegistered = true;

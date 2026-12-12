@@ -36,7 +36,12 @@ export class RuntimeRegistry {
       throw new Error(`Runtime kind "${provider.kind}" is already registered`);
     }
     this.runtimes.set(provider.kind, provider);
-    this.bindBackgroundHandler(provider);
+    try {
+      this.bindBackgroundHandler(provider);
+    } catch (err) {
+      this.runtimes.delete(provider.kind);
+      throw err;
+    }
     let active = true;
     return () => {
       if (!active) return;

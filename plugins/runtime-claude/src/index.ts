@@ -4,6 +4,7 @@ import {
   ProcessPool,
   type StartSessionRequest,
 } from "@agentx/plugin-sdk";
+import { abandonPendingClaudeBackgroundTurn } from "./background.ts";
 import { buildClaudeArgs, type ClaudeRuntimeOptions, computeClaudeSignature } from "./protocol.ts";
 import { ClaudePersistentSession } from "./session.ts";
 
@@ -49,18 +50,24 @@ export function createClaudeRuntimePlugin(options: ClaudeRuntimeOptions = {}) {
             if (bgHandler === handler) bgHandler = null;
           };
         },
+        abandonBackgroundTurn(sessionKey) {
+          const managed = pool.get(sessionKey);
+          if (managed) abandonPendingClaudeBackgroundTurn(managed);
+        },
         async startSession(req: StartSessionRequest) {
           if (quiesced) {
             throw new Error("Claude runtime plugin is draining; refusing new session");
           }
           const args = buildClaudeArgs(req, options);
           const signature = computeClaudeSignature(req);
-          const managed = await pool.getOrCreate(req.sessionKey, {
-            cmd: [command, ...args],
-            cwd: req.workspacePath,
-            env: req.env,
-            signature,
-          });
+          const acquireManaged = () =>
+            pool.getOrCreate(req.sessionKey, {
+              cmd: [command, ...args],
+              cwd: req.workspacePath,
+              env: req.env,
+              signature,
+            });
+          const managed = await acquireManaged();
           const prev = req.previousSessionId?.trim();
           const resumedWithId = prev && !prev.startsWith("claude:") ? prev : undefined;
           return new ClaudePersistentSession(managed, {
@@ -69,7 +76,8 @@ export function createClaudeRuntimePlugin(options: ClaudeRuntimeOptions = {}) {
             interruptTimeoutMs: options.interruptTimeoutMs ?? 1_500,
             backgroundTurnClaimTimeoutMs: options.backgroundTurnClaimTimeoutMs ?? 30_000,
             offerBackgroundTurn,
-            onRecycle: () => pool.remove(req.sessionKey),
+            onRecycle: (proc) => pool.remove(req.sessionKey, proc),
+            reacquireManaged: acquireManaged,
           });
         },
         async shutdown() {

@@ -44,6 +44,7 @@ export interface BackgroundOfferDeps {
   isShuttingDown: () => boolean;
   isDbClosed: () => boolean;
   isSlotBusy: (key: string) => boolean;
+  isSlotPreparing: (key: string) => boolean;
   onSteerReady: (key: string, runId: string) => void;
   onReleaseSlot: (key: string) => void;
   reserveTimeoutMs: number;
@@ -56,9 +57,11 @@ export interface BackgroundOfferDeps {
  */
 export class BackgroundTurnCoordinator {
   private readonly reservedSlots = new Set<string>();
-  private readonly activeKeys = new Set<string>();
+  /** Tracks unadopted pending offers per key (at most one); cleared as soon as adoption succeeds. */
+  private readonly pendingOffers = new Map<string, PendingBackgroundEntry>();
+  /** Tracks all active background lifecycles (pending + adopted) for cancel/shutdown isolation. */
+  private readonly allEntries = new Set<PendingBackgroundEntry>();
   private readonly slotWaiters = new Map<string, () => void>();
-  private readonly pendingEntries = new Map<string, PendingBackgroundEntry>();
 
   isSlotReserved(key: string): boolean {
     return this.reservedSlots.has(key);
@@ -87,7 +90,7 @@ export class BackgroundTurnCoordinator {
     conversationId: string,
     agentId?: string,
   ): void {
-    for (const entry of this.pendingEntries.values()) {
+    for (const entry of this.allEntries) {
       if (
         entry.conversationType === conversationType &&
         entry.conversationId === conversationId &&
@@ -101,7 +104,7 @@ export class BackgroundTurnCoordinator {
   }
 
   abortAll(): void {
-    for (const entry of this.pendingEntries.values()) {
+    for (const entry of this.allEntries) {
       if (!entry.controller.signal.aborted) {
         entry.controller.abort(new Error("Orchestrator shutting down"));
       }
@@ -112,7 +115,11 @@ export class BackgroundTurnCoordinator {
     if (deps.isShuttingDown() || deps.isDbClosed()) return false;
     const parsed = parseRunKey(sessionKey);
     if (!parsed) return false;
-    if (this.activeKeys.has(sessionKey)) return false;
+    // Reject duplicate offers while an unadopted claim is already pending for this key.
+    if (this.pendingOffers.has(sessionKey)) return false;
+    // Never wait behind a foreground/team run that has not yet acquired the runtime's process lock
+    // (would invert lock order and deadlock the foreground run waiting on this background claim).
+    if (deps.isSlotPreparing(sessionKey)) return false;
 
     const orgId = deps.chat.resolveConversationOrgId(
       parsed.conversationType,
@@ -129,7 +136,6 @@ export class BackgroundTurnCoordinator {
     );
     if (!initialMember) return false;
 
-    this.activeKeys.add(sessionKey);
     const controller = new AbortController();
     const onShutdown = () => {
       if (!controller.signal.aborted) {
@@ -141,7 +147,9 @@ export class BackgroundTurnCoordinator {
     } else {
       deps.shutdownSignal.addEventListener("abort", onShutdown, { once: true });
     }
-    this.pendingEntries.set(sessionKey, { ...parsed, controller });
+    const entry: PendingBackgroundEntry = { ...parsed, controller };
+    this.pendingOffers.set(sessionKey, entry);
+    this.allEntries.add(entry);
 
     let claimedImmediately = false;
     if (!deps.isSlotBusy(sessionKey) && !this.reservedSlots.has(sessionKey)) {
@@ -154,7 +162,7 @@ export class BackgroundTurnCoordinator {
       sessionKey,
       parsed,
       runtimeKind,
-      controller.signal,
+      entry,
       claimedImmediately,
     )
       .catch((err: unknown) => {
@@ -166,8 +174,10 @@ export class BackgroundTurnCoordinator {
       })
       .finally(() => {
         deps.shutdownSignal.removeEventListener("abort", onShutdown);
-        this.pendingEntries.delete(sessionKey);
-        this.activeKeys.delete(sessionKey);
+        if (this.pendingOffers.get(sessionKey) === entry) {
+          this.pendingOffers.delete(sessionKey);
+        }
+        this.allEntries.delete(entry);
         deps.inFlightPromises.delete(task);
       });
 
@@ -180,17 +190,18 @@ export class BackgroundTurnCoordinator {
     key: string,
     parsed: ParsedRunKey,
     runtimeKind: string,
-    signal: AbortSignal,
+    entry: PendingBackgroundEntry,
     claimedImmediately: boolean,
   ): Promise<void> {
+    const signal = entry.controller.signal;
     let ownsSlot = claimedImmediately;
+    let adopted = false;
     if (!ownsSlot) {
       ownsSlot = await this.waitForSlot(key, signal, deps.reserveTimeoutMs);
     }
-    if (!ownsSlot) return;
 
     try {
-      if (deps.isShuttingDown() || deps.isDbClosed() || signal.aborted) return;
+      if (!ownsSlot || deps.isShuttingDown() || deps.isDbClosed() || signal.aborted) return;
       const orgId = deps.chat.resolveConversationOrgId(
         parsed.conversationType,
         parsed.conversationId,
@@ -216,10 +227,27 @@ export class BackgroundTurnCoordinator {
         },
         member: freshMember,
         signal,
+        onAdopted: () => {
+          adopted = true;
+          if (this.pendingOffers.get(key) === entry) {
+            this.pendingOffers.delete(key);
+          }
+        },
       });
     } finally {
-      this.releaseReservedSlot(key);
-      deps.onReleaseSlot(key);
+      if (this.pendingOffers.get(key) === entry) {
+        this.pendingOffers.delete(key);
+      }
+      if (!adopted) {
+        // Notify the runtime immediately so unadopted claims never block subsequent foreground turns.
+        await Promise.resolve(deps.runtimes.get(runtimeKind)?.abandonBackgroundTurn?.(key)).catch(
+          () => {},
+        );
+      }
+      if (ownsSlot) {
+        this.releaseReservedSlot(key);
+        deps.onReleaseSlot(key);
+      }
     }
   }
 

@@ -329,6 +329,9 @@ export class OrchestratorService {
           this.activeRuns.has(k) ||
           this.teamCoordinator.isSlotReserved(k) ||
           (this.inFlightSteers.get(k) ?? 0) > 0,
+        isSlotPreparing: (k) =>
+          this.activeRuns.get(k)?.phase === "preparing" ||
+          (!this.activeRuns.has(k) && this.teamCoordinator.isSlotReserved(k)),
         onSteerReady: (k, id) => this.notifySteerReady(k, id),
         onReleaseSlot: (k) => this.releaseRunSlot(k),
         reserveTimeoutMs: this.backgroundTurnReserveTimeoutMs,

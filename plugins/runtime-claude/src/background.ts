@@ -19,6 +19,10 @@ export interface LineStreamOptions {
 
 const STREAM_KEY = "claude.stdoutStream";
 
+export function getExistingLineStream(managed: ManagedProcess): SharedLineStream | undefined {
+  return managed.userData.get(STREAM_KEY) as SharedLineStream | undefined;
+}
+
 /**
  * Attaches or updates the single background stdout line pump bound to a persistent
  * Claude `ManagedProcess` lifetime.
@@ -58,14 +62,15 @@ export function getOrStartLineStream(
     const reader = managed.proc.stdout.getReader();
     const decoder = new TextDecoder();
     let buffer = "";
-    const dispatchLine = (line: string) => {
+    const enqueueChunkLines = (chunkLines: string[]) => {
+      if (chunkLines.length === 0) return;
+      stream.lines.push(...chunkLines);
       if (managed.isBusy || stream.waiter !== null) {
-        stream.lines.push(line);
         const w = stream.waiter;
         stream.waiter = null;
         w?.();
       } else {
-        handleIdleClaudeLine(managed, stream, line);
+        drainIdleBufferedLines(managed, stream);
       }
     };
     try {
@@ -73,16 +78,18 @@ export function getOrStartLineStream(
         const { done, value } = await reader.read();
         if (done) break;
         buffer += decoder.decode(value, { stream: true });
+        const chunkLines: string[] = [];
         let nl = buffer.indexOf("\n");
         while (nl >= 0) {
           const line = buffer.slice(0, nl).trim();
           buffer = buffer.slice(nl + 1);
-          if (line) dispatchLine(line);
+          if (line) chunkLines.push(line);
           nl = buffer.indexOf("\n");
         }
+        enqueueChunkLines(chunkLines);
       }
       const tail = buffer.trim();
-      if (tail) dispatchLine(tail);
+      if (tail) enqueueChunkLines([tail]);
     } finally {
       reader.releaseLock();
       stream.ended = true;
@@ -95,8 +102,8 @@ export function getOrStartLineStream(
   return stream;
 }
 
-function hasTerminalResultLine(lines: readonly string[]): boolean {
-  for (let i = lines.length - 1; i >= 0; i--) {
+function findFirstTerminalResultIndex(lines: readonly string[]): number {
+  for (let i = 0; i < lines.length; i++) {
     const raw = lines[i];
     if (!raw) continue;
     try {
@@ -106,23 +113,58 @@ function hasTerminalResultLine(lines: readonly string[]): boolean {
         parsed !== null &&
         (parsed as Record<string, unknown>).type === "result"
       ) {
-        return true;
+        return i;
       }
     } catch {
       // Ignore malformed JSON line.
     }
   }
-  return false;
+  return -1;
 }
 
-function discardOrRecycleUnadoptedTurn(managed: ManagedProcess, stream: SharedLineStream): void {
-  const settledAtBoundary = hasTerminalResultLine(stream.lines);
+export function discardOrRecycleUnadoptedTurn(
+  managed: ManagedProcess,
+  stream: SharedLineStream,
+): void {
+  const resultIdx = findFirstTerminalResultIndex(stream.lines);
+  if (resultIdx >= 0) {
+    // Discard ONLY the completed unadopted turn, preserving any subsequent turns/requests.
+    stream.lines.splice(0, resultIdx + 1);
+    return;
+  }
+  // Claude CLI is still streaming an unadopted turn on stdout: kill synchronously so any
+  // queued foreground turn never attaches to dirty stdout, then evict from ProcessPool.
   stream.lines.length = 0;
-  if (!settledAtBoundary) {
-    // Claude CLI is still streaming an unadopted turn on stdout: kill synchronously so any
-    // queued foreground turn never attaches to dirty stdout, then evict from ProcessPool.
-    void managed.kill();
-    void stream.onRecycle();
+  void managed.kill();
+  void stream.onRecycle();
+}
+
+/**
+ * Drains leftover lines buffered during a just-completed turn back through the idle dispatcher
+ * (handling same-batch background wakeups and idle control_requests before the next turn reads).
+ */
+export function drainIdleBufferedLines(managed: ManagedProcess, stream: SharedLineStream): void {
+  while (!managed.isBusy && stream.waiter === null && managed.isAlive && stream.lines.length > 0) {
+    const line = stream.lines.shift();
+    if (line) {
+      handleIdleClaudeLine(managed, stream, line);
+    }
+  }
+}
+
+/**
+ * Immediately releases or recycles a pending (not yet adopted) background claim on a process
+ * when the host cancels, times out, or drops adoption.
+ */
+export function abandonPendingClaudeBackgroundTurn(managed: ManagedProcess): void {
+  if (!managed.hasPendingBackgroundClaim) return;
+  const stream = getExistingLineStream(managed);
+  if (stream) {
+    discardOrRecycleUnadoptedTurn(managed, stream);
+  }
+  managed.abandonBackgroundClaim();
+  if (stream && managed.isAlive && stream.lines.length > 0) {
+    drainIdleBufferedLines(managed, stream);
   }
 }
 
@@ -170,11 +212,15 @@ export function handleIdleClaudeLine(
 
   if (startsClaudeBackgroundTurn(payload)) {
     const claimed = managed.claimBackgroundTurn(stream.claimTimeoutMs, () => {
-      // Unadopted claim expired: clear buffered lines and recycle if Claude is still mid-turn.
+      // Unadopted claim expired: splice completed turn or recycle if Claude is still mid-turn.
       discardOrRecycleUnadoptedTurn(managed, stream);
+      if (managed.isAlive && stream.lines.length > 0) {
+        queueMicrotask(() => drainIdleBufferedLines(managed, stream));
+      }
     });
     if (claimed) {
-      stream.lines.push(line);
+      // Unshift (not push) so lines shifted from a multi-turn batch stay ahead of their own result.
+      stream.lines.unshift(line);
       let accepted = false;
       try {
         accepted = stream.offerBackgroundTurn(managed.key);

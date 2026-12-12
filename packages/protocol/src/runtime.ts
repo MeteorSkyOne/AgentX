@@ -140,6 +140,11 @@ export interface AgentRuntimeProvider {
   readonly displayName: string;
   startSession(req: StartSessionRequest, signal?: AbortSignal): Promise<AgentSessionHandle>;
   onBackgroundTurn?(handler: (sessionKey: string) => boolean): () => void;
+  /**
+   * Optional: releases or recycles a claimed (not yet adopted) background turn when the host
+   * abandons adoption due to timeout, cancellation, or membership changes.
+   */
+  abandonBackgroundTurn?(sessionKey: string): void | Promise<void>;
   onBackgroundTasks?(
     handler: (sessionKey: string, tasks: z.infer<typeof BackgroundTaskSchema>[]) => void,
   ): () => void;
