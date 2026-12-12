@@ -5,6 +5,7 @@ export type AgyRecord = Record<string, unknown>;
 export class AgyRpcError extends Error {
   readonly method: string;
   readonly code: number;
+  readonly rpcMessage: string;
   readonly data?: unknown;
 
   constructor(method: string, code: number, message: string, data?: unknown) {
@@ -12,24 +13,30 @@ export class AgyRpcError extends Error {
     this.name = "AgyRpcError";
     this.method = method;
     this.code = code;
+    this.rpcMessage = message;
     this.data = data;
   }
 }
 
+const NON_MISSING_SESSION_ERR_RE =
+  /\b(auth|authentication|unauthorized|unauthenticated|forbidden|permission denied|access denied|eacces|eperm|directory|workspace|additional director|timed?\s*out|timeout|eio|corrupt|invalid json|parse error)\b/i;
+
+const MISSING_SESSION_ERR_RE =
+  /\b(session not found|no such session|unknown session|cannot find session|session\s+\S+\s+(?:not found|does not exist)|session\s+does not exist)\b/i;
+
+const FAILED_READ_MISSING_SESSION_RE =
+  /failed to read session\b.*(?:not found|no such file|enoent|does not exist|load it with session\/load)/i;
+
+export function isMethodNotFoundAgyError(err: unknown): boolean {
+  if (!(err instanceof AgyRpcError)) return false;
+  return err.code === -32601 || err.rpcMessage.toLowerCase().includes("method not found");
+}
+
 export function isMissingAgySessionError(err: unknown): boolean {
   if (!(err instanceof AgyRpcError)) return false;
-  const lower = err.message.toLowerCase();
-  for (const needle of [
-    "failed to read session",
-    "session not found",
-    "no such session",
-    "unknown session",
-    "does not exist",
-    "cannot find session",
-  ]) {
-    if (lower.includes(needle)) return true;
-  }
-  return false;
+  const msg = err.rpcMessage.trim();
+  if (!msg || NON_MISSING_SESSION_ERR_RE.test(msg)) return false;
+  return MISSING_SESSION_ERR_RE.test(msg) || FAILED_READ_MISSING_SESSION_RE.test(msg);
 }
 
 export function parseAgyContextUsage(update: AgyRecord | undefined): ContextUsage | undefined {

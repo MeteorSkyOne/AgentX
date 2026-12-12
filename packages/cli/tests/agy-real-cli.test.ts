@@ -115,6 +115,17 @@ const decoder = new TextDecoder();
 let buf = "";
 let sid = "";
 let activePromptId = null;
+let waitingCancelPermId = null;
+let sawCancel = false;
+
+function maybeFinishCancel() {
+  if (activePromptId !== null && sawCancel && waitingCancelPermId === null && process.env.IGNORE_CANCEL !== "1") {
+    const pid = activePromptId;
+    activePromptId = null;
+    sawCancel = false;
+    send({ jsonrpc: "2.0", id: pid, result: { stopReason: "cancelled" } });
+  }
+}
 
 for await (const chunk of Bun.stdin.stream()) {
   buf += decoder.decode(chunk);
@@ -130,6 +141,10 @@ for await (const chunk of Bun.stdin.stream()) {
 
     if (!method && reqId !== undefined) {
       log({ kind: "client_resp", id: reqId, result: msg.result });
+      if (reqId === waitingCancelPermId) {
+        waitingCancelPermId = null;
+        maybeFinishCancel();
+      }
       continue;
     }
 
@@ -141,7 +156,13 @@ for await (const chunk of Bun.stdin.stream()) {
     } else if (method === "session/resume" || method === "session/load") {
       const target = params.sessionId ?? "";
       if (target === "expired-agy-sid") {
-        send({ jsonrpc: "2.0", id: reqId, error: { code: -32603, message: "Failed to read session expired-agy-sid" } });
+        send({ jsonrpc: "2.0", id: reqId, error: { code: -32603, message: "Session not found: expired-agy-sid" } });
+      } else if (target === "mixed-auth-preserve-sid") {
+        if (method === "session/resume") {
+          send({ jsonrpc: "2.0", id: reqId, error: { code: -32603, message: "Session not found" } });
+        } else {
+          send({ jsonrpc: "2.0", id: reqId, error: { code: -32000, message: "Authentication required" } });
+        }
       } else {
         sid = target;
         send({ jsonrpc: "2.0", id: reqId, result: { sessionId: sid } });
@@ -150,11 +171,8 @@ for await (const chunk of Bun.stdin.stream()) {
       send({ jsonrpc: "2.0", id: reqId, result: {} });
     } else if (method === "session/cancel") {
       log({ kind: "cancel", sid: params.sessionId });
-      if (activePromptId !== null && process.env.IGNORE_CANCEL !== "1") {
-        const pid = activePromptId;
-        activePromptId = null;
-        send({ jsonrpc: "2.0", id: pid, result: { stopReason: "cancelled" } });
-      }
+      sawCancel = true;
+      maybeFinishCancel();
     } else if (method === "session/prompt") {
       const text = params.prompt?.[0]?.text ?? "";
       log({ kind: "prompt", text, sid });
@@ -162,6 +180,8 @@ for await (const chunk of Bun.stdin.stream()) {
         send({ jsonrpc: "2.0", id: reqId, error: { code: -32603, message: "MCP upstream: session not found" } });
       } else if (text === "ASK_HOOK_ABORT") {
         activePromptId = reqId;
+        waitingCancelPermId = "perm-hook-abort";
+        sawCancel = false;
         send({
           jsonrpc: "2.0",
           id: "perm-hook-abort",
@@ -174,11 +194,27 @@ for await (const chunk of Bun.stdin.stream()) {
         });
       } else if (text === "YOLO_BATCH_CANCEL") {
         activePromptId = reqId;
+        waitingCancelPermId = "perm-yolo-batch";
+        sawCancel = false;
         sendBatch([
           { jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "b1" } } } },
           { jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "b2" } } } },
           { jsonrpc: "2.0", id: "perm-yolo-batch", method: "session/request_permission", params: { sessionId: sid, toolCall: { title: "Danger" }, options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }] } },
         ]);
+      } else if (text === "RACE_KERNEL_CANCEL") {
+        activePromptId = reqId;
+        waitingCancelPermId = "perm-kernel-race";
+        sawCancel = false;
+        send({
+          jsonrpc: "2.0",
+          id: "perm-kernel-race",
+          method: "session/request_permission",
+          params: {
+            sessionId: sid,
+            toolCall: { title: "KernelRaceTool" },
+            options: [{ optionId: "yes1", name: "Allow", kind: "allow_once" }],
+          },
+        });
       } else if (text === "SHUTDOWN_HANG") {
         activePromptId = reqId;
         send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "hanging" } } } });
@@ -378,6 +414,79 @@ for await (const chunk of Bun.stdin.stream()) {
       const yoloPermResp = logs.find((l) => l.id === "perm-yolo-batch");
       expect((yoloPermResp?.result as { outcome?: { outcome?: string } })?.outcome?.outcome).toBe(
         "cancelled",
+      );
+
+      // 4b. Kernel-level cancel vs respondToInputRequest("Allow") race -> 0 `selected` after `session/cancel`!
+      const raceTerminals: string[] = [];
+      const unsubRaceAsk = kernel.engine.events.subscribe(
+        "run.input_request",
+        "test-agy-race",
+        (raw) => {
+          const p = raw as { questionId?: string; question?: string };
+          if (p.questionId && p.question?.includes("KernelRaceTool")) {
+            void Promise.allSettled([
+              kernel.orchestrator.cancelRun("channel", ch.id, agent.id),
+              kernel.orchestrator.respondToInputRequest("channel", ch.id, p.questionId, "Allow"),
+            ]);
+          }
+        },
+      );
+      const unsubRaceTerms = (["run.completed", "run.canceled", "run.failed"] as const).map((evt) =>
+        kernel.engine.events.subscribe(evt, "test-agy-race-t", (raw) => {
+          if ((raw as { conversationId?: string }).conversationId === ch.id) {
+            raceTerminals.push(evt);
+          }
+        }),
+      );
+      await kernel.orchestrator.sendMessage({
+        orgId: org.id,
+        conversationType: "channel",
+        conversationId: ch.id,
+        senderId: user.id,
+        body: "RACE_KERNEL_CANCEL",
+      });
+      expect(await kernel.orchestrator.waitForIdle(5_000)).toBe(true);
+      unsubRaceAsk();
+      for (const u of unsubRaceTerms) u();
+      expect(raceTerminals).toEqual(["run.canceled"]);
+      const logsAfterRace = (await Bun.file(logFile).text())
+        .trim()
+        .split("\n")
+        .map((l) => JSON.parse(l) as Record<string, unknown>);
+      const raceResps = logsAfterRace.filter(
+        (l) => l.kind === "client_resp" && l.id === "perm-kernel-race",
+      );
+      expect(raceResps).toHaveLength(1);
+      expect((raceResps[0]?.result as { outcome?: { outcome?: string } })?.outcome?.outcome).toBe(
+        "cancelled",
+      );
+
+      // 4c. Mixed resume/load error (Session not found + Authentication required) preserves persisted session in DB!
+      const chMixed = kernel.chat.createChannel({
+        orgId: org.id,
+        projectId: prj.id,
+        type: "text",
+        name: "agy-mixed",
+      });
+      kernel.chat.setConversationMembers("channel", chMixed.id, [{ agentId: agent.id }]);
+      const mixedSid = encodeAgyProviderSessionId("mixed-auth-preserve-sid", workspaceDir);
+      kernel.chat.upsertAgentSession({
+        agentId: agent.id,
+        conversationType: "channel",
+        conversationId: chMixed.id,
+        providerSessionId: mixedSid,
+        status: "idle",
+      });
+      await kernel.orchestrator.sendMessage({
+        orgId: org.id,
+        conversationType: "channel",
+        conversationId: chMixed.id,
+        senderId: user.id,
+        body: "SHOULD_PRESERVE_HISTORY",
+      });
+      expect(await kernel.orchestrator.waitForIdle(5_000)).toBe(true);
+      expect(kernel.chat.getAgentSession(agent.id, "channel", chMixed.id)?.providerSessionId).toBe(
+        mixedSid,
       );
 
       // 5. kernel.shutdown() force-kills unresponsive agy child immediately -> child dead, activeRuns=[], single run.canceled!

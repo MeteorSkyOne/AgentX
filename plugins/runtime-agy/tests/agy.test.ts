@@ -118,7 +118,23 @@ describe("plugins/runtime-agy (M2 Batch 2b TDD)", () => {
       expect(selectPermissionOption(parsed.choices, "Allow")).toBe("allow_once");
       expect(selectPermissionOption(parsed.choices, "yes")).toBe("allow_once");
       expect(selectPermissionOption(parsed.choices, "deny")).toBe("reject_once");
-      expect(selectPermissionOption(parsed.choices, "random text")).toBe("reject_once");
+      expect(selectPermissionOption(parsed.choices, "do not allow")).toBe("reject_once");
+      expect(selectPermissionOption(parsed.choices, "do not allow this")).toBe("");
+      expect(selectPermissionOption(parsed.choices, "random text")).toBe("");
+
+      // Allow-only prompt with negative answer MUST return "" (cancelled), never choices[0]!
+      const allowOnly = [{ optionId: "yes1", name: "Allow", kind: "allow_once" }];
+      expect(selectPermissionOption(allowOnly, "no")).toBe("");
+      expect(selectPermissionOption(allowOnly, "do not allow")).toBe("");
+
+      // Generic affirmative prefers allow_once even when allow_always appears first!
+      const ordered = [
+        { optionId: "always1", name: "Allow Always", kind: "allow_always" },
+        { optionId: "once1", name: "Allow Once", kind: "allow_once" },
+        { optionId: "deny1", name: "Deny", kind: "reject_once" },
+      ];
+      expect(selectPermissionOption(ordered, "yes")).toBe("once1");
+      expect(selectPermissionOption(ordered, "Allow Always")).toBe("always1");
     } finally {
       rmSync(wsA, { recursive: true, force: true });
       rmSync(wsB, { recursive: true, force: true });
@@ -454,6 +470,17 @@ const decoder = new TextDecoder();
 let buf = "";
 let sid = "sess-main";
 let activePromptId = null;
+let waitingCancelPermId = null;
+let sawCancelNotif = false;
+
+function maybeFinishCancel() {
+  if (activePromptId !== null && sawCancelNotif && waitingCancelPermId === null && process.env.IGNORE_CANCEL !== "1") {
+    const pid = activePromptId;
+    activePromptId = null;
+    sawCancelNotif = false;
+    send({ jsonrpc: "2.0", id: pid, result: { stopReason: "cancelled" } });
+  }
+}
 
 for await (const chunk of Bun.stdin.stream()) {
   buf += decoder.decode(chunk);
@@ -469,7 +496,10 @@ for await (const chunk of Bun.stdin.stream()) {
 
     if (!method && reqId !== undefined) {
       log({ kind: "client_resp", id: reqId, result: msg.result, error: msg.error });
-      if (reqId === "perm-own-1" && activePromptId !== null) {
+      if (reqId === waitingCancelPermId) {
+        waitingCancelPermId = null;
+        maybeFinishCancel();
+      } else if (reqId === "perm-own-1" && activePromptId !== null) {
         const pid = activePromptId;
         activePromptId = null;
         send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "FOREIGN_SAFE" } } } });
@@ -489,7 +519,10 @@ for await (const chunk of Bun.stdin.stream()) {
     } else if (method === "session/resume" || method === "session/load") {
       const target = params.sessionId ?? "";
       if (target === "missing-sid") {
-        send({ jsonrpc: "2.0", id: reqId, error: { code: -32603, message: "Failed to read session missing-sid" } });
+        const msgText = method === "session/resume"
+          ? "Failed to read session missing-sid; retry, or load it with session/load"
+          : "Session not found: missing-sid";
+        send({ jsonrpc: "2.0", id: reqId, error: { code: -32603, message: msgText } });
       } else if (target === "auth-err-sid") {
         send({ jsonrpc: "2.0", id: reqId, error: { code: -32000, message: "Authentication required" } });
       } else {
@@ -500,11 +533,8 @@ for await (const chunk of Bun.stdin.stream()) {
       send({ jsonrpc: "2.0", id: reqId, result: {} });
     } else if (method === "session/cancel") {
       log({ kind: "cancel_notif", sessionId: params.sessionId });
-      if (activePromptId !== null && process.env.IGNORE_CANCEL !== "1") {
-        const pid = activePromptId;
-        activePromptId = null;
-        send({ jsonrpc: "2.0", id: pid, result: { stopReason: "cancelled" } });
-      }
+      sawCancelNotif = true;
+      maybeFinishCancel();
     } else if (method === "session/prompt") {
       const text = params.prompt?.[0]?.text ?? "";
       if (text === "SAME_BATCH_OK") {
@@ -523,6 +553,8 @@ for await (const chunk of Bun.stdin.stream()) {
         ]);
       } else if (text === "BATCH_CANCEL_YOLO") {
         activePromptId = reqId;
+        waitingCancelPermId = "perm-queued-cancel";
+        sawCancelNotif = false;
         sendBatch([
           { jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "d1" } } } },
           { jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "d2" } } } },
@@ -712,6 +744,332 @@ for await (const chunk of Bun.stdin.stream()) {
       await pPromptErr;
       const failPromptErr = evPromptErr.find((e) => e.type === "failed");
       expect(failPromptErr?.type === "failed" && Boolean(failPromptErr.staleSession)).toBe(false);
+    } finally {
+      await host.close();
+      rmSync(ws, { recursive: true, force: true });
+      for (const f of [mockScript, logFile]) {
+        try {
+          unlinkSync(f);
+        } catch {
+          // ignore
+        }
+      }
+    }
+  });
+
+  test("M2 Batch 2b R1 fixes: cancel-vs-answer race never selects after cancel, negative/missing-sessionId permissions fail closed, mode switch failure blocks prompt, and mixed/broad resume errors preserve history", async () => {
+    const mockScript = join(tmpdir(), `mock-agy-r1-${Date.now()}.ts`);
+    const logFile = join(tmpdir(), `mock-agy-r1-log-${Date.now()}.jsonl`);
+    const ws = mkdtempSync(join(tmpdir(), "agy-r1-ws-"));
+
+    await Bun.write(
+      mockScript,
+      `
+import { appendFileSync } from "node:fs";
+const logPath = ${JSON.stringify(logFile)};
+function log(o) { appendFileSync(logPath, JSON.stringify(o) + "\\n"); }
+function send(o) { process.stdout.write(JSON.stringify(o) + "\\n"); }
+
+const decoder = new TextDecoder();
+let buf = "";
+let sid = "sess-r1";
+let activePromptId = null;
+let waitingPermId = null;
+let sawCancel = false;
+
+function maybeFinishCancel() {
+  if (activePromptId !== null && sawCancel && waitingPermId === null) {
+    const pid = activePromptId;
+    activePromptId = null;
+    sawCancel = false;
+    send({ jsonrpc: "2.0", id: pid, result: { stopReason: "cancelled" } });
+  }
+}
+
+for await (const chunk of Bun.stdin.stream()) {
+  buf += decoder.decode(chunk);
+  let i;
+  while ((i = buf.indexOf("\\n")) >= 0) {
+    const line = buf.slice(0, i).trim();
+    buf = buf.slice(i + 1);
+    if (!line) continue;
+    const msg = JSON.parse(line);
+    const method = msg.method ?? "";
+    const reqId = msg.id;
+    const params = msg.params ?? {};
+
+    if (!method && reqId !== undefined) {
+      log({ kind: "client_resp", id: reqId, result: msg.result });
+      if (reqId === waitingPermId) {
+        waitingPermId = null;
+        if (sawCancel) {
+          maybeFinishCancel();
+        } else if (activePromptId !== null) {
+          const pid = activePromptId;
+          activePromptId = null;
+          const out = msg.result?.outcome ?? {};
+          send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "OUT=" + (out.optionId ?? out.outcome) } } } });
+          send({ jsonrpc: "2.0", id: pid, result: { stopReason: "end_turn" } });
+        }
+      }
+      continue;
+    }
+
+    if (method === "initialize") {
+      send({ jsonrpc: "2.0", id: reqId, result: { protocolVersion: 1 } });
+    } else if (method === "session/new") {
+      send({ jsonrpc: "2.0", id: reqId, result: { sessionId: sid } });
+    } else if (method === "session/resume" || method === "session/load") {
+      const target = params.sessionId ?? "";
+      if (target === "mode-locked-auto") {
+        sid = target;
+        send({
+          jsonrpc: "2.0",
+          id: reqId,
+          result: {
+            sessionId: sid,
+            configOptions: [
+              {
+                id: "mode",
+                name: "Mode",
+                category: "mode",
+                currentValue: "auto",
+                options: [
+                  { value: "auto", name: "Auto" },
+                  { value: "accept-edits", name: "Accept Edits" },
+                  { value: "plan", name: "Plan" },
+                ],
+              },
+            ],
+          },
+        });
+      } else if (target === "mixed-auth-sid") {
+        if (method === "session/resume") {
+          send({ jsonrpc: "2.0", id: reqId, error: { code: -32603, message: "Session not found" } });
+        } else {
+          send({ jsonrpc: "2.0", id: reqId, error: { code: -32000, message: "Authentication required" } });
+        }
+      } else if (target === "dir-missing-sid") {
+        send({ jsonrpc: "2.0", id: reqId, error: { code: -32603, message: "additional directory does not exist" } });
+      } else if (target === "perm-denied-sid") {
+        send({ jsonrpc: "2.0", id: reqId, error: { code: -32603, message: "Failed to read session: permission denied" } });
+      } else if (target === "unsupported-resume-missing-sid") {
+        if (method === "session/resume") {
+          send({ jsonrpc: "2.0", id: reqId, error: { code: -32601, message: "Method not found" } });
+        } else {
+          send({ jsonrpc: "2.0", id: reqId, error: { code: -32603, message: "Session not found" } });
+        }
+      } else {
+        sid = target;
+        send({ jsonrpc: "2.0", id: reqId, result: { sessionId: sid } });
+      }
+    } else if (method === "session/set_config_option") {
+      if (params.configId === "mode") {
+        send({ jsonrpc: "2.0", id: reqId, error: { code: -32603, message: "Mode switch rejected" } });
+      } else {
+        send({ jsonrpc: "2.0", id: reqId, result: {} });
+      }
+    } else if (method === "session/close" || method === "session/set_mode" || method === "session/set_model") {
+      send({ jsonrpc: "2.0", id: reqId, result: {} });
+    } else if (method === "session/cancel") {
+      log({ kind: "cancel_notif", sessionId: params.sessionId });
+      sawCancel = true;
+      maybeFinishCancel();
+    } else if (method === "session/prompt") {
+      const text = params.prompt?.[0]?.text ?? "";
+      log({ kind: "prompt", text, sid });
+      if (text.startsWith("RACE_CANCEL_ANSWER")) {
+        activePromptId = reqId;
+        waitingPermId = "race-" + text;
+        sawCancel = false;
+        send({
+          jsonrpc: "2.0",
+          id: waitingPermId,
+          method: "session/request_permission",
+          params: {
+            sessionId: sid,
+            toolCall: { title: "RaceTool" },
+            options: [
+              { optionId: "yes1", name: "Allow", kind: "allow_once" },
+              { optionId: "no1", name: "Deny", kind: "reject_once" },
+            ],
+          },
+        });
+      } else if (text === "ALLOW_ONLY_NO") {
+        activePromptId = reqId;
+        waitingPermId = "allow-only-1";
+        send({
+          jsonrpc: "2.0",
+          id: waitingPermId,
+          method: "session/request_permission",
+          params: {
+            sessionId: sid,
+            toolCall: { title: "AllowOnlyTool" },
+            options: [{ optionId: "yes1", name: "Allow", kind: "allow_once" }],
+          },
+        });
+      } else if (text === "MISSING_SID_PERM") {
+        activePromptId = reqId;
+        waitingPermId = "missing-sid-perm";
+        send({
+          jsonrpc: "2.0",
+          id: waitingPermId,
+          method: "session/request_permission",
+          params: {
+            toolCall: { title: "NoSessionIdTool" },
+            options: [{ optionId: "yes1", name: "Allow", kind: "allow_once" }],
+          },
+        });
+      } else {
+        send({ jsonrpc: "2.0", id: reqId, result: { stopReason: "end_turn" } });
+      }
+    }
+  }
+}
+`,
+    );
+
+    const host = createTestHost();
+    const runtimes = new Map<string, AgentRuntimeProvider>();
+    host.engine.provideHostService("runtimes", {
+      register(provider: AgentRuntimeProvider) {
+        runtimes.set(provider.kind, provider);
+        return () => {
+          runtimes.delete(provider.kind);
+        };
+      },
+      get: (k: string) => runtimes.get(k),
+      list: () => [],
+    });
+    host.engine.register(
+      createAgyRuntimePlugin({
+        command: process.execPath,
+        prefixArgs: ["run", mockScript],
+        interruptTimeoutMs: 200,
+      }),
+    );
+
+    try {
+      await host.start();
+      const provider = runtimes.get("agy");
+      if (!provider) throw new Error("agy provider not registered");
+
+      // 1. P1 #1: Concurrent cancel + respondToInputRequest("Allow") x5 -> NEVER sends `selected` after `session/cancel`, at-most-once per reqId!
+      let prevSid = "";
+      for (let i = 0; i < 5; i++) {
+        const s = await provider.startSession(
+          makeBaseReq({ sessionKey: "r1-race", workspacePath: ws, previousSessionId: prevSid }),
+        );
+        const ac = new AbortController();
+        const evs: RuntimeEvent[] = [];
+        const p = s.send({ prompt: `RACE_CANCEL_ANSWER_${i}`, attachments: [] }, ac.signal);
+        for await (const ev of s.events()) {
+          evs.push(ev);
+          if (ev.type === "input_request") {
+            ac.abort();
+            await Promise.allSettled([
+              s.interrupt?.(),
+              s.respondToInputRequest(ev.request.questionId, "Allow"),
+            ]);
+          }
+        }
+        await p;
+        expect(evs.filter((e) => e.type === "canceled")).toHaveLength(1);
+        prevSid = s.currentSessionId();
+      }
+
+      // 2. P1 #2: Allow-only prompt answered with "no" -> MUST send outcome: cancelled (NEVER yes1)!
+      const sNo = await provider.startSession(
+        makeBaseReq({ sessionKey: "r1-race", workspacePath: ws, previousSessionId: prevSid }),
+      );
+      const evNo: RuntimeEvent[] = [];
+      const pNo = sNo.send({ prompt: "ALLOW_ONLY_NO", attachments: [] });
+      for await (const ev of sNo.events()) {
+        evNo.push(ev);
+        if (ev.type === "input_request") {
+          await sNo.respondToInputRequest(ev.request.questionId, "no");
+        }
+      }
+      await pNo;
+      const cNo = evNo.find((e) => e.type === "completed");
+      expect(cNo?.type === "completed" && cNo.text).toBe("OUT=cancelled");
+
+      // 3. P2 #1: Missing sessionId on session/request_permission even in YOLO mode -> MUST decline (`cancelled`)!
+      const sMissSid = await provider.startSession(
+        makeBaseReq({ sessionKey: "r1-yolo", workspacePath: ws, yoloMode: true }),
+      );
+      const evMissSid: RuntimeEvent[] = [];
+      const pMissSid = sMissSid.send({ prompt: "MISSING_SID_PERM", attachments: [] });
+      for await (const ev of sMissSid.events()) evMissSid.push(ev);
+      await pMissSid;
+      const cMissSid = evMissSid.find((e) => e.type === "completed");
+      expect(cMissSid?.type === "completed" && cMissSid.text).toBe("OUT=cancelled");
+
+      // 4. P1 #3: Mode switch failure from resumed `auto` -> `accept-edits` MUST fail closed BEFORE `session/prompt`!
+      const sModeFail = await provider.startSession(
+        makeBaseReq({
+          sessionKey: "r1-mode",
+          workspacePath: ws,
+          permissionMode: "accept-edits",
+          previousSessionId: encodeAgyProviderSessionId("mode-locked-auto", ws),
+        }),
+      );
+      const evModeFail: RuntimeEvent[] = [];
+      const pModeFail = sModeFail.send({ prompt: "MUST_NOT_RUN_MODE", attachments: [] });
+      for await (const ev of sModeFail.events()) evModeFail.push(ev);
+      await pModeFail;
+      const fModeFail = evModeFail.find((e) => e.type === "failed");
+      expect(fModeFail?.type).toBe("failed");
+      if (fModeFail?.type === "failed") {
+        expect(fModeFail.error).toContain("Mode switch rejected");
+      }
+
+      // 5. P1 #4: Mixed & broad resume errors MUST NOT mark staleSession=true; unsupported resume + missing load MUST mark staleSession=true!
+      for (const nonStaleId of ["mixed-auth-sid", "dir-missing-sid", "perm-denied-sid"]) {
+        const sErr = await provider.startSession(
+          makeBaseReq({
+            sessionKey: `r1-err-${nonStaleId}`,
+            workspacePath: ws,
+            previousSessionId: encodeAgyProviderSessionId(nonStaleId, ws),
+          }),
+        );
+        const evErr: RuntimeEvent[] = [];
+        const pErr = sErr.send({ prompt: "HI", attachments: [] });
+        for await (const ev of sErr.events()) evErr.push(ev);
+        await pErr;
+        const fErr = evErr.find((e) => e.type === "failed");
+        expect(fErr?.type).toBe("failed");
+        expect(fErr?.type === "failed" && Boolean(fErr.staleSession)).toBe(false);
+      }
+
+      const sUnsup = await provider.startSession(
+        makeBaseReq({
+          sessionKey: "r1-unsup-missing",
+          workspacePath: ws,
+          previousSessionId: encodeAgyProviderSessionId("unsupported-resume-missing-sid", ws),
+        }),
+      );
+      const evUnsup: RuntimeEvent[] = [];
+      const pUnsup = sUnsup.send({ prompt: "HI", attachments: [] });
+      for await (const ev of sUnsup.events()) evUnsup.push(ev);
+      await pUnsup;
+      const fUnsup = evUnsup.find((e) => e.type === "failed");
+      expect(fUnsup?.type === "failed" && fUnsup.staleSession).toBe(true);
+
+      // Verify protocol log invariants: 0 `selected` on any race-* request, 1 response per race-* reqId, 0 MUST_NOT_RUN_MODE prompts!
+      const logs = (await Bun.file(logFile).text())
+        .trim()
+        .split("\n")
+        .map((l) => JSON.parse(l) as Record<string, unknown>);
+      for (let i = 0; i < 5; i++) {
+        const reqId = `race-RACE_CANCEL_ANSWER_${i}`;
+        const resps = logs.filter((l) => l.kind === "client_resp" && l.id === reqId);
+        expect(resps).toHaveLength(1);
+        expect((resps[0]?.result as { outcome?: { outcome?: string } })?.outcome?.outcome).toBe(
+          "cancelled",
+        );
+      }
+      expect(logs.some((l) => l.kind === "prompt" && l.text === "MUST_NOT_RUN_MODE")).toBe(false);
     } finally {
       await host.close();
       rmSync(ws, { recursive: true, force: true });

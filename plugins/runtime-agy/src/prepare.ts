@@ -2,6 +2,7 @@ import type { RuntimeEvent, StartSessionRequest } from "@agentx/plugin-sdk";
 import {
   type AgyRecord,
   firstNonEmpty,
+  isMethodNotFoundAgyError,
   isMissingAgySessionError,
   matchOptionValue,
   optionById,
@@ -184,11 +185,18 @@ export async function ensureAgySession(params: {
       });
     } catch (loadErr) {
       if (signal.aborted || rpc.isClosed) throw loadErr;
-      if (isMissingAgySessionError(resumeErr) || isMissingAgySessionError(loadErr)) {
-        const msg = resumeErr instanceof Error ? resumeErr.message : String(resumeErr);
+      const resumeMissing = isMissingAgySessionError(resumeErr);
+      const loadMissing = isMissingAgySessionError(loadErr);
+      const resumeUnsupported = isMethodNotFoundAgyError(resumeErr);
+      const loadUnsupported = isMethodNotFoundAgyError(loadErr);
+      const confirmedMissing =
+        (resumeMissing && (loadMissing || loadUnsupported)) || (resumeUnsupported && loadMissing);
+      if (confirmedMissing) {
+        const primary = resumeMissing ? resumeErr : loadErr;
+        const msg = primary instanceof Error ? primary.message : String(primary);
         throw new StaleAgySessionError(msg);
       }
-      throw resumeErr;
+      throw resumeUnsupported ? loadErr : resumeErr;
     }
   }
 
@@ -213,35 +221,45 @@ export async function reconcileAgyConfig(params: {
   const sid = state.activeSessionId;
   if (!sid) return;
 
-  // 1. Permission mode (`mode` config option or `session/set_mode`).
+  // 1. Permission mode (`mode` config option or `session/set_mode`) — FAIL CLOSED so a
+  //    resumed `auto` session can never run when the agent requires `accept-edits` or `plan`.
   const targetMode = targetAgySessionMode(req, options);
   const modeOpt = optionById(state.configOptions, "mode");
   if (modeOpt) {
     const matched = matchOptionValue(modeOpt, targetMode);
-    if (matched && matched !== modeOpt.currentValue) {
-      try {
-        const res = await rpc.callMap(
-          "session/set_config_option",
-          { sessionId: sid, configId: "mode", value: matched },
-          signal,
-          15_000,
-        );
-        rpc.updateConfigFromResult(res);
-      } catch (err) {
-        if (signal.aborted || rpc.isClosed) throw err;
-      }
+    if (!matched) {
+      throw new Error(
+        `Antigravity session does not support permission mode "${targetMode}" (available: ${optionValues(modeOpt).join(", ")})`,
+      );
     }
-  } else if (targetMode && targetMode !== state.currentModeId) {
-    try {
+    if (matched !== modeOpt.currentValue) {
       const res = await rpc.callMap(
-        "session/set_mode",
-        { sessionId: sid, modeId: targetMode },
+        "session/set_config_option",
+        { sessionId: sid, configId: "mode", value: matched },
         signal,
         15_000,
       );
       rpc.updateConfigFromResult(res);
-    } catch (err) {
-      if (signal.aborted || rpc.isClosed) throw err;
+      const after = optionById(rpc.sessionState().configOptions, "mode");
+      if (after?.currentValue && after.currentValue !== matched) {
+        throw new Error(
+          `Antigravity permission mode switch to "${matched}" did not take effect (still "${after.currentValue}")`,
+        );
+      }
+    }
+  } else if (targetMode && targetMode !== state.currentModeId) {
+    const res = await rpc.callMap(
+      "session/set_mode",
+      { sessionId: sid, modeId: targetMode },
+      signal,
+      15_000,
+    );
+    rpc.updateConfigFromResult(res);
+    const afterMode = rpc.sessionState().currentModeId;
+    if (afterMode && afterMode !== targetMode) {
+      throw new Error(
+        `Antigravity permission mode switch to "${targetMode}" did not take effect (still "${afterMode}")`,
+      );
     }
   }
 

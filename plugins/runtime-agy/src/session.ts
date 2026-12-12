@@ -86,26 +86,27 @@ export class AgyPersistentSession implements AgentSessionHandle {
 
   async interrupt(): Promise<void> {
     if (this.interruptSent || !this.managed.isAlive) return;
+    // Synchronously latch cancellation and claim pending permissions BEFORE any `await` so a
+    // concurrent `respondToInputRequest()` can never send `selected` after `session/cancel`.
     this.interruptSent = true;
+    this.permissions.beginCancel();
     this.turnInterruptAbort?.abort(new Error("agy turn interrupted"));
     if (this.phase === "preparing") {
-      // Pre-prompt setup (session/new, session/resume, config) has no active turn to cancel
-      // safely via session/cancel; recycle the subprocess cleanly before releasing Turn lock.
       this.permissions.clear();
       await this.opts.onRecycle().catch(() => {});
       return;
     }
     if (this.phase !== "running") {
-      await this.permissions.cancelAll(this.rpc);
+      await this.permissions.flushCancels(this.rpc);
       return;
     }
-    // Queue `session/cancel` notification BEFORE cancelling pending permission dialogs so
+    // Queue `session/cancel` notification BEFORE replying `cancelled` to pending permissions so
     // agy marks the turn canceled first instead of continuing after a rejected tool prompt.
     const sid = this.activeRawSessionId || this.rpc.sessionState().activeSessionId;
     if (sid) {
       await this.rpc.notify("session/cancel", { sessionId: sid }).catch(() => {});
     }
-    await this.permissions.cancelAll(this.rpc);
+    await this.permissions.flushCancels(this.rpc);
   }
 
   async getContextUsage(): Promise<ContextUsage | null> {
@@ -160,7 +161,10 @@ export class AgyPersistentSession implements AgentSessionHandle {
 
     this.turnDone = false;
     this.interruptSent = false;
+    this.permissions.reset();
     this.phase = "preparing";
+    const onSignalAbort = () => this.permissions.beginCancel();
+    signal.addEventListener("abort", onSignalAbort, { once: true });
 
     try {
       if (signal.aborted || this.interruptSent) {
@@ -219,6 +223,7 @@ export class AgyPersistentSession implements AgentSessionHandle {
         });
       }
     } finally {
+      signal.removeEventListener("abort", onSignalAbort);
       this.phase = "idle";
       this.permissions.clear();
       releaseTurn();
@@ -326,7 +331,7 @@ export class AgyPersistentSession implements AgentSessionHandle {
 
   private async cancelRunningTurn(promptPromise: Promise<AgyRecord | undefined>): Promise<void> {
     await this.interrupt();
-    await this.permissions.cancelAll(this.rpc);
+    await this.permissions.flushCancels(this.rpc);
     const confirmed = await synchronizeAgyPromptCancel({
       rpc: this.rpc,
       promptPromise,
@@ -389,6 +394,7 @@ export class AgyPersistentSession implements AgentSessionHandle {
   }
 
   async close(): Promise<void> {
+    this.permissions.beginCancel();
     if (!this.closeAbort.signal.aborted) {
       this.closeAbort.abort(new Error("agy session closed"));
     }

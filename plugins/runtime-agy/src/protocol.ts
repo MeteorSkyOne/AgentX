@@ -291,49 +291,86 @@ export function permissionQuestionFromParams(params: AgyRecord | undefined): {
 }
 
 export function findPermissionChoiceByKind(choices: AgyPermissionChoice[], allow: boolean): string {
+  if (allow) {
+    // Prefer single-use `allow_once` over persistent `allow_always` on generic affirmative replies.
+    for (const c of choices) {
+      const k = c.kind.toLowerCase();
+      const id = c.optionId.toLowerCase();
+      if (k === "allow_once" || id === "allow_once") return c.optionId;
+    }
+    for (const c of choices) {
+      const k = c.kind.toLowerCase();
+      const id = c.optionId.toLowerCase();
+      if (k.startsWith("allow") || id === "allow" || id.startsWith("allow_")) return c.optionId;
+    }
+    return "";
+  }
   for (const c of choices) {
     const k = c.kind.toLowerCase();
     const id = c.optionId.toLowerCase();
-    if (allow && (k.startsWith("allow") || id.includes("allow"))) return c.optionId;
-    if (!allow && (k.startsWith("reject") || id.includes("deny") || id.includes("reject"))) {
+    if (k === "reject_once" || id === "reject_once" || id === "deny_once") return c.optionId;
+  }
+  for (const c of choices) {
+    const k = c.kind.toLowerCase();
+    const id = c.optionId.toLowerCase();
+    if (k.startsWith("reject") || id.includes("deny") || id.includes("reject")) {
       return c.optionId;
     }
   }
   return "";
 }
 
+const EXACT_ALLOW_ANSWERS = new Set([
+  "y",
+  "yes",
+  "allow",
+  "allow once",
+  "approve",
+  "accept",
+  "ok",
+  "confirm",
+  "true",
+]);
+
+const EXACT_DENY_ANSWERS = new Set([
+  "n",
+  "no",
+  "deny",
+  "deny once",
+  "reject",
+  "reject once",
+  "block",
+  "cancel",
+  "decline",
+  "refuse",
+  "false",
+  "never",
+  "do not allow",
+  "don't allow",
+]);
+
+/**
+ * Resolves a user/hook answer to an ACP permission `optionId`.
+ * Only exact option ID/name matches or unambiguous affirmative tokens can approve;
+ * negative, ambiguous, unrecognized, or unmatchable answers return `""` (mapped to `cancelled`).
+ */
 export function selectPermissionOption(choices: AgyPermissionChoice[], answer: string): string {
-  const trimmed = answer.trim();
-  const lower = trimmed.toLowerCase();
+  const lower = answer.trim().toLowerCase().replace(/\s+/g, " ");
+  if (!lower) return "";
+
   for (const c of choices) {
-    if (c.optionId.toLowerCase() === lower || c.name.toLowerCase() === lower) {
+    if (c.optionId.toLowerCase() === lower || c.name.trim().toLowerCase() === lower) {
       return c.optionId;
     }
   }
-  const wantsAllow =
-    lower === "y" ||
-    lower === "yes" ||
-    lower.includes("allow") ||
-    lower.includes("approve") ||
-    lower.includes("accept");
-  const wantsDeny =
-    lower === "n" ||
-    lower === "no" ||
-    lower.includes("deny") ||
-    lower.includes("reject") ||
-    lower.includes("block") ||
-    lower.includes("cancel");
-
-  if (wantsAllow) {
-    const id = findPermissionChoiceByKind(choices, true);
-    if (id) return id;
+  if (EXACT_ALLOW_ANSWERS.has(lower)) {
+    return findPermissionChoiceByKind(choices, true);
   }
-  if (wantsDeny) {
-    const id = findPermissionChoiceByKind(choices, false);
-    if (id) return id;
+  if (EXACT_DENY_ANSWERS.has(lower)) {
+    return findPermissionChoiceByKind(choices, false);
   }
-  // Default conservatively to reject/deny on unrecognized free-text input.
-  return findPermissionChoiceByKind(choices, false) || choices[0]?.optionId || "";
+  // Ambiguous or unrecognized free-text input MUST fail closed (`cancelled`), never falling back to choices[0].
+  return "";
 }
 
 export function buildPermissionSelectedResponse(optionId: string): AgyRecord {
