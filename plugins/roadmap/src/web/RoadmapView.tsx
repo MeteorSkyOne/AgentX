@@ -126,7 +126,6 @@ export function RoadmapView({ token, projectId }: RoadmapViewProps) {
       const pid = projectId;
       const expectedSeq = projectSeqRef.current;
       const originMountToken = mountTokenRef.current;
-      mutationGenRef.current += 1;
       setErrorMessage(null);
 
       await enqueueRoadmapMutation(token, pid, async () => {
@@ -153,6 +152,7 @@ export function RoadmapView({ token, projectId }: RoadmapViewProps) {
 
         notifyRoadmapMutationSettled(token, pid, originMountToken);
         if (projectSeqRef.current !== expectedSeq) return;
+        mutationGenRef.current += 1;
 
         try {
           const refreshed = await fetchRoadmapNow(pid, expectedSeq, null, {

@@ -1315,7 +1315,75 @@ def main() -> None:
                 f"Expected exactly one 'Refresh Fail Stage' on server, got: {server_stages_after_refresh_fail!r}"
             )
 
-            print("[e2e] M3 Batch 1 PASSED: Roadmap plugin SQLite persistence, stale GET guard, atomic consecutive moves, remount async sync, split write/refresh errors, task toggle, network failure recovery, and cascade delete")
+            # M3 Batch 1 R2 P2: Remount sync GET paused while a subsequent write fails (400) -> releasing sync GET MUST still render newly created stage AND keep the 400 alert!
+            page.evaluate(
+                """
+                () => {
+                  const origFetch = window.fetch.bind(window);
+                  window.__rmR2HoldPost = true;
+                  window.__rmR2PostResolve = null;
+                  window.__rmR2HoldSyncGet = false;
+                  window.__rmR2SyncGetResolve = null;
+                  window.__restoreRmR2Fetch = () => { window.fetch = origFetch; };
+                  window.fetch = async (input, init) => {
+                    const url = typeof input === 'string' ? input : input.url;
+                    const method = (init?.method || (typeof input !== 'string' ? input.method : 'GET') || 'GET').toUpperCase();
+                    if (method === 'POST' && url.includes('/api/plugins/roadmap/projects/') && url.endsWith('/stages') && window.__rmR2HoldPost) {
+                      window.__rmR2HoldPost = false;
+                      await new Promise((resolve) => { window.__rmR2PostResolve = resolve; });
+                      return origFetch(input, init);
+                    }
+                    if (method === 'GET' && url.includes('/api/plugins/roadmap/projects/') && window.__rmR2HoldSyncGet) {
+                      window.__rmR2HoldSyncGet = false;
+                      const res = await origFetch(input, init);
+                      await new Promise((resolve) => { window.__rmR2SyncGetResolve = resolve; });
+                      return res;
+                    }
+                    return origFetch(input, init);
+                  };
+                }
+                """
+            )
+            page.get_by_label("New stage name").fill("Remount R2 Stage")
+            page.get_by_role("button", name="Add stage", exact=True).click()
+            page.wait_for_function("() => window.__rmR2PostResolve !== null", timeout=5000)
+
+            # Unmount Roadmap -> Chat -> Remount Roadmap (initial GET returns 6 stages without Remount R2 Stage)
+            page.get_by_role("button", name="# alice-secret").click()
+            page.get_by_test_id("roadmap-view").wait_for(state="detached", timeout=5000)
+            page.get_by_role("button", name="Roadmap", exact=True).click()
+            page.get_by_test_id("roadmap-view").wait_for(timeout=5000)
+            page.wait_for_function(
+                "() => document.querySelectorAll('[data-testid^=\"roadmap-stage-name-\"]').length === 6",
+                timeout=5000,
+            )
+            assert "Remount R2 Stage" not in page.get_by_test_id("roadmap-view").inner_text()
+
+            # Arm pause on the remount sync GET, then release pre-unmount POST (201)
+            page.evaluate("() => { window.__rmR2HoldSyncGet = true; window.__rmR2SyncGetResolve = null; window.__rmR2PostResolve(); }")
+            page.wait_for_function("() => window.__rmR2SyncGetResolve !== null", timeout=5000)
+
+            # While valid sync GET is paused, submit an invalid >200-char stage name (HTTP 400)
+            assert not console_errors, f"Unexpected console errors before intentional 400: {console_errors}"
+            page.get_by_label("New stage name").fill("X" * 205)
+            page.get_by_role("button", name="Add stage", exact=True).click()
+            r2_alert = page.locator('[data-testid="roadmap-view"] [role="alert"]')
+            r2_alert.wait_for(timeout=5000)
+            assert "Create stage failed (400)" in r2_alert.inner_text()
+
+            # Release valid sync GET -> UI MUST display 'Remount R2 Stage' AND keep the 400 error alert!
+            page.evaluate("() => { window.__rmR2SyncGetResolve(); window.__restoreRmR2Fetch(); }")
+            page.wait_for_function(
+                "() => (document.querySelector('[data-testid=\"roadmap-view\"]')?.textContent || '').includes('Remount R2 Stage')",
+                timeout=5000,
+            )
+            assert "Create stage failed (400)" in r2_alert.inner_text()
+            # Consume ONLY the single Chromium resource console log from the intentional HTTP 400 above
+            expected_400_msg = "Failed to load resource: the server responded with a status of 400 (Bad Request)"
+            if expected_400_msg in console_errors:
+                console_errors.remove(expected_400_msg)
+
+            print("[e2e] M3 Batch 1 PASSED: Roadmap plugin SQLite persistence, stale GET guard, atomic consecutive moves, remount async sync (+ failed write guard), split write/refresh errors, task toggle, network failure recovery, and cascade delete")
 
             browser.close()
 
