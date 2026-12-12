@@ -3,7 +3,13 @@
 /agentx
 /agentx.old
 /bin/
+dist/
+*.tsbuildinfo
 /internal/webdist/dist/
+/legacy/internal/webdist/dist/
+/legacy/web/dist/
+/legacy/web/playwright-report/
+/legacy/web/test-results/
 web/dist/
 logs/
 node_modules/
@@ -15,4 +21,3 @@ web/playwright-report/
 web/test-results/
 .agentx-screenshot/
 *:Zone.Identifier
-.agentx-worktree/
