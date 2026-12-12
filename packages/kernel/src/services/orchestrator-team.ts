@@ -14,7 +14,7 @@ import {
 } from "./orchestrator-team-protocol.ts";
 
 export interface TeamTurnResult {
-  status: "completed" | "canceled" | "failed";
+  status: "completed" | "canceled" | "failed" | "skipped_removed";
   messageId?: string;
   body: string;
 }
@@ -22,6 +22,7 @@ export interface TeamTurnResult {
 export interface TeamStepRequest {
   rootMessage: Message;
   member: ResolvedConversationMember;
+  resolveMember: () => ResolvedConversationMember | null;
   prompt: string;
   runtimeContext: string;
   team?: TeamMetadata;
@@ -32,6 +33,7 @@ export interface TeamStepRequest {
 export interface TeamSessionDeps {
   engine: PluginEngine;
   isShuttingDown: () => boolean;
+  resolveMember: (agentId: string) => ResolvedConversationMember | null;
   executeStep: (req: TeamStepRequest) => Promise<TeamTurnResult>;
 }
 
@@ -49,7 +51,7 @@ export async function runTeamCollaborationSession(
     signal: AbortSignal;
   },
 ): Promise<void> {
-  const { engine, isShuttingDown, executeStep } = deps;
+  const { engine, isShuttingDown, resolveMember, executeStep } = deps;
   const { rootMessage, roster, budget, signal } = params;
   const leader = roster[0];
   if (!leader) return;
@@ -84,6 +86,7 @@ export async function runTeamCollaborationSession(
   const initialResult = await executeStep({
     rootMessage,
     member: leader,
+    resolveMember: () => resolveMember(leader.agent.id),
     prompt: rootMessage.body,
     runtimeContext: buildTeamProtocolContext({
       rootMessage,
@@ -116,6 +119,7 @@ export async function runTeamCollaborationSession(
   let stopReason = "no new team handoffs";
   while (handoffs.length > 0) {
     if (signal.aborted || isShuttingDown()) return;
+    if (!resolveMember(leader.agent.id)) return;
     if (batchesUsed >= budget.maxBatches) {
       stopReason = "team batch budget reached";
       break;
@@ -131,12 +135,19 @@ export async function runTeamCollaborationSession(
       sourceMessageId: string;
     }> = [];
     let vetoedCount = 0;
+    let skippedRemovedCount = 0;
 
     for (const handoff of handoffs) {
       if (signal.aborted || isShuttingDown()) return;
       if (runsUsed >= budget.maxRuns) {
         stopReason = "team run budget reached";
         break;
+      }
+
+      const activeTarget = resolveMember(handoff.target.agent.id);
+      if (!activeTarget) {
+        skippedRemovedCount += 1;
+        continue;
       }
 
       let effectivePrompt = handoff.prompt;
@@ -149,8 +160,8 @@ export async function runTeamCollaborationSession(
           rootMessageId: rootMessage.id,
           leaderAgentId: leader.agent.id,
           fromAgentId: leader.agent.id,
-          toAgentId: handoff.target.agent.id,
-          toHandle: handoff.target.agent.handle,
+          toAgentId: activeTarget.agent.id,
+          toHandle: activeTarget.agent.handle,
           prompt: handoff.prompt,
           turn: batchesUsed + 1,
           batchesUsed,
@@ -168,7 +179,7 @@ export async function runTeamCollaborationSession(
       }
 
       batchItems.push({
-        target: handoff.target,
+        target: activeTarget,
         prompt: effectivePrompt,
         sourceMessageId: handoff.sourceMessageId,
       });
@@ -178,12 +189,16 @@ export async function runTeamCollaborationSession(
     if (signal.aborted || isShuttingDown()) return;
     if (batchItems.length === 0) {
       if (vetoedCount > 0) stopReason = "handoffs vetoed by plugin";
+      else if (skippedRemovedCount > 0) {
+        stopReason = "requested team members are no longer in this conversation";
+      }
       break;
     }
 
     batchesUsed += 1;
     for (const item of batchItems) {
       if (signal.aborted || isShuttingDown()) return;
+      if (!resolveMember(leader.agent.id)) return;
       const workerTeam = makeTeamMetadata({
         sessionId,
         rootMessageId: rootMessage.id,
@@ -195,6 +210,7 @@ export async function runTeamCollaborationSession(
       const workerResult = await executeStep({
         rootMessage,
         member: item.target,
+        resolveMember: () => resolveMember(item.target.agent.id),
         prompt: item.prompt,
         runtimeContext: buildTeamProtocolContext({
           rootMessage,
@@ -208,10 +224,15 @@ export async function runTeamCollaborationSession(
         team: workerTeam,
         signal,
       });
+      if (workerResult.status === "skipped_removed") {
+        runsUsed = Math.max(0, runsUsed - 1);
+        continue;
+      }
       appendTranscript(item.target, workerResult);
     }
 
     if (signal.aborted || isShuttingDown()) return;
+    if (!resolveMember(leader.agent.id)) return;
     if (runsUsed >= budget.maxRuns) {
       stopReason = "team run budget reached";
       break;
@@ -237,6 +258,7 @@ export async function runTeamCollaborationSession(
     const leaderResult = await executeStep({
       rootMessage,
       member: leader,
+      resolveMember: () => resolveMember(leader.agent.id),
       prompt: buildTeamLeaderDecisionPrompt(rootMessage, transcript),
       runtimeContext: buildTeamProtocolContext({
         rootMessage,
@@ -256,7 +278,12 @@ export async function runTeamCollaborationSession(
     });
     appendTranscript(leader, leaderResult);
 
-    if (signal.aborted || isShuttingDown() || leaderResult.status === "canceled") {
+    if (
+      signal.aborted ||
+      isShuttingDown() ||
+      leaderResult.status === "canceled" ||
+      leaderResult.status === "skipped_removed"
+    ) {
       return;
     }
     if (leaderResult.status === "failed") {
@@ -274,10 +301,12 @@ export async function runTeamCollaborationSession(
   }
 
   if (signal.aborted || isShuttingDown()) return;
+  if (!resolveMember(leader.agent.id)) return;
 
   await executeStep({
     rootMessage,
     member: leader,
+    resolveMember: () => resolveMember(leader.agent.id),
     prompt: buildTeamSummaryPrompt(rootMessage, transcript, stopReason),
     runtimeContext: buildTeamProtocolContext({
       rootMessage,

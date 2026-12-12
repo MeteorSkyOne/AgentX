@@ -68,6 +68,7 @@ export interface ActiveRun extends ActiveRunView {
   terminalStatus?: "completed" | "canceled" | "failed";
   completedMessageId?: string;
   completedBody?: string;
+  interruptPromise?: Promise<void>;
   session?: AgentSessionHandle;
 }
 
@@ -172,6 +173,19 @@ export function createActiveRun(
   };
 }
 
+export function interruptActiveRun(run: ActiveRun, reason: string): Promise<void> | undefined {
+  if (!run.abortController.signal.aborted) {
+    run.abortController.abort(new Error(reason));
+  }
+  if (!run.session?.interrupt) return undefined;
+  if (!run.interruptPromise) {
+    run.interruptPromise = Promise.resolve()
+      .then(() => run.session?.interrupt?.())
+      .catch(() => {});
+  }
+  return run.interruptPromise;
+}
+
 export async function cancelRunTargets(
   targets: ActiveRun[],
   reason: string,
@@ -179,10 +193,8 @@ export async function cancelRunTargets(
 ): Promise<number> {
   const interrupts: Promise<void>[] = [];
   for (const run of targets) {
-    run.abortController.abort(new Error(reason));
-    if (run.session?.interrupt) {
-      interrupts.push(run.session.interrupt().catch(() => {}));
-    }
+    const p = interruptActiveRun(run, reason);
+    if (p) interrupts.push(p);
   }
   if (interrupts.length > 0) {
     await Promise.race([Promise.allSettled(interrupts), Bun.sleep(Math.max(10, timeoutMs))]);
@@ -324,12 +336,7 @@ export async function runTrackedAgentExecution(params: {
   const { runId } = activeRun;
   activeRuns.set(key, activeRun);
   const onExternalAbort = () => {
-    if (!activeRun.abortController.signal.aborted) {
-      activeRun.abortController.abort(new Error("Team canceled"));
-    }
-    if (activeRun.session?.interrupt) {
-      void activeRun.session.interrupt().catch(() => {});
-    }
+    void interruptActiveRun(activeRun, "Team canceled");
   };
   if (externalAbortSignal) {
     if (externalAbortSignal.aborted) onExternalAbort();

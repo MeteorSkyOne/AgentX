@@ -29,6 +29,10 @@ export class TeamCoordinator {
     return this.reservedSlots.has(key);
   }
 
+  releaseReservedSlot(key: string): void {
+    this.reservedSlots.delete(key);
+  }
+
   /**
    * Synchronously reserves `key` for the first waiting Team step and wakes it.
    * Returns true if a waiter claimed the slot (caller must NOT dispatch queued normal runs).
@@ -45,14 +49,15 @@ export class TeamCoordinator {
     return true;
   }
 
-  async acquireSlot(
-    key: string,
-    isBusy: () => boolean,
-    signal: AbortSignal,
-    onAbandoned: () => void,
-  ): Promise<boolean> {
+  /**
+   * Acquires exclusive reservation of `key` in `reservedSlots`.
+   * When this returns `true`, the caller OWNS the reservation in `reservedSlots` and MUST call
+   * `releaseReservedSlot(key)` in a `finally` block (even if `signal` aborts right after wake).
+   */
+  async acquireSlot(key: string, isBusy: () => boolean, signal: AbortSignal): Promise<boolean> {
     if (signal.aborted) return false;
     if (!isBusy() && !this.reservedSlots.has(key)) {
+      this.reservedSlots.add(key);
       return true;
     }
 
@@ -87,15 +92,7 @@ export class TeamCoordinator {
       }
     });
 
-    if (claimed) {
-      this.reservedSlots.delete(key);
-      if (signal.aborted) {
-        onAbandoned();
-        return false;
-      }
-      return true;
-    }
-    return false;
+    return claimed;
   }
 
   enqueueConversationTeam(
@@ -217,6 +214,13 @@ export async function launchDiscussTeam(deps: {
     message,
   });
 
+  const allowedAgentIds = new Set(roster.map((m) => m.agent.id));
+  const resolveFreshParticipant = (agentId: string): ResolvedConversationMember | null => {
+    if (!allowedAgentIds.has(agentId)) return null;
+    const current = chat.resolveConversationMembers(input.conversationType, input.conversationId);
+    return current.find((m) => m.agent.id === agentId && isAgentEnabled(m.agent)) ?? null;
+  };
+
   const teamTask = teamCoordinator
     .enqueueConversationTeam(
       input.conversationType,
@@ -224,7 +228,7 @@ export async function launchDiscussTeam(deps: {
       shutdownSignal,
       (teamSignal) =>
         runTeamCollaborationSession(
-          { engine, isShuttingDown, executeStep },
+          { engine, isShuttingDown, resolveMember: resolveFreshParticipant, executeStep },
           { rootMessage: message, roster, budget, signal: teamSignal },
         ),
     )
@@ -265,22 +269,24 @@ export async function executeSerializedTeamStep(deps: {
     req.rootMessage.conversationId,
     req.member.agent.id,
   );
-  const acquired = await teamCoordinator.acquireSlot(
-    key,
-    () => isBusy(key),
-    req.signal,
-    () => onReleaseSlot(key),
-  );
-  if (!acquired || isShuttingDown() || req.signal.aborted) {
+  const acquired = await teamCoordinator.acquireSlot(key, () => isBusy(key), req.signal);
+  if (!acquired) {
     return { status: "canceled", body: "" };
   }
 
-  onBeforeStart(key, req.rootMessage.id);
   try {
+    if (isShuttingDown() || req.signal.aborted) {
+      return { status: "canceled", body: "" };
+    }
+    const freshMember = req.resolveMember();
+    if (!freshMember) {
+      return { status: "skipped_removed", body: "" };
+    }
+    onBeforeStart(key, req.rootMessage.id);
     return await executeRun(
       key,
       req.rootMessage,
-      req.member,
+      freshMember,
       {
         promptOverride: req.prompt,
         runtimeContext: req.runtimeContext,
@@ -290,6 +296,7 @@ export async function executeSerializedTeamStep(deps: {
       req.signal,
     );
   } finally {
+    teamCoordinator.releaseReservedSlot(key);
     onReleaseSlot(key);
   }
 }

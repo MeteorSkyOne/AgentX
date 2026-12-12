@@ -121,7 +121,7 @@ export class OrchestratorService {
     });
 
     const trimmed = beforeSend.body.trim();
-    const discuss = parseDiscussCommand(trimmed);
+    const discuss = parseDiscussCommand(beforeSend.body);
     if (discuss.isDiscuss) {
       return launchDiscussTeam({
         engine: this.engine,

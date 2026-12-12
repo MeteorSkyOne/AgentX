@@ -85,30 +85,31 @@ export function normalizeTeamBudget(
   return { maxBatches, maxRuns: Math.max(maxBatches, rawMaxRuns) };
 }
 
-const SLASH_HANDLE_RE = /^@([a-zA-Z0-9][a-zA-Z0-9_-]*)$/;
+const DISCUSS_CMD_RE = /^[ \t\r\n]*\/discuss(?=$|\s)/i;
+const LEADING_HANDLE_RE = /^[ \t\r\n]+@([a-zA-Z0-9][a-zA-Z0-9_-]*)(?=$|\s)/;
 
 export function parseDiscussCommand(body: string): ParsedDiscussCommand {
-  const trimmed = body.trim();
-  if (!trimmed.startsWith("/")) {
-    return { isDiscuss: false, targetHandles: [], prompt: "" };
-  }
-  const fields = trimmed.split(/\s+/);
-  const cmd = fields[0]?.slice(1).toLowerCase();
-  if (cmd !== "discuss") {
+  const cmdMatch = DISCUSS_CMD_RE.exec(body);
+  if (!cmdMatch) {
     return { isDiscuss: false, targetHandles: [], prompt: "" };
   }
 
+  let cursor = cmdMatch[0].length;
   const targetHandles: string[] = [];
-  const promptParts: string[] = [];
-  for (const field of fields.slice(1)) {
-    const m = SLASH_HANDLE_RE.exec(field);
-    if (m?.[1]) {
-      targetHandles.push(m[1].toLowerCase());
-    } else {
-      promptParts.push(field);
-    }
+  while (cursor < body.length) {
+    const m = LEADING_HANDLE_RE.exec(body.slice(cursor));
+    if (!m?.[1]) break;
+    targetHandles.push(m[1].toLowerCase());
+    cursor += m[0].length;
   }
-  return { isDiscuss: true, targetHandles, prompt: promptParts.join(" ").trim() };
+
+  let rest = body.slice(cursor).trimEnd();
+  if (/^[ \t]*\r?\n/.test(rest)) {
+    rest = rest.replace(/^[ \t]*(?:\r?\n)+/, "");
+  } else {
+    rest = rest.replace(/^[ \t]+/, "");
+  }
+  return { isDiscuss: true, targetHandles, prompt: rest };
 }
 
 export function resolveDiscussTargets(
@@ -154,7 +155,9 @@ export function formatDiscussMessageBody(
   prompt: string,
 ): string {
   const handles = targets.map((t) => `@${t.agent.handle}`);
-  return `${handles.join(" ")} ${prompt.trim()}`;
+  const trimmedEnd = prompt.trimEnd();
+  const sep = /^[ \t]/.test(trimmedEnd) ? "\n" : " ";
+  return `${handles.join(" ")}${sep}${trimmedEnd}`;
 }
 
 export function makeTeamMetadata(params: {
@@ -210,6 +213,17 @@ function parseHandoffLine(line: string): { handle: string; task: string } | null
   return { handle, task };
 }
 
+const FENCE_OPEN_RE = /^(`{3,}|~{3,})(.*)$/;
+
+function isFenceClose(trimmed: string, fenceChar: "`" | "~", fenceLen: number): boolean {
+  if (!trimmed.startsWith(fenceChar)) return false;
+  let count = 0;
+  while (count < trimmed.length && trimmed[count] === fenceChar) {
+    count += 1;
+  }
+  return count >= fenceLen && trimmed.slice(count).trim().length === 0;
+}
+
 export function parseTeamHandoffs(
   roster: ResolvedConversationMember[],
   speakerAgentId: string,
@@ -224,14 +238,29 @@ export function parseTeamHandoffs(
   }
 
   const raw: TeamHandoff[] = [];
-  let inFence = false;
-  for (const originalLine of body.split("\n")) {
+  let fenceChar: "`" | "~" | null = null;
+  let fenceLen = 0;
+  for (const originalLine of body.split(/\r?\n/)) {
     const trimmed = originalLine.trim();
-    if (trimmed.startsWith("```") || trimmed.startsWith("~~~")) {
-      inFence = !inFence;
+    if (fenceChar !== null) {
+      if (isFenceClose(trimmed, fenceChar, fenceLen)) {
+        fenceChar = null;
+        fenceLen = 0;
+      }
       continue;
     }
-    if (inFence || trimmed.startsWith(">")) continue;
+    const open = FENCE_OPEN_RE.exec(trimmed);
+    if (open?.[1]) {
+      const ch = open[1][0] === "~" ? "~" : "`";
+      const info = open[2] ?? "";
+      // CommonMark: backtick fence info strings cannot contain backticks (inline code span).
+      if (ch === "~" || !info.includes("`")) {
+        fenceChar = ch;
+        fenceLen = open[1].length;
+        continue;
+      }
+    }
+    if (trimmed.startsWith(">")) continue;
     const leftTrimmed = originalLine.replace(/^[ \t]+/, "");
     if (!leftTrimmed.startsWith("@")) continue;
 
