@@ -1,5 +1,5 @@
 import type { Disposer } from "@agentx/core";
-import type { MiddlewareHandler } from "hono";
+import type { Context, MiddlewareHandler } from "hono";
 import { Hono } from "hono";
 
 export interface MountedPluginRoute {
@@ -13,18 +13,25 @@ export interface PluginRouteMountOptions {
   isPublic?: boolean;
 }
 
+export interface PluginRouterRegistryOptions {
+  /** Optional readiness gate (e.g. engine.isAcceptingWork). Non-active plugins return 503. */
+  isAcceptingWork?: (pluginId: string) => boolean;
+}
+
 /**
  * Dynamic plugin HTTP dispatcher.
  *
- * Hono's SmartRouter compiles routes once at startup and cannot mutate them later.
- * Instead, the kernel mounts this registry ONCE on `/api/plugins/:pluginId/*` and
- * plugins freely register/unregister isolated Hono sub-apps at runtime.
- *
- * Each plugin keeps full Hono RPC end-to-end type safety inside its own package by
- * exporting `type MyRoutes = typeof routes` and calling `hc<MyRoutes>('/api/plugins/<id>')`.
+ * Mounts ONCE on `/api/plugins` and dispatches every request cleanly (single execution,
+ * never falling through outer routes) while respecting plugin DRAINING state and forwarding
+ * host middleware context (`c.var`) into the sub-app via `c.env.hostVars`.
  */
 export class PluginRouterRegistry {
   private readonly routes = new Map<string, MountedPluginRoute>();
+  private readonly isAcceptingWork?: (pluginId: string) => boolean;
+
+  constructor(options: PluginRouterRegistryOptions = {}) {
+    this.isAcceptingWork = options.isAcceptingWork;
+  }
 
   register(pluginId: string, app: Hono, options: PluginRouteMountOptions = {}): Disposer {
     const key = normalizePluginRouteKey(pluginId);
@@ -57,69 +64,86 @@ export class PluginRouterRegistry {
   }
 
   /**
-   * Creates the single fixed Hono dispatcher sub-app mounted at `/api/plugins`.
-   * Optionally runs `authMiddleware` whenever the target plugin is not marked `isPublic`.
+   * Creates a single Hono sub-app mounted at `/api/plugins`.
+   * Guarantees every matching request invokes the target plugin handler at most once.
    */
   createDispatcher(authMiddleware?: MiddlewareHandler): Hono {
     const dispatcher = new Hono();
 
-    dispatcher.all("/:pluginKey/*", async (c, next) => {
-      const pluginKey = c.req.param("pluginKey");
-      const entry = this.routes.get(pluginKey);
-      if (!entry) {
-        return c.json({ error: "plugin_not_found", plugin: pluginKey }, 404);
+    dispatcher.all("*", async (c) => {
+      const parsed = extractPluginKeyAndSubpath(new URL(c.req.url).pathname);
+      if (!parsed) {
+        return c.json({ error: "plugin_not_found" }, 404);
       }
-      return dispatchToSubApp(c, next, entry, authMiddleware);
-    });
 
-    dispatcher.all("/:pluginKey", async (c, next) => {
-      const pluginKey = c.req.param("pluginKey");
-      const entry = this.routes.get(pluginKey);
+      const entry = this.routes.get(parsed.pluginKey);
       if (!entry) {
-        return c.json({ error: "plugin_not_found", plugin: pluginKey }, 404);
+        return c.json({ error: "plugin_not_found", plugin: parsed.pluginKey }, 404);
       }
-      return dispatchToSubApp(c, next, entry, authMiddleware);
+
+      if (this.isAcceptingWork && !this.isAcceptingWork(entry.pluginId)) {
+        return c.json({ error: "plugin_draining", plugin: parsed.pluginKey }, 503);
+      }
+
+      if (!entry.isPublic && authMiddleware) {
+        let passed = false;
+        // Pass an isolated local `next` so authMiddleware NEVER falls through to outer routes.
+        const authResult = await authMiddleware(c, async () => {
+          passed = true;
+        });
+        if (!passed) {
+          return authResult instanceof Response
+            ? authResult
+            : c.json({ error: "unauthorized" }, 401);
+        }
+      }
+
+      return forwardToSubApp(c, entry.app, parsed.subPath);
     });
 
     return dispatcher;
   }
 }
 
-async function dispatchToSubApp(
-  c: Parameters<MiddlewareHandler>[0],
-  next: Parameters<MiddlewareHandler>[1],
-  entry: MountedPluginRoute,
-  authMiddleware?: MiddlewareHandler,
-): Promise<Response> {
-  if (!entry.isPublic && authMiddleware) {
-    let passed = false;
-    const authResult = await authMiddleware(c, async () => {
-      passed = true;
-      await next();
-    });
-    if (!passed) {
-      return authResult instanceof Response ? authResult : c.json({ error: "unauthorized" }, 401);
-    }
-  }
+function extractPluginKeyAndSubpath(
+  pathname: string,
+): { pluginKey: string; subPath: string } | null {
+  const marker = "/api/plugins/";
+  const idx = pathname.indexOf(marker);
+  if (idx < 0) return null;
 
+  const rest = pathname.slice(idx + marker.length);
+  if (!rest) return null;
+
+  const slashIdx = rest.indexOf("/");
+  if (slashIdx < 0) {
+    return { pluginKey: rest, subPath: "/" };
+  }
+  const pluginKey = rest.slice(0, slashIdx);
+  if (!pluginKey) return null;
+  const subPath = rest.slice(slashIdx) || "/";
+  return { pluginKey, subPath };
+}
+
+async function forwardToSubApp(c: Context, subApp: Hono, subPath: string): Promise<Response> {
   const originalUrl = new URL(c.req.url);
-  const pluginKey = c.req.param("pluginKey");
-  const prefix = `/api/plugins/${pluginKey}`;
-  const subPath = originalUrl.pathname.startsWith(prefix)
-    ? originalUrl.pathname.slice(prefix.length) || "/"
-    : "/";
   originalUrl.pathname = subPath;
 
+  const hostVars: Record<string, unknown> = { ...(c.var as Record<string, unknown>) };
+  const forwardedEnv = {
+    ...(typeof c.env === "object" && c.env !== null ? (c.env as Record<string, unknown>) : {}),
+    hostVars,
+  };
+
   const forwardedReq = new Request(originalUrl.toString(), c.req.raw);
-  return entry.app.fetch(forwardedReq, c.env);
+  return subApp.fetch(forwardedReq, forwardedEnv);
 }
 
 /**
  * Maps a plugin ID like `@agentx/plugin-roadmap` or `roadmap` to a URL-safe route key.
  */
 export function normalizePluginRouteKey(pluginId: string): string {
-  const stripped = pluginId.replace(/^@[^/]+\//, "").replace(/^plugin-/, "");
-  return stripped;
+  return pluginId.replace(/^@[^/]+\//, "").replace(/^plugin-/, "");
 }
 
 export function createPluginRouter(): Hono {

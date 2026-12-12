@@ -9,6 +9,8 @@ import type {
 
 export type Disposer = () => void | Promise<void>;
 
+export type QuiesceHandler = () => void | Promise<void>;
+
 export type DrainHandler = (options: {
   force: boolean;
   signal: AbortSignal;
@@ -84,12 +86,17 @@ export interface PluginContext<TConfig = Record<string, unknown>> {
   readonly logger: Logger;
   readonly events: EventBusView;
   readonly hooks: HookPipelineView;
+  /** Aborted when this plugin scope begins stopping/draining. */
+  readonly signal: AbortSignal;
 
   /** Register a side-effect whose returned disposer runs automatically in LIFO order on stop. */
   // biome-ignore lint/suspicious/noConfusingVoidType: allows side-effect callbacks that do not return a disposer
   effect(fn: () => Disposer | undefined | void | Promise<Disposer | undefined>): Promise<void>;
 
-  /** Register a drain handler invoked before LIFO cleanup when stopping/reloading. */
+  /** Register a quiesce handler invoked immediately when entering DRAINING to reject new work. */
+  onQuiesce(handler: QuiesceHandler): void;
+
+  /** Register a drain handler invoked after quiesce and before LIFO cleanup to finish in-flight work. */
   onDrain(handler: DrainHandler): void;
 
   /** Provide a named service; automatically unregistered when this plugin stops. */
@@ -127,6 +134,8 @@ export interface PluginSnapshot {
 
 export interface StopPluginOptions {
   force?: boolean;
+  /** Automatically stop active plugins that depend on services provided by this plugin first. */
+  cascade?: boolean;
   drainTimeoutMs?: number;
   disposeTimeoutMs?: number;
 }

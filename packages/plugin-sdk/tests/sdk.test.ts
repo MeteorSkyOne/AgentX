@@ -113,6 +113,74 @@ describe("@agentx/plugin-sdk HTTP dynamic router + per-plugin Hono RPC", () => {
       404,
     );
   });
+
+  test("invokes plugin root route exactly once, preserves host middleware vars, and returns 503 while draining", async () => {
+    const host = createTestHost();
+    let rootHits = 0;
+
+    // Mount a second Hono app with auth middleware that sets host context variables.
+    const authedApp = new Hono<{ Variables: { userId: string } }>();
+    authedApp.route(
+      "/api/plugins",
+      host.routers.createDispatcher(async (c, next) => {
+        c.set("userId", "usr_123");
+        await next();
+      }),
+    );
+
+    const routes = createPluginRouter()
+      .post("/", (c) => {
+        rootHits++;
+        const env = c.env as { hostVars?: { userId?: string } } | undefined;
+        return c.json({ ok: true, hits: rootHits, userId: env?.hostVars?.userId });
+      })
+      .get("/status", (c) => c.json({ active: true }));
+
+    let releaseDrain: (() => void) | undefined;
+    host.register(
+      definePlugin({
+        manifest: {
+          id: "@agentx/plugin-once",
+          name: "Once",
+          version: "1.0.0",
+          inject: { required: ["httpRouterRegistry"], optional: [] },
+          permissions: ["http:routes"],
+        },
+        async setup(ctx) {
+          const registry = ctx.service("httpRouterRegistry") as PluginRouterRegistry;
+          await ctx.effect(() => registry.register(ctx.pluginId, routes));
+          ctx.onDrain(async () => {
+            await new Promise<void>((resolve) => {
+              releaseDrain = resolve;
+            });
+          });
+        },
+      }),
+    );
+
+    await host.start();
+
+    // Root route WITHOUT trailing slash must hit handler exactly once and return 200.
+    const resNoSlash = await authedApp.request("/api/plugins/once", { method: "POST" });
+    expect(resNoSlash.status).toBe(200);
+    expect(await resNoSlash.json()).toEqual({ ok: true, hits: 1, userId: "usr_123" });
+    expect(rootHits).toBe(1);
+
+    // Root route WITH trailing slash must also hit handler exactly once.
+    const resWithSlash = await authedApp.request("/api/plugins/once/", { method: "POST" });
+    expect(resWithSlash.status).toBe(200);
+    expect(rootHits).toBe(2);
+
+    // Enter DRAINING: new HTTP requests must immediately get 503.
+    const stopP = host.engine.stopPlugin("@agentx/plugin-once");
+    await Bun.sleep(15);
+    const drainingRes = await authedApp.request("/api/plugins/once/status");
+    expect(drainingRes.status).toBe(503);
+
+    releaseDrain?.();
+    await stopP;
+    await host.close();
+  });
 });
 
 describe("@agentx/plugin-sdk ProcessPool", () => {
@@ -206,6 +274,100 @@ describe("@agentx/plugin-sdk ProcessPool", () => {
       await Bun.sleep(45);
       expect(await pool.reapIdle()).toBe(1);
       expect(pool.size).toBe(0);
+    } finally {
+      await pool.shutdown();
+    }
+  });
+
+  test("serializes concurrent signature-change rebuilds without leaking duplicate processes", async () => {
+    const pool = new ProcessPool({
+      idleTimeoutMs: 5_000,
+      reaperIntervalMs: 0,
+      gracefulKillTimeoutMs: 150,
+    });
+
+    try {
+      const p1 = await pool.getOrCreate("sess:race", {
+        cmd: ["/bin/sh", "-c", "sleep 30"],
+        signature: "v1",
+      });
+
+      const [r1, r2] = await Promise.all([
+        pool.getOrCreate("sess:race", {
+          cmd: ["/bin/sh", "-c", "sleep 30"],
+          signature: "v2",
+        }),
+        pool.getOrCreate("sess:race", {
+          cmd: ["/bin/sh", "-c", "sleep 30"],
+          signature: "v2",
+        }),
+      ]);
+
+      expect(r1.pid).not.toBe(p1.pid);
+      expect(r1.pid).toBe(r2.pid);
+      expect(pool.size).toBe(1);
+
+      const survivingPid = r1.pid;
+      await pool.shutdown();
+      await Bun.sleep(50);
+
+      let alive = true;
+      try {
+        process.kill(survivingPid, 0);
+      } catch {
+        alive = false;
+      }
+      expect(alive).toBe(false);
+    } finally {
+      await pool.shutdown();
+    }
+  });
+
+  test("rejects queued turns when process closes and SIGKILLs descendants that ignore SIGTERM", async () => {
+    const pool = new ProcessPool({
+      idleTimeoutMs: 5_000,
+      reaperIntervalMs: 0,
+      gracefulKillTimeoutMs: 100,
+    });
+
+    try {
+      // Parent exits cleanly on SIGTERM while grandchild explicitly installs trap '' TERM before signaling READY.
+      const proc = await pool.getOrCreate("sess:stubborn", {
+        cmd: [
+          "/bin/sh",
+          "-c",
+          "sh -c 'trap \"\" TERM; echo READY=$$; while true; do sleep 1; done' & trap 'exit 0' TERM; while true; do sleep 1; done",
+        ],
+      });
+
+      const reader = proc.proc.stdout.getReader();
+      let out = "";
+      while (!out.includes("READY=")) {
+        const chunk = await reader.read();
+        if (chunk.done) break;
+        out += new TextDecoder().decode(chunk.value);
+      }
+      reader.releaseLock();
+      const stubbornChildPid = Number(out.match(/READY=(\d+)/)?.[1]);
+      expect(stubbornChildPid).toBeGreaterThan(0);
+
+      // Acquire turn 1 and queue turn 2.
+      const release1 = await proc.acquireTurn();
+      const queuedTurn = proc.acquireTurn();
+
+      // Shutting down must reject queued turn 2 and SIGKILL the SIGTERM-ignoring grandchild.
+      const shutdownPromise = pool.shutdown();
+      await expect(queuedTurn).rejects.toThrow(/closing|exited|alive/);
+      release1();
+      await shutdownPromise;
+
+      let childAlive = true;
+      try {
+        process.kill(stubbornChildPid, 0);
+      } catch {
+        childAlive = false;
+      }
+      expect(childAlive).toBe(false);
     } finally {
       await pool.shutdown();
     }

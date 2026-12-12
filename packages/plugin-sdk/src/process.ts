@@ -14,14 +14,21 @@ export interface ProcessPoolOptions {
   gracefulKillTimeoutMs?: number;
 }
 
+interface TurnWaiter {
+  resolve: () => void;
+  reject: (err: Error) => void;
+  cleanup: () => void;
+}
+
 export class ManagedProcess {
   readonly key: string;
   readonly signature: string;
   readonly proc: Subprocess<"pipe", "pipe", "pipe">;
   private lastActivityAt: number;
   private turnInFlight = false;
-  private readonly turnQueue: Array<() => void> = [];
+  private readonly turnQueue: TurnWaiter[] = [];
   private closed = false;
+  private killPromise?: Promise<void>;
   private readonly gracefulKillTimeoutMs: number;
   readonly userData = new Map<string, unknown>();
 
@@ -36,6 +43,10 @@ export class ManagedProcess {
     this.proc = proc;
     this.gracefulKillTimeoutMs = gracefulKillTimeoutMs;
     this.lastActivityAt = Date.now();
+
+    void this.proc.exited.then(() => {
+      this.rejectAllWaiters(new Error(`ManagedProcess "${this.key}" exited unexpectedly`));
+    });
   }
 
   get pid(): number {
@@ -70,21 +81,46 @@ export class ManagedProcess {
 
     await new Promise<void>((resolve, reject) => {
       if (signal?.aborted) {
-        reject(signal.reason ?? new Error("Turn acquisition aborted"));
+        reject(
+          signal.reason instanceof Error ? signal.reason : new Error("Turn acquisition aborted"),
+        );
         return;
       }
+      if (!this.isAlive) {
+        reject(new Error(`ManagedProcess "${this.key}" is no longer alive`));
+        return;
+      }
+
       const onAbort = () => {
-        const idx = this.turnQueue.indexOf(grant);
+        const idx = this.turnQueue.indexOf(waiter);
         if (idx >= 0) this.turnQueue.splice(idx, 1);
-        reject(signal?.reason ?? new Error("Turn acquisition aborted"));
+        reject(
+          signal?.reason instanceof Error ? signal.reason : new Error("Turn acquisition aborted"),
+        );
       };
-      const grant = () => {
-        signal?.removeEventListener("abort", onAbort);
-        resolve();
+
+      const waiter: TurnWaiter = {
+        resolve: () => {
+          waiter.cleanup();
+          resolve();
+        },
+        reject: (err) => {
+          waiter.cleanup();
+          reject(err);
+        },
+        cleanup: () => {
+          signal?.removeEventListener("abort", onAbort);
+        },
       };
+
       signal?.addEventListener("abort", onAbort, { once: true });
-      this.turnQueue.push(grant);
+      this.turnQueue.push(waiter);
     });
+
+    if (!this.isAlive) {
+      this.turnInFlight = false;
+      throw new Error(`ManagedProcess "${this.key}" died before turn could start`);
+    }
 
     this.touch();
     return this.makeReleaser();
@@ -98,49 +134,84 @@ export class ManagedProcess {
     return this.makeReleaser();
   }
 
+  private rejectAllWaiters(error: Error): void {
+    while (this.turnQueue.length > 0) {
+      const waiter = this.turnQueue.shift();
+      waiter?.reject(error);
+    }
+  }
+
   private makeReleaser(): () => void {
     let released = false;
     return () => {
       if (released) return;
       released = true;
       this.touch();
+
+      if (!this.isAlive) {
+        this.turnInFlight = false;
+        this.rejectAllWaiters(new Error(`ManagedProcess "${this.key}" is no longer alive`));
+        return;
+      }
+
       const next = this.turnQueue.shift();
       if (next) {
-        next();
+        next.resolve();
       } else {
         this.turnInFlight = false;
       }
     };
   }
 
-  /** Kills the entire process group (parent + all descendant processes) cleanly. */
-  async kill(): Promise<void> {
-    if (this.closed) return;
+  /**
+   * Kills the entire process group (parent + all descendant processes), including
+   * descendants that trap/ignore SIGTERM after the parent exits.
+   */
+  kill(): Promise<void> {
+    if (this.killPromise) return this.killPromise;
     this.closed = true;
+    this.rejectAllWaiters(new Error(`ManagedProcess "${this.key}" is closing`));
+    this.killPromise = this.doKill();
+    return this.killPromise;
+  }
 
+  private async doKill(): Promise<void> {
     const pid = this.proc.pid;
-    if (this.proc.exitCode !== null) return;
+    const deadline = Date.now() + this.gracefulKillTimeoutMs;
 
     killProcessGroup(pid, "SIGTERM");
 
-    const exitedCleanly = await Promise.race([
-      this.proc.exited.then(() => true),
-      Bun.sleep(this.gracefulKillTimeoutMs).then(() => false),
-    ]);
+    if (this.proc.exitCode === null) {
+      const remaining = Math.max(0, deadline - Date.now());
+      await Promise.race([this.proc.exited, Bun.sleep(remaining)]);
+    }
 
-    if (!exitedCleanly && this.proc.exitCode === null) {
+    // Even if the parent exited on SIGTERM, descendants may ignore SIGTERM and remain in -pid.
+    while (isProcessGroupAlive(pid) && Date.now() < deadline) {
+      await Bun.sleep(15);
+    }
+
+    if (this.proc.exitCode === null || isProcessGroupAlive(pid)) {
       killProcessGroup(pid, "SIGKILL");
-      await this.proc.exited;
+      if (this.proc.exitCode === null) {
+        await this.proc.exited;
+      }
+      // Give kernel a brief tick to reap SIGKILLed group members.
+      const killDeadline = Date.now() + 250;
+      while (isProcessGroupAlive(pid) && Date.now() < killDeadline) {
+        await Bun.sleep(10);
+      }
     }
   }
 }
 
 /**
  * Reusable persistent child-process pool for CLI Agent Runtimes (Claude, Codex, pi, agy).
- * Handles process-group cleanup, turn serialization, signature-based recycling, and idle reaping.
+ * Serializes per-key lifecycle mutations so concurrent restarts never leak duplicate processes.
  */
 export class ProcessPool {
   private readonly processes = new Map<string, ManagedProcess>();
+  private readonly keyLocks = new Map<string, Promise<void>>();
   private readonly idleTimeoutMs: number;
   private readonly gracefulKillTimeoutMs: number;
   private reaperTimer?: ReturnType<typeof setInterval>;
@@ -171,51 +242,64 @@ export class ProcessPool {
     return proc;
   }
 
-  async getOrCreate(key: string, config: ManagedProcessConfig): Promise<ManagedProcess> {
-    if (this.draining) {
-      throw new Error(`ProcessPool is draining; refusing new process for "${key}"`);
-    }
-    const signature = config.signature ?? "";
-    const existing = this.get(key);
-
-    if (existing) {
-      if (existing.signature === signature || existing.isBusy) {
-        existing.touch();
-        return existing;
+  getOrCreate(key: string, config: ManagedProcessConfig): Promise<ManagedProcess> {
+    return this.withKeyLock(key, async () => {
+      if (this.draining) {
+        throw new Error(`ProcessPool is draining; refusing new process for "${key}"`);
       }
-      // Idle process with outdated config signature: recycle cleanly before starting next turn.
-      await this.remove(key);
-    }
 
-    const sub = Bun.spawn(config.cmd, {
-      cwd: config.cwd,
-      env: config.env ? { ...process.env, ...config.env } : process.env,
-      stdin: "pipe",
-      stdout: "pipe",
-      stderr: "pipe",
-      detached: true,
-    });
+      const signature = config.signature ?? "";
+      const existing = this.get(key);
 
-    const managed = new ManagedProcess(key, signature, sub, this.gracefulKillTimeoutMs);
-    this.processes.set(key, managed);
-    void sub.exited.then(() => {
-      if (this.processes.get(key) === managed) {
+      if (existing) {
+        if (existing.signature === signature || existing.isBusy) {
+          existing.touch();
+          return existing;
+        }
+        // Idle process with outdated config signature: recycle atomically under key lock.
         this.processes.delete(key);
+        await existing.kill();
       }
+
+      // Re-check draining after async kill before spawning a replacement.
+      if (this.draining) {
+        throw new Error(`ProcessPool entered draining while recycling "${key}"`);
+      }
+
+      const sub = Bun.spawn(config.cmd, {
+        cwd: config.cwd,
+        env: config.env ? { ...process.env, ...config.env } : process.env,
+        stdin: "pipe",
+        stdout: "pipe",
+        stderr: "pipe",
+        detached: true,
+      });
+
+      const managed = new ManagedProcess(key, signature, sub, this.gracefulKillTimeoutMs);
+      this.processes.set(key, managed);
+      void sub.exited.then(() => {
+        if (this.processes.get(key) === managed) {
+          this.processes.delete(key);
+        }
+      });
+      return managed;
     });
-    return managed;
   }
 
-  async remove(key: string): Promise<void> {
-    const proc = this.processes.get(key);
-    if (!proc) return;
-    this.processes.delete(key);
-    await proc.kill();
+  remove(key: string): Promise<void> {
+    return this.withKeyLock(key, async () => {
+      const proc = this.processes.get(key);
+      if (!proc) return;
+      this.processes.delete(key);
+      await proc.kill();
+    });
   }
 
   async reapIdle(): Promise<number> {
     let reaped = 0;
-    for (const [key, proc] of Array.from(this.processes.entries())) {
+    for (const key of Array.from(this.processes.keys())) {
+      const proc = this.processes.get(key);
+      if (!proc) continue;
       if (!proc.isAlive) {
         this.processes.delete(key);
         continue;
@@ -253,8 +337,26 @@ export class ProcessPool {
       clearInterval(this.reaperTimer);
       this.reaperTimer = undefined;
     }
+    // Wait for any in-flight per-key creations/removals to finish before final cleanup.
+    await Promise.allSettled(Array.from(this.keyLocks.values()));
     const all = Array.from(this.processes.keys());
     await Promise.all(all.map((key) => this.remove(key)));
+  }
+
+  private withKeyLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
+    const prev = this.keyLocks.get(key) ?? Promise.resolve();
+    const run = prev.then(fn, fn);
+    const cleanup = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    const tracked = cleanup.finally(() => {
+      if (this.keyLocks.get(key) === tracked) {
+        this.keyLocks.delete(key);
+      }
+    });
+    this.keyLocks.set(key, tracked);
+    return run;
   }
 }
 
@@ -267,5 +369,14 @@ function killProcessGroup(pid: number, signal: NodeJS.Signals): void {
     } catch {
       // Process already exited.
     }
+  }
+}
+
+function isProcessGroupAlive(pid: number): boolean {
+  try {
+    process.kill(-pid, 0);
+    return true;
+  } catch {
+    return false;
   }
 }

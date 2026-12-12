@@ -22,9 +22,11 @@ export class HookPipeline {
   private readonly hooks = new Map<string, HookEntry[]>();
   private nextId = 1;
   private readonly logger: Logger;
+  private readonly isPluginActive?: (pluginId: string) => boolean;
 
-  constructor(logger: Logger) {
+  constructor(logger: Logger, isPluginActive?: (pluginId: string) => boolean) {
     this.logger = logger;
+    this.isPluginActive = isPluginActive;
   }
 
   register<TPayload>(
@@ -71,6 +73,9 @@ export class HookPipeline {
     let current: unknown = initialPayload;
     // Snapshot so mutations during hook execution do not corrupt iteration.
     for (const entry of [...entries]) {
+      if (this.isPluginActive && !this.isPluginActive(entry.pluginId)) {
+        continue;
+      }
       const control: HookControl = {
         abort(reason: string): never {
           throw new HookAbortedError(hookName, reason, entry.pluginId);

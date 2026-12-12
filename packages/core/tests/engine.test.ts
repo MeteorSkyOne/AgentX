@@ -220,4 +220,116 @@ describe("PluginEngine lifecycle & topology", () => {
 
     await expect(engine.startPlugin("sneaky")).rejects.toThrow(/without declaring it/);
   });
+
+  test("serializes stopPlugin called mid-setup and never leaves plugin active or leaked", async () => {
+    const engine = new PluginEngine({ logger: silentLogger });
+    let capturedCtx: Parameters<PluginDefinition["setup"]>[0] | undefined;
+    let lateDisposed = false;
+
+    engine.register(
+      makePlugin({ id: "slow-start", provides: ["slow-svc"] }, async (ctx) => {
+        capturedCtx = ctx;
+        await Bun.sleep(40);
+        if (!ctx.signal.aborted) {
+          ctx.provide("slow-svc", { ok: true });
+        }
+      }),
+    );
+
+    const startP = engine.startPlugin("slow-start");
+    await Bun.sleep(10);
+    expect(engine.getSnapshot("slow-start").state).toBe("starting");
+
+    // Concurrent stop calls during setup must coalesce and leave plugin cleanly stopped.
+    const stopP1 = engine.stopPlugin("slow-start");
+    const stopP2 = engine.stopPlugin("slow-start");
+    await Promise.all([startP, stopP1, stopP2]);
+
+    expect(engine.getSnapshot("slow-start").state).toBe("stopped");
+    expect(engine.services.has("slow-svc")).toBe(false);
+
+    // Attempting to register an effect on the old closed scope must throw & auto-dispose.
+    if (!capturedCtx) throw new Error("expected capturedCtx");
+    await expect(
+      capturedCtx.effect(() => () => {
+        lateDisposed = true;
+      }),
+    ).rejects.toThrow(/closed scope/);
+    expect(lateDisposed).toBe(false);
+  });
+
+  test("executes three-phase Quiesce -> Drain -> Dispose and skips hooks while draining", async () => {
+    const engine = new PluginEngine({ logger: silentLogger });
+    const trace: string[] = [];
+    let releaseDrain: (() => void) | undefined;
+
+    engine.register(
+      makePlugin({ id: "phased", permissions: ["orchestrator:intercept"] }, async (ctx) => {
+        ctx.hooks.use<string>("msg.beforeSend", (v) => `${v}+hooked`);
+        await ctx.effect(() => () => {
+          trace.push("dispose");
+        });
+        ctx.onQuiesce(() => {
+          trace.push("quiesce");
+        });
+        ctx.onDrain(async () => {
+          trace.push("drain-start");
+          await new Promise<void>((resolve) => {
+            releaseDrain = resolve;
+          });
+          trace.push("drain-end");
+        });
+      }),
+    );
+
+    await engine.startAll();
+    expect(await engine.hooks.run("msg.beforeSend", "hi")).toBe("hi+hooked");
+
+    const stopPromise = engine.stopPlugin("phased");
+    await Bun.sleep(15);
+
+    // While draining, new hook invocations must be skipped and isAcceptingWork must be false.
+    expect(engine.getSnapshot("phased").state).toBe("draining");
+    expect(engine.isAcceptingWork("phased")).toBe(false);
+    expect(await engine.hooks.run("msg.beforeSend", "hi")).toBe("hi");
+
+    releaseDrain?.();
+    await stopPromise;
+
+    expect(trace).toEqual(["quiesce", "drain-start", "drain-end", "dispose"]);
+    expect(engine.getSnapshot("phased").state).toBe("stopped");
+  });
+
+  test("shuts down plugins in reverse topological dependency order and guards active dependents", async () => {
+    const engine = new PluginEngine({ logger: silentLogger });
+    const stopOrder: string[] = [];
+
+    // Register Consumer BEFORE DB provider.
+    engine.register(
+      makePlugin({ id: "consumer", inject: { required: ["db"], optional: [] } }, async (ctx) => {
+        await ctx.effect(() => () => {
+          // DB must still be alive when consumer cleans up.
+          expect(engine.services.has("db")).toBe(true);
+          stopOrder.push("consumer");
+        });
+      }),
+    );
+    engine.register(
+      makePlugin({ id: "db", provides: ["db"] }, async (ctx) => {
+        ctx.provide("db", { open: true });
+        await ctx.effect(() => () => {
+          stopOrder.push("db");
+        });
+      }),
+    );
+
+    await engine.startAll();
+
+    // Direct stop of DB while consumer is active must be rejected unless cascade or force is set.
+    await expect(engine.stopPlugin("db")).rejects.toThrow(/active dependents/);
+
+    // shutdownAll must unwind in reverse topological order: consumer -> db.
+    await engine.shutdownAll();
+    expect(stopOrder).toEqual(["consumer", "db"]);
+  });
 });

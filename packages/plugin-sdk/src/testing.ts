@@ -36,7 +36,9 @@ export function createTestHost(): TestHost {
   };
 
   const engine = new PluginEngine({ logger, configReader });
-  const routers = new PluginRouterRegistry();
+  const routers = new PluginRouterRegistry({
+    isAcceptingWork: (pluginId) => engine.isAcceptingWork(pluginId),
+  });
   const httpApp = new Hono();
   httpApp.route("/api/plugins", routers.createDispatcher());
 
