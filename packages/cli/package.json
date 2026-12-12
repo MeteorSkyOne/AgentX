@@ -1,0 +1,16 @@
+{
+  "name": "@agentx/cli",
+  "version": "2.0.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/cli.ts"
+  },
+  "dependencies": {
+    "@agentx/kernel": "workspace:*",
+    "@agentx/plugin-example-notes": "workspace:*",
+    "@agentx/plugin-runtime-claude": "workspace:*",
+    "@agentx/plugin-runtime-fake": "workspace:*",
+    "@agentx/plugin-sdk": "workspace:*"
+  }
+}

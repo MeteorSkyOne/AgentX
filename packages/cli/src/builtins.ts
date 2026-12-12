@@ -1,0 +1,43 @@
+import { existsSync, readdirSync } from "node:fs";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+import exampleNotesPlugin from "@agentx/plugin-example-notes";
+import claudeRuntimePlugin from "@agentx/plugin-runtime-claude";
+import fakeRuntimePlugin from "@agentx/plugin-runtime-fake";
+import type { PluginDefinition } from "@agentx/plugin-sdk";
+
+export function getBuiltinPlugins(): PluginDefinition<unknown>[] {
+  return [
+    fakeRuntimePlugin as PluginDefinition<unknown>,
+    claudeRuntimePlugin as PluginDefinition<unknown>,
+    exampleNotesPlugin as PluginDefinition<unknown>,
+  ];
+}
+
+/**
+ * Dynamically imports local TypeScript/ESM plugins placed under `$AGENTX_DATA_DIR/plugins/`.
+ * Works both in dev mode and inside `bun build --compile` single binaries.
+ */
+export async function loadLocalDirectoryPlugins(
+  pluginsDir: string,
+): Promise<PluginDefinition<unknown>[]> {
+  if (!existsSync(pluginsDir)) return [];
+  const loaded: PluginDefinition<unknown>[] = [];
+
+  for (const entry of readdirSync(pluginsDir, { withFileTypes: true })) {
+    const target = entry.isDirectory()
+      ? join(pluginsDir, entry.name, "index.ts")
+      : /\.(ts|js|mjs)$/.test(entry.name)
+        ? join(pluginsDir, entry.name)
+        : null;
+    if (!target || !existsSync(target)) continue;
+
+    const mod = (await import(pathToFileURL(target).href)) as {
+      default?: PluginDefinition<unknown>;
+    };
+    if (mod.default?.manifest && typeof mod.default.setup === "function") {
+      loaded.push(mod.default);
+    }
+  }
+  return loaded;
+}

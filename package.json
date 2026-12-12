@@ -12,6 +12,8 @@
     "lint:fix": "biome check --write packages plugins scripts",
     "test": "bun test packages plugins",
     "guardrails": "bun run scripts/check-guardrails.ts",
+    "build:web": "bun run --cwd packages/web-core build",
+    "build:bin": "mkdir -p dist && bun build --compile --minify packages/cli/src/index.ts --outfile dist/agentx",
     "check": "bun run typecheck && bun run lint && bun run guardrails && bun run test"
   },
   "devDependencies": {

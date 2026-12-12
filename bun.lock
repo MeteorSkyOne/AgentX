@@ -10,6 +10,17 @@
         "typescript": "^5.8.3",
       },
     },
+    "packages/cli": {
+      "name": "@agentx/cli",
+      "version": "2.0.0",
+      "dependencies": {
+        "@agentx/kernel": "workspace:*",
+        "@agentx/plugin-example-notes": "workspace:*",
+        "@agentx/plugin-runtime-claude": "workspace:*",
+        "@agentx/plugin-runtime-fake": "workspace:*",
+        "@agentx/plugin-sdk": "workspace:*",
+      },
+    },
     "packages/core": {
       "name": "@agentx/core",
       "version": "2.0.0",
@@ -96,6 +107,8 @@
     },
   },
   "packages": {
+    "@agentx/cli": ["@agentx/cli@workspace:packages/cli"],
+
     "@agentx/core": ["@agentx/core@workspace:packages/core"],
 
     "@agentx/kernel": ["@agentx/kernel@workspace:packages/kernel"],
