@@ -3,7 +3,7 @@ import { createPluginContext } from "./context.ts";
 import { PluginDependencyError, PluginError, PluginLifecycleError } from "./errors.ts";
 import { EventBus } from "./events.ts";
 import { HookPipeline } from "./hooks.ts";
-import { PluginScope } from "./scope.ts";
+import { PluginScope, runBounded } from "./scope.ts";
 import { resolveStartOrder, ServiceRegistry } from "./services.ts";
 import type {
   ConfigReader,
@@ -33,6 +33,16 @@ const defaultLogger: Logger = {
   warn: (msg, meta) => console.warn(msg, meta ?? ""),
   error: (msg, meta) => console.error(msg, meta ?? ""),
 };
+
+const DEFAULT_STATE_EVENT_TIMEOUT_MS = 1_000;
+
+function resolveDeadlineAt(options: StopPluginOptions): number | undefined {
+  if (options.deadlineAt !== undefined) return options.deadlineAt;
+  if (options.totalTimeoutMs !== undefined && options.totalTimeoutMs > 0) {
+    return Date.now() + options.totalTimeoutMs;
+  }
+  return undefined;
+}
 
 export interface PluginEngineOptions {
   logger?: Logger;
@@ -120,15 +130,13 @@ export class PluginEngine {
 
   stopPlugin(pluginId: string, options: StopPluginOptions = {}): Promise<void> {
     const record = this.requirePlugin(pluginId);
+    const deadlineAt = resolveDeadlineAt(options);
+    // Tighten any in-flight stop/rollback immediately even when coalescing onto activeStop.
+    record.scope.tightenShutdownDeadline(deadlineAt);
+
     if (record.activeStop) {
       return record.activeStop;
     }
-
-    const deadlineAt =
-      options.deadlineAt ??
-      (options.totalTimeoutMs !== undefined && options.totalTimeoutMs > 0
-        ? Date.now() + options.totalTimeoutMs
-        : undefined);
 
     // Signal cooperative cancellation if setup() is currently in flight.
     if (record.scope.getState() === "starting") {
@@ -193,11 +201,7 @@ export class PluginEngine {
       orderedIds = Array.from(this.plugins.keys()).reverse();
     }
 
-    const deadlineAt =
-      options.deadlineAt ??
-      (options.totalTimeoutMs !== undefined && options.totalTimeoutMs > 0
-        ? Date.now() + options.totalTimeoutMs
-        : undefined);
+    const deadlineAt = resolveDeadlineAt(options);
 
     for (const id of orderedIds) {
       await this.stopPlugin(id, {
@@ -309,11 +313,8 @@ export class PluginEngine {
     const state = record.scope.getState();
     if (state === "stopped" || state === "registered") return;
 
-    const deadlineAt =
-      options.deadlineAt ??
-      (options.totalTimeoutMs !== undefined && options.totalTimeoutMs > 0
-        ? Date.now() + options.totalTimeoutMs
-        : undefined);
+    const deadlineAt = resolveDeadlineAt(options);
+    record.scope.tightenShutdownDeadline(deadlineAt);
 
     const activeDependents = this.findActiveDependents(pluginId);
     if (activeDependents.length > 0) {
@@ -386,10 +387,26 @@ export class PluginEngine {
     error?: string,
   ): Promise<void> {
     record.scope.setState(state, error);
-    await this.events.emit("plugin.state_changed", {
-      pluginId: record.definition.manifest.id,
-      state,
-      error,
-    });
+    const baseTimeoutMs =
+      state === "draining" || state === "stopped" ? DEFAULT_STATE_EVENT_TIMEOUT_MS : 0;
+    try {
+      await runBounded(
+        () =>
+          this.events.emit("plugin.state_changed", {
+            pluginId: record.definition.manifest.id,
+            state,
+            error,
+          }),
+        baseTimeoutMs,
+        record.scope.shutdownDeadline,
+        `Plugin state_changed (${state}) event`,
+      );
+    } catch (err) {
+      this.logger.warn(`Plugin state_changed (${state}) listeners timed out`, {
+        pluginId: record.definition.manifest.id,
+        state,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
   }
 }

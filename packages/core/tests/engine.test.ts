@@ -391,4 +391,96 @@ describe("PluginEngine lifecycle & topology", () => {
     expect(warnings.some((m) => m.includes("quiesce"))).toBe(true);
     expect(errors.length).toBeGreaterThanOrEqual(4);
   });
+
+  test("P1 #1 (R6): plugin.state_changed draining listener waiting on ctx.signal cannot deadlock shutdown", async () => {
+    const warnings: string[] = [];
+    const engine = new PluginEngine({
+      logger: {
+        debug: () => {},
+        info: () => {},
+        warn: (msg) => warnings.push(msg),
+        error: () => {},
+      },
+    });
+    let syncCleaned = false;
+
+    engine.register(
+      makePlugin(
+        { id: "state-listener-deadlock", permissions: ["events:subscribe"] },
+        async (ctx) => {
+          ctx.events.on("plugin.state_changed", async ({ state, pluginId }) => {
+            if (state === "draining" && pluginId === ctx.pluginId) {
+              await new Promise<void>((resolve) => {
+                ctx.signal.addEventListener("abort", () => resolve(), { once: true });
+              });
+            }
+          });
+          await ctx.effect(() => () => {
+            syncCleaned = true;
+          });
+        },
+      ),
+    );
+
+    await engine.startAll();
+    const t0 = Date.now();
+    await engine.shutdownAll({ totalTimeoutMs: 100 });
+    const elapsed = Date.now() - t0;
+
+    expect(elapsed).toBeLessThan(250);
+    expect(syncCleaned).toBe(true);
+    expect(engine.getSnapshot("state-listener-deadlock").state).toBe("stopped");
+    expect(warnings.some((m) => m.includes("state_changed"))).toBe(true);
+  });
+
+  test("P1 #1 (R6): mid-start cancel rollback AND already-active stopPlugin both honor tighter shutdown deadline", async () => {
+    const engine = new PluginEngine({ logger: silentLogger });
+    let startEntered!: () => void;
+    const startedP = new Promise<void>((r) => {
+      startEntered = r;
+    });
+
+    engine.register(
+      makePlugin({ id: "mid-start-slow-dispose" }, async (ctx) => {
+        await ctx.effect(() => async () => {
+          await Bun.sleep(350);
+        });
+        startEntered();
+        await new Promise<void>((resolve) => {
+          if (ctx.signal.aborted) {
+            resolve();
+            return;
+          }
+          ctx.signal.addEventListener("abort", () => resolve(), { once: true });
+        });
+      }),
+    );
+
+    engine.register(
+      makePlugin({ id: "already-stopping" }, async (ctx) => {
+        await ctx.effect(() => async () => {
+          await Bun.sleep(350);
+        });
+      }),
+    );
+
+    // 1. Mid-start cancel with 100ms budget -> rollback disposer (350ms) MUST be cut at 100ms!
+    const startPromise = engine.startPlugin("mid-start-slow-dispose");
+    await startedP;
+    const t0 = Date.now();
+    await engine.stopPlugin("mid-start-slow-dispose", { totalTimeoutMs: 100 });
+    await startPromise;
+    expect(Date.now() - t0).toBeLessThan(250);
+    expect(engine.getSnapshot("mid-start-slow-dispose").state).toBe("stopped");
+
+    // 2. Existing stopPlugin (default 5000ms budget) tightened by shutdownAll({ totalTimeoutMs: 100 })!
+    await engine.startPlugin("already-stopping");
+    const firstStop = engine.stopPlugin("already-stopping");
+    await Bun.sleep(15);
+    const t1 = Date.now();
+    await engine.shutdownAll({ totalTimeoutMs: 100 });
+    await firstStop;
+    expect(Date.now() - t1).toBeLessThan(250);
+    expect(engine.getSnapshot("already-stopping").state).toBe("stopped");
+  });
 });

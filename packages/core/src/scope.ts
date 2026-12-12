@@ -17,11 +17,46 @@ export interface PhaseTimeoutOptions {
 }
 
 /**
+ * Shared mutable deadline for one plugin activation's shutdown/rollback lifecycle.
+ * Allows concurrent stop/shutdown calls to tighten an already-running phase immediately.
+ */
+export class DeadlineTracker {
+  private deadlineAt?: number;
+  private readonly listeners = new Set<() => void>();
+
+  constructor(deadlineAt?: number) {
+    this.deadlineAt = deadlineAt;
+  }
+
+  get current(): number | undefined {
+    return this.deadlineAt;
+  }
+
+  tighten(nextDeadlineAt?: number): void {
+    if (nextDeadlineAt === undefined) return;
+    if (this.deadlineAt === undefined || nextDeadlineAt < this.deadlineAt) {
+      this.deadlineAt = nextDeadlineAt;
+      for (const listener of Array.from(this.listeners)) {
+        listener();
+      }
+    }
+  }
+
+  subscribe(listener: () => void): () => void {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+}
+
+/**
  * Tracks one activation generation of a plugin: lifecycle state, quiesce/drain hooks,
  * and reversible effects. Once closed, no further effects may be attached to this scope.
  */
 export class PluginScope {
   readonly pluginId: string;
+  readonly shutdownDeadline = new DeadlineTracker();
   private state: PluginLifecycleState = "registered";
   private lastError?: string;
   private closed = false;
@@ -97,8 +132,13 @@ export class PluginScope {
     return this.disposers.length;
   }
 
+  tightenShutdownDeadline(deadlineAt?: number): void {
+    this.shutdownDeadline.tighten(deadlineAt);
+  }
+
   /** Phase 1: Immediately signal shutdown and run quiesce hooks within the remaining budget. */
   async quiesce(options: PhaseTimeoutOptions = {}): Promise<void> {
+    this.shutdownDeadline.tighten(options.deadlineAt);
     this.closed = true;
     if (!this.abortController.signal.aborted) {
       this.abortController.abort(new Error(`Plugin "${this.pluginId}" is stopping`));
@@ -111,8 +151,7 @@ export class PluginScope {
     await Promise.all(
       handlers.map(async (handler) => {
         try {
-          const budget = resolvePhaseBudget(baseTimeout, options.deadlineAt);
-          await runBounded(handler, budget, "Quiesce handler");
+          await runBounded(handler, baseTimeout, this.shutdownDeadline, "Quiesce handler");
         } catch (err) {
           this.logger.warn("Plugin quiesce handler failed", {
             pluginId: this.pluginId,
@@ -127,20 +166,34 @@ export class PluginScope {
   async drain(
     options: { force?: boolean; timeoutMs?: number; deadlineAt?: number } = {},
   ): Promise<void> {
+    this.shutdownDeadline.tighten(options.deadlineAt);
     if (this.drainHandlers.length === 0) return;
     const force = options.force ?? false;
     const baseTimeout = options.timeoutMs ?? DEFAULT_DRAIN_TIMEOUT_MS;
-    const budget = resolvePhaseBudget(baseTimeout, options.deadlineAt);
+    const opDeadline = baseTimeout > 0 ? Date.now() + baseTimeout : undefined;
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout> | undefined;
 
-    if (budget !== undefined && budget <= 0) {
-      controller.abort(new Error("Drain timed out: shutdown deadline exceeded"));
-    } else if (budget !== undefined) {
+    const armAbort = () => {
+      if (controller.signal.aborted) return;
+      if (timer !== undefined) {
+        clearTimeout(timer);
+        timer = undefined;
+      }
+      const effective = minDefined(opDeadline, this.shutdownDeadline.current);
+      if (effective === undefined) return;
+      const remaining = effective - Date.now();
+      if (remaining <= 0) {
+        controller.abort(new Error("Drain timed out: shutdown deadline exceeded"));
+        return;
+      }
       timer = setTimeout(() => {
-        controller.abort(new Error(`Drain timed out after ${budget}ms`));
-      }, budget);
-    }
+        controller.abort(new Error(`Drain timed out after ${remaining}ms`));
+      }, remaining);
+    };
+
+    const unsub = this.shutdownDeadline.subscribe(armAbort);
+    armAbort();
 
     try {
       const handlers = [...this.drainHandlers];
@@ -148,10 +201,10 @@ export class PluginScope {
       await Promise.all(
         handlers.map(async (handler) => {
           try {
-            const perHandlerBudget = resolvePhaseBudget(baseTimeout, options.deadlineAt);
             await runBounded(
               () => handler({ force, signal: controller.signal }),
-              perHandlerBudget,
+              baseTimeout,
+              this.shutdownDeadline,
               "Drain handler",
             );
           } catch (err) {
@@ -163,6 +216,7 @@ export class PluginScope {
         }),
       );
     } finally {
+      unsub();
       if (timer !== undefined) {
         clearTimeout(timer);
       }
@@ -180,6 +234,8 @@ export class PluginScope {
         : (timeoutOrOptions.timeoutMs ?? DEFAULT_DISPOSE_TIMEOUT_MS);
     const deadlineAt =
       typeof timeoutOrOptions === "number" ? undefined : timeoutOrOptions.deadlineAt;
+    this.shutdownDeadline.tighten(deadlineAt);
+
     const errors: Array<{ index: number; error: unknown }> = [];
     let disposedCount = 0;
 
@@ -188,8 +244,7 @@ export class PluginScope {
       const disposer = this.disposers.pop();
       if (!disposer) continue;
       try {
-        const budget = resolvePhaseBudget(baseTimeout, deadlineAt);
-        await runBounded(disposer, budget, "Effect disposer");
+        await runBounded(disposer, baseTimeout, this.shutdownDeadline, "Effect disposer");
         disposedCount++;
       } catch (error) {
         errors.push({ index, error });
@@ -207,16 +262,10 @@ export class PluginScope {
   }
 }
 
-/**
- * Resolves the effective timeout in ms given a per-operation timeout and an optional absolute deadline.
- * Returns `undefined` only when no deadline is set and `baseTimeoutMs <= 0` (explicitly unbounded).
- */
-function resolvePhaseBudget(baseTimeoutMs: number, deadlineAt?: number): number | undefined {
-  if (deadlineAt === undefined) {
-    return baseTimeoutMs > 0 ? baseTimeoutMs : undefined;
-  }
-  const remaining = Math.max(0, deadlineAt - Date.now());
-  return baseTimeoutMs > 0 ? Math.min(baseTimeoutMs, remaining) : remaining;
+function minDefined(a?: number, b?: number): number | undefined {
+  if (a === undefined) return b;
+  if (b === undefined) return a;
+  return Math.min(a, b);
 }
 
 function isPromiseLike(value: unknown): value is PromiseLike<unknown> {
@@ -228,27 +277,29 @@ function isPromiseLike(value: unknown): value is PromiseLike<unknown> {
   );
 }
 
-async function runBounded(
+/**
+ * Runs a cleanup or lifecycle callback bounded by both a per-operation timeout and a shared
+ * reactive DeadlineTracker. Synchronous callbacks always complete immediately; tightening the
+ * tracker dynamically reschedules or immediately times out any in-flight async wait.
+ */
+export async function runBounded(
   fn: () => void | Promise<void>,
-  budgetMs: number | undefined,
+  baseTimeoutMs: number,
+  deadline: DeadlineTracker | undefined,
   label: string,
 ): Promise<void> {
   const result = fn();
-  // Synchronous cleanup always completes cleanly regardless of remaining deadline.
   if (!isPromiseLike(result)) return;
 
-  if (budgetMs === undefined) {
-    await result;
-    return;
-  }
-
-  // Prevent unhandled rejection if a runaway async cleanup settles with an error after timing out.
   const tracked = Promise.resolve(result);
+  // Prevent unhandled rejection if a runaway async operation settles with an error after timing out.
   tracked.catch(() => {});
 
-  if (budgetMs <= 0) {
-    // Allow already-resolved microtasks (e.g. async fn with no real await) to succeed,
-    // while immediately timing out any pending/blocking async operation in 0ms.
+  const opDeadline = baseTimeoutMs > 0 ? Date.now() + baseTimeoutMs : undefined;
+  const effectiveNow = minDefined(opDeadline, deadline?.current);
+
+  if (effectiveNow !== undefined && effectiveNow - Date.now() <= 0) {
+    // Allow already-resolved microtasks to complete while immediately timing out pending operations.
     await Promise.race([
       tracked,
       Promise.resolve().then(() => {
@@ -258,19 +309,57 @@ async function runBounded(
     return;
   }
 
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  try {
-    await Promise.race([
-      tracked,
-      new Promise<never>((_, reject) => {
-        timer = setTimeout(() => {
-          reject(new Error(`${label} timed out after ${budgetMs}ms`));
-        }, budgetMs);
-      }),
-    ]);
-  } finally {
-    if (timer !== undefined) {
-      clearTimeout(timer);
+  return new Promise<void>((resolve, reject) => {
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let unsub: (() => void) | undefined;
+
+    const cleanup = () => {
+      if (timer !== undefined) {
+        clearTimeout(timer);
+        timer = undefined;
+      }
+      unsub?.();
+      unsub = undefined;
+    };
+
+    const finishResolve = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve();
+    };
+
+    const finishReject = (err: unknown) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(err);
+    };
+
+    const arm = () => {
+      if (settled) return;
+      if (timer !== undefined) {
+        clearTimeout(timer);
+        timer = undefined;
+      }
+      const effective = minDefined(opDeadline, deadline?.current);
+      if (effective === undefined) return;
+      const remaining = effective - Date.now();
+      if (remaining <= 0) {
+        finishReject(new Error(`${label} timed out: shutdown deadline exceeded`));
+        return;
+      }
+      timer = setTimeout(() => {
+        finishReject(new Error(`${label} timed out after ${remaining}ms`));
+      }, remaining);
+    };
+
+    if (deadline) {
+      unsub = deadline.subscribe(arm);
     }
-  }
+    arm();
+
+    tracked.then(finishResolve, finishReject);
+  });
 }
