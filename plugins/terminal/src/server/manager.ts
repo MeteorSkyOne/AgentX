@@ -72,6 +72,7 @@ export class TerminalManager {
   private readonly reaperTimer: ReturnType<typeof setInterval>;
 
   private draining = false;
+  private reaping = false;
   private nextTitleNumber = 1;
   private drainPromise: Promise<void> | null = null;
 
@@ -267,23 +268,37 @@ export class TerminalManager {
   }
 
   private async reapIdleSessions(): Promise<void> {
-    if (this.draining) return;
-    const now = Date.now();
-    const toTerminate: TerminalSession[] = [];
-    for (const session of Array.from(this.sessions.values())) {
-      if (session.subscriberCount > 0) continue;
-      if (session.isRunning && now - session.lastActivityMs >= this.idleTimeoutMs) {
-        toTerminate.push(session);
-      } else if (
-        !session.isRunning &&
-        session.exitedAtMs !== null &&
-        now - session.exitedAtMs >= this.idleTimeoutMs
-      ) {
-        this.sessions.delete(session.id);
+    if (this.draining || this.reaping) return;
+    this.reaping = true;
+    try {
+      const now = Date.now();
+      const toTerminate: TerminalSession[] = [];
+      for (const session of Array.from(this.sessions.values())) {
+        if (session.subscriberCount > 0) continue;
+        if (session.isRunning && now - session.lastActivityMs >= this.idleTimeoutMs) {
+          toTerminate.push(session);
+        } else if (
+          !session.isRunning &&
+          session.exitedAtMs !== null &&
+          now - session.exitedAtMs >= this.idleTimeoutMs
+        ) {
+          this.sessions.delete(session.id);
+        }
       }
-    }
-    for (const session of toTerminate) {
-      await session.terminate({ force: false, graceMs: 250 });
+      for (const session of toTerminate) {
+        if (this.draining) return;
+        if (
+          this.sessions.get(session.id) !== session ||
+          !session.isRunning ||
+          session.subscriberCount > 0 ||
+          Date.now() - session.lastActivityMs < this.idleTimeoutMs
+        ) {
+          continue;
+        }
+        await session.terminate({ force: false, graceMs: 250 });
+      }
+    } finally {
+      this.reaping = false;
     }
   }
 }

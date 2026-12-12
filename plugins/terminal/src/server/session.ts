@@ -249,11 +249,15 @@ export class TerminalSession {
         if (!active) return;
         active = false;
         this.subscribers.delete(listener);
+        if (this.status === "running") {
+          this.lastActiveAt = Date.now();
+        }
       },
     };
   }
 
   async terminate(options: { force?: boolean; graceMs?: number } = {}): Promise<void> {
+    if (!this.isRunning) return;
     await this.pty.terminate(options);
     if (this.status === "running") {
       this.handleProcessExit(null, "Terminated", undefined);
@@ -261,11 +265,17 @@ export class TerminalSession {
   }
 
   private handleOutput(rawBytes: Uint8Array): void {
-    let bytes = rawBytes;
-    if (bytes.byteLength > this.maxReplayBytes) {
-      bytes = bytes.subarray(bytes.byteLength - this.maxReplayBytes);
-      this.evictedAny = true;
+    if (rawBytes.byteLength === 0) return;
+    for (let offset = 0; offset < rawBytes.byteLength; offset += this.maxReplayBytes) {
+      const slice = rawBytes.subarray(
+        offset,
+        Math.min(offset + this.maxReplayBytes, rawBytes.byteLength),
+      );
+      this.appendChunk(slice);
     }
+  }
+
+  private appendChunk(bytes: Uint8Array): void {
     const seq = ++this.latestSeq;
     const dataBase64 = Buffer.from(bytes).toString("base64");
     const entry: RingEntry = { seq, dataBase64, byteLength: bytes.byteLength };

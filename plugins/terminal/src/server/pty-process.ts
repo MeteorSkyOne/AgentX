@@ -87,13 +87,9 @@ export function listSessionPids(sessionPid: number): number[] {
   return pids;
 }
 
-function signalProcessGroupAndSession(
-  rootPid: number,
-  signal: NodeJS.Signals,
-  extraPids: number[] = [],
-): void {
-  const targets = new Set<number>([...listSessionPids(rootPid), ...extraPids]);
-  for (const pid of targets) {
+function signalPids(pids: Iterable<number>, signal: NodeJS.Signals): void {
+  const unique = new Set<number>(pids);
+  for (const pid of unique) {
     if (pid <= 0 || pid === process.pid) continue;
     try {
       process.kill(pid, signal);
@@ -101,7 +97,20 @@ function signalProcessGroupAndSession(
       // Already exited.
     }
   }
-  if (rootPid > 0 && rootPid !== process.pid) {
+}
+
+function signalProcessGroupAndSession(
+  rootPid: number,
+  signal: NodeJS.Signals,
+  extraPids: number[] = [],
+  includeRoot = true,
+): void {
+  const sessionPids = listSessionPids(rootPid);
+  const targets = includeRoot
+    ? [...sessionPids, ...extraPids]
+    : [...sessionPids, ...extraPids].filter((pid) => pid !== rootPid);
+  signalPids(targets, signal);
+  if (includeRoot && rootPid > 0 && rootPid !== process.pid) {
     try {
       process.kill(-rootPid, signal);
     } catch {
@@ -141,6 +150,7 @@ export function spawnPtyProcess(options: SpawnPtyOptions): PtyHandle {
 
   let closed = false;
   let exitSettled = false;
+  let cleanedUp = false;
   const exited = proc.exited.finally(() => {
     exitSettled = true;
   });
@@ -152,6 +162,19 @@ export function spawnPtyProcess(options: SpawnPtyOptions): PtyHandle {
       proc.terminal?.close();
     } catch {
       // Ignore already closed terminal fd.
+    }
+  };
+
+  const cleanupOrphansOnceAfterExit = () => {
+    if (cleanedUp) return;
+    cleanedUp = true;
+    closeTerminal();
+    // Root shell already exited; only terminate still-live session orphans without touching rootPid.
+    const orphans = listSessionPids(proc.pid).filter(
+      (pid) => pid !== proc.pid && pid !== process.pid,
+    );
+    if (orphans.length > 0) {
+      signalPids(orphans, "SIGKILL");
     }
   };
 
@@ -174,24 +197,49 @@ export function spawnPtyProcess(options: SpawnPtyOptions): PtyHandle {
     },
     closeTerminal,
     killSessionOrphans() {
+      if (cleanedUp) return;
+      if (exitSettled) {
+        cleanupOrphansOnceAfterExit();
+        return;
+      }
       signalProcessGroupAndSession(proc.pid, "SIGKILL");
     },
     terminate(termOpts: { force?: boolean; graceMs?: number } = {}): Promise<void> {
+      if (cleanedUp) return Promise.resolve();
       if (activeTerminate) return activeTerminate;
       activeTerminate = (async () => {
+        if (exitSettled) {
+          cleanupOrphansOnceAfterExit();
+          return;
+        }
         const snapshotPids = listSessionPids(proc.pid);
         closeTerminal();
         if (!termOpts.force && !exitSettled) {
-          signalProcessGroupAndSession(proc.pid, "SIGTERM", snapshotPids);
+          signalProcessGroupAndSession(proc.pid, "SIGTERM", snapshotPids, true);
           const graceMs = Math.max(0, termOpts.graceMs ?? 300);
           if (graceMs > 0) {
             await Promise.race([exited.catch(() => {}), Bun.sleep(graceMs)]);
           }
         }
-        signalProcessGroupAndSession(proc.pid, "SIGKILL", snapshotPids);
-        await Promise.race([exited.catch(() => {}), Bun.sleep(500)]);
-        // Final sweep catches any grandchild forked right before shell SIGKILL.
-        signalProcessGroupAndSession(proc.pid, "SIGKILL");
+        const remainingBeforeKill = listSessionPids(proc.pid).filter(
+          (pid) => pid !== process.pid && (!exitSettled || pid !== proc.pid),
+        );
+        if (!exitSettled) {
+          signalProcessGroupAndSession(proc.pid, "SIGKILL", snapshotPids, true);
+          await Promise.race([exited.catch(() => {}), Bun.sleep(500)]);
+        } else if (remainingBeforeKill.length > 0) {
+          signalPids(remainingBeforeKill, "SIGKILL");
+        }
+        // Final sweep catches any grandchild forked right before shell exit without re-signaling a dead rootPid.
+        const finalOrphans = listSessionPids(proc.pid).filter(
+          (pid) => pid !== process.pid && (!exitSettled || pid !== proc.pid),
+        );
+        if (!exitSettled) {
+          signalProcessGroupAndSession(proc.pid, "SIGKILL", finalOrphans, true);
+        } else if (finalOrphans.length > 0) {
+          signalPids(finalOrphans, "SIGKILL");
+        }
+        cleanedUp = true;
       })();
       return activeTerminate;
     },

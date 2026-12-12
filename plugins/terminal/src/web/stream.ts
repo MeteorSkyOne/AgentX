@@ -1,15 +1,13 @@
 import type { TerminalFrame, TerminalSessionSummary } from "../schema.ts";
 
 const MAX_DISPLAY_CHARS = 200_000;
-const ESC = String.fromCharCode(0x1b);
-const BEL = String.fromCharCode(0x07);
-const ANSI_OSC_RE = new RegExp(`${ESC}\\][^${BEL}${ESC}]*(?:${BEL}|${ESC}\\\\)`, "g");
-const ANSI_CSI_RE = new RegExp(`${ESC}\\[[0-?]*[ -/]*[@-~]`, "g");
-const ANSI_SINGLE_RE = new RegExp(`${ESC}[@-Z\\\\-_]`, "g");
+const MAX_CSI_CARRY_CHARS = 256;
+const MAX_STRING_ESC_CARRY_CHARS = 4_096;
 
 interface CachedTerminalBuffer {
   lastSeq: number;
   decoder: TextDecoder;
+  ansiCarry: string;
   text: string;
 }
 
@@ -65,13 +63,116 @@ export function enqueueTerminalInput<T>(
   });
 }
 
+/**
+ * Stateful ANSI escape-sequence stripper that preserves incomplete sequences
+ * across chunk boundaries (e.g. `"\x1b["` + `"31mHELLO\x1b[0m"` -> `"HELLO"`).
+ */
+export function stripAnsiStreaming(chunk: string, carry = ""): { text: string; carry: string } {
+  const input = carry ? carry + chunk : chunk;
+  let out = "";
+  let i = 0;
+
+  while (i < input.length) {
+    const code = input.charCodeAt(i);
+    if (code === 0x0d) {
+      // Strip CR so CRLF -> LF and bare CR -> "" identically across frame splits.
+      i += 1;
+      continue;
+    }
+    if (code !== 0x1b) {
+      out += input[i] ?? "";
+      i += 1;
+      continue;
+    }
+
+    // Incomplete trailing ESC at end of chunk.
+    if (i + 1 >= input.length) {
+      return { text: out, carry: input.slice(i) };
+    }
+
+    const next = input.charCodeAt(i + 1);
+
+    // CSI: ESC [ [0-?]* [ -/]* [@-~]
+    if (next === 0x5b) {
+      let j = i + 2;
+      while (j < input.length && input.charCodeAt(j) >= 0x30 && input.charCodeAt(j) <= 0x3f) {
+        j += 1;
+      }
+      while (j < input.length && input.charCodeAt(j) >= 0x20 && input.charCodeAt(j) <= 0x2f) {
+        j += 1;
+      }
+      if (j >= input.length) {
+        if (input.length - i <= MAX_CSI_CARRY_CHARS) {
+          return { text: out, carry: input.slice(i) };
+        }
+        i += 2;
+        continue;
+      }
+      const fin = input.charCodeAt(j);
+      if (fin >= 0x40 && fin <= 0x7e) {
+        i = j + 1;
+        continue;
+      }
+      i += 2;
+      continue;
+    }
+
+    // OSC (ESC ]) or DCS/SOS/PM/APC (ESC P / X / ^ / _)
+    if (next === 0x5d || next === 0x50 || next === 0x58 || next === 0x5e || next === 0x5f) {
+      const allowBel = next === 0x5d;
+      let j = i + 2;
+      let terminated = false;
+      while (j < input.length) {
+        const ch = input.charCodeAt(j);
+        if (allowBel && ch === 0x07) {
+          j += 1;
+          terminated = true;
+          break;
+        }
+        if (ch === 0x1b) {
+          if (j + 1 >= input.length) {
+            if (input.length - i <= MAX_STRING_ESC_CARRY_CHARS) {
+              return { text: out, carry: input.slice(i) };
+            }
+            break;
+          }
+          if (input.charCodeAt(j + 1) === 0x5c) {
+            j += 2;
+            terminated = true;
+            break;
+          }
+        }
+        j += 1;
+      }
+      if (terminated) {
+        i = j;
+        continue;
+      }
+      if (input.length - i <= MAX_STRING_ESC_CARRY_CHARS) {
+        return { text: out, carry: input.slice(i) };
+      }
+      i += 2;
+      continue;
+    }
+
+    // 3-byte charset designation: ESC ( / ) / * / + <final>
+    if (next === 0x28 || next === 0x29 || next === 0x2a || next === 0x2b) {
+      if (i + 2 >= input.length) {
+        return { text: out, carry: input.slice(i) };
+      }
+      i += 3;
+      continue;
+    }
+
+    // 2-byte escape sequence (e.g., ESC =, ESC >, ESC c, ESC M)
+    i += 2;
+  }
+
+  return { text: out, carry: "" };
+}
+
 export function stripAnsiForDisplay(raw: string): string {
-  return raw
-    .replace(ANSI_OSC_RE, "")
-    .replace(ANSI_CSI_RE, "")
-    .replace(ANSI_SINGLE_RE, "")
-    .replace(/\r\n/g, "\n")
-    .replace(/\r/g, "");
+  return stripAnsiStreaming(raw, "").text;
 }
 
 function decodeBase64ToBytes(b64: string): Uint8Array {
@@ -90,6 +191,7 @@ function ensureBuffer(token: string | null | undefined, sessionId: string): Cach
     entry = {
       lastSeq: 0,
       decoder: new TextDecoder("utf-8", { fatal: false }),
+      ansiCarry: "",
       text: "",
     };
     terminalBuffers.set(key, entry);
@@ -173,6 +275,7 @@ export async function runTerminalStreamLoop(options: ConnectTerminalStreamOption
                 if (frame.historyTruncated && buf.lastSeq > 0) {
                   buf.text = "";
                   buf.decoder = new TextDecoder("utf-8", { fatal: false });
+                  buf.ansiCarry = "";
                   buf.lastSeq = 0;
                 }
                 options.onReady(frame.session, frame.historyTruncated, buf.text);
@@ -182,9 +285,10 @@ export async function runTerminalStreamLoop(options: ConnectTerminalStreamOption
                 const decoded = buf.decoder.decode(decodeBase64ToBytes(frame.data), {
                   stream: true,
                 });
-                const cleaned = stripAnsiForDisplay(decoded);
-                if (cleaned) {
-                  buf.text += cleaned;
+                const stripped = stripAnsiStreaming(decoded, buf.ansiCarry);
+                buf.ansiCarry = stripped.carry;
+                if (stripped.text) {
+                  buf.text += stripped.text;
                   if (buf.text.length > MAX_DISPLAY_CHARS) {
                     buf.text = buf.text.slice(buf.text.length - MAX_DISPLAY_CHARS);
                   }

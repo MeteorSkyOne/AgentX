@@ -828,15 +828,65 @@ def main() -> None:
             page.get_by_text("This workspace is not a Git repository.", exact=True).wait_for(timeout=5000)
             print("[e2e] M2 Batch 4a PASSED: Workspace Files UI + save/open/consecutive races + BOM/double-BOM/Latin-1/CRLF/mixed + Git")
 
-            # M2 Batch 4b: Workspace Terminal plugin UI slot (Bun native PTY, resize, remount lossless reconnect, clean close)
+            # M2 Batch 4b: Workspace Terminal plugin UI slot (Bun native PTY, stale-response guards, 12.5s idle SSE stability, network failure recovery, resize, remount lossless reconnect, clean close)
+            # Install fetch interceptor for P2 #2 Scenario A (delayed initial empty GET /sessions), P2 #3 (SSE request count), P2 #4 (input network failure), and P2 #2 Scenario B (delayed resize response).
+            page.evaluate(
+                """
+                () => {
+                  const origFetch = window.fetch.bind(window);
+                  window.__termHoldFirstList = true;
+                  window.__termListHoldResolve = null;
+                  window.__termStreamCount = 0;
+                  window.__termFailNextInput = false;
+                  window.__termFailedInputCount = 0;
+                  window.__termHoldNextResize = false;
+                  window.__termResizeHoldResolve = null;
+                  window.__restoreTermFetch = () => { window.fetch = origFetch; };
+                  window.fetch = async (input, init) => {
+                    const url = typeof input === 'string' ? input : input.url;
+                    const method = (init?.method || (typeof input !== 'string' ? input.method : 'GET') || 'GET').toUpperCase();
+                    if (url.includes('/api/plugins/terminal/workspaces/') && url.includes('/stream')) {
+                      window.__termStreamCount += 1;
+                    }
+                    if (method === 'GET' && url.includes('/api/plugins/terminal/workspaces/') && url.endsWith('/sessions') && window.__termHoldFirstList) {
+                      window.__termHoldFirstList = false;
+                      const res = await origFetch(input, init);
+                      await new Promise((resolve) => { window.__termListHoldResolve = resolve; });
+                      return res;
+                    }
+                    if (method === 'POST' && url.includes('/api/plugins/terminal/workspaces/') && url.endsWith('/input') && window.__termFailNextInput) {
+                      window.__termFailNextInput = false;
+                      window.__termFailedInputCount += 1;
+                      throw new TypeError('Failed to fetch');
+                    }
+                    if (method === 'POST' && url.includes('/api/plugins/terminal/workspaces/') && url.endsWith('/resize') && window.__termHoldNextResize) {
+                      window.__termHoldNextResize = false;
+                      const res = await origFetch(input, init);
+                      await new Promise((resolve) => { window.__termResizeHoldResolve = resolve; });
+                      return res;
+                    }
+                    return origFetch(input, init);
+                  };
+                }
+                """
+            )
             page.get_by_role("button", name="Terminal", exact=True).click()
             page.get_by_test_id("terminal-view").wait_for(timeout=5000)
+            page.wait_for_function("() => window.__termListHoldResolve !== null", timeout=5000)
+
+            # P2 #2 Scenario A: Create terminal while initial empty GET /sessions is paused, then release empty list -> tab MUST remain!
             page.get_by_role("button", name="+ New Terminal", exact=True).click()
             page.get_by_test_id("terminal-output").wait_for(timeout=5000)
             page.wait_for_function(
                 "() => document.querySelector('[data-testid=\"terminal-status\"]')?.textContent === 'connected'",
                 timeout=5000,
             )
+            page.evaluate("() => { window.__termListHoldResolve(); }")
+            page.wait_for_timeout(150)
+            assert page.locator('[data-testid^="terminal-tab-"]').count() == 1, (
+                "Delayed initial empty GET /sessions wiped out newly created terminal tab!"
+            )
+            assert page.get_by_test_id("terminal-status").inner_text() == "connected"
 
             term_cmd = page.get_by_label("Terminal command")
             term_cmd.fill("pwd; printf '%s_%s\\n' CHROMIUM TERM_OK")
@@ -847,6 +897,15 @@ def main() -> None:
             )
             term_out_1 = page.get_by_test_id("terminal-output").inner_text()
             assert os.path.realpath(alice_ws_path) in term_out_1, f"Terminal cwd mismatch: {term_out_1!r}"
+
+            # P2 #3: Idle SSE long-connection stability past Bun's 10s default idleTimeout (wait 12.5s -> 0 reconnects!)
+            stream_count_before_idle = page.evaluate("() => window.__termStreamCount")
+            page.wait_for_timeout(12_500)
+            stream_count_after_idle = page.evaluate("() => window.__termStreamCount")
+            assert stream_count_after_idle == stream_count_before_idle, (
+                f"Idle SSE connection dropped and reconnected during 12.5s idle ({stream_count_before_idle} -> {stream_count_after_idle})"
+            )
+            assert page.get_by_test_id("terminal-status").inner_text() == "connected"
 
             # Resize terminal and verify real stty size inside PTY
             page.get_by_label("Terminal cols").fill("118")
@@ -892,7 +951,67 @@ def main() -> None:
             assert term_out_3.count("CHROMIUM_TERM_OK") >= 1
             assert "DETACHED_RECONNECT_OK" in term_out_3
 
-            # Close terminal session cleanly
+            # P2 #4: Input request network failure -> draft restored, clear delivery-unknown alert, zero auto-resend, zero page errors
+            page.evaluate("() => { window.__termFailNextInput = true; window.__termFailedInputCount = 0; }")
+            term_cmd = page.get_by_label("Terminal command")
+            term_cmd.fill("echo SHOULD_RECOVER_DRAFT")
+            page.locator('[data-testid="terminal-view"] form button[type="submit"]').click()
+            alert_el = page.locator('[data-testid="terminal-view"] [role="alert"]')
+            alert_el.wait_for(timeout=5000)
+            alert_text = alert_el.inner_text()
+            assert "Delivery status is unknown" in alert_text and "not automatically resent" in alert_text, (
+                f"Unexpected input failure alert: {alert_text!r}"
+            )
+            assert term_cmd.input_value() == "echo SHOULD_RECOVER_DRAFT", (
+                "Command draft was lost after network failure!"
+            )
+            assert page.evaluate("() => window.__termFailedInputCount") == 1, (
+                "Failed input command was auto-resent!"
+            )
+
+            # Per-session draft isolation: creating Terminal 2 must NOT carry Terminal 1's unsent draft
+            page.get_by_role("button", name="+ New Terminal", exact=True).click()
+            page.wait_for_function(
+                "() => document.querySelectorAll('[data-testid^=\"terminal-tab-\"]').length === 2",
+                timeout=5000,
+            )
+            page.wait_for_function(
+                "() => document.querySelector('[data-testid=\"terminal-status\"]')?.textContent === 'connected'",
+                timeout=5000,
+            )
+            assert term_cmd.input_value() == "", (
+                f"Terminal 1 draft leaked into newly created Terminal 2: {term_cmd.input_value()!r}"
+            )
+
+            # P2 #2 Scenario B: Delayed Resize HTTP response arriving after SSE exit 7 must NOT regress exited -> running!
+            page.evaluate("() => { window.__termHoldNextResize = true; window.__termResizeHoldResolve = null; }")
+            page.get_by_label("Terminal cols").fill("104")
+            page.get_by_label("Terminal rows").fill("30")
+            page.get_by_role("button", name="Resize", exact=True).click()
+            page.wait_for_function("() => window.__termResizeHoldResolve !== null", timeout=5000)
+
+            term_cmd.fill("exit 7")
+            page.locator('[data-testid="terminal-view"] form button[type="submit"]').click()
+            page.wait_for_function(
+                "() => document.querySelector('[data-testid=\"terminal-status\"]')?.textContent === 'exited (7)'",
+                timeout=5000,
+            )
+            assert term_cmd.is_disabled(), "Command input should be disabled after shell exited!"
+
+            # Release delayed resize response -> status MUST stay exited (7) and input MUST remain disabled!
+            page.evaluate("() => { window.__termResizeHoldResolve(); window.__restoreTermFetch(); }")
+            page.wait_for_timeout(200)
+            assert page.get_by_test_id("terminal-status").inner_text() == "exited (7)", (
+                f"Delayed resize response regressed exited status: {page.get_by_test_id('terminal-status').inner_text()!r}"
+            )
+            assert term_cmd.is_disabled(), "Delayed resize response re-enabled command input on exited terminal!"
+
+            # Close both terminal sessions cleanly
+            page.get_by_role("button", name="Close Terminal 2").click()
+            page.wait_for_function(
+                "() => document.querySelectorAll('[data-testid^=\"terminal-tab-\"]').length === 1",
+                timeout=5000,
+            )
             page.get_by_role("button", name="Close Terminal 1").click()
             page.wait_for_function(
                 "() => document.querySelectorAll('[data-testid^=\"terminal-tab-\"]').length === 0",
@@ -904,7 +1023,7 @@ def main() -> None:
                 alice_token,
             )["sessions"]
             assert len(remaining_terms) == 0
-            print("[e2e] M2 Batch 4b PASSED: Workspace Terminal PTY, resize sync, detached reconnect, and clean close")
+            print("[e2e] M2 Batch 4b PASSED: Workspace Terminal PTY + stale list/resize guards + 12.5s idle SSE + network failure draft recovery + draft isolation + detached reconnect + clean close")
 
             browser.close()
 

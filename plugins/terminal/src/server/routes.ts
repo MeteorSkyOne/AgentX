@@ -16,7 +16,7 @@ import {
 import { TerminalError } from "./errors.ts";
 import type { TerminalManager } from "./manager.ts";
 
-const SSE_KEEPALIVE_MS = 15_000;
+export const SSE_KEEPALIVE_MS = 5_000;
 const encoder = new TextEncoder();
 
 function qStr(v: string | string[] | undefined): string | undefined {
