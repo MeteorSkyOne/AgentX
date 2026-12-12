@@ -2,6 +2,7 @@ import { existsSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import exampleNotesPlugin from "@agentx/plugin-example-notes";
+import roadmapPlugin from "@agentx/plugin-roadmap";
 import agyRuntimePlugin from "@agentx/plugin-runtime-agy";
 import claudeRuntimePlugin from "@agentx/plugin-runtime-claude";
 import codexRuntimePlugin from "@agentx/plugin-runtime-codex";
@@ -19,6 +20,7 @@ export function getBuiltinPlugins(): PluginDefinition<unknown>[] {
     piRuntimePlugin as PluginDefinition<unknown>,
     agyRuntimePlugin as PluginDefinition<unknown>,
     exampleNotesPlugin as PluginDefinition<unknown>,
+    roadmapPlugin as PluginDefinition<unknown>,
     workspaceFilesPlugin as PluginDefinition<unknown>,
     terminalPlugin as PluginDefinition<unknown>,
   ];
