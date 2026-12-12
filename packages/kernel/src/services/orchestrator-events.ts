@@ -260,6 +260,11 @@ export async function dispatchIncomingMessage(params: {
     replyToId: input.replyToId ?? null,
     metadata: input.metadata,
   });
+  try {
+    input.onMessageCreated?.(message);
+  } catch {
+    // Never allow a caller notification callback to disrupt message event emission
+  }
   const { orgId, conversationType, conversationId } = message;
   await engine.events.emit("message.created", { orgId, conversationType, conversationId, message });
 

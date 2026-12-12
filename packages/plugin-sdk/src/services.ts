@@ -146,6 +146,7 @@ export interface OrchestratorSendMessageInputContract {
   skipCommands?: boolean;
   allowSteer?: boolean;
   signal?: AbortSignal;
+  onMessageCreated?: (message: Message) => void;
 }
 
 export interface DispatchedAgentRunResultContract {

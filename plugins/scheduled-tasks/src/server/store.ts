@@ -270,6 +270,23 @@ export class ScheduledTaskStore {
     });
   }
 
+  recordRunArtifacts(
+    runId: string,
+    patch: { messageId?: string | null; threadId?: string | null },
+  ): boolean {
+    if (this.sql.isClosed) return false;
+    const res = this.sql.run(
+      `UPDATE p_scheduler_runs
+       SET message_id = COALESCE(?, message_id),
+           thread_id = COALESCE(?, thread_id)
+       WHERE id = ? AND status = 'running'`,
+      patch.messageId ?? null,
+      patch.threadId ?? null,
+      runId,
+    );
+    return res.changes > 0;
+  }
+
   finishRunAndUpdateTask(
     run: {
       id: string;

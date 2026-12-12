@@ -1,5 +1,6 @@
 import type {
   ChatServiceContract,
+  OrchestratorSendMessageInputContract,
   OrchestratorServiceContract,
   ResolvedConversationMemberContract,
 } from "@agentx/plugin-sdk";
@@ -56,8 +57,9 @@ export async function executeAgentOrForumTask(params: {
   run: ScheduledTaskRun;
   signal: AbortSignal;
   nowMs: number;
+  onRecordArtifacts?: (patch: { messageId?: string; threadId?: string }) => void;
 }): Promise<AgentTaskExecutionResult> {
-  const { chat, orchestrator, task, run, signal, nowMs } = params;
+  const { chat, orchestrator, task, run, signal, nowMs, onRecordArtifacts } = params;
   if (signal.aborted) {
     return { status: "failed", messageId: null, threadId: null, error: "scheduled task canceled" };
   }
@@ -127,6 +129,7 @@ export async function executeAgentOrForumTask(params: {
         createdBy: task.createdBy,
       });
       threadId = thread.id;
+      onRecordArtifacts?.({ threadId });
       if (resolved.explicitScope && chat.setConversationMembers) {
         chat.setConversationMembers(
           "thread",
@@ -178,7 +181,7 @@ export async function executeAgentOrForumTask(params: {
       ? { suppressNotifications: true }
       : undefined;
 
-    const dispatchInput = {
+    const dispatchInput: OrchestratorSendMessageInputContract = {
       orgId: task.orgId,
       conversationType,
       conversationId,
@@ -191,6 +194,9 @@ export async function executeAgentOrForumTask(params: {
       skipCommands: true,
       allowSteer: false,
       signal,
+      onMessageCreated: (msg) => {
+        onRecordArtifacts?.({ messageId: msg.id });
+      },
     };
 
     if (!orchestrator.dispatchMessage) {

@@ -31,6 +31,7 @@ export interface SendMessageInput {
   skipCommands?: boolean;
   allowSteer?: boolean;
   signal?: AbortSignal;
+  onMessageCreated?: (message: Message) => void;
 }
 
 export interface DispatchedAgentRunResult {

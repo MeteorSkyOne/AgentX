@@ -351,6 +351,14 @@ export class ScheduledTaskScheduler {
           run,
           signal,
           nowMs: this.now(),
+          onRecordArtifacts: (patch) => {
+            if (this.stopped || this.store.isClosed) return;
+            try {
+              this.store.recordRunArtifacts(run.id, patch);
+            } catch {
+              // Guard against concurrent shutdown/DB close
+            }
+          },
         });
         status = outcome.status;
         messageId = outcome.messageId;

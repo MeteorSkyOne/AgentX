@@ -130,15 +130,6 @@ export async function runAgentTurn(
 
     let previousSessionId: string | undefined;
     if (options.freshContext) {
-      if (!isDbClosed()) {
-        chat.upsertAgentSession({
-          agentId: agent.id,
-          conversationType: message.conversationType,
-          conversationId: message.conversationId,
-          providerSessionId: "",
-          status: "idle",
-        });
-      }
       previousSessionId = undefined;
     } else {
       const savedSession = isDbClosed()
@@ -198,11 +189,12 @@ export async function runAgentTurn(
       }
     }
   } catch (err) {
+    const canceledDuringSetup = activeRun.phase === "preparing" && abortController.signal.aborted;
     if (!abortController.signal.aborted) {
       abortController.abort(err instanceof Error ? err : new Error(String(err)));
     }
     if (!activeRun.terminalEmitted) {
-      if (abortController.signal.aborted && isDbClosed()) {
+      if (canceledDuringSetup || (abortController.signal.aborted && isDbClosed())) {
         await emitTerminalOnce("run.canceled");
       } else {
         const errorMsg = err instanceof Error ? err.message : String(err);
@@ -287,6 +279,15 @@ async function executeSessionAttempt(params: {
   if (abortController.signal.aborted) {
     await emitTerminalOnce("run.canceled");
     return false;
+  }
+  if (freshContext && !isDbClosed()) {
+    chat.upsertAgentSession({
+      agentId: agent.id,
+      conversationType: message.conversationType,
+      conversationId: message.conversationId,
+      providerSessionId: "",
+      status: "idle",
+    });
   }
   let notifiedSteerReady = false;
   const checkSteerReady = () => {
