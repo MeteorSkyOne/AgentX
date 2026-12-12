@@ -357,6 +357,41 @@ describe("M2 Batch 3b R1 regressions (TDD)", () => {
     expect(parsedListThenReal).toHaveLength(1);
     expect(parsedListThenReal[0]?.prompt).toBe("real after list fence");
 
+    // R3 P1: escaped @, HTML entities, and multiline inline codespans must NOT trigger handoffs
+    expect(parseTeamHandoffs(roster, "agt_lead", "m14", "\\@dev example only")).toHaveLength(0);
+    expect(parseTeamHandoffs(roster, "agt_lead", "m15", "&#64;dev example only")).toHaveLength(0);
+    expect(parseTeamHandoffs(roster, "agt_lead", "m16", "&#x40;dev example only")).toHaveLength(0);
+
+    const multilineCodespan = ["Example: `start", "@dev example only", "end`"].join("\n");
+    expect(parseTeamHandoffs(roster, "agt_lead", "m17", multilineCodespan)).toHaveLength(0);
+
+    const multilineCodespanThenReal = [
+      "Example: `start",
+      "@dev example",
+      "end`",
+      "@dev real job",
+    ].join("\n");
+    const parsedAfterCodespan = parseTeamHandoffs(
+      roster,
+      "agt_lead",
+      "m18",
+      multilineCodespanThenReal,
+    );
+    expect(parsedAfterCodespan).toHaveLength(1);
+    expect(parsedAfterCodespan[0]?.prompt).toBe("real job");
+
+    // R3 P2: raw task text (underscores, escapes, double-backtick shell commands, links) preserved verbatim
+    const rawTaskText = "Use file _name_ and value a\\*b; run ``echo `date` ``";
+    const parsedRawTask = parseTeamHandoffs(roster, "agt_lead", "m19", `@dev ${rawTaskText}`);
+    expect(parsedRawTask).toHaveLength(1);
+    expect(parsedRawTask[0]?.prompt).toBe(rawTaskText);
+
+    // Sentinel collision safety
+    const withSentinelText = ["AXHANDOFF0L0E", "@dev real after sentinel text"].join("\n");
+    const parsedSentinelCollision = parseTeamHandoffs(roster, "agt_lead", "m20", withSentinelText);
+    expect(parsedSentinelCollision).toHaveLength(1);
+    expect(parsedSentinelCollision[0]?.prompt).toBe("real after sentinel text");
+
     // R2 P2 #2: /discuss targets only on command first line; next-line @decorator & leading code fence preserved
     const decoratorNextLine = ["/discuss @lead @dev", "@decorator", "def f():", "    pass"].join(
       "\n",
@@ -854,6 +889,56 @@ describe("M2 Batch 3b R1 regressions (TDD)", () => {
       expect(await env.kernel.orchestrator.waitForIdle(2_000)).toBe(true);
       expect(env.rtDev.turns).toHaveLength(2);
       expect(env.rtExtra.turns).toHaveLength(1);
+    } finally {
+      await env.cleanup();
+    }
+  });
+
+  test("R3 P1 & P2 via Kernel: escaped @, HTML entity, and multiline codespan never dispatch Worker, and real handoff preserves raw task text verbatim", async () => {
+    const env = setupTeamEnv();
+    try {
+      const { channel, headers } = await env.authReady;
+      const nonHandoffOutputs = [
+        "\\@dev example only",
+        "&#64;dev example only",
+        "Example: `start\n@dev example only\nend`",
+      ];
+
+      for (let i = 0; i < nonHandoffOutputs.length; i += 1) {
+        const res = await env.kernel.httpApp.request(
+          `/api/core/conversations/channel/${channel.id}/messages`,
+          {
+            method: "POST",
+            headers,
+            body: JSON.stringify({ body: `/discuss @lead @dev Non-handoff check ${i}` }),
+          },
+        );
+        expect(res.status).toBe(201);
+        const leadTurn = await env.rtLead.waitForTurn(i);
+        leadTurn.resolveTurn("completed", nonHandoffOutputs[i]);
+        expect(await env.kernel.orchestrator.waitForIdle(2_000)).toBe(true);
+        expect(env.rtDev.turns).toHaveLength(0);
+      }
+
+      // Real handoff preserves raw Markdown/shell characters verbatim and ignores preceding multiline codespan
+      const rawTask = "Use file _name_ and value a\\*b; run ``echo `date` ``";
+      const realRes = await env.kernel.httpApp.request(
+        `/api/core/conversations/channel/${channel.id}/messages`,
+        {
+          method: "POST",
+          headers,
+          body: JSON.stringify({ body: "/discuss @lead @dev Raw prompt check" }),
+        },
+      );
+      expect(realRes.status).toBe(201);
+      const leadReal = await env.rtLead.waitForTurn(3);
+      leadReal.resolveTurn("completed", `Example: \`start\n@dev example\nend\`\n@dev ${rawTask}`);
+      const devTurn = await env.rtDev.waitForTurn(0);
+      expect(devTurn.prompt).toBe(rawTask);
+      devTurn.resolveTurn("completed", "Done raw");
+      const leadSummary = await env.rtLead.waitForTurn(4);
+      leadSummary.resolveTurn("completed", "All done");
+      expect(await env.kernel.orchestrator.waitForIdle(2_000)).toBe(true);
     } finally {
       await env.cleanup();
     }

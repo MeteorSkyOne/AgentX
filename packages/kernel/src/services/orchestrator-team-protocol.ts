@@ -221,32 +221,65 @@ function parseHandoffLine(line: string): { handle: string; task: string } | null
   return { handle, task };
 }
 
-const BLOCK_HTML_START_RE = /^<(?:pre|code|script|style|!--)/i;
+const CANDIDATE_HANDOFF_LINE_RE = /^( {0,3})(@.*)$/;
 
 /**
- * Strips CommonMark code blocks (fenced, nested, list-embedded, and 4-space/tab indented),
- * blockquotes, tables, and block HTML while preserving top-level prose lines for handoff parsing.
+ * Identifies raw source lines that start with a valid top-level `@` handoff candidate
+ * (0-3 leading spaces) and survive CommonMark block & inline code/quote/HTML filtering.
+ * Returning the original raw lines guarantees that Markdown decoding (escaped `\@`,
+ * HTML entities like `&#64;`) never synthesizes handoffs and real task text is never altered.
  */
-function stripMarkdownNonHandoffBlocks(body: string): string {
-  return Bun.markdown.render(body, {
+function extractSurvivingHandoffLines(body: string): string[] {
+  const lines = body.split(/\r?\n/);
+  let token = "AXHANDOFF0";
+  let suffix = 1;
+  while (body.includes(token)) {
+    token = `AXHANDOFF${suffix}`;
+    suffix += 1;
+  }
+
+  let candidateCount = 0;
+  const annotated = lines.map((line, idx) => {
+    const match = CANDIDATE_HANDOFF_LINE_RE.exec(line);
+    if (!match?.[2]) return line;
+    candidateCount += 1;
+    return `${match[1] ?? ""}${token}L${idx}E ${match[2]}`;
+  });
+  if (candidateCount === 0) return [];
+
+  const filtered = Bun.markdown.render(annotated.join("\n"), {
     code: () => "\n",
+    codespan: () => "",
     blockquote: () => "\n",
-    heading: (children) => `# ${children}\n`,
-    html: (children) =>
-      children.includes("\n") || BLOCK_HTML_START_RE.test(children.trim()) ? "\n" : children,
+    heading: () => "\n",
+    html: () => "",
     hr: () => "\n",
     table: () => "\n",
+    link: () => "",
+    image: () => "",
+    strong: () => "",
+    emphasis: () => "",
+    strikethrough: () => "",
     list: (children) => `${children}\n`,
-    listItem: (children) => `- ${children}\n`,
+    listItem: (children) => `${children}\n`,
     paragraph: (children) => `${children}\n`,
     text: (children) => children,
-    codespan: (children) => `\`${children}\``,
-    strong: (children) => `**${children}**`,
-    emphasis: (children) => `*${children}*`,
-    strikethrough: (children) => `~~${children}~~`,
-    link: (children, { href }) => (children === href ? children : `[${children}](${href})`),
-    image: (children, { src }) => `![${children}](${src})`,
   });
+
+  const survivingIndices = new Set<number>();
+  const markerRe = new RegExp(`\\b${token}L(\\d+)E\\b`, "g");
+  for (const match of filtered.matchAll(markerRe)) {
+    if (match[1]) {
+      survivingIndices.add(Number(match[1]));
+    }
+  }
+
+  const result: string[] = [];
+  for (const idx of Array.from(survivingIndices).sort((a, b) => a - b)) {
+    const rawLine = lines[idx];
+    if (rawLine !== undefined) result.push(rawLine);
+  }
+  return result;
 }
 
 export function parseTeamHandoffs(
@@ -263,8 +296,7 @@ export function parseTeamHandoffs(
   }
 
   const raw: TeamHandoff[] = [];
-  const prose = stripMarkdownNonHandoffBlocks(body);
-  for (const originalLine of prose.split(/\r?\n/)) {
+  for (const originalLine of extractSurvivingHandoffLines(body)) {
     const leftTrimmed = originalLine.replace(/^[ \t]+/, "");
     if (!leftTrimmed.startsWith("@")) continue;
 
