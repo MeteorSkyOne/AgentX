@@ -173,7 +173,16 @@ export async function launchDiscussTeam(deps: {
   inFlightPromises: Set<Promise<void>>;
   shutdownSignal: AbortSignal;
   isShuttingDown: () => boolean;
-  executeStep: (req: TeamStepRequest) => Promise<TeamTurnResult>;
+  isSlotBusy: (key: string) => boolean;
+  onBeforeStart: (key: string, messageId: string) => void;
+  onReleaseSlot: (key: string) => void;
+  executeRun: (
+    key: string,
+    message: Message,
+    member: ResolvedConversationMember,
+    options: TurnExecutionOptions,
+    signal: AbortSignal,
+  ) => Promise<TeamTurnResult>;
   input: SendMessageInput;
   targetHandles: string[];
   prompt: string;
@@ -186,12 +195,25 @@ export async function launchDiscussTeam(deps: {
     inFlightPromises,
     shutdownSignal,
     isShuttingDown,
-    executeStep,
+    isSlotBusy,
+    onBeforeStart,
+    onReleaseSlot,
+    executeRun,
     input,
     targetHandles,
     prompt,
     startsOnNewLine,
   } = deps;
+  const executeStep = (req: TeamStepRequest) =>
+    executeSerializedTeamStep({
+      teamCoordinator,
+      isBusy: isSlotBusy,
+      isShuttingDown,
+      onBeforeStart,
+      onReleaseSlot,
+      executeRun,
+      req,
+    });
 
   const members = chat
     .resolveConversationMembers(input.conversationType, input.conversationId)

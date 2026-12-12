@@ -1,7 +1,8 @@
-import type { PluginEngine } from "@agentx/core";
+import type { Disposer, PluginEngine } from "@agentx/core";
 import type { ConversationType, Message } from "@agentx/protocol";
 import type { ChatService } from "./chat.ts";
 import type { ResolvedConversationMember } from "./chat-records.ts";
+import { BackgroundTurnCoordinator } from "./orchestrator-background.ts";
 import {
   type ActiveRun,
   type ActiveRunView,
@@ -16,6 +17,7 @@ import {
   runTrackedAgentExecution,
   type SendMessageInput,
   selectTargetMembers,
+  submitInputRequestAnswer,
 } from "./orchestrator-helpers.ts";
 import {
   PromptQueueManager,
@@ -25,15 +27,12 @@ import {
 } from "./orchestrator-queue.ts";
 import type { TurnExecutionOptions } from "./orchestrator-runner.ts";
 import {
+  isMessageSteerable,
   isQueuedPromptSteerable,
   performDeleteQueuedPrompt,
   runTrackedSteerQueuedPrompt,
 } from "./orchestrator-steer.ts";
-import {
-  executeSerializedTeamStep,
-  launchDiscussTeam,
-  TeamCoordinator,
-} from "./orchestrator-team-coordinator.ts";
+import { launchDiscussTeam, TeamCoordinator } from "./orchestrator-team-coordinator.ts";
 import { parseDiscussCommand } from "./orchestrator-team-protocol.ts";
 import type { CommandRegistry, RuntimeRegistry } from "./registries.ts";
 
@@ -59,9 +58,12 @@ export class OrchestratorService {
   private readonly pendingQuestions = new Map<string, PendingQuestion>();
   private readonly inFlightPromises = new Set<Promise<void>>();
   private readonly teamCoordinator = new TeamCoordinator();
+  private readonly backgroundCoordinator = new BackgroundTurnCoordinator();
   private readonly shutdownAbort = new AbortController();
   private readonly steerTimeoutMs: number;
   private readonly steerGraceAfterRunEndMs: number;
+  private readonly backgroundTurnReserveTimeoutMs: number;
+  private backgroundHandlerDisposer?: Disposer;
   private shuttingDown = false;
   private dbClosed = false;
 
@@ -72,6 +74,7 @@ export class OrchestratorService {
     commands: CommandRegistry;
     steerTimeoutMs?: number;
     steerGraceAfterRunEndMs?: number;
+    backgroundTurnReserveTimeoutMs?: number;
   }) {
     this.engine = deps.engine;
     this.chat = deps.chat;
@@ -79,7 +82,11 @@ export class OrchestratorService {
     this.commands = deps.commands;
     this.steerTimeoutMs = deps.steerTimeoutMs ?? 10_000;
     this.steerGraceAfterRunEndMs = deps.steerGraceAfterRunEndMs ?? 500;
+    this.backgroundTurnReserveTimeoutMs = deps.backgroundTurnReserveTimeoutMs ?? 10_000;
     this.queue = new PromptQueueManager(deps.engine);
+    this.backgroundHandlerDisposer = this.runtimes.setBackgroundTurnHandler((key, kind) =>
+      this.handleBackgroundTurnOffer(key, kind),
+    );
   }
 
   /** Marks SQLite closed during shutdown so late-settling tasks never touch a closed DB. */
@@ -94,6 +101,9 @@ export class OrchestratorService {
       this.shutdownAbort.abort(new Error("Orchestrator shutting down"));
     }
     this.lastTerminalStatus.clear();
+    this.backgroundHandlerDisposer?.();
+    this.backgroundHandlerDisposer = undefined;
+    this.backgroundCoordinator.abortAll();
     this.teamCoordinator.abortAll();
     this.queue.clearAll("canceled");
   }
@@ -130,20 +140,16 @@ export class OrchestratorService {
         inFlightPromises: this.inFlightPromises,
         shutdownSignal: this.shutdownAbort.signal,
         isShuttingDown: () => this.shuttingDown,
-        executeStep: (req) =>
-          executeSerializedTeamStep({
-            teamCoordinator: this.teamCoordinator,
-            isBusy: (k) => this.activeRuns.has(k) || (this.inFlightSteers.get(k) ?? 0) > 0,
-            isShuttingDown: () => this.shuttingDown,
-            onBeforeStart: (k, msgId) => {
-              this.lastTerminalStatus.delete(k);
-              this.queue.recordDeliveredMessage(msgId);
-            },
-            onReleaseSlot: (k) => this.releaseRunSlot(k),
-            executeRun: (k, msg, member, opts, sig) =>
-              this.executeAgentRun(k, msg, member, opts, sig),
-            req,
-          }),
+        isSlotBusy: (k) =>
+          this.activeRuns.has(k) ||
+          this.backgroundCoordinator.isSlotReserved(k) ||
+          (this.inFlightSteers.get(k) ?? 0) > 0,
+        onBeforeStart: (k, msgId) => {
+          this.lastTerminalStatus.delete(k);
+          this.queue.recordDeliveredMessage(msgId);
+        },
+        onReleaseSlot: (k) => this.releaseRunSlot(k),
+        executeRun: (k, msg, member, opts, sig) => this.executeAgentRun(k, msg, member, opts, sig),
         input,
         targetHandles: discuss.targetHandles,
         prompt: discuss.prompt,
@@ -261,26 +267,13 @@ export class OrchestratorService {
     questionId: string,
     answer: string,
   ): Promise<void> {
-    const pending = this.pendingQuestions.get(questionId);
-    if (
-      !pending ||
-      pending.conversationType !== conversationType ||
-      pending.conversationId !== conversationId
-    ) {
-      throw new Error(`No pending input request "${questionId}"`);
-    }
-    if (pending.submitting) {
-      throw new Error(`Input request "${questionId}" is already being submitted`);
-    }
-
-    pending.submitting = true;
-    try {
-      await pending.session.respondToInputRequest(pending.runtimeQuestionId, answer);
-      this.pendingQuestions.delete(questionId);
-    } catch (err) {
-      pending.submitting = false;
-      throw err;
-    }
+    await submitInputRequestAnswer(
+      this.pendingQuestions,
+      conversationType,
+      conversationId,
+      questionId,
+      answer,
+    );
   }
 
   async cancelRun(
@@ -296,6 +289,7 @@ export class OrchestratorService {
         run.conversationId === conversationId &&
         (!agentId || run.agentId === agentId),
     );
+    this.backgroundCoordinator.cancelMatching(conversationType, conversationId, agentId);
     if (!agentId) {
       this.teamCoordinator.abortConversation(conversationType, conversationId);
     }
@@ -319,10 +313,43 @@ export class OrchestratorService {
     );
   }
 
+  private handleBackgroundTurnOffer(sessionKey: string, runtimeKind: string): boolean {
+    return this.backgroundCoordinator.tryOffer(
+      {
+        engine: this.engine,
+        chat: this.chat,
+        runtimes: this.runtimes,
+        activeRuns: this.activeRuns,
+        pendingQuestions: this.pendingQuestions,
+        inFlightPromises: this.inFlightPromises,
+        shutdownSignal: this.shutdownAbort.signal,
+        isShuttingDown: () => this.shuttingDown,
+        isDbClosed: () => this.dbClosed,
+        isSlotBusy: (k) =>
+          this.activeRuns.has(k) ||
+          this.teamCoordinator.isSlotReserved(k) ||
+          (this.inFlightSteers.get(k) ?? 0) > 0,
+        onSteerReady: (k, id) => this.notifySteerReady(k, id),
+        onReleaseSlot: (k) => this.releaseRunSlot(k),
+        reserveTimeoutMs: this.backgroundTurnReserveTimeoutMs,
+      },
+      sessionKey,
+      runtimeKind,
+    );
+  }
+
+  private isSlotOccupied(key: string): boolean {
+    return (
+      this.activeRuns.has(key) ||
+      this.backgroundCoordinator.isSlotReserved(key) ||
+      this.teamCoordinator.isSlotReserved(key) ||
+      (this.inFlightSteers.get(key) ?? 0) > 0
+    );
+  }
+
   private releaseRunSlot(key: string): void {
-    if (this.shuttingDown || this.activeRuns.has(key) || (this.inFlightSteers.get(key) ?? 0) > 0) {
-      return;
-    }
+    if (this.shuttingDown || this.isSlotOccupied(key)) return;
+    if (this.backgroundCoordinator.tryWakeNextWaiter(key)) return;
     if (this.teamCoordinator.tryWakeNextWaiter(key)) return;
     this.dispatchNextQueued(key);
   }
@@ -335,6 +362,7 @@ export class OrchestratorService {
     if (lastStatus === "failed") {
       this.queue.clearKey(key, "canceled");
       if (!this.queue.hasItems(key)) this.lastTerminalStatus.delete(key);
+      if (this.backgroundCoordinator.tryWakeNextWaiter(key)) return;
       this.teamCoordinator.tryWakeNextWaiter(key);
       return;
     }
@@ -342,14 +370,7 @@ export class OrchestratorService {
   }
 
   private dispatchNextQueued(key: string): void {
-    if (
-      this.shuttingDown ||
-      this.activeRuns.has(key) ||
-      this.teamCoordinator.isSlotReserved(key) ||
-      (this.inFlightSteers.get(key) ?? 0) > 0
-    ) {
-      return;
-    }
+    if (this.shuttingDown || this.isSlotOccupied(key)) return;
     const next = this.queue.dequeueNext(key);
     if (!next) {
       if (!this.queue.hasItems(key)) this.lastTerminalStatus.delete(key);
@@ -361,27 +382,9 @@ export class OrchestratorService {
 
   private enqueueExternal(message: Message, member: ResolvedConversationMember): boolean {
     const key = runKey(message.conversationType, message.conversationId, member.agent.id);
-    if (
-      this.activeRuns.has(key) ||
-      this.teamCoordinator.isSlotReserved(key) ||
-      this.queue.hasItems(key) ||
-      (this.inFlightSteers.get(key) ?? 0) > 0
-    ) {
+    if (this.isSlotOccupied(key) || this.queue.hasItems(key)) {
       const activeRun = this.activeRuns.get(key);
-      const canSteer = isQueuedPromptSteerable(
-        {
-          queueId: "",
-          key,
-          message,
-          member,
-          createdAt: 0,
-          steering: false,
-          canSteerNotifiedRunId: null,
-          deliveredBySibling: false,
-        },
-        activeRun,
-        this.shuttingDown,
-      );
+      const canSteer = isMessageSteerable(message, activeRun, this.shuttingDown);
       this.queue.enqueue(key, message, member, canSteer, activeRun?.runId);
       return false;
     }
@@ -407,6 +410,7 @@ export class OrchestratorService {
         if (effectiveStatus === "failed") {
           this.queue.clearKey(key, "canceled");
           if (!this.queue.hasItems(key)) this.lastTerminalStatus.delete(key);
+          if (this.backgroundCoordinator.tryWakeNextWaiter(key)) return;
           this.teamCoordinator.tryWakeNextWaiter(key);
           return;
         }

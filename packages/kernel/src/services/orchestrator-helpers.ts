@@ -304,6 +304,35 @@ export async function dispatchSlashCommand(deps: {
   return reply;
 }
 
+export async function submitInputRequestAnswer(
+  pendingQuestions: Map<string, PendingQuestion>,
+  conversationType: ConversationType,
+  conversationId: string,
+  questionId: string,
+  answer: string,
+): Promise<void> {
+  const pending = pendingQuestions.get(questionId);
+  if (
+    !pending ||
+    pending.conversationType !== conversationType ||
+    pending.conversationId !== conversationId
+  ) {
+    throw new Error(`No pending input request "${questionId}"`);
+  }
+  if (pending.submitting) {
+    throw new Error(`Input request "${questionId}" is already being submitted`);
+  }
+
+  pending.submitting = true;
+  try {
+    await pending.session.respondToInputRequest(pending.runtimeQuestionId, answer);
+    pendingQuestions.delete(questionId);
+  } catch (err) {
+    pending.submitting = false;
+    throw err;
+  }
+}
+
 export async function runTrackedAgentExecution(params: {
   engine: PluginEngine;
   chat: ChatService;

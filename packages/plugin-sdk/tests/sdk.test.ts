@@ -372,4 +372,50 @@ describe("@agentx/plugin-sdk ProcessPool", () => {
       await pool.shutdown();
     }
   });
+
+  test("supports timed background turn claims with adopt, abandon, and expiry cleanup", async () => {
+    const pool = new ProcessPool({
+      idleTimeoutMs: 5_000,
+      reaperIntervalMs: 0,
+      gracefulKillTimeoutMs: 100,
+    });
+
+    try {
+      const proc = await pool.getOrCreate("sess:bg-claim", {
+        cmd: ["/bin/sh", "-c", "sleep 30"],
+      });
+
+      // Claim & adopt
+      expect(proc.claimBackgroundTurn(500)).toBe(true);
+      expect(proc.isBusy).toBe(true);
+      expect(proc.claimBackgroundTurn(500)).toBe(false);
+      const release = proc.adoptBackgroundClaim();
+      expect(release).not.toBeNull();
+      // Adopting a second time returns null
+      expect(proc.adoptBackgroundClaim()).toBeNull();
+      release?.();
+      expect(proc.isBusy).toBe(false);
+
+      // Claim & abandon
+      expect(proc.claimBackgroundTurn(500)).toBe(true);
+      proc.abandonBackgroundClaim();
+      expect(proc.isBusy).toBe(false);
+      expect(proc.adoptBackgroundClaim()).toBeNull();
+
+      // Unadopted claim expires cleanly and unblocks queued foreground acquireTurn
+      let expired = false;
+      expect(
+        proc.claimBackgroundTurn(40, () => {
+          expired = true;
+        }),
+      ).toBe(true);
+      const fgRelease = await proc.acquireTurn();
+      expect(expired).toBe(true);
+      expect(proc.adoptBackgroundClaim()).toBeNull();
+      fgRelease();
+      expect(proc.isBusy).toBe(false);
+    } finally {
+      await pool.shutdown();
+    }
+  });
 });

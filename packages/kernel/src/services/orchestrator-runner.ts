@@ -1,14 +1,13 @@
 import type { PluginEngine } from "@agentx/core";
-import {
-  type AgentRuntimeProvider,
-  IdPrefix,
-  type Message,
-  newId,
-  type ProcessItem,
-  type TeamMetadata,
-} from "@agentx/protocol";
+import type { AgentRuntimeProvider, Message, TeamMetadata } from "@agentx/protocol";
 import type { ChatService } from "./chat.ts";
 import type { ResolvedConversationMember } from "./chat-records.ts";
+import {
+  handleDeltaEvent,
+  handleInputRequestEvent,
+  type RunEventScope,
+  type StreamAccumulator,
+} from "./orchestrator-events.ts";
 import {
   type ActiveRun,
   choosePersistedSessionId,
@@ -24,12 +23,6 @@ export interface TurnRunnerDeps {
   pendingQuestions: Map<string, PendingQuestion>;
   isDbClosed: () => boolean;
   onSteerReady?: (key: string, runId: string) => void;
-}
-
-interface RunScope {
-  orgId: string;
-  conversationType: Message["conversationType"];
-  conversationId: string;
 }
 
 type TerminalEmitter = (
@@ -56,7 +49,7 @@ export async function runAgentTurn(
   const agent = member.agent;
   const { runId, abortController } = activeRun;
   const runTeam = options.team ?? activeRun.team;
-  const scope: RunScope = {
+  const scope: RunEventScope = {
     orgId: message.orgId,
     conversationType: message.conversationType,
     conversationId: message.conversationId,
@@ -195,7 +188,7 @@ async function executeSessionAttempt(params: {
   message: Message;
   member: ResolvedConversationMember;
   activeRun: ActiveRun;
-  scope: RunScope;
+  scope: RunEventScope;
   workspacePath: string;
   instructionWorkspacePath?: string;
   prompt: string;
@@ -259,12 +252,12 @@ async function executeSessionAttempt(params: {
   };
   checkSteerReady();
 
-  let accumulated = "";
-  let accumulatedThinking = "";
-  const accumulatedProcess: ProcessItem[] = [];
-  let lastGoal: unknown;
-  let lastPlan: unknown;
-  let sawAssistantOutput = false;
+  const acc: StreamAccumulator = {
+    text: "",
+    thinking: "",
+    process: [],
+    sawAssistantOutput: false,
+  };
   let clearPersistedSession = false;
   let retryFreshSession = false;
 
@@ -286,85 +279,26 @@ async function executeSessionAttempt(params: {
       }
       if (ev.type === "delta") {
         checkSteerReady();
-        if (ev.text || ev.thinking || ev.process?.length) sawAssistantOutput = true;
-        if (ev.clearText) accumulated = "";
-        accumulated += ev.text;
-        if (ev.thinking) accumulatedThinking += ev.thinking;
-        if (ev.process) accumulatedProcess.push(...ev.process);
-        activeRun.text = accumulated;
-        activeRun.thinking = accumulatedThinking;
-        activeRun.process = accumulatedProcess;
-        await engine.events.emit("run.delta", {
-          ...scope,
-          runId,
-          agentId: agent.id,
-          text: ev.text,
-          thinking: ev.thinking,
-          process: ev.process,
-          clearText: ev.clearText,
-          ...(runTeam ? { team: runTeam } : {}),
-        });
-        if (ev.goal || ev.plan) {
-          if (ev.goal) {
-            lastGoal = ev.goal;
-            activeRun.goal = ev.goal;
-          }
-          if (ev.plan) {
-            lastPlan = ev.plan;
-            activeRun.plan = ev.plan;
-          }
-          await engine.events.emit("run.progress", {
-            ...scope,
-            runId,
-            agentId: agent.id,
-            goal: ev.goal,
-            plan: ev.plan,
-            ...(runTeam ? { team: runTeam } : {}),
-          });
-        }
+        await handleDeltaEvent({ engine, scope, activeRun, acc, ev, runTeam });
       } else if (ev.type === "input_request") {
         checkSteerReady();
-        sawAssistantOutput = true;
-        const hookOut = await engine.hooks.run("inputRequest.beforeAsk", {
-          runId,
-          agentId: agent.id,
-          request: ev.request,
-          autoAnswer: undefined as string | undefined,
+        acc.sawAssistantOutput = true;
+        await handleInputRequestEvent({
+          engine,
+          pendingQuestions,
+          scope,
+          activeRun,
+          session,
+          ev,
+          runTeam,
         });
-        if (hookOut.autoAnswer !== undefined) {
-          await session.respondToInputRequest(ev.request.questionId, hookOut.autoAnswer);
-        } else {
-          const hostQuestionId = newId(IdPrefix.inputRequest);
-          pendingQuestions.set(hostQuestionId, {
-            questionId: hostQuestionId,
-            runtimeQuestionId: ev.request.questionId,
-            ...scope,
-            session,
-            agentId: agent.id,
-            runId,
-            question: ev.request.question,
-            options: ev.request.options,
-            team: runTeam,
-            createdAt: Date.now(),
-            submitting: false,
-          });
-          await engine.events.emit("run.input_request", {
-            ...scope,
-            runId,
-            agentId: agent.id,
-            questionId: hostQuestionId,
-            question: ev.request.question,
-            options: ev.request.options,
-            ...(runTeam ? { team: runTeam } : {}),
-          });
-        }
       } else if (ev.type === "completed") {
         if (activeRun.terminalEmitted) continue;
         if (isDbClosed()) {
           await emitTerminalOnce("run.canceled");
           continue;
         }
-        const finalBody = ev.text ?? accumulated;
+        const finalBody = ev.text ?? acc.text;
         const finalTeam = resolveCompletionTeam ? resolveCompletionTeam(finalBody) : runTeam;
         const reply = chat.createMessage({
           ...scope,
@@ -375,8 +309,8 @@ async function executeSessionAttempt(params: {
           metadata: {
             runId,
             usage: ev.usage,
-            goal: ev.goal ?? lastGoal,
-            plan: ev.plan ?? lastPlan,
+            goal: ev.goal ?? acc.lastGoal,
+            plan: ev.plan ?? acc.lastPlan,
             ...(finalTeam ? { team: finalTeam } : {}),
           },
         });
@@ -391,7 +325,7 @@ async function executeSessionAttempt(params: {
         await emitTerminalOnce("run.canceled");
       } else if (ev.type === "failed") {
         if (activeRun.terminalEmitted) continue;
-        if (ev.staleSession && allowStaleRetry && !sawAssistantOutput) {
+        if (ev.staleSession && allowStaleRetry && !acc.sawAssistantOutput) {
           clearPersistedSession = true;
           retryFreshSession = true;
           break;

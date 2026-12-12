@@ -18,6 +18,7 @@ export interface CreateKernelOptions {
   shutdownPluginTimeoutMs?: number;
   steerTimeoutMs?: number;
   steerGraceAfterRunEndMs?: number;
+  backgroundTurnReserveTimeoutMs?: number;
   staticHandler?: (req: Request) => Promise<Response | null> | Response | null;
 }
 
@@ -95,6 +96,7 @@ export function createKernel(options: CreateKernelOptions): AgentXKernel {
     commands,
     steerTimeoutMs: options.steerTimeoutMs,
     steerGraceAfterRunEndMs: options.steerGraceAfterRunEndMs,
+    backgroundTurnReserveTimeoutMs: options.backgroundTurnReserveTimeoutMs,
   });
   const pluginRouters = new PluginRouterRegistry({
     isAcceptingWork: (pluginId) => engine.isAcceptingWork(pluginId),

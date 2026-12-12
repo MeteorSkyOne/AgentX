@@ -1,0 +1,258 @@
+import type { AgentSessionHandle, Message } from "@agentx/protocol";
+import type { ResolvedConversationMember } from "./chat-records.ts";
+import type { BackgroundOfferDeps } from "./orchestrator-background.ts";
+import {
+  handleDeltaEvent,
+  handleInputRequestEvent,
+  type RunEventScope,
+  type StreamAccumulator,
+} from "./orchestrator-events.ts";
+import {
+  choosePersistedSessionId,
+  createActiveRun,
+  interruptActiveRun,
+  resolveRunWorkspaces,
+} from "./orchestrator-helpers.ts";
+
+/**
+ * Adopts and streams a runtime-claimed background turn. If `adoptBackgroundTurn` rejects
+ * (lapsed/expired claim) or `run.beforeStart` aborts before start, exits silently with zero
+ * events and zero messages stored.
+ */
+export async function executeAdoptedBackgroundTurn(params: {
+  deps: BackgroundOfferDeps;
+  key: string;
+  scope: RunEventScope;
+  member: ResolvedConversationMember;
+  signal: AbortSignal;
+}): Promise<void> {
+  const { deps, key, scope, member, signal } = params;
+  const { engine, chat, runtimes, activeRuns, pendingQuestions, isDbClosed, onSteerReady } = deps;
+  const agent = member.agent;
+  const runtime = runtimes.get(agent.kind);
+  if (!runtime) return;
+
+  const { workspacePath, instructionWorkspacePath } = resolveRunWorkspaces(
+    chat,
+    scope.conversationType,
+    scope.conversationId,
+    member,
+  );
+  const savedSession = isDbClosed()
+    ? null
+    : chat.getAgentSession(agent.id, scope.conversationType, scope.conversationId);
+  const previousSessionId = savedSession?.providerSessionId || undefined;
+
+  // Synthetic trigger message is NEVER persisted; background replies land with replyToId: null.
+  const now = Date.now();
+  const trigger: Message = {
+    id: "",
+    orgId: scope.orgId,
+    conversationType: scope.conversationType,
+    conversationId: scope.conversationId,
+    senderType: "system",
+    senderId: "background_turn",
+    kind: "event",
+    body: "",
+    content: {},
+    metadata: {},
+    attachments: [],
+    replyToId: null,
+    createdAt: now,
+    updatedAt: now,
+  };
+  const activeRun = createActiveRun(trigger, member);
+  const { runId, abortController } = activeRun;
+  const onExternalAbort = () => {
+    void interruptActiveRun(activeRun, "Background turn canceled");
+  };
+  if (signal.aborted) {
+    onExternalAbort();
+    return;
+  }
+  signal.addEventListener("abort", onExternalAbort, { once: true });
+
+  let session: AgentSessionHandle | undefined;
+  let runRegistered = false;
+  const emitTerminalOnce = async (
+    eventType: "run.completed" | "run.canceled" | "run.failed",
+    extra: Record<string, unknown> = {},
+  ): Promise<boolean> => {
+    if (activeRun.terminalEmitted) return false;
+    activeRun.terminalEmitted = true;
+    activeRun.terminalStatus =
+      eventType === "run.completed"
+        ? "completed"
+        : eventType === "run.canceled"
+          ? "canceled"
+          : "failed";
+    await engine.events.emit(eventType, { ...scope, runId, agentId: agent.id, ...extra });
+    return true;
+  };
+
+  try {
+    session = await runtime.startSession(
+      {
+        agentId: agent.id,
+        workspacePath,
+        instructionWorkspacePath,
+        model: agent.model,
+        effort: agent.effort,
+        systemPrompt: agent.systemPrompt,
+        systemPromptMode: agent.systemPromptMode,
+        permissionMode: agent.flags.yoloMode ? "bypassPermissions" : "acceptEdits",
+        fastMode: agent.flags.fastMode,
+        yoloMode: agent.flags.yoloMode,
+        env: agent.env,
+        sessionKey: key,
+        previousSessionId,
+        runtimeConfig: agent.runtimeConfig,
+      },
+      abortController.signal,
+    );
+    if (!session.adoptBackgroundTurn) return;
+
+    try {
+      await session.adoptBackgroundTurn(abortController.signal);
+    } catch {
+      // Lapsed or unadopted claim: leave zero trace (no run.started, no error, no message).
+      return;
+    }
+
+    try {
+      await engine.hooks.run("run.beforeStart", {
+        runId,
+        agentId: agent.id,
+        kind: agent.kind,
+        model: agent.model,
+      });
+    } catch {
+      return;
+    }
+
+    if (abortController.signal.aborted) return;
+
+    activeRun.session = session;
+    activeRuns.set(key, activeRun);
+    runRegistered = true;
+
+    let notifiedSteerReady = false;
+    const checkSteerReady = () => {
+      if (notifiedSteerReady || !session?.steer) return;
+      if (!session.canSteer || session.canSteer()) {
+        notifiedSteerReady = true;
+        onSteerReady(key, runId);
+      }
+    };
+    checkSteerReady();
+
+    await engine.events.emit("run.started", { ...scope, runId, agentId: agent.id });
+
+    const acc: StreamAccumulator = {
+      text: "",
+      thinking: "",
+      process: [],
+      sawAssistantOutput: false,
+    };
+
+    for await (const ev of session.events()) {
+      if (ev.type === "steer_ready") {
+        checkSteerReady();
+        continue;
+      }
+      if (ev.type === "delta") {
+        checkSteerReady();
+        await handleDeltaEvent({ engine, scope, activeRun, acc, ev });
+      } else if (ev.type === "input_request") {
+        checkSteerReady();
+        acc.sawAssistantOutput = true;
+        await handleInputRequestEvent({
+          engine,
+          pendingQuestions,
+          scope,
+          activeRun,
+          session,
+          ev,
+        });
+      } else if (ev.type === "completed") {
+        if (activeRun.terminalEmitted) continue;
+        if (isDbClosed()) {
+          await emitTerminalOnce("run.canceled");
+          continue;
+        }
+        const reply = chat.createMessage({
+          ...scope,
+          senderType: "agent",
+          senderId: agent.id,
+          body: ev.text ?? acc.text,
+          replyToId: null,
+          metadata: {
+            runId,
+            backgroundTurn: true,
+            usage: ev.usage,
+            goal: ev.goal ?? acc.lastGoal,
+            plan: ev.plan ?? acc.lastPlan,
+          },
+        });
+        activeRun.completedMessageId = reply.id;
+        activeRun.completedBody = reply.body;
+        await engine.events.emit("message.created", { ...scope, message: reply });
+        await emitTerminalOnce("run.completed", { messageId: reply.id });
+      } else if (ev.type === "canceled") {
+        await emitTerminalOnce("run.canceled");
+      } else if (ev.type === "failed") {
+        // Background turns never retry with a fresh session even if staleSession is set.
+        await emitTerminalOnce("run.failed", { error: ev.error, persisted: false });
+      }
+    }
+
+    if (!activeRun.terminalEmitted) {
+      if (abortController.signal.aborted) {
+        await emitTerminalOnce("run.canceled");
+      } else {
+        await emitTerminalOnce("run.failed", {
+          error: "Background turn stream ended without a terminal event",
+          persisted: false,
+        });
+      }
+    }
+
+    if (!isDbClosed()) {
+      const observedSessionId = session.currentSessionId().trim();
+      const nextSessionId = choosePersistedSessionId(previousSessionId, observedSessionId);
+      chat.upsertAgentSession({
+        agentId: agent.id,
+        conversationType: scope.conversationType,
+        conversationId: scope.conversationId,
+        providerSessionId: nextSessionId,
+        status: "idle",
+      });
+    }
+  } catch (err) {
+    if (runRegistered && !activeRun.terminalEmitted) {
+      if (abortController.signal.aborted) {
+        await emitTerminalOnce("run.canceled");
+      } else {
+        const errorMsg = err instanceof Error ? err.message : String(err);
+        await emitTerminalOnce("run.failed", { error: errorMsg, persisted: false });
+      }
+    }
+  } finally {
+    signal.removeEventListener("abort", onExternalAbort);
+    if (session) {
+      await session.close().catch(() => {});
+    }
+    activeRun.session = undefined;
+    if (!activeRun.runEndedAbort.signal.aborted) {
+      activeRun.runEndedAbort.abort(new Error("Background run ended"));
+    }
+    if (runRegistered) {
+      activeRuns.delete(key);
+      for (const [qId, pending] of Array.from(pendingQuestions.entries())) {
+        if (pending.runId === runId) {
+          pendingQuestions.delete(qId);
+        }
+      }
+    }
+  }
+}

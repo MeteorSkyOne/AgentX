@@ -27,6 +27,7 @@ export function createClaudeRuntimePlugin(options: ClaudeRuntimeOptions = {}) {
       });
 
       let quiesced = false;
+      let bgHandler: ((sessionKey: string) => boolean) | null = null;
       ctx.onQuiesce(() => {
         quiesced = true;
       });
@@ -34,9 +35,20 @@ export function createClaudeRuntimePlugin(options: ClaudeRuntimeOptions = {}) {
         await pool.drain({ force, signal });
       });
 
+      const offerBackgroundTurn = (sessionKey: string): boolean => {
+        if (quiesced || !bgHandler) return false;
+        return bgHandler(sessionKey);
+      };
+
       const provider: AgentRuntimeProvider = {
         kind: "claude",
         displayName: "Claude Code",
+        onBackgroundTurn(handler) {
+          bgHandler = handler;
+          return () => {
+            if (bgHandler === handler) bgHandler = null;
+          };
+        },
         async startSession(req: StartSessionRequest) {
           if (quiesced) {
             throw new Error("Claude runtime plugin is draining; refusing new session");
@@ -55,6 +67,8 @@ export function createClaudeRuntimePlugin(options: ClaudeRuntimeOptions = {}) {
             fallbackSessionId: resumedWithId || `claude:${req.sessionKey}`,
             resumedSessionId: resumedWithId,
             interruptTimeoutMs: options.interruptTimeoutMs ?? 1_500,
+            backgroundTurnClaimTimeoutMs: options.backgroundTurnClaimTimeoutMs ?? 30_000,
+            offerBackgroundTurn,
             onRecycle: () => pool.remove(req.sessionKey),
           });
         },

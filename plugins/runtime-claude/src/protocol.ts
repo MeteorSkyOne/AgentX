@@ -12,6 +12,7 @@ export interface ClaudeRuntimeOptions {
   extraArgs?: string[];
   idleTimeoutMs?: number;
   interruptTimeoutMs?: number;
+  backgroundTurnClaimTimeoutMs?: number;
 }
 
 export interface ParsedClaudeLine {

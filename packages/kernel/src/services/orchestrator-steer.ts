@@ -1,5 +1,5 @@
 import type { PluginEngine } from "@agentx/core";
-import { type ConversationType, RuntimeSteerUncertainError } from "@agentx/protocol";
+import { type ConversationType, type Message, RuntimeSteerUncertainError } from "@agentx/protocol";
 import type { ChatService } from "./chat.ts";
 import type { ActiveRun } from "./orchestrator-helpers.ts";
 import { runKey } from "./orchestrator-helpers.ts";
@@ -9,12 +9,12 @@ import {
   QueuedPromptNotSteerableError,
 } from "./orchestrator-queue.ts";
 
-export function isQueuedPromptSteerable(
-  item: QueuedPrompt,
+export function isMessageSteerable(
+  message: Message,
   activeRun: ActiveRun | undefined,
   shuttingDown: boolean,
 ): boolean {
-  if (shuttingDown || item.steering || item.message.attachments.length > 0) return false;
+  if (shuttingDown || message.attachments.length > 0) return false;
   const session = activeRun?.session;
   if (
     !activeRun ||
@@ -26,6 +26,14 @@ export function isQueuedPromptSteerable(
     return false;
   }
   return session.canSteer ? session.canSteer() : true;
+}
+
+export function isQueuedPromptSteerable(
+  item: QueuedPrompt,
+  activeRun: ActiveRun | undefined,
+  shuttingDown: boolean,
+): boolean {
+  return !item.steering && isMessageSteerable(item.message, activeRun, shuttingDown);
 }
 
 export async function performSteerQueuedPrompt(params: {

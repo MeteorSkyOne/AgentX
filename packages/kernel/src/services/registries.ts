@@ -24,22 +24,74 @@ export interface RegisteredMcpTool extends McpToolDescriptor {
   execute(args: Record<string, unknown>): Promise<unknown>;
 }
 
+export type BackgroundTurnHandler = (sessionKey: string, runtimeKind: string) => boolean;
+
 export class RuntimeRegistry {
   private readonly runtimes = new Map<string, AgentRuntimeProvider>();
+  private readonly bgDisposers = new Map<string, () => void>();
+  private bgHandler: BackgroundTurnHandler | null = null;
 
   register(provider: AgentRuntimeProvider): Disposer {
     if (this.runtimes.has(provider.kind)) {
       throw new Error(`Runtime kind "${provider.kind}" is already registered`);
     }
     this.runtimes.set(provider.kind, provider);
+    this.bindBackgroundHandler(provider);
     let active = true;
     return () => {
       if (!active) return;
       active = false;
       if (this.runtimes.get(provider.kind) === provider) {
+        this.unbindBackgroundHandler(provider.kind);
         this.runtimes.delete(provider.kind);
       }
     };
+  }
+
+  /**
+   * Binds a host background-turn handler to all currently registered runtimes and any runtimes
+   * registered/reloaded in the future. Returns a disposer that detaches all subscriptions.
+   */
+  setBackgroundTurnHandler(handler: BackgroundTurnHandler): Disposer {
+    this.clearAllBackgroundHandlers();
+    this.bgHandler = handler;
+    for (const provider of this.runtimes.values()) {
+      this.bindBackgroundHandler(provider);
+    }
+    let active = true;
+    return () => {
+      if (!active) return;
+      active = false;
+      if (this.bgHandler === handler) {
+        this.bgHandler = null;
+        this.clearAllBackgroundHandlers();
+      }
+    };
+  }
+
+  private bindBackgroundHandler(provider: AgentRuntimeProvider): void {
+    if (!this.bgHandler || !provider.onBackgroundTurn) return;
+    this.unbindBackgroundHandler(provider.kind);
+    const handler = this.bgHandler;
+    const dispose = provider.onBackgroundTurn((sessionKey) => handler(sessionKey, provider.kind));
+    this.bgDisposers.set(provider.kind, dispose);
+  }
+
+  private unbindBackgroundHandler(kind: string): void {
+    const dispose = this.bgDisposers.get(kind);
+    if (!dispose) return;
+    this.bgDisposers.delete(kind);
+    try {
+      dispose();
+    } catch {
+      // Ignore disposer errors during runtime unload/reload.
+    }
+  }
+
+  private clearAllBackgroundHandlers(): void {
+    for (const kind of Array.from(this.bgDisposers.keys())) {
+      this.unbindBackgroundHandler(kind);
+    }
   }
 
   get(kind: string): AgentRuntimeProvider | undefined {

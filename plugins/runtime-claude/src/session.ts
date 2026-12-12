@@ -4,6 +4,7 @@ import type {
   RuntimeEvent,
   RuntimeInput,
 } from "@agentx/plugin-sdk";
+import { getOrStartLineStream, type SharedLineStream } from "./background.ts";
 import {
   encodeClaudeControlResponse,
   encodeClaudeInterruptRequest,
@@ -11,17 +12,12 @@ import {
   parseClaudeStreamLine,
 } from "./protocol.ts";
 
-interface SharedLineStream {
-  lines: string[];
-  ended: boolean;
-  waiter: (() => void) | null;
-  sessionId: string;
-}
-
 export interface ClaudeSessionOptions {
   fallbackSessionId: string;
   resumedSessionId?: string;
   interruptTimeoutMs: number;
+  backgroundTurnClaimTimeoutMs?: number;
+  offerBackgroundTurn?: (sessionKey: string) => boolean;
   onRecycle: () => Promise<void>;
 }
 
@@ -31,67 +27,7 @@ type LineReadResult =
   | { kind: "aborted" }
   | { kind: "timeout" };
 
-const STREAM_KEY = "claude.stdoutStream";
 const TURN_COUNT_KEY = "claude.turnCount";
-
-function getOrStartLineStream(
-  managed: ManagedProcess,
-  fallbackSessionId: string,
-): SharedLineStream {
-  const existing = managed.userData.get(STREAM_KEY) as SharedLineStream | undefined;
-  if (existing) {
-    if (existing.sessionId.startsWith("claude:") && !fallbackSessionId.startsWith("claude:")) {
-      existing.sessionId = fallbackSessionId;
-    }
-    return existing;
-  }
-
-  const stream: SharedLineStream = {
-    lines: [],
-    ended: false,
-    waiter: null,
-    sessionId: fallbackSessionId,
-  };
-  managed.userData.set(STREAM_KEY, stream);
-
-  // Single background stdout line pump bound to the ManagedProcess lifetime.
-  void (async () => {
-    const reader = managed.proc.stdout.getReader();
-    const decoder = new TextDecoder();
-    let buffer = "";
-    try {
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        buffer += decoder.decode(value, { stream: true });
-        let nl = buffer.indexOf("\n");
-        while (nl >= 0) {
-          const line = buffer.slice(0, nl).trim();
-          buffer = buffer.slice(nl + 1);
-          if (line) {
-            stream.lines.push(line);
-            const w = stream.waiter;
-            stream.waiter = null;
-            w?.();
-          }
-          nl = buffer.indexOf("\n");
-        }
-      }
-      const tail = buffer.trim();
-      if (tail) {
-        stream.lines.push(tail);
-      }
-    } finally {
-      reader.releaseLock();
-      stream.ended = true;
-      const w = stream.waiter;
-      stream.waiter = null;
-      w?.();
-    }
-  })();
-
-  return stream;
-}
 
 export class ClaudePersistentSession implements AgentSessionHandle {
   private readonly managed: ManagedProcess;
@@ -112,7 +48,7 @@ export class ClaudePersistentSession implements AgentSessionHandle {
     this.resumedSessionId = options.resumedSessionId;
     this.interruptTimeoutMs = options.interruptTimeoutMs;
     this.onRecycle = options.onRecycle;
-    this.stream = getOrStartLineStream(managed, options.fallbackSessionId);
+    this.stream = getOrStartLineStream(managed, options);
   }
 
   private pushEvent(ev: RuntimeEvent): void {
@@ -152,6 +88,29 @@ export class ClaudePersistentSession implements AgentSessionHandle {
     return promise;
   }
 
+  async adoptBackgroundTurn(signal?: AbortSignal): Promise<void> {
+    const releaseTurn = this.managed.adoptBackgroundClaim();
+    if (!releaseTurn) {
+      throw new Error("No claimed Claude background turn to adopt");
+    }
+    const combinedSignal = signal
+      ? AbortSignal.any([signal, this.closeAbort.signal])
+      : this.closeAbort.signal;
+    if (combinedSignal.aborted) {
+      this.stream.lines.length = 0;
+      releaseTurn();
+      await this.onRecycle();
+      throw new Error("Background turn adoption aborted");
+    }
+
+    const promise = this.consumeTurnStream(releaseTurn, combinedSignal, false).finally(() => {
+      if (this.activeSendPromise === promise) {
+        this.activeSendPromise = null;
+      }
+    });
+    this.activeSendPromise = promise;
+  }
+
   private async runTurn(input: RuntimeInput, signal: AbortSignal): Promise<void> {
     if (signal.aborted) {
       this.pushEvent({ type: "canceled" });
@@ -173,16 +132,14 @@ export class ClaudePersistentSession implements AgentSessionHandle {
       return;
     }
 
-    this.turnDone = false;
-    this.interruptSent = false;
     const turnNumber = ((this.managed.userData.get(TURN_COUNT_KEY) as number | undefined) ?? 0) + 1;
     this.managed.userData.set(TURN_COUNT_KEY, turnNumber);
     const isFreshResumeTurn = turnNumber === 1 && Boolean(this.resumedSessionId);
-    let sawAssistantOutput = false;
 
     try {
       if (signal.aborted) {
         this.pushEvent({ type: "canceled" });
+        releaseTurn();
         return;
       }
 
@@ -191,7 +148,32 @@ export class ClaudePersistentSession implements AgentSessionHandle {
         : input.prompt;
       this.managed.proc.stdin.write(encodeClaudeUserMessage(prompt));
       await this.managed.proc.stdin.flush();
+    } catch (err) {
+      if (signal.aborted) {
+        this.pushEvent({ type: "canceled" });
+      } else {
+        this.pushEvent({
+          type: "failed",
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+      releaseTurn();
+      return;
+    }
 
+    await this.consumeTurnStream(releaseTurn, signal, isFreshResumeTurn);
+  }
+
+  private async consumeTurnStream(
+    releaseTurn: () => void,
+    signal: AbortSignal,
+    isFreshResumeTurn: boolean,
+  ): Promise<void> {
+    this.turnDone = false;
+    this.interruptSent = false;
+    let sawAssistantOutput = false;
+
+    try {
       while (!this.turnDone) {
         const read = await this.nextLine(signal);
         if (read.kind === "aborted") {
@@ -350,6 +332,7 @@ export class ClaudePersistentSession implements AgentSessionHandle {
   }
 
   private async nextLine(signal?: AbortSignal, timeoutMs?: number): Promise<LineReadResult> {
+    if (signal?.aborted) return { kind: "aborted" };
     while (this.stream.lines.length === 0) {
       if (signal?.aborted) return { kind: "aborted" };
       if (this.stream.ended) return { kind: "eof" };

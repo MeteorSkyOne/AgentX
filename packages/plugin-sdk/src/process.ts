@@ -20,12 +20,19 @@ interface TurnWaiter {
   cleanup: () => void;
 }
 
+interface PendingBackgroundClaim {
+  release: () => void;
+  timer: ReturnType<typeof setTimeout>;
+  onExpire?: () => void;
+}
+
 export class ManagedProcess {
   readonly key: string;
   readonly signature: string;
   readonly proc: Subprocess<"pipe", "pipe", "pipe">;
   private lastActivityAt: number;
   private turnInFlight = false;
+  private pendingClaim: PendingBackgroundClaim | null = null;
   private readonly turnQueue: TurnWaiter[] = [];
   private closed = false;
   private killPromise?: Promise<void>;
@@ -45,6 +52,7 @@ export class ManagedProcess {
     this.lastActivityAt = Date.now();
 
     void this.proc.exited.then(() => {
+      this.clearPendingClaim(false);
       this.rejectAllWaiters(new Error(`ManagedProcess "${this.key}" exited unexpectedly`));
     });
   }
@@ -128,10 +136,64 @@ export class ManagedProcess {
 
   /** Non-blocking turn claim for unprompted background wakeups; returns null if busy. */
   tryClaimTurn(): (() => void) | null {
-    if (!this.isAlive || this.turnInFlight) return null;
+    if (!this.isAlive || this.turnInFlight || this.pendingClaim !== null) return null;
     this.turnInFlight = true;
     this.touch();
     return this.makeReleaser();
+  }
+
+  /**
+   * Claims an idle process turn with a bounded timeout for host adoption via `adoptBackgroundClaim`.
+   * If not adopted before `timeoutMs`, releases the turn lock and runs `onExpire`.
+   */
+  claimBackgroundTurn(timeoutMs: number, onExpire?: () => void): boolean {
+    const release = this.tryClaimTurn();
+    if (!release) return false;
+    const claim: PendingBackgroundClaim = {
+      release,
+      onExpire,
+      timer: setTimeout(
+        () => {
+          if (this.pendingClaim !== claim) return;
+          this.pendingClaim = null;
+          try {
+            claim.onExpire?.();
+          } finally {
+            claim.release();
+          }
+        },
+        Math.max(1, timeoutMs),
+      ),
+    };
+    claim.timer.unref?.();
+    this.pendingClaim = claim;
+    return true;
+  }
+
+  /** Adopts a pending background turn claim, returning its turn releaser or null if lapsed. */
+  adoptBackgroundClaim(): (() => void) | null {
+    const claim = this.pendingClaim;
+    if (!claim) return null;
+    clearTimeout(claim.timer);
+    this.pendingClaim = null;
+    if (!this.isAlive) {
+      claim.release();
+      return null;
+    }
+    return claim.release;
+  }
+
+  /** Abandons a pending unadopted background turn claim immediately. */
+  abandonBackgroundClaim(): void {
+    this.clearPendingClaim(true);
+  }
+
+  private clearPendingClaim(releaseTurn: boolean): void {
+    const claim = this.pendingClaim;
+    if (!claim) return;
+    clearTimeout(claim.timer);
+    this.pendingClaim = null;
+    if (releaseTurn) claim.release();
   }
 
   private rejectAllWaiters(error: Error): void {
@@ -170,6 +232,7 @@ export class ManagedProcess {
   kill(): Promise<void> {
     if (this.killPromise) return this.killPromise;
     this.closed = true;
+    this.clearPendingClaim(false);
     this.rejectAllWaiters(new Error(`ManagedProcess "${this.key}" is closing`));
     this.killPromise = this.doKill();
     return this.killPromise;
