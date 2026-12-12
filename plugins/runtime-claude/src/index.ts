@@ -1,0 +1,66 @@
+import {
+  type AgentRuntimeProvider,
+  definePlugin,
+  ProcessPool,
+  type StartSessionRequest,
+} from "@agentx/plugin-sdk";
+import { buildClaudeArgs, type ClaudeRuntimeOptions, computeClaudeSignature } from "./protocol.ts";
+import { ClaudePersistentSession } from "./session.ts";
+
+export function createClaudeRuntimePlugin(options: ClaudeRuntimeOptions = {}) {
+  const command = options.command ?? "claude";
+
+  return definePlugin({
+    manifest: {
+      id: "@agentx/plugin-runtime-claude",
+      name: "Claude Code Runtime",
+      version: "2.0.0",
+      description: "Persistent Claude Code CLI runtime over stream-json stdio",
+      inject: { required: ["runtimes"], optional: [] },
+      permissions: ["runtime:register"],
+      contributes: { runtimes: ["claude"] },
+    },
+    async setup(ctx) {
+      const registry = ctx.service("runtimes");
+      const pool = new ProcessPool({
+        idleTimeoutMs: options.idleTimeoutMs ?? 30 * 60 * 1000,
+      });
+
+      let quiesced = false;
+      ctx.onQuiesce(() => {
+        quiesced = true;
+      });
+      ctx.onDrain(async ({ force, signal }) => {
+        await pool.drain({ force, signal });
+      });
+
+      const provider: AgentRuntimeProvider = {
+        kind: "claude",
+        displayName: "Claude Code",
+        async startSession(req: StartSessionRequest) {
+          if (quiesced) {
+            throw new Error("Claude runtime plugin is draining; refusing new session");
+          }
+          const args = buildClaudeArgs(req, options);
+          const signature = computeClaudeSignature(req);
+          const managed = await pool.getOrCreate(req.sessionKey, {
+            cmd: [command, ...args],
+            cwd: req.workspacePath || process.cwd(),
+            env: req.env,
+            signature,
+          });
+          return new ClaudePersistentSession(managed, req.sessionKey);
+        },
+        async shutdown() {
+          await pool.shutdown();
+        },
+      };
+
+      await ctx.effect(() => registry.register(provider));
+      await ctx.effect(() => () => pool.shutdown());
+    },
+  });
+}
+
+export * from "./protocol.ts";
+export default createClaudeRuntimePlugin();

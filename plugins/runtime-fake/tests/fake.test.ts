@@ -1,0 +1,86 @@
+import { describe, expect, test } from "bun:test";
+import type { AgentRuntimeProvider, RuntimeEvent } from "@agentx/plugin-sdk";
+import { createTestHost } from "@agentx/plugin-sdk/testing";
+import { createFakeRuntimePlugin } from "../src/index.ts";
+
+describe("plugins/runtime-fake (TDD)", () => {
+  test("registers fake runtime, streams deltas & plan, handles input_request, and cleans up on stop", async () => {
+    const host = createTestHost();
+    const runtimes = new Map<string, AgentRuntimeProvider>();
+    host.engine.provideHostService("runtimes", {
+      register(provider) {
+        runtimes.set(provider.kind, provider);
+        return () => {
+          runtimes.delete(provider.kind);
+        };
+      },
+      get: (kind) => runtimes.get(kind),
+      list: () =>
+        Array.from(runtimes.values()).map((r) => ({ kind: r.kind, displayName: r.displayName })),
+    });
+
+    host.register(createFakeRuntimePlugin({ chunkDelayMs: 5 }));
+    const res = await host.start();
+    expect(res.failed).toEqual([]);
+
+    const rt = runtimes.get("fake");
+    expect(rt).toBeDefined();
+    if (!rt) throw new Error("missing fake runtime");
+
+    // 1. Streaming echo turn
+    const s1 = await rt.startSession({
+      agentId: "agt_1",
+      workspacePath: "/tmp",
+      model: "fake-1",
+      effort: "",
+      systemPrompt: "",
+      systemPromptMode: "append",
+      permissionMode: "acceptEdits",
+      fastMode: false,
+      yoloMode: false,
+      env: {},
+      sessionKey: "k1",
+      runtimeConfig: {},
+    });
+    const send1 = s1.send({ prompt: "hello world", attachments: [] });
+    const events1: RuntimeEvent[] = [];
+    for await (const ev of s1.events()) events1.push(ev);
+    await send1;
+    expect(events1.some((e) => e.type === "delta" && e.plan?.steps.length)).toBe(true);
+    expect(events1.at(-1)?.type).toBe("completed");
+    await s1.close();
+
+    // 2. Interactive input_request turn
+    const s2 = await rt.startSession({
+      agentId: "agt_1",
+      workspacePath: "/tmp",
+      model: "fake-1",
+      effort: "",
+      systemPrompt: "",
+      systemPromptMode: "append",
+      permissionMode: "acceptEdits",
+      fastMode: false,
+      yoloMode: false,
+      env: {},
+      sessionKey: "k2",
+      runtimeConfig: {},
+    });
+    const send2 = s2.send({ prompt: "[ask] Continue?", attachments: [] });
+    const events2: RuntimeEvent[] = [];
+    for await (const ev of s2.events()) {
+      events2.push(ev);
+      if (ev.type === "input_request") {
+        await s2.respondToInputRequest(ev.request.questionId, "proceed");
+      }
+    }
+    await send2;
+    const completed = events2.find((e) => e.type === "completed");
+    expect(completed?.type === "completed" && completed.text).toContain("proceed");
+    await s2.close();
+
+    // 3. Stop plugin unregisters runtime cleanly via LIFO effect
+    await host.engine.stopPlugin("@agentx/plugin-runtime-fake");
+    expect(runtimes.has("fake")).toBe(false);
+    await host.close();
+  });
+});

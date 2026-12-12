@@ -47,11 +47,32 @@
         "zod": "^3.24.4",
       },
     },
+    "plugins/runtime-claude": {
+      "name": "@agentx/plugin-runtime-claude",
+      "version": "2.0.0",
+      "dependencies": {
+        "@agentx/plugin-sdk": "workspace:*",
+        "@agentx/protocol": "workspace:*",
+        "zod": "^3.24.4",
+      },
+    },
+    "plugins/runtime-fake": {
+      "name": "@agentx/plugin-runtime-fake",
+      "version": "2.0.0",
+      "dependencies": {
+        "@agentx/plugin-sdk": "workspace:*",
+        "@agentx/protocol": "workspace:*",
+      },
+    },
   },
   "packages": {
     "@agentx/core": ["@agentx/core@workspace:packages/core"],
 
     "@agentx/kernel": ["@agentx/kernel@workspace:packages/kernel"],
+
+    "@agentx/plugin-runtime-claude": ["@agentx/plugin-runtime-claude@workspace:plugins/runtime-claude"],
+
+    "@agentx/plugin-runtime-fake": ["@agentx/plugin-runtime-fake@workspace:plugins/runtime-fake"],
 
     "@agentx/plugin-sdk": ["@agentx/plugin-sdk@workspace:packages/plugin-sdk"],
 
