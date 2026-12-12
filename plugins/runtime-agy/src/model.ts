@@ -19,24 +19,49 @@ export class AgyRpcError extends Error {
 }
 
 const NON_MISSING_SESSION_ERR_RE =
-  /\b(auth|authentication|unauthorized|unauthenticated|forbidden|permission denied|access denied|eacces|eperm|directory|workspace|additional director|timed?\s*out|timeout|eio|corrupt|invalid json|parse error)\b/i;
+  /\b(auth|authentication|unauthorized|unauthenticated|forbidden|permission denied|access denied|eacces|eperm|directory|workspace|additional director|timed?\s*out|timeout|eio|corrupt|invalid json|parse error|format|version|metadata|schema|unsupported|invalid|config|index|header|payload)\b/i;
 
-const MISSING_SESSION_ERR_RE =
-  /\b(session not found|no such session|unknown session|cannot find session|session\s+\S+\s+(?:not found|does not exist)|session\s+does not exist)\b/i;
+const EXACT_MISSING_SESSION_RE =
+  /^(?:session not found|no such session|unknown session|cannot find session|session does not exist)[.!]*$/i;
 
-const FAILED_READ_MISSING_SESSION_RE =
-  /failed to read session\b.*(?:not found|no such file|enoent|does not exist|load it with session\/load)/i;
+const EXACT_FAILED_READ_NO_ID_RE =
+  /^failed to read session\s*:\s*(?:not found|no such file(?:\s+or\s+directory)?|enoent|does not exist)[.!]*$/i;
+
+function escapeRegExp(raw: string): string {
+  return raw.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
 
 export function isMethodNotFoundAgyError(err: unknown): boolean {
   if (!(err instanceof AgyRpcError)) return false;
   return err.code === -32601 || err.rpcMessage.toLowerCase().includes("method not found");
 }
 
-export function isMissingAgySessionError(err: unknown): boolean {
+export function isMissingAgySessionError(err: unknown, targetSessionId?: string): boolean {
   if (!(err instanceof AgyRpcError)) return false;
   const msg = err.rpcMessage.trim();
   if (!msg || NON_MISSING_SESSION_ERR_RE.test(msg)) return false;
-  return MISSING_SESSION_ERR_RE.test(msg) || FAILED_READ_MISSING_SESSION_RE.test(msg);
+  if (EXACT_MISSING_SESSION_RE.test(msg) || EXACT_FAILED_READ_NO_ID_RE.test(msg)) return true;
+
+  const target = (targetSessionId ?? "").trim();
+  if (!target) return false;
+  const quotedTarget = `['"\`]?${escapeRegExp(target)}['"\`]?`;
+  const prefixTargetRe = new RegExp(
+    `^(?:session not found|no such session|unknown session|cannot find session)(?:\\s*[:(\\-]\\s*|\\s+)${quotedTarget}\\)?[.!]*$`,
+    "i",
+  );
+  if (prefixTargetRe.test(msg)) return true;
+
+  const sessionTargetRe = new RegExp(
+    `^session\\s+${quotedTarget}\\s+(?:not found|does not exist)[.!]*$`,
+    "i",
+  );
+  if (sessionTargetRe.test(msg)) return true;
+
+  const failedReadTargetRe = new RegExp(
+    `^failed to read session\\s+${quotedTarget}(?=$|[\\s;:,.)"'\\\`]).*(?:not found|no such file|enoent|does not exist|load it with session\\/load)`,
+    "i",
+  );
+  return failedReadTargetRe.test(msg);
 }
 
 export function parseAgyContextUsage(update: AgyRecord | undefined): ContextUsage | undefined {

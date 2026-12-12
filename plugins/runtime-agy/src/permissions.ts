@@ -73,7 +73,7 @@ export class AgyPermissionTracker {
 
     const { question, toolCallId, choices } = permissionQuestionFromParams(reqParams);
     if (autoApprove) {
-      const allowId = findPermissionChoiceByKind(choices, true);
+      const allowId = findPermissionChoiceByKind(choices, true, { allowPersistent: true });
       if (allowId) {
         const key = reqIdKey(reqId);
         if (this.respondedIds.has(key)) return;

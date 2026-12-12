@@ -321,7 +321,11 @@ export class AgyRpcClient {
       this.applySessionPayload(update);
     } else if (kind === "current_mode_update") {
       const cur = strVal(update, "currentModeId");
-      if (cur) this.currentModeId = cur;
+      if (cur) {
+        this.currentModeId = cur;
+        const m = optionById(this.configOptions, "mode");
+        if (m) m.currentValue = cur;
+      }
     } else if (kind === "usage_update") {
       const usage = parseAgyContextUsage(update);
       if (usage) this.lastContextUsage = usage;

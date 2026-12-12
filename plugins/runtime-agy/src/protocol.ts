@@ -290,27 +290,72 @@ export function permissionQuestionFromParams(params: AgyRecord | undefined): {
   return { question, toolCallId, choices };
 }
 
-export function findPermissionChoiceByKind(choices: AgyPermissionChoice[], allow: boolean): string {
+function normalizePermissionToken(raw: string): string {
+  return raw.trim().toLowerCase().replace(/\s+/g, " ");
+}
+
+function isPersistentPermissionChoice(c: AgyPermissionChoice): boolean {
+  const k = c.kind.toLowerCase();
+  const id = c.optionId.toLowerCase();
+  const name = normalizePermissionToken(c.name);
+  return (
+    k === "allow_always" ||
+    k === "reject_always" ||
+    k.includes("always") ||
+    k.includes("forever") ||
+    k.includes("persist") ||
+    k.includes("session") ||
+    id === "allow_always" ||
+    id === "reject_always" ||
+    id.includes("always") ||
+    id.includes("forever") ||
+    id.includes("persist") ||
+    id.includes("session") ||
+    name.includes("always") ||
+    name.includes("forever") ||
+    name.includes("permanent")
+  );
+}
+
+export function findPermissionChoiceByKind(
+  choices: AgyPermissionChoice[],
+  allow: boolean,
+  opts: { allowPersistent?: boolean } = {},
+): string {
+  const allowPersistent = opts.allowPersistent ?? false;
   if (allow) {
-    // Prefer single-use `allow_once` over persistent `allow_always` on generic affirmative replies.
+    // Prefer single-use `allow_once`; never escalate to persistent `allow_always` unless explicitly enabled (YOLO).
     for (const c of choices) {
+      if (isPersistentPermissionChoice(c)) continue;
       const k = c.kind.toLowerCase();
       const id = c.optionId.toLowerCase();
       if (k === "allow_once" || id === "allow_once") return c.optionId;
     }
     for (const c of choices) {
+      if (isPersistentPermissionChoice(c)) continue;
       const k = c.kind.toLowerCase();
       const id = c.optionId.toLowerCase();
-      if (k.startsWith("allow") || id === "allow" || id.startsWith("allow_")) return c.optionId;
+      if (k === "allow" || k.startsWith("allow_") || id === "allow" || id.startsWith("allow_")) {
+        return c.optionId;
+      }
+    }
+    if (allowPersistent) {
+      for (const c of choices) {
+        const k = c.kind.toLowerCase();
+        const id = c.optionId.toLowerCase();
+        if (k.startsWith("allow") || id === "allow" || id.startsWith("allow_")) return c.optionId;
+      }
     }
     return "";
   }
   for (const c of choices) {
+    if (isPersistentPermissionChoice(c)) continue;
     const k = c.kind.toLowerCase();
     const id = c.optionId.toLowerCase();
     if (k === "reject_once" || id === "reject_once" || id === "deny_once") return c.optionId;
   }
   for (const c of choices) {
+    if (isPersistentPermissionChoice(c)) continue;
     const k = c.kind.toLowerCase();
     const id = c.optionId.toLowerCase();
     if (k.startsWith("reject") || id.includes("deny") || id.includes("reject")) {
@@ -351,23 +396,35 @@ const EXACT_DENY_ANSWERS = new Set([
 
 /**
  * Resolves a user/hook answer to an ACP permission `optionId`.
- * Only exact option ID/name matches or unambiguous affirmative tokens can approve;
- * negative, ambiguous, unrecognized, or unmatchable answers return `""` (mapped to `cancelled`).
+ * Only unambiguous exact option ID/name matches or single-use affirmative tokens can approve;
+ * persistent (`allow_always`) options require an explicit unambiguous match, never generic affirmatives,
+ * and duplicate/ambiguous/unrecognized answers return `""` (mapped to `cancelled`).
  */
 export function selectPermissionOption(choices: AgyPermissionChoice[], answer: string): string {
-  const lower = answer.trim().toLowerCase().replace(/\s+/g, " ");
+  const lower = normalizePermissionToken(answer);
   if (!lower) return "";
 
-  for (const c of choices) {
-    if (c.optionId.toLowerCase() === lower || c.name.trim().toLowerCase() === lower) {
-      return c.optionId;
+  const exactMatches = choices.filter(
+    (c) => c.optionId.toLowerCase() === lower || normalizePermissionToken(c.name) === lower,
+  );
+  if (exactMatches.length > 1) {
+    // Ambiguous duplicate option names/IDs MUST fail closed (`cancelled`), never depend on ordering.
+    return "";
+  }
+  const exact = exactMatches[0];
+  if (exact) {
+    const matchedById = exact.optionId.toLowerCase() === lower;
+    if (!matchedById && isPersistentPermissionChoice(exact) && EXACT_ALLOW_ANSWERS.has(lower)) {
+      // Generic single-use affirmative wording must not silently select a persistent `allow_always` option.
+      return "";
     }
+    return exact.optionId;
   }
   if (EXACT_ALLOW_ANSWERS.has(lower)) {
-    return findPermissionChoiceByKind(choices, true);
+    return findPermissionChoiceByKind(choices, true, { allowPersistent: false });
   }
   if (EXACT_DENY_ANSWERS.has(lower)) {
-    return findPermissionChoiceByKind(choices, false);
+    return findPermissionChoiceByKind(choices, false, { allowPersistent: false });
   }
   // Ambiguous or unrecognized free-text input MUST fail closed (`cancelled`), never falling back to choices[0].
   return "";

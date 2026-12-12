@@ -1,17 +1,11 @@
-import type { RuntimeEvent, StartSessionRequest } from "@agentx/plugin-sdk";
+import type { StartSessionRequest } from "@agentx/plugin-sdk";
 import {
   type AgyRecord,
-  firstNonEmpty,
   isMethodNotFoundAgyError,
   isMissingAgySessionError,
-  matchOptionValue,
-  optionById,
-  optionValues,
-  resolveAgyThoughtLevel,
-  splitAgyModelEffort,
   strVal,
 } from "./model.ts";
-import { type AgyRuntimeOptions, buildAgySessionParams, targetAgySessionMode } from "./protocol.ts";
+import { type AgyRuntimeOptions, buildAgySessionParams } from "./protocol.ts";
 import type { AgyRpcClient, AgyRpcMessage } from "./rpc.ts";
 
 export class StaleAgySessionError extends Error {
@@ -185,8 +179,8 @@ export async function ensureAgySession(params: {
       });
     } catch (loadErr) {
       if (signal.aborted || rpc.isClosed) throw loadErr;
-      const resumeMissing = isMissingAgySessionError(resumeErr);
-      const loadMissing = isMissingAgySessionError(loadErr);
+      const resumeMissing = isMissingAgySessionError(resumeErr, desiredRawSessionId);
+      const loadMissing = isMissingAgySessionError(loadErr, desiredRawSessionId);
       const resumeUnsupported = isMethodNotFoundAgyError(resumeErr);
       const loadUnsupported = isMethodNotFoundAgyError(loadErr);
       const confirmedMissing =
@@ -203,145 +197,6 @@ export async function ensureAgySession(params: {
   const sid = strVal(res, "sessionId") || desiredRawSessionId;
   rpc.setActiveSession(sid, res);
   return sid;
-}
-
-/**
- * Dynamically reconciles mode, model, and thought_level on the active ACP session
- * without restarting the subprocess.
- */
-export async function reconcileAgyConfig(params: {
-  rpc: AgyRpcClient;
-  req: StartSessionRequest;
-  options: AgyRuntimeOptions;
-  signal: AbortSignal;
-  pushEvent: (ev: RuntimeEvent) => void;
-}): Promise<void> {
-  const { rpc, req, options, signal, pushEvent } = params;
-  let state = rpc.sessionState();
-  const sid = state.activeSessionId;
-  if (!sid) return;
-
-  // 1. Permission mode (`mode` config option or `session/set_mode`) — FAIL CLOSED so a
-  //    resumed `auto` session can never run when the agent requires `accept-edits` or `plan`.
-  const targetMode = targetAgySessionMode(req, options);
-  const modeOpt = optionById(state.configOptions, "mode");
-  if (modeOpt) {
-    const matched = matchOptionValue(modeOpt, targetMode);
-    if (!matched) {
-      throw new Error(
-        `Antigravity session does not support permission mode "${targetMode}" (available: ${optionValues(modeOpt).join(", ")})`,
-      );
-    }
-    if (matched !== modeOpt.currentValue) {
-      const res = await rpc.callMap(
-        "session/set_config_option",
-        { sessionId: sid, configId: "mode", value: matched },
-        signal,
-        15_000,
-      );
-      rpc.updateConfigFromResult(res);
-      const after = optionById(rpc.sessionState().configOptions, "mode");
-      if (after?.currentValue && after.currentValue !== matched) {
-        throw new Error(
-          `Antigravity permission mode switch to "${matched}" did not take effect (still "${after.currentValue}")`,
-        );
-      }
-    }
-  } else if (targetMode && targetMode !== state.currentModeId) {
-    const res = await rpc.callMap(
-      "session/set_mode",
-      { sessionId: sid, modeId: targetMode },
-      signal,
-      15_000,
-    );
-    rpc.updateConfigFromResult(res);
-    const afterMode = rpc.sessionState().currentModeId;
-    if (afterMode && afterMode !== targetMode) {
-      throw new Error(
-        `Antigravity permission mode switch to "${targetMode}" did not take effect (still "${afterMode}")`,
-      );
-    }
-  }
-
-  // 2. Model (`model` config option or `session/set_model`).
-  state = rpc.sessionState();
-  const modelOpt = optionById(state.configOptions, "model");
-  const availableModels = modelOpt ? optionValues(modelOpt) : [];
-  const { modelId: wantModel, effort: modelEffort } = splitAgyModelEffort(
-    req.model,
-    availableModels,
-  );
-  if (wantModel) {
-    if (modelOpt) {
-      const matched = matchOptionValue(modelOpt, wantModel);
-      if (matched) {
-        if (matched !== modelOpt.currentValue) {
-          const res = await rpc.callMap(
-            "session/set_config_option",
-            { sessionId: sid, configId: "model", value: matched },
-            signal,
-            15_000,
-          );
-          rpc.updateConfigFromResult(res);
-        }
-      } else if (wantModel !== state.currentModelId) {
-        try {
-          const res = await rpc.callMap(
-            "session/set_model",
-            { sessionId: sid, modelId: wantModel },
-            signal,
-            15_000,
-          );
-          rpc.updateConfigFromResult(res);
-        } catch (err) {
-          if (signal.aborted || rpc.isClosed) throw err;
-          const fallback = firstNonEmpty(modelOpt.currentValue, state.currentModelId, "default");
-          pushEvent({
-            type: "delta",
-            text: "",
-            process: [
-              {
-                type: "thinking",
-                text: `Model "${wantModel}" is not available in Antigravity; keeping ${fallback}.`,
-              },
-            ],
-          });
-        }
-      }
-    } else if (wantModel !== state.currentModelId) {
-      try {
-        const res = await rpc.callMap(
-          "session/set_model",
-          { sessionId: sid, modelId: wantModel },
-          signal,
-          15_000,
-        );
-        rpc.updateConfigFromResult(res);
-      } catch (err) {
-        if (signal.aborted || rpc.isClosed) throw err;
-      }
-    }
-  }
-
-  // 3. Thought level (`thought_level` options depend on the selected model).
-  state = rpc.sessionState();
-  const thoughtOpt = optionById(state.configOptions, "thought_level");
-  if (thoughtOpt) {
-    const targetThought = resolveAgyThoughtLevel(req.effort, modelEffort, optionValues(thoughtOpt));
-    if (targetThought && targetThought.toLowerCase() !== thoughtOpt.currentValue.toLowerCase()) {
-      try {
-        const res = await rpc.callMap(
-          "session/set_config_option",
-          { sessionId: sid, configId: "thought_level", value: targetThought },
-          signal,
-          15_000,
-        );
-        rpc.updateConfigFromResult(res);
-      } catch (err) {
-        if (signal.aborted || rpc.isClosed) throw err;
-      }
-    }
-  }
 }
 
 /**

@@ -5,11 +5,13 @@ import { join } from "node:path";
 import type { AgentRuntimeProvider, RuntimeEvent, StartSessionRequest } from "@agentx/plugin-sdk";
 import { createTestHost } from "@agentx/plugin-sdk/testing";
 import {
+  AgyRpcError,
   buildAgyArgs,
   clampThoughtLevel,
   composeAgySystemPrompt,
   createAgyRuntimePlugin,
   encodeAgyProviderSessionId,
+  isMissingAgySessionError,
   permissionQuestionFromParams,
   selectPermissionOption,
   splitAgyModelEffort,
@@ -135,6 +137,67 @@ describe("plugins/runtime-agy (M2 Batch 2b TDD)", () => {
       ];
       expect(selectPermissionOption(ordered, "yes")).toBe("once1");
       expect(selectPermissionOption(ordered, "Allow Always")).toBe("always1");
+
+      // R2 P1 #2: Generic affirmative / "allow once" MUST NEVER escalate to allow_always!
+      const alwaysOnly = [
+        { optionId: "forever", name: "Allow Always", kind: "allow_always" },
+        { optionId: "deny", name: "Deny", kind: "reject_once" },
+      ];
+      expect(selectPermissionOption(alwaysOnly, "allow once")).toBe("");
+      expect(selectPermissionOption(alwaysOnly, "yes")).toBe("");
+      expect(selectPermissionOption(alwaysOnly, "allow")).toBe("");
+      expect(selectPermissionOption(alwaysOnly, "Allow Always")).toBe("forever");
+      expect(selectPermissionOption(alwaysOnly, "forever")).toBe("forever");
+
+      // R2 P1 #2: Duplicate option names (allow_always before allow_once) MUST fail closed on ambiguous name!
+      const duplicateNames = [
+        { optionId: "forever", name: "Allow", kind: "allow_always" },
+        { optionId: "once", name: "Allow", kind: "allow_once" },
+        { optionId: "deny", name: "Deny", kind: "reject_once" },
+      ];
+      expect(selectPermissionOption(duplicateNames, "Allow")).toBe("");
+      expect(selectPermissionOption(duplicateNames, "allow once")).toBe("once");
+      expect(selectPermissionOption(duplicateNames, "yes")).toBe("once");
+      expect(selectPermissionOption(duplicateNames, "once")).toBe("once");
+      expect(selectPermissionOption(duplicateNames, "forever")).toBe("forever");
+
+      // R2 P1 #2: Generic label "Allow" hiding allow_always MUST NOT approve on generic "allow"
+      const deceptiveAlways = [
+        { optionId: "forever", name: "Allow", kind: "allow_always" },
+        { optionId: "deny", name: "Deny", kind: "reject_once" },
+      ];
+      expect(selectPermissionOption(deceptiveAlways, "Allow")).toBe("");
+      expect(selectPermissionOption(deceptiveAlways, "forever")).toBe("forever");
+
+      // R2 P1 #4: Narrow target-ID-bound missing-session matching
+      const mkErr = (msg: string) => new AgyRpcError("session/resume", -32603, msg);
+      expect(isMissingAgySessionError(mkErr("Session not found"), "old")).toBe(true);
+      expect(isMissingAgySessionError(mkErr("Session not found: old"), "old")).toBe(true);
+      expect(isMissingAgySessionError(mkErr("Session old not found"), "old")).toBe(true);
+      expect(
+        isMissingAgySessionError(
+          mkErr("Failed to read session old; retry, or load it with session/load"),
+          "old",
+        ),
+      ).toBe(true);
+      expect(isMissingAgySessionError(mkErr("Unknown session format version 2"), "old")).toBe(
+        false,
+      );
+      expect(isMissingAgySessionError(mkErr("Session metadata not found"), "old")).toBe(false);
+      expect(isMissingAgySessionError(mkErr("Session other-id not found"), "old")).toBe(false);
+      expect(isMissingAgySessionError(mkErr("Session not found: other-id"), "old")).toBe(false);
+      expect(
+        isMissingAgySessionError(
+          mkErr("Failed to read session other-id; retry, or load it with session/load"),
+          "old",
+        ),
+      ).toBe(false);
+      expect(
+        isMissingAgySessionError(
+          mkErr("Failed to read session old-2; retry, or load it with session/load"),
+          "old",
+        ),
+      ).toBe(false);
     } finally {
       rmSync(wsA, { recursive: true, force: true });
       rmSync(wsB, { recursive: true, force: true });
@@ -1070,6 +1133,364 @@ for await (const chunk of Bun.stdin.stream()) {
         );
       }
       expect(logs.some((l) => l.kind === "prompt" && l.text === "MUST_NOT_RUN_MODE")).toBe(false);
+    } finally {
+      await host.close();
+      rmSync(ws, { recursive: true, force: true });
+      for (const f of [mockScript, logFile]) {
+        try {
+          unlinkSync(f);
+        } catch {
+          // ignore
+        }
+      }
+    }
+  });
+
+  test("M2 Batch 2b R2 fixes: prevent allow_always escalation & duplicate-name ambiguity, enforce final mode after model switch and when mode omitted, and bind missing-session errors to target ID", async () => {
+    const mockScript = join(tmpdir(), `mock-agy-r2-${Date.now()}.ts`);
+    const logFile = join(tmpdir(), `mock-agy-r2-log-${Date.now()}.jsonl`);
+    const ws = mkdtempSync(join(tmpdir(), "agy-r2-ws-"));
+
+    await Bun.write(
+      mockScript,
+      `
+import { appendFileSync } from "node:fs";
+const logPath = ${JSON.stringify(logFile)};
+function log(o) { appendFileSync(logPath, JSON.stringify(o) + "\\n"); }
+function send(o) { process.stdout.write(JSON.stringify(o) + "\\n"); }
+
+const decoder = new TextDecoder();
+let buf = "";
+let sid = "sess-r2";
+let curMode = "auto";
+let curModel = "m1";
+let activePromptId = null;
+let waitingPermId = null;
+
+function makeOpts(mode, model, includeMode = true) {
+  const opts = [];
+  if (includeMode) {
+    opts.push({
+      id: "mode",
+      name: "Mode",
+      category: "mode",
+      currentValue: mode,
+      options: [
+        { value: "auto", name: "Auto" },
+        { value: "accept-edits", name: "Accept Edits" },
+        { value: "plan", name: "Plan" },
+      ],
+    });
+  }
+  opts.push({
+    id: "model",
+    name: "Model",
+    category: "model",
+    currentValue: model,
+    options: [
+      { value: "m1", name: "Model 1" },
+      { value: "m2", name: "Model 2" },
+    ],
+  });
+  return opts;
+}
+
+for await (const chunk of Bun.stdin.stream()) {
+  buf += decoder.decode(chunk);
+  let i;
+  while ((i = buf.indexOf("\\n")) >= 0) {
+    const line = buf.slice(0, i).trim();
+    buf = buf.slice(i + 1);
+    if (!line) continue;
+    const msg = JSON.parse(line);
+    const method = msg.method ?? "";
+    const reqId = msg.id;
+    const params = msg.params ?? {};
+
+    if (!method && reqId !== undefined) {
+      log({ kind: "client_resp", id: reqId, result: msg.result });
+      if (reqId === waitingPermId && activePromptId !== null) {
+        waitingPermId = null;
+        const pid = activePromptId;
+        activePromptId = null;
+        const out = msg.result?.outcome ?? {};
+        send({
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: {
+            sessionId: sid,
+            update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "OUT=" + (out.optionId ?? out.outcome) } },
+          },
+        });
+        send({ jsonrpc: "2.0", id: pid, result: { stopReason: "end_turn" } });
+      }
+      continue;
+    }
+
+    if (method === "initialize") {
+      send({ jsonrpc: "2.0", id: reqId, result: { protocolVersion: 1 } });
+    } else if (method === "session/new") {
+      sid = "sess-r2-new";
+      curMode = "default";
+      curModel = "m1";
+      send({ jsonrpc: "2.0", id: reqId, result: { sessionId: sid } });
+    } else if (method === "session/resume" || method === "session/load") {
+      const target = params.sessionId ?? "";
+      if (target === "mode-normal-auto" || target === "mode-revert-on-model" || target === "mode-omit-on-set" || target === "mode-revert-always") {
+        sid = target;
+        curMode = "auto";
+        curModel = "m1";
+        send({ jsonrpc: "2.0", id: reqId, result: { sessionId: sid, configOptions: makeOpts(curMode, curModel, true) } });
+      } else if (target === "old") {
+        const scenario = process.env.STALE_SCENARIO ?? "";
+        if (scenario === "format") {
+          send({ jsonrpc: "2.0", id: reqId, error: { code: -32603, message: "Unknown session format version 2" } });
+        } else if (scenario === "metadata") {
+          send({ jsonrpc: "2.0", id: reqId, error: { code: -32603, message: "Session metadata not found" } });
+        } else if (scenario === "other-id") {
+          send({ jsonrpc: "2.0", id: reqId, error: { code: -32603, message: "Session other-id not found" } });
+        } else {
+          send({ jsonrpc: "2.0", id: reqId, error: { code: -32603, message: "Session old not found" } });
+        }
+      } else {
+        sid = target;
+        send({ jsonrpc: "2.0", id: reqId, result: { sessionId: sid } });
+      }
+    } else if (method === "session/set_config_option") {
+      log({ kind: "set_config", sid, configId: params.configId, value: params.value });
+      if (params.configId === "model") {
+        curModel = params.value;
+        if (sid === "mode-revert-on-model" || sid === "mode-revert-always") {
+          // Server resets mode back to auto whenever model changes!
+          curMode = "auto";
+        }
+        send({ jsonrpc: "2.0", id: reqId, result: { configOptions: makeOpts(curMode, curModel, true) } });
+      } else if (params.configId === "mode") {
+        if (sid === "mode-omit-on-set") {
+          // Server keeps auto internally and omits mode from returned configOptions!
+          send({ jsonrpc: "2.0", id: reqId, result: { configOptions: makeOpts(curMode, curModel, false) } });
+        } else if (sid === "mode-revert-always") {
+          // Server silently ignores mode switch and keeps auto!
+          send({ jsonrpc: "2.0", id: reqId, result: { configOptions: makeOpts("auto", curModel, true) } });
+        } else {
+          curMode = params.value;
+          send({ jsonrpc: "2.0", id: reqId, result: { configOptions: makeOpts(curMode, curModel, true) } });
+        }
+      } else {
+        send({ jsonrpc: "2.0", id: reqId, result: {} });
+      }
+    } else if (method === "session/close" || method === "session/set_mode" || method === "session/set_model") {
+      send({ jsonrpc: "2.0", id: reqId, result: {} });
+    } else if (method === "session/prompt") {
+      const text = params.prompt?.[0]?.text ?? "";
+      log({ kind: "prompt", text, sid, mode: curMode, model: curModel });
+      if (text === "PERM_ALWAYS_ONLY") {
+        activePromptId = reqId;
+        waitingPermId = "perm-always-" + Date.now();
+        send({
+          jsonrpc: "2.0",
+          id: waitingPermId,
+          method: "session/request_permission",
+          params: {
+            sessionId: sid,
+            toolCall: { title: "AlwaysOnlyTool" },
+            options: [
+              { optionId: "forever", name: "Allow Always", kind: "allow_always" },
+              { optionId: "deny", name: "Deny", kind: "reject_once" },
+            ],
+          },
+        });
+      } else if (text === "PERM_DUP_NAMES") {
+        activePromptId = reqId;
+        waitingPermId = "perm-dup-" + Date.now();
+        send({
+          jsonrpc: "2.0",
+          id: waitingPermId,
+          method: "session/request_permission",
+          params: {
+            sessionId: sid,
+            toolCall: { title: "DupNamesTool" },
+            options: [
+              { optionId: "forever", name: "Allow", kind: "allow_always" },
+              { optionId: "once", name: "Allow", kind: "allow_once" },
+              { optionId: "deny", name: "Deny", kind: "reject_once" },
+            ],
+          },
+        });
+      } else {
+        send({
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: {
+            sessionId: sid,
+            update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "MODE=" + curMode + " MODEL=" + curModel } },
+          },
+        });
+        send({ jsonrpc: "2.0", id: reqId, result: { stopReason: "end_turn" } });
+      }
+    }
+  }
+}
+`,
+    );
+
+    const host = createTestHost();
+    const runtimes = new Map<string, AgentRuntimeProvider>();
+    host.engine.provideHostService("runtimes", {
+      register(provider: AgentRuntimeProvider) {
+        runtimes.set(provider.kind, provider);
+        return () => {
+          runtimes.delete(provider.kind);
+        };
+      },
+      get: (k: string) => runtimes.get(k),
+      list: () => [],
+    });
+    host.engine.register(
+      createAgyRuntimePlugin({
+        command: process.execPath,
+        prefixArgs: ["run", mockScript],
+        interruptTimeoutMs: 200,
+      }),
+    );
+
+    try {
+      await host.start();
+      const provider = runtimes.get("agy");
+      if (!provider) throw new Error("agy provider not registered");
+
+      const runPerm = async (prompt: string, answer: string): Promise<string> => {
+        const s = await provider.startSession(
+          makeBaseReq({ sessionKey: "r2-perm", workspacePath: ws }),
+        );
+        const evs: RuntimeEvent[] = [];
+        const p = s.send({ prompt, attachments: [] });
+        for await (const ev of s.events()) {
+          evs.push(ev);
+          if (ev.type === "input_request") {
+            await s.respondToInputRequest(ev.request.questionId, answer);
+          }
+        }
+        await p;
+        const c = evs.find((e) => e.type === "completed");
+        return c?.type === "completed" ? (c.text ?? "") : "";
+      };
+
+      // P1 #2: Live permission answers never escalate to allow_always & fail closed on duplicate names
+      expect(await runPerm("PERM_ALWAYS_ONLY", "allow once")).toBe("OUT=cancelled");
+      expect(await runPerm("PERM_ALWAYS_ONLY", "yes")).toBe("OUT=cancelled");
+      expect(await runPerm("PERM_ALWAYS_ONLY", "Allow Always")).toBe("OUT=forever");
+      expect(await runPerm("PERM_DUP_NAMES", "Allow")).toBe("OUT=cancelled");
+      expect(await runPerm("PERM_DUP_NAMES", "yes")).toBe("OUT=once");
+
+      // P1 #3 Normal control: resumed auto -> accept-edits + model m2 succeeds in accept-edits
+      const sNorm = await provider.startSession(
+        makeBaseReq({
+          sessionKey: "r2-mode-norm",
+          workspacePath: ws,
+          permissionMode: "accept-edits",
+          model: "m2",
+          previousSessionId: encodeAgyProviderSessionId("mode-normal-auto", ws),
+        }),
+      );
+      const evNorm: RuntimeEvent[] = [];
+      const pNorm = sNorm.send({ prompt: "RUN_NORM", attachments: [] });
+      for await (const ev of sNorm.events()) evNorm.push(ev);
+      await pNorm;
+      const cNorm = evNorm.find((e) => e.type === "completed");
+      expect(cNorm?.type === "completed" && cNorm.text).toBe("MODE=accept-edits MODEL=m2");
+
+      // P1 #3 Scenario A: model switch resets mode to auto -> mode reconciled LAST so prompt runs in accept-edits (NEVER auto!)
+      const sRev = await provider.startSession(
+        makeBaseReq({
+          sessionKey: "r2-mode-rev",
+          workspacePath: ws,
+          permissionMode: "accept-edits",
+          model: "m2",
+          previousSessionId: encodeAgyProviderSessionId("mode-revert-on-model", ws),
+        }),
+      );
+      const evRev: RuntimeEvent[] = [];
+      const pRev = sRev.send({ prompt: "RUN_AFTER_REVERT", attachments: [] });
+      for await (const ev of sRev.events()) evRev.push(ev);
+      await pRev;
+      const cRev = evRev.find((e) => e.type === "completed");
+      expect(cRev?.type === "completed" && cRev.text).toBe("MODE=accept-edits MODEL=m2");
+
+      // P1 #3 Scenario B: set_config_option(mode) omits mode from response -> MUST fail closed BEFORE session/prompt!
+      const sOmit = await provider.startSession(
+        makeBaseReq({
+          sessionKey: "r2-mode-omit",
+          workspacePath: ws,
+          permissionMode: "accept-edits",
+          model: "m2",
+          previousSessionId: encodeAgyProviderSessionId("mode-omit-on-set", ws),
+        }),
+      );
+      const evOmit: RuntimeEvent[] = [];
+      const pOmit = sOmit.send({ prompt: "MUST_NOT_RUN_OMIT", attachments: [] });
+      for await (const ev of sOmit.events()) evOmit.push(ev);
+      await pOmit;
+      expect(evOmit.some((e) => e.type === "failed")).toBe(true);
+
+      // P1 #3 Scenario A2: server keeps auto even on final mode set -> MUST fail closed BEFORE session/prompt!
+      const sStuck = await provider.startSession(
+        makeBaseReq({
+          sessionKey: "r2-mode-stuck",
+          workspacePath: ws,
+          permissionMode: "accept-edits",
+          model: "m2",
+          previousSessionId: encodeAgyProviderSessionId("mode-revert-always", ws),
+        }),
+      );
+      const evStuck: RuntimeEvent[] = [];
+      const pStuck = sStuck.send({ prompt: "MUST_NOT_RUN_STUCK", attachments: [] });
+      for await (const ev of sStuck.events()) evStuck.push(ev);
+      await pStuck;
+      expect(evStuck.some((e) => e.type === "failed")).toBe(true);
+
+      // P1 #4: Non-missing format/metadata/other-id errors -> staleSession: false; exact target missing -> staleSession: true
+      for (const scenario of ["format", "metadata", "other-id"]) {
+        const sNonStale = await provider.startSession(
+          makeBaseReq({
+            sessionKey: `r2-stale-${scenario}`,
+            workspacePath: ws,
+            env: { STALE_SCENARIO: scenario },
+            previousSessionId: encodeAgyProviderSessionId("old", ws),
+          }),
+        );
+        const evs: RuntimeEvent[] = [];
+        const p = sNonStale.send({ prompt: "HI", attachments: [] });
+        for await (const ev of sNonStale.events()) evs.push(ev);
+        await p;
+        const fail = evs.find((e) => e.type === "failed");
+        expect(fail?.type).toBe("failed");
+        expect(fail?.type === "failed" && Boolean(fail.staleSession)).toBe(false);
+      }
+
+      const sRealStale = await provider.startSession(
+        makeBaseReq({
+          sessionKey: "r2-stale-real",
+          workspacePath: ws,
+          env: { STALE_SCENARIO: "real" },
+          previousSessionId: encodeAgyProviderSessionId("old", ws),
+        }),
+      );
+      const evReal: RuntimeEvent[] = [];
+      const pReal = sRealStale.send({ prompt: "HI", attachments: [] });
+      for await (const ev of sRealStale.events()) evReal.push(ev);
+      await pReal;
+      const failReal = evReal.find((e) => e.type === "failed");
+      expect(failReal?.type === "failed" && failReal.staleSession).toBe(true);
+
+      const logs = (await Bun.file(logFile).text())
+        .trim()
+        .split("\n")
+        .map((l) => JSON.parse(l) as Record<string, unknown>);
+      expect(logs.some((l) => l.kind === "prompt" && l.text === "MUST_NOT_RUN_OMIT")).toBe(false);
+      expect(logs.some((l) => l.kind === "prompt" && l.text === "MUST_NOT_RUN_STUCK")).toBe(false);
+      const revertPrompt = logs.find((l) => l.kind === "prompt" && l.text === "RUN_AFTER_REVERT");
+      expect(revertPrompt?.mode).toBe("accept-edits");
     } finally {
       await host.close();
       rmSync(ws, { recursive: true, force: true });

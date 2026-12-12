@@ -11,7 +11,6 @@ import { AgyPermissionTracker } from "./permissions.ts";
 import {
   awaitAgyRpcWithMessages,
   ensureAgySession,
-  reconcileAgyConfig,
   StaleAgySessionError,
   synchronizeAgyPromptCancel,
 } from "./prepare.ts";
@@ -22,6 +21,7 @@ import {
   encodeAgyProviderSessionId,
   usablePreviousAgySessionId,
 } from "./protocol.ts";
+import { assertAgyPermissionMode, reconcileAgyConfig } from "./reconcile.ts";
 import type { AgyRpcClient, AgyRpcMessage } from "./rpc.ts";
 import {
   type AgyTurnState,
@@ -206,6 +206,7 @@ export class AgyPersistentSession implements AgentSessionHandle {
 
       // Drain config/usage notifications emitted during setup before starting the prompt.
       this.rpc.discardStaleMessages();
+      assertAgyPermissionMode(this.rpc, this.opts.req, this.opts.runtimeOptions);
 
       await this.executePrompt(rawSid, input, signal);
     } catch (err) {

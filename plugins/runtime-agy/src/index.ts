@@ -18,6 +18,7 @@ export * from "./model.ts";
 export * from "./permissions.ts";
 export * from "./prepare.ts";
 export * from "./protocol.ts";
+export * from "./reconcile.ts";
 export * from "./rpc.ts";
 export * from "./session.ts";
 export * from "./updates.ts";

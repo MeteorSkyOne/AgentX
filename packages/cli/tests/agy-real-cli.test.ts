@@ -163,11 +163,65 @@ for await (const chunk of Bun.stdin.stream()) {
         } else {
           send({ jsonrpc: "2.0", id: reqId, error: { code: -32000, message: "Authentication required" } });
         }
+      } else if (target === "format-err-sid") {
+        send({ jsonrpc: "2.0", id: reqId, error: { code: -32603, message: "Unknown session format version 2" } });
+      } else if (target === "metadata-err-sid") {
+        send({ jsonrpc: "2.0", id: reqId, error: { code: -32603, message: "Session metadata not found" } });
+      } else if (target === "other-id-err-sid") {
+        send({ jsonrpc: "2.0", id: reqId, error: { code: -32603, message: "Session unrelated-sid not found" } });
+      } else if (target === "mode-omit-kernel-sid") {
+        sid = target;
+        send({
+          jsonrpc: "2.0",
+          id: reqId,
+          result: {
+            sessionId: sid,
+            configOptions: [
+              {
+                id: "mode",
+                name: "Mode",
+                category: "mode",
+                currentValue: "auto",
+                options: [
+                  { value: "auto", name: "Auto" },
+                  { value: "accept-edits", name: "Accept Edits" },
+                ],
+              },
+              {
+                id: "model",
+                name: "Model",
+                category: "model",
+                currentValue: "m1",
+                options: [{ value: "m1", name: "M1" }],
+              },
+            ],
+          },
+        });
       } else {
         sid = target;
         send({ jsonrpc: "2.0", id: reqId, result: { sessionId: sid } });
       }
-    } else if (method === "session/close" || method === "session/set_mode" || method === "session/set_config_option" || method === "session/set_model") {
+    } else if (method === "session/set_config_option") {
+      if (sid === "mode-omit-kernel-sid" && params.configId === "mode") {
+        send({
+          jsonrpc: "2.0",
+          id: reqId,
+          result: {
+            configOptions: [
+              {
+                id: "model",
+                name: "Model",
+                category: "model",
+                currentValue: "m1",
+                options: [{ value: "m1", name: "M1" }],
+              },
+            ],
+          },
+        });
+      } else {
+        send({ jsonrpc: "2.0", id: reqId, result: {} });
+      }
+    } else if (method === "session/close" || method === "session/set_mode" || method === "session/set_model") {
       send({ jsonrpc: "2.0", id: reqId, result: {} });
     } else if (method === "session/cancel") {
       log({ kind: "cancel", sid: params.sessionId });
@@ -488,6 +542,67 @@ for await (const chunk of Bun.stdin.stream()) {
       expect(kernel.chat.getAgentSession(agent.id, "channel", chMixed.id)?.providerSessionId).toBe(
         mixedSid,
       );
+
+      // 4d. R2 P1 #4: format / metadata / other-id errors MUST preserve persisted session in DB!
+      for (const nonStaleRaw of ["format-err-sid", "metadata-err-sid", "other-id-err-sid"]) {
+        const chKeep = kernel.chat.createChannel({
+          orgId: org.id,
+          projectId: prj.id,
+          type: "text",
+          name: `agy-keep-${nonStaleRaw}`,
+        });
+        kernel.chat.setConversationMembers("channel", chKeep.id, [{ agentId: agent.id }]);
+        const keepSid = encodeAgyProviderSessionId(nonStaleRaw, workspaceDir);
+        kernel.chat.upsertAgentSession({
+          agentId: agent.id,
+          conversationType: "channel",
+          conversationId: chKeep.id,
+          providerSessionId: keepSid,
+          status: "idle",
+        });
+        await kernel.orchestrator.sendMessage({
+          orgId: org.id,
+          conversationType: "channel",
+          conversationId: chKeep.id,
+          senderId: user.id,
+          body: "KEEP_HISTORY",
+        });
+        expect(await kernel.orchestrator.waitForIdle(5_000)).toBe(true);
+        expect(kernel.chat.getAgentSession(agent.id, "channel", chKeep.id)?.providerSessionId).toBe(
+          keepSid,
+        );
+      }
+
+      // 4e. R2 P1 #3: Resumed auto session whose mode switch omits `mode` fails closed BEFORE session/prompt!
+      const chOmit = kernel.chat.createChannel({
+        orgId: org.id,
+        projectId: prj.id,
+        type: "text",
+        name: "agy-mode-omit",
+      });
+      kernel.chat.setConversationMembers("channel", chOmit.id, [{ agentId: agent.id }]);
+      kernel.chat.upsertAgentSession({
+        agentId: agent.id,
+        conversationType: "channel",
+        conversationId: chOmit.id,
+        providerSessionId: encodeAgyProviderSessionId("mode-omit-kernel-sid", workspaceDir),
+        status: "idle",
+      });
+      await kernel.orchestrator.sendMessage({
+        orgId: org.id,
+        conversationType: "channel",
+        conversationId: chOmit.id,
+        senderId: user.id,
+        body: "MUST_NOT_RUN_KERNEL_OMIT",
+      });
+      expect(await kernel.orchestrator.waitForIdle(5_000)).toBe(true);
+      const logsAfterOmit = (await Bun.file(logFile).text())
+        .trim()
+        .split("\n")
+        .map((l) => JSON.parse(l) as Record<string, unknown>);
+      expect(
+        logsAfterOmit.some((l) => l.kind === "prompt" && l.text === "MUST_NOT_RUN_KERNEL_OMIT"),
+      ).toBe(false);
 
       // 5. kernel.shutdown() force-kills unresponsive agy child immediately -> child dead, activeRuns=[], single run.canceled!
       const hangAgent = kernel.chat.createAgent({
