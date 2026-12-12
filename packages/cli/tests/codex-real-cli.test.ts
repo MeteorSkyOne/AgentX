@@ -350,7 +350,11 @@ describe("Real Codex CLI app-server + Local Mock Responses API (M2 Batch 1)", ()
         const turn1Req = captured[captured.length - 1];
         expect((turn1Req?.rawBody.match(/UNIQUE_PROMPT_MARKER_R2/g) ?? []).length).toBe(1);
 
-        // Turn 2 (same process, empty agent model): emits PARTIAL_TO_DISCARD then drops SSE stream -> real Codex sends willRetry: true -> retries and succeeds with EXACT "REPLY_TURN2"!
+        // Reload codex runtime plugin BEFORE Turn 2 -> brand-new app-server process must resume threadId1,
+        // preserve Turn 1 history, recover from mid-stream disconnect AFTER PARTIAL_TO_DISCARD, AND NOT double-count Turn 1 tokens!
+        await kernel.engine.reloadPlugin("@agentx/plugin-runtime-codex");
+
+        // Turn 2 (first turn after plugin reload + thread/resume): emits PARTIAL_TO_DISCARD then drops SSE stream -> real Codex sends willRetry: true -> retries and succeeds with EXACT "REPLY_TURN2" and exact 47 tokens (NOT 94)!
         const reqCountBeforeTurn2 = captured.length;
         await kernel.orchestrator.sendMessage({
           orgId: org.id,
@@ -361,19 +365,26 @@ describe("Real Codex CLI app-server + Local Mock Responses API (M2 Batch 1)", ()
         });
         expect(await kernel.orchestrator.waitForIdle(15_000)).toBe(true);
         // Confirm real Codex retried the dropped stream (2 HTTP requests for Turn 2) and succeeded cleanly
-        expect(captured.length - reqCountBeforeTurn2).toBeGreaterThanOrEqual(2);
+        const turn2Reqs = captured.slice(reqCountBeforeTurn2);
+        expect(turn2Reqs.length).toBeGreaterThanOrEqual(2);
+        expect(turn2Reqs.some((r) => r.rawBody.includes("TURN1_HELLO_HISTORY_MARKER"))).toBe(true);
+        const sess2 = kernel.chat.getAgentSession(agent.id, "channel", ch.id);
+        expect(sess2?.providerSessionId).toBe(threadId1);
         const msgs2 = kernel.chat.listMessages("channel", ch.id);
         const reply2 = msgs2.find(
           (m) => m.senderType === "agent" && m.body.includes("REPLY_TURN2"),
         );
         expect(reply2?.body).toBe("REPLY_TURN2");
+        const usage2 = reply2?.metadata.usage as
+          | { inputTokens?: number; outputTokens?: number; totalTokens?: number }
+          | undefined;
+        expect(usage2?.inputTokens).toBe(42);
+        expect(usage2?.outputTokens).toBe(5);
+        expect(usage2?.totalTokens).toBe(47);
         const turn2Req = captured[captured.length - 1];
         expect((turn2Req?.rawBody.match(/UNIQUE_PROMPT_MARKER_R2/g) ?? []).length).toBe(1);
 
-        // Reload codex runtime plugin -> kills old app-server process!
-        await kernel.engine.reloadPlugin("@agentx/plugin-runtime-codex");
-
-        // Turn 3 (brand-new app-server process): MUST call thread/resume, preserve exact threadId1, AND include Turn 1 history in request!
+        // Turn 3 (same resumed process): verifies subsequent turn preserves threadId1, history, single prompt, and 47 tokens!
         const reqCountBeforeTurn3 = captured.length;
         await kernel.orchestrator.sendMessage({
           orgId: org.id,
@@ -391,6 +402,12 @@ describe("Real Codex CLI app-server + Local Mock Responses API (M2 Batch 1)", ()
         expect(turn3Reqs.some((r) => r.rawBody.includes("TURN1_HELLO_HISTORY_MARKER"))).toBe(true);
         expect((turn3Reqs[0]?.rawBody.match(/UNIQUE_PROMPT_MARKER_R2/g) ?? []).length).toBe(1);
         expect(captured.every((r) => r.model === "gpt-5.4")).toBe(true);
+        const msgs3 = kernel.chat.listMessages("channel", ch.id);
+        const reply3 = msgs3.find((m) => m.senderType === "agent" && m.body === "REPLY_TURN3");
+        const usage3 = reply3?.metadata.usage as
+          | { inputTokens?: number; outputTokens?: number; totalTokens?: number }
+          | undefined;
+        expect(usage3?.totalTokens).toBe(47);
 
         // Turn 4: HTTP 400 error containing "thread not found" MUST NOT retry or wipe valid threadId1!
         const reqCountBeforeTurn4 = captured.length;

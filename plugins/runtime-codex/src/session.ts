@@ -6,6 +6,7 @@ import type {
   RuntimeInput,
   StartSessionRequest,
 } from "@agentx/plugin-sdk";
+import { PendingInputTracker } from "./input-requests.ts";
 import { applyCodexNotification, createTurnNotificationState } from "./notifications.ts";
 import {
   buildCodexApprovalResponse,
@@ -13,8 +14,9 @@ import {
   buildCodexThreadResumeParams,
   buildCodexTurnParams,
   buildCodexUserInput,
+  extractThreadTokenTotals,
+  isForeignCodexMessage,
   isStaleCodexThreadError,
-  parseUserInputRequests,
   strField,
 } from "./protocol.ts";
 import type { CodexRpcClient, JsonRpcMessage } from "./rpc.ts";
@@ -27,19 +29,6 @@ export interface CodexSessionOptions {
   onRecycle: () => Promise<void>;
 }
 
-interface PendingQuestionBatch {
-  rpcId: string | number;
-  remainingCount: number;
-  answers: Record<string, { answers: string[] }>;
-}
-
-interface PendingUserInput {
-  batch: PendingQuestionBatch;
-  questionRefId: string;
-}
-
-let questionSeq = 0;
-
 export class CodexPersistentSession implements AgentSessionHandle {
   private readonly managed: ManagedProcess;
   private readonly rpc: CodexRpcClient;
@@ -48,7 +37,7 @@ export class CodexPersistentSession implements AgentSessionHandle {
   private readonly onRecycle: () => Promise<void>;
   private readonly eventQueue: RuntimeEvent[] = [];
   private readonly closeAbort = new AbortController();
-  private readonly pendingInputs = new Map<string, PendingUserInput>();
+  private readonly pendingInputs = new PendingInputTracker();
   private eventWaiter: (() => void) | null = null;
   private threadId: string;
   private sessionId: string;
@@ -240,15 +229,35 @@ export class CodexPersistentSession implements AgentSessionHandle {
         if (read.kind === "timeout") continue;
 
         const msg = read.msg;
-        const foreign = this.isForeignMessage(msg);
+        if (signal.aborted || this.interruptSent) {
+          if (msg.id !== undefined && msg.method) {
+            await this.handleServerRequest(msg, true, true);
+          }
+          await this.cancelActiveTurnAndSynchronize(turnStartSent);
+          return;
+        }
+        const foreign = isForeignCodexMessage(msg.params, this.threadId, this.activeTurnId);
         if (msg.id !== undefined && msg.method) {
-          await this.handleServerRequest(msg, foreign);
+          await this.handleServerRequest(msg, foreign, signal.aborted);
           if (!foreign && msg.method === "item/tool/requestUserInput") {
             notifState.sawAssistantOutput = true;
           }
           continue;
         }
-        if (foreign) continue;
+        if (foreign) {
+          // Capture pre-turn historical token totals emitted by thread/resume (same thread, prior turnId).
+          if (msg.method === "thread/tokenUsage/updated" && !notifState.turnBaselineTotals) {
+            const msgTid = strField(msg.params, "threadId");
+            if (!msgTid || msgTid === this.threadId) {
+              const totals = extractThreadTokenTotals(msg.params ?? {});
+              if (totals) {
+                notifState.turnBaselineTotals = totals;
+                this.rpc.setThreadTokenTotals(this.threadId, totals);
+              }
+            }
+          }
+          continue;
+        }
 
         const applied = applyCodexNotification(msg, notifState);
         this.lastGoal = notifState.lastGoal;
@@ -275,48 +284,26 @@ export class CodexPersistentSession implements AgentSessionHandle {
     }
   }
 
-  private isForeignMessage(msg: JsonRpcMessage): boolean {
-    const params = msg.params ?? {};
-    const msgThreadId = strField(params, "threadId") || strField(params, "conversationId");
-    if (msgThreadId && this.threadId && msgThreadId !== this.threadId) {
-      return true;
-    }
-    const turnObj = params.turn as Record<string, unknown> | undefined;
-    const msgTurnId = strField(params, "turnId") || strField(turnObj, "id");
-    if (msgTurnId && this.activeTurnId && msgTurnId !== this.activeTurnId) {
-      return true;
-    }
-    return false;
-  }
-
-  private async handleServerRequest(msg: JsonRpcMessage, foreign: boolean): Promise<void> {
+  private async handleServerRequest(
+    msg: JsonRpcMessage,
+    foreign: boolean,
+    aborted = false,
+  ): Promise<void> {
     if (msg.id === undefined || !msg.method) return;
-    const approvalResp = buildCodexApprovalResponse(msg.method, msg.params, !foreign);
+    const allow = !foreign && !aborted && !this.interruptSent && !this.closeAbort.signal.aborted;
+    const approvalResp = buildCodexApprovalResponse(msg.method, msg.params, allow);
     if (approvalResp) {
       await this.safeRespond(msg.id, approvalResp);
       return;
     }
     if (msg.method === "item/tool/requestUserInput") {
-      if (foreign) {
-        // Never leak sub-agent / foreign-thread user input requests to the main conversation.
+      if (!allow) {
+        // Never leak sub-agent / foreign-thread / canceled user input requests to the main conversation.
         await this.safeRespond(msg.id, { answers: {} });
         return;
       }
-      const parsed = parseUserInputRequests(
-        msg.params ?? {},
-        () => `codex_q_${Date.now()}_${++questionSeq}`,
-      );
-      const batch: PendingQuestionBatch = {
-        rpcId: msg.id,
-        remainingCount: parsed.length,
-        answers: {},
-      };
-      for (const item of parsed) {
-        this.pendingInputs.set(item.request.questionId, {
-          batch,
-          questionRefId: item.questionRefId,
-        });
-        this.pushEvent({ type: "input_request", request: item.request });
+      for (const request of this.pendingInputs.enqueue(msg.id, msg.params ?? {})) {
+        this.pushEvent({ type: "input_request", request });
       }
       return;
     }
@@ -356,10 +343,10 @@ export class CodexPersistentSession implements AgentSessionHandle {
       if (read.kind === "message") {
         const msg = read.msg;
         if (msg.id !== undefined && msg.method) {
-          await this.handleServerRequest(msg, true);
+          await this.handleServerRequest(msg, true, true);
           continue;
         }
-        if (this.isForeignMessage(msg)) continue;
+        if (isForeignCodexMessage(msg.params, this.threadId, this.activeTurnId)) continue;
         if (msg.method === "turn/completed" || msg.method === "thread/closed") {
           boundaryConfirmed = true;
           break;
@@ -416,23 +403,11 @@ export class CodexPersistentSession implements AgentSessionHandle {
   }
 
   async respondToInputRequest(questionId: string, answer: string): Promise<void> {
-    const pending = this.pendingInputs.get(questionId);
-    if (!pending) {
-      throw new Error(`No pending Codex input request "${questionId}"`);
-    }
     if (this.rpc.isClosed) {
       throw new Error("Codex app-server process is no longer alive");
     }
-    pending.batch.answers[pending.questionRefId] = { answers: [answer] };
-    if (pending.batch.remainingCount > 1) {
-      pending.batch.remainingCount--;
-      this.pendingInputs.delete(questionId);
-      return;
-    }
-    await this.rpc.respond(pending.batch.rpcId, {
-      answers: pending.batch.answers,
-    });
-    pending.batch.remainingCount = 0;
-    this.pendingInputs.delete(questionId);
+    await this.pendingInputs.answer(questionId, answer, (rpcId, result) =>
+      this.rpc.respond(rpcId, result),
+    );
   }
 }

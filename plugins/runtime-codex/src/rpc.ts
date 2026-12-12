@@ -1,5 +1,10 @@
 import type { ManagedProcess } from "@agentx/plugin-sdk";
-import { type TokenUsageBreakdown, ZERO_TOKEN_TOTALS } from "./parsers.ts";
+import {
+  extractThreadTokenTotals,
+  strField,
+  type TokenUsageBreakdown,
+  ZERO_TOKEN_TOTALS,
+} from "./parsers.ts";
 
 export interface JsonRpcErrorObject {
   code: number;
@@ -211,6 +216,7 @@ export class CodexRpcClient {
     signal?: AbortSignal,
     timeoutMs?: number,
   ): Promise<NotificationReadResult> {
+    if (signal?.aborted) return { kind: "aborted" };
     while (this.inbox.length === 0) {
       if (signal?.aborted) return { kind: "aborted" };
       if (this.closed) return { kind: "eof" };
@@ -271,6 +277,13 @@ export class CodexRpcClient {
     }
 
     if (msg.method) {
+      if (msg.method === "thread/tokenUsage/updated" && msg.params) {
+        const tid = strField(msg.params, "threadId");
+        if (tid && !this.threadTokenTotals.has(tid)) {
+          const totals = extractThreadTokenTotals(msg.params);
+          if (totals) this.threadTokenTotals.set(tid, totals);
+        }
+      }
       this.inbox.push(msg);
       const w = this.inboxWaiter;
       this.inboxWaiter = null;

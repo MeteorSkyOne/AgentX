@@ -167,7 +167,9 @@ export function buildCodexApprovalResponse(
     return { decision: allow ? "accept" : "decline" };
   }
   if (REVIEW_APPROVAL_METHODS.has(method)) {
-    return { decision: allow ? "approved" : "denied" };
+    return {
+      decision: allow ? "approved" : { denied: { rejection: "Inactive or foreign turn" } },
+    };
   }
   if (method === "item/permissions/requestApproval") {
     if (!allow) return { permissions: {} };
@@ -175,6 +177,24 @@ export function buildCodexApprovalResponse(
     return { permissions: requested, scope: "turn" };
   }
   return null;
+}
+
+export function isForeignCodexMessage(
+  params: Record<string, unknown> | undefined,
+  threadId: string,
+  activeTurnId: string,
+): boolean {
+  const p = params ?? {};
+  const msgThreadId = strField(p, "threadId") || strField(p, "conversationId");
+  if (msgThreadId && threadId && msgThreadId !== threadId) {
+    return true;
+  }
+  const turnObj = p.turn as Record<string, unknown> | undefined;
+  const msgTurnId = strField(p, "turnId") || strField(turnObj, "id");
+  if (msgTurnId && activeTurnId && msgTurnId !== activeTurnId) {
+    return true;
+  }
+  return false;
 }
 
 export function isStaleCodexThreadError(text: string): boolean {

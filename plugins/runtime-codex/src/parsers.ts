@@ -176,6 +176,19 @@ export interface ComputedThreadTokenUsage {
   inferredBaseline?: TokenUsageBreakdown;
 }
 
+export function extractThreadTokenTotals(
+  params: Record<string, unknown>,
+): TokenUsageBreakdown | undefined {
+  const usage =
+    (params.tokenUsage as Record<string, unknown> | undefined) ??
+    (params.token_usage as Record<string, unknown> | undefined);
+  if (!usage) return undefined;
+  return parseTokenBreakdown(
+    (usage.total as Record<string, unknown> | undefined) ??
+      (usage.totalTokenUsage as Record<string, unknown> | undefined),
+  );
+}
+
 export function computeThreadTokenUsage(
   params: Record<string, unknown>,
   fallbackModel = "",

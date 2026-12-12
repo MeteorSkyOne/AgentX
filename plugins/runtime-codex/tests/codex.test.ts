@@ -1119,7 +1119,9 @@ for await (const chunk of Bun.stdin.stream()) {
 
       expect(findResp("stale_cmd_req")).toEqual({ decision: "decline" });
       expect(findResp("foreign_perm_req")).toEqual({ permissions: {} });
-      expect(findResp("foreign_exec_req")).toEqual({ decision: "denied" });
+      expect(findResp("foreign_exec_req")).toEqual({
+        decision: { denied: { rejection: "Inactive or foreign turn" } },
+      });
       expect(findResp("valid_cmd_req")).toEqual({ decision: "accept" });
 
       // Appended systemPrompt must NEVER be injected in BOTH thread params AND turn collaborationMode
@@ -1140,6 +1142,167 @@ for await (const chunk of Bun.stdin.stream()) {
       expect(inThreadStart && inTurnCollab).toBe(false);
       expect(inThreadResume && inTurnCollab).toBe(false);
       expect(inThreadStart || inTurnCollab).toBe(true);
+    } finally {
+      await host.close();
+      for (const p of [mockScript, capturedLog]) {
+        try {
+          unlinkSync(p);
+        } catch {
+          // ignore
+        }
+      }
+    }
+  });
+
+  test("M2 Batch 1 R3 fixes: cancel immediately declines queued approvals in same stdout batch and preserves ReviewDecision schema", async () => {
+    const mockScript = join(tmpdir(), `mock-codex-r3-${Date.now()}.ts`);
+    const capturedLog = join(tmpdir(), `mock-codex-r3-${Date.now()}.log`);
+    await Bun.write(
+      mockScript,
+      `
+import { appendFileSync } from "node:fs";
+const logFile = ${JSON.stringify(capturedLog)};
+const decoder = new TextDecoder();
+let buf = "";
+
+function send(obj) {
+  process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...obj }) + "\\n");
+}
+
+for await (const chunk of Bun.stdin.stream()) {
+  buf += decoder.decode(chunk);
+  let idx;
+  while ((idx = buf.indexOf("\\n")) >= 0) {
+    const line = buf.slice(0, idx).trim();
+    buf = buf.slice(idx + 1);
+    if (!line) continue;
+    const msg = JSON.parse(line);
+
+    if (msg.id !== undefined && !msg.method) {
+      appendFileSync(logFile, JSON.stringify({ clientResp: msg }) + "\\n");
+      continue;
+    }
+
+    if (msg.method === "initialize") {
+      send({ id: msg.id, result: {} });
+    } else if (msg.method === "thread/start") {
+      send({ id: msg.id, result: { thread: { id: "thr_r3" }, model: "gpt-5.4" } });
+    } else if (msg.method === "turn/interrupt") {
+      appendFileSync(logFile, JSON.stringify({ interrupt: msg.params }) + "\\n");
+      send({ id: msg.id, result: {} });
+      // Also send a late approval request during drain before turn/completed
+      send({
+        id: "drain_cmd_req",
+        method: "item/commandExecution/requestApproval",
+        params: { threadId: "thr_r3", turnId: msg.params?.turnId, itemId: "c_drain", command: "echo late" },
+      });
+      send({
+        id: "drain_patch_req",
+        method: "applyPatchApproval",
+        params: { conversationId: "thr_r3", callId: "p_drain" },
+      });
+      send({
+        method: "turn/completed",
+        params: { threadId: "thr_r3", turn: { id: msg.params?.turnId, status: "interrupted" } },
+      });
+    } else if (msg.method === "turn/start") {
+      const turnId = "turn_r3_1";
+      send({ id: msg.id, result: { turn: { id: turnId } } });
+      // Emit turn/started, 5 deltas, AND a command approval request in ONE stdout batch!
+      const batch = [
+        { jsonrpc: "2.0", method: "turn/started", params: { threadId: "thr_r3", turn: { id: turnId } } },
+        { jsonrpc: "2.0", method: "item/agentMessage/delta", params: { threadId: "thr_r3", turnId, itemId: "m1", delta: "d1 " } },
+        { jsonrpc: "2.0", method: "item/agentMessage/delta", params: { threadId: "thr_r3", turnId, itemId: "m1", delta: "d2 " } },
+        { jsonrpc: "2.0", method: "item/agentMessage/delta", params: { threadId: "thr_r3", turnId, itemId: "m1", delta: "d3 " } },
+        { jsonrpc: "2.0", method: "item/agentMessage/delta", params: { threadId: "thr_r3", turnId, itemId: "m1", delta: "d4 " } },
+        { jsonrpc: "2.0", method: "item/agentMessage/delta", params: { threadId: "thr_r3", turnId, itemId: "m1", delta: "d5 " } },
+        {
+          jsonrpc: "2.0",
+          id: "queued_cmd_req",
+          method: "item/commandExecution/requestApproval",
+          params: { threadId: "thr_r3", turnId, itemId: "c_queued", command: "rm -rf /tmp/x" },
+        },
+      ];
+      process.stdout.write(batch.map((m) => JSON.stringify(m)).join("\\n") + "\\n");
+    }
+  }
+}
+`,
+    );
+
+    const host = createTestHost();
+    const runtimes = new Map<string, AgentRuntimeProvider>();
+    host.engine.provideHostService("runtimes", {
+      register(provider: AgentRuntimeProvider) {
+        runtimes.set(provider.kind, provider);
+        return () => {
+          runtimes.delete(provider.kind);
+        };
+      },
+      get: (k: string) => runtimes.get(k),
+      list: () => [],
+    });
+
+    host.engine.register(
+      createCodexRuntimePlugin({
+        command: process.execPath,
+        prefixArgs: ["run", mockScript],
+        interruptTimeoutMs: 250,
+      }),
+    );
+
+    try {
+      await host.start();
+      const provider = runtimes.get("codex");
+      if (!provider) throw new Error("codex provider not registered");
+
+      const s1 = await provider.startSession(makeBaseReq({ sessionKey: "r3-cancel-batch" }));
+      const ac = new AbortController();
+      const events: RuntimeEvent[] = [];
+      const p1 = s1.send({ prompt: "CANCEL_BATCH", attachments: [] }, ac.signal);
+      for await (const ev of s1.events()) {
+        events.push(ev);
+        if (ev.type === "delta" && !ac.signal.aborted) {
+          // Abort immediately upon receiving the very first delta while 4 deltas + queued_cmd_req are in inbox!
+          ac.abort();
+        }
+      }
+      await p1;
+      await Bun.sleep(40);
+
+      expect(
+        events
+          .filter((e) => e.type === "canceled" || e.type === "completed" || e.type === "failed")
+          .map((e) => e.type),
+      ).toEqual(["canceled"]);
+
+      const logEntries = (await Bun.file(capturedLog).text())
+        .trim()
+        .split("\n")
+        .filter(Boolean)
+        .map((l) => JSON.parse(l) as Record<string, unknown>);
+      const findResp = (id: string) =>
+        (
+          logEntries.find((e) => (e.clientResp as { id?: string } | undefined)?.id === id)
+            ?.clientResp as { result?: Record<string, unknown> } | undefined
+        )?.result;
+
+      expect(logEntries.some((e) => Boolean(e.interrupt))).toBe(true);
+      // Queued approval in same stdout batch MUST be declined, NEVER accepted!
+      expect(findResp("queued_cmd_req")).toEqual({ decision: "decline" });
+      expect(findResp("drain_cmd_req")).toEqual({ decision: "decline" });
+      expect(findResp("drain_patch_req")).toEqual({
+        decision: { denied: { rejection: "Inactive or foreign turn" } },
+      });
+      // No approval response anywhere may be "accept" or "approved"
+      const allDecisions = logEntries
+        .map(
+          (e) =>
+            (e.clientResp as { result?: { decision?: unknown } } | undefined)?.result?.decision,
+        )
+        .filter((d) => d !== undefined);
+      expect(allDecisions).not.toContain("accept");
+      expect(allDecisions).not.toContain("approved");
     } finally {
       await host.close();
       for (const p of [mockScript, capturedLog]) {

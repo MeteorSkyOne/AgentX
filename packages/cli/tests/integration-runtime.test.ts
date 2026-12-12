@@ -1236,4 +1236,161 @@ for await (const chunk of Bun.stdin.stream()) {
       }
     }
   });
+
+  test("M2 Batch 1 R3: Kernel cancelRun on first delta in same stdout batch declines queued command approval with zero accept", async () => {
+    const mockScript = join(tmpdir(), `mock-codex-kernel-r3-${Date.now()}.ts`);
+    const logFile = join(tmpdir(), `mock-codex-kernel-r3-${Date.now()}.log`);
+    await Bun.write(
+      mockScript,
+      `
+import { appendFileSync } from "node:fs";
+const logPath = ${JSON.stringify(logFile)};
+const decoder = new TextDecoder();
+let buf = "";
+function send(o) {
+  process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...o }) + "\\n");
+}
+for await (const chunk of Bun.stdin.stream()) {
+  buf += decoder.decode(chunk);
+  let i;
+  while ((i = buf.indexOf("\\n")) >= 0) {
+    const line = buf.slice(0, i).trim();
+    buf = buf.slice(i + 1);
+    if (!line) continue;
+    const msg = JSON.parse(line);
+    if (msg.id !== undefined && !msg.method) {
+      appendFileSync(logPath, JSON.stringify({ kind: "resp", id: msg.id, result: msg.result }) + "\\n");
+      continue;
+    }
+    if (msg.method === "initialize") {
+      send({ id: msg.id, result: {} });
+    } else if (msg.method === "thread/start") {
+      send({ id: msg.id, result: { thread: { id: "thr_kr3" }, model: "gpt-5.4" } });
+    } else if (msg.method === "turn/interrupt") {
+      appendFileSync(logPath, JSON.stringify({ kind: "interrupt", turnId: msg.params?.turnId }) + "\\n");
+      send({ id: msg.id, result: {} });
+      send({
+        id: "drain_approval",
+        method: "item/commandExecution/requestApproval",
+        params: { threadId: "thr_kr3", turnId: msg.params?.turnId, itemId: "c2", command: "echo drain" },
+      });
+      send({
+        method: "turn/completed",
+        params: { threadId: "thr_kr3", turn: { id: msg.params?.turnId, status: "interrupted" } },
+      });
+    } else if (msg.method === "turn/start") {
+      const turnId = "turn_kr3_1";
+      send({ id: msg.id, result: { turn: { id: turnId } } });
+      const batch = [
+        { jsonrpc: "2.0", method: "turn/started", params: { threadId: "thr_kr3", turn: { id: turnId } } },
+        { jsonrpc: "2.0", method: "item/agentMessage/delta", params: { threadId: "thr_kr3", turnId, itemId: "m1", delta: "a" } },
+        { jsonrpc: "2.0", method: "item/agentMessage/delta", params: { threadId: "thr_kr3", turnId, itemId: "m1", delta: "b" } },
+        { jsonrpc: "2.0", method: "item/agentMessage/delta", params: { threadId: "thr_kr3", turnId, itemId: "m1", delta: "c" } },
+        { jsonrpc: "2.0", method: "item/agentMessage/delta", params: { threadId: "thr_kr3", turnId, itemId: "m1", delta: "d" } },
+        { jsonrpc: "2.0", method: "item/agentMessage/delta", params: { threadId: "thr_kr3", turnId, itemId: "m1", delta: "e" } },
+        {
+          jsonrpc: "2.0",
+          id: "queued_approval",
+          method: "item/commandExecution/requestApproval",
+          params: { threadId: "thr_kr3", turnId, itemId: "c1", command: "echo queued" },
+        },
+      ];
+      process.stdout.write(batch.map((m) => JSON.stringify(m)).join("\\n") + "\\n");
+    }
+  }
+}
+`,
+    );
+
+    const kernel = createKernel({ dbPath: ":memory:", setupToken: "tok-kr3" });
+    kernel.engine.register(
+      createCodexRuntimePlugin({
+        command: process.execPath,
+        prefixArgs: ["run", mockScript],
+        interruptTimeoutMs: 300,
+      }),
+    );
+
+    try {
+      await kernel.start();
+      const { org, user } = await kernel.auth.setupAdmin({
+        setupToken: "tok-kr3",
+        username: "admin",
+        displayName: "Admin",
+        password: "password123",
+      });
+      const ws = kernel.chat.createWorkspace({
+        orgId: org.id,
+        name: "WS",
+        path: tmpdir(),
+        createdBy: user.id,
+      });
+      const prj = kernel.chat.createProject({
+        orgId: org.id,
+        name: "Prj",
+        workspaceId: ws.id,
+        createdBy: user.id,
+      });
+      const ch = kernel.chat.createChannel({
+        orgId: org.id,
+        projectId: prj.id,
+        type: "text",
+        name: "kr3",
+      });
+      const agent = kernel.chat.createAgent({
+        orgId: org.id,
+        kind: "codex",
+        name: "CodexKR3",
+        handle: "codexkr3",
+        configWorkspaceId: ws.id,
+      });
+      kernel.chat.setConversationMembers("channel", ch.id, [{ agentId: agent.id }]);
+
+      let canceled = false;
+      const terminals: string[] = [];
+      kernel.engine.events.subscribe("run.delta", "test-kr3", () => {
+        if (!canceled) {
+          canceled = true;
+          void kernel.orchestrator.cancelRun("channel", ch.id, agent.id);
+        }
+      });
+      for (const evt of ["run.completed", "run.canceled", "run.failed"] as const) {
+        kernel.engine.events.subscribe(evt, "test-kr3", () => {
+          terminals.push(evt);
+        });
+      }
+
+      await kernel.orchestrator.sendMessage({
+        orgId: org.id,
+        conversationType: "channel",
+        conversationId: ch.id,
+        senderId: user.id,
+        body: "GO_CANCEL_BATCH",
+      });
+      expect(await kernel.orchestrator.waitForIdle(3_000)).toBe(true);
+      await Bun.sleep(40);
+
+      expect(terminals).toEqual(["run.canceled"]);
+      const entries = (await Bun.file(logFile).text())
+        .trim()
+        .split("\n")
+        .filter(Boolean)
+        .map(
+          (l) => JSON.parse(l) as { kind: string; id?: string; result?: { decision?: unknown } },
+        );
+      expect(entries.some((e) => e.kind === "interrupt")).toBe(true);
+      expect(entries.find((e) => e.id === "queued_approval")?.result?.decision).toBe("decline");
+      expect(entries.find((e) => e.id === "drain_approval")?.result?.decision).toBe("decline");
+      expect(entries.some((e) => e.result?.decision === "accept")).toBe(false);
+    } finally {
+      await kernel.shutdown();
+      for (const p of [mockScript, logFile]) {
+        try {
+          unlinkSync(p);
+        } catch {
+          // ignore
+        }
+      }
+    }
+  });
 });
