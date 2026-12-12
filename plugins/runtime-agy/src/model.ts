@@ -31,6 +31,22 @@ function escapeRegExp(raw: string): string {
   return raw.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
+const FAILED_READ_ID_RE =
+  /^failed to read session\s+([^\s;:,)]+)(?:[\s;:,)]|$).*(?:not found|no such file|enoent|does not exist|load it with session\/load)/i;
+
+function unquoteSessionToken(raw: string): string {
+  const trimmed = raw.trim();
+  if (
+    trimmed.length >= 2 &&
+    ((trimmed.startsWith("'") && trimmed.endsWith("'")) ||
+      (trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+      (trimmed.startsWith("`") && trimmed.endsWith("`")))
+  ) {
+    return trimmed.slice(1, -1);
+  }
+  return trimmed;
+}
+
 export function isMethodNotFoundAgyError(err: unknown): boolean {
   if (!(err instanceof AgyRpcError)) return false;
   return err.code === -32601 || err.rpcMessage.toLowerCase().includes("method not found");
@@ -57,11 +73,13 @@ export function isMissingAgySessionError(err: unknown, targetSessionId?: string)
   );
   if (sessionTargetRe.test(msg)) return true;
 
-  const failedReadTargetRe = new RegExp(
-    `^failed to read session\\s+${quotedTarget}(?=$|[\\s;:,.)"'\\\`]).*(?:not found|no such file|enoent|does not exist|load it with session\\/load)`,
-    "i",
+  const failedReadMatch = FAILED_READ_ID_RE.exec(msg);
+  if (!failedReadMatch?.[1]) return false;
+  const extracted = unquoteSessionToken(failedReadMatch[1]).toLowerCase();
+  const targetLower = target.toLowerCase();
+  return (
+    extracted === targetLower || (extracted.endsWith(".") && extracted.slice(0, -1) === targetLower)
   );
-  return failedReadTargetRe.test(msg);
 }
 
 export function parseAgyContextUsage(update: AgyRecord | undefined): ContextUsage | undefined {

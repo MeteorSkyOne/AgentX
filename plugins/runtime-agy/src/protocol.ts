@@ -413,9 +413,9 @@ export function selectPermissionOption(choices: AgyPermissionChoice[], answer: s
   }
   const exact = exactMatches[0];
   if (exact) {
-    const matchedById = exact.optionId.toLowerCase() === lower;
-    if (!matchedById && isPersistentPermissionChoice(exact) && EXACT_ALLOW_ANSWERS.has(lower)) {
-      // Generic single-use affirmative wording must not silently select a persistent `allow_always` option.
+    if (isPersistentPermissionChoice(exact) && EXACT_ALLOW_ANSWERS.has(lower)) {
+      // Generic single-use affirmative wording must never approve a persistent `allow_always`
+      // option, even when the server reused a generic token like `"allow"` as its `optionId`.
       return "";
     }
     return exact.optionId;

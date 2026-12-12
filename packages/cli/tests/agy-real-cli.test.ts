@@ -141,6 +141,16 @@ for await (const chunk of Bun.stdin.stream()) {
 
     if (!method && reqId !== undefined) {
       log({ kind: "client_resp", id: reqId, result: msg.result });
+      // Handle interactive non-cancel response for KERNEL_GENERIC_ID_ALWAYS in mock:
+      if (reqId === "perm-kernel-genid" && activePromptId !== null) {
+        const pid = activePromptId;
+        activePromptId = null;
+        waitingCancelPermId = null;
+        const out = msg.result?.outcome ?? {};
+        send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "GENID=" + (out.optionId ?? out.outcome) } } } });
+        send({ jsonrpc: "2.0", id: pid, result: { stopReason: "end_turn" } });
+        continue;
+      }
       if (reqId === waitingCancelPermId) {
         waitingCancelPermId = null;
         maybeFinishCancel();
@@ -169,6 +179,8 @@ for await (const chunk of Bun.stdin.stream()) {
         send({ jsonrpc: "2.0", id: reqId, error: { code: -32603, message: "Session metadata not found" } });
       } else if (target === "other-id-err-sid") {
         send({ jsonrpc: "2.0", id: reqId, error: { code: -32603, message: "Session unrelated-sid not found" } });
+      } else if (target === "old") {
+        send({ jsonrpc: "2.0", id: reqId, error: { code: -32603, message: "Failed to read session old.2; retry, or load it with session/load" } });
       } else if (target === "mode-omit-kernel-sid") {
         sid = target;
         send({
@@ -267,6 +279,23 @@ for await (const chunk of Bun.stdin.stream()) {
             sessionId: sid,
             toolCall: { title: "KernelRaceTool" },
             options: [{ optionId: "yes1", name: "Allow", kind: "allow_once" }],
+          },
+        });
+      } else if (text === "KERNEL_GENERIC_ID_ALWAYS") {
+        activePromptId = reqId;
+        waitingCancelPermId = "perm-kernel-genid";
+        sawCancel = false;
+        send({
+          jsonrpc: "2.0",
+          id: "perm-kernel-genid",
+          method: "session/request_permission",
+          params: {
+            sessionId: sid,
+            toolCall: { title: "KernelGenIdAlwaysTool" },
+            options: [
+              { optionId: "allow", name: "Allow", kind: "allow_always" },
+              { optionId: "deny", name: "Deny", kind: "reject_once" },
+            ],
           },
         });
       } else if (text === "SHUTDOWN_HANG") {
@@ -543,8 +572,8 @@ for await (const chunk of Bun.stdin.stream()) {
         mixedSid,
       );
 
-      // 4d. R2 P1 #4: format / metadata / other-id errors MUST preserve persisted session in DB!
-      for (const nonStaleRaw of ["format-err-sid", "metadata-err-sid", "other-id-err-sid"]) {
+      // 4d. R2/R3 P1 #4 & P2: format / metadata / other-id / dotted old.2 errors MUST preserve persisted session in DB!
+      for (const nonStaleRaw of ["format-err-sid", "metadata-err-sid", "other-id-err-sid", "old"]) {
         const chKeep = kernel.chat.createChannel({
           orgId: org.id,
           projectId: prj.id,
@@ -603,6 +632,42 @@ for await (const chunk of Bun.stdin.stream()) {
       expect(
         logsAfterOmit.some((l) => l.kind === "prompt" && l.text === "MUST_NOT_RUN_KERNEL_OMIT"),
       ).toBe(false);
+
+      // 4f. R3 P1: Clicking button label "Allow" when optionId="allow" has kind="allow_always" MUST send cancelled!
+      const unsubGenIdAsk = kernel.engine.events.subscribe(
+        "run.input_request",
+        "test-agy-genid",
+        (raw) => {
+          const p = raw as {
+            questionId?: string;
+            question?: string;
+            options?: Array<{ label: string }>;
+          };
+          if (p.questionId && p.question?.includes("KernelGenIdAlwaysTool")) {
+            const firstLabel = p.options?.[0]?.label ?? "Allow";
+            void kernel.orchestrator.respondToInputRequest(
+              "channel",
+              ch.id,
+              p.questionId,
+              firstLabel,
+            );
+          }
+        },
+      );
+      await kernel.orchestrator.sendMessage({
+        orgId: org.id,
+        conversationType: "channel",
+        conversationId: ch.id,
+        senderId: user.id,
+        body: "KERNEL_GENERIC_ID_ALWAYS",
+      });
+      expect(await kernel.orchestrator.waitForIdle(5_000)).toBe(true);
+      unsubGenIdAsk();
+      expect(
+        kernel.chat
+          .listMessages("channel", ch.id)
+          .some((m) => m.senderType === "agent" && m.body === "GENID=cancelled"),
+      ).toBe(true);
 
       // 5. kernel.shutdown() force-kills unresponsive agy child immediately -> child dead, activeRuns=[], single run.canceled!
       const hangAgent = kernel.chat.createAgent({

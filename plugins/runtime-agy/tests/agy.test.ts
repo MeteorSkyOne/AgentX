@@ -169,6 +169,16 @@ describe("plugins/runtime-agy (M2 Batch 2b TDD)", () => {
       expect(selectPermissionOption(deceptiveAlways, "Allow")).toBe("");
       expect(selectPermissionOption(deceptiveAlways, "forever")).toBe("forever");
 
+      // R3 P1: Generic optionId "allow" with kind "allow_always" MUST NOT bypass generic-word protection!
+      const genericIdAlways = [
+        { optionId: "allow", name: "Allow", kind: "allow_always" },
+        { optionId: "deny", name: "Deny", kind: "reject_once" },
+      ];
+      expect(selectPermissionOption(genericIdAlways, "Allow")).toBe("");
+      expect(selectPermissionOption(genericIdAlways, "allow")).toBe("");
+      expect(selectPermissionOption(genericIdAlways, "yes")).toBe("");
+      expect(selectPermissionOption(genericIdAlways, "Deny")).toBe("deny");
+
       // R2 P1 #4: Narrow target-ID-bound missing-session matching
       const mkErr = (msg: string) => new AgyRpcError("session/resume", -32603, msg);
       expect(isMissingAgySessionError(mkErr("Session not found"), "old")).toBe(true);
@@ -198,6 +208,15 @@ describe("plugins/runtime-agy (M2 Batch 2b TDD)", () => {
           "old",
         ),
       ).toBe(false);
+      expect(
+        isMissingAgySessionError(
+          mkErr("Failed to read session old.2; retry, or load it with session/load"),
+          "old",
+        ),
+      ).toBe(false);
+      expect(isMissingAgySessionError(mkErr("Failed to read session old. Not found"), "old")).toBe(
+        true,
+      );
     } finally {
       rmSync(wsA, { recursive: true, force: true });
       rmSync(wsB, { recursive: true, force: true });
@@ -1249,6 +1268,8 @@ for await (const chunk of Bun.stdin.stream()) {
           send({ jsonrpc: "2.0", id: reqId, error: { code: -32603, message: "Session metadata not found" } });
         } else if (scenario === "other-id") {
           send({ jsonrpc: "2.0", id: reqId, error: { code: -32603, message: "Session other-id not found" } });
+        } else if (scenario === "dotted-other-id") {
+          send({ jsonrpc: "2.0", id: reqId, error: { code: -32603, message: "Failed to read session old.2; retry, or load it with session/load" } });
         } else {
           send({ jsonrpc: "2.0", id: reqId, error: { code: -32603, message: "Session old not found" } });
         }
@@ -1313,6 +1334,22 @@ for await (const chunk of Bun.stdin.stream()) {
             options: [
               { optionId: "forever", name: "Allow", kind: "allow_always" },
               { optionId: "once", name: "Allow", kind: "allow_once" },
+              { optionId: "deny", name: "Deny", kind: "reject_once" },
+            ],
+          },
+        });
+      } else if (text === "PERM_GENERIC_ID_ALWAYS") {
+        activePromptId = reqId;
+        waitingPermId = "perm-genid-" + Date.now();
+        send({
+          jsonrpc: "2.0",
+          id: waitingPermId,
+          method: "session/request_permission",
+          params: {
+            sessionId: sid,
+            toolCall: { title: "GenericIdAlwaysTool" },
+            options: [
+              { optionId: "allow", name: "Allow", kind: "allow_always" },
               { optionId: "deny", name: "Deny", kind: "reject_once" },
             ],
           },
@@ -1382,6 +1419,8 @@ for await (const chunk of Bun.stdin.stream()) {
       expect(await runPerm("PERM_ALWAYS_ONLY", "Allow Always")).toBe("OUT=forever");
       expect(await runPerm("PERM_DUP_NAMES", "Allow")).toBe("OUT=cancelled");
       expect(await runPerm("PERM_DUP_NAMES", "yes")).toBe("OUT=once");
+      expect(await runPerm("PERM_GENERIC_ID_ALWAYS", "Allow")).toBe("OUT=cancelled");
+      expect(await runPerm("PERM_GENERIC_ID_ALWAYS", "allow")).toBe("OUT=cancelled");
 
       // P1 #3 Normal control: resumed auto -> accept-edits + model m2 succeeds in accept-edits
       const sNorm = await provider.startSession(
@@ -1449,8 +1488,8 @@ for await (const chunk of Bun.stdin.stream()) {
       await pStuck;
       expect(evStuck.some((e) => e.type === "failed")).toBe(true);
 
-      // P1 #4: Non-missing format/metadata/other-id errors -> staleSession: false; exact target missing -> staleSession: true
-      for (const scenario of ["format", "metadata", "other-id"]) {
+      // P1 #4: Non-missing format/metadata/other-id/dotted-other-id errors -> staleSession: false; exact target missing -> staleSession: true
+      for (const scenario of ["format", "metadata", "other-id", "dotted-other-id"]) {
         const sNonStale = await provider.startSession(
           makeBaseReq({
             sessionKey: `r2-stale-${scenario}`,
