@@ -481,6 +481,7 @@ def main() -> None:
             crlf_file = os.path.join(alice_ws_path, "crlf.txt")
             twice_file = os.path.join(alice_ws_path, "twice.txt")
             reopen_file = os.path.join(alice_ws_path, "reopen.txt")
+            remount_file = os.path.join(alice_ws_path, "remount.txt")
             draft_file = os.path.join(alice_ws_path, "draft.txt")
             mixed_file = os.path.join(alice_ws_path, "mixed.txt")
             double_bom_file = os.path.join(alice_ws_path, "double-bom.txt")
@@ -499,6 +500,8 @@ def main() -> None:
             with open(twice_file, "wb") as fh:
                 fh.write(b"0")
             with open(reopen_file, "wb") as fh:
+                fh.write(b"0")
+            with open(remount_file, "wb") as fh:
                 fh.write(b"0")
             with open(draft_file, "wb") as fh:
                 fh.write(b"0")
@@ -745,10 +748,52 @@ def main() -> None:
             editor.fill("v2")
             page.evaluate("() => { window.__preHoldResolve(); }")
             page.wait_for_function("() => window.__preHoldDone === true", timeout=5000)
-            page.evaluate("() => { window.__restoreR2Fetch(); }")
             page.wait_for_timeout(150)
             assert page.get_by_text("Saved draft.txt", exact=True).count() == 0, (
                 "Stale Saved status displayed on unsaved v2 draft!"
+            )
+            assert editor.input_value() == "v2"
+
+            # R3 P1: remount.txt -> Save v1 (paused pre-send) -> unmount Files via # alice-secret -> remount Files -> Save v2 -> release v1 -> disk & reopen MUST be v2!
+            page.evaluate("() => { window.__preHoldTarget = 'remount.txt'; window.__preHoldResolve = null; window.__preHoldDone = false; }")
+            page.get_by_test_id("ws-entry-remount.txt").click()
+            page.wait_for_function(
+                "() => document.querySelector('[data-testid=\"ws-selected-file-path\"]')?.textContent === 'remount.txt'",
+                timeout=5000,
+            )
+            editor.fill("v1")
+            page.get_by_role("button", name="Save", exact=True).click()
+            page.wait_for_function("() => window.__preHoldResolve !== null", timeout=5000)
+            # Navigate to Chat so AppShell unmounts WorkspaceFilesView completely
+            page.get_by_role("button", name="# alice-secret").click()
+            page.get_by_test_id("workspace-files-view").wait_for(state="detached", timeout=5000)
+            # Remount Files view and save v2 to remount.txt while v1 is still paused pre-send
+            page.get_by_role("button", name="Files", exact=True).click()
+            page.get_by_test_id("workspace-files-view").wait_for(timeout=5000)
+            page.get_by_test_id("ws-entry-remount.txt").wait_for(timeout=5000)
+            page.get_by_test_id("ws-entry-remount.txt").click()
+            page.wait_for_function(
+                "() => document.querySelector('[data-testid=\"ws-selected-file-path\"]')?.textContent === 'remount.txt'",
+                timeout=5000,
+            )
+            editor.fill("v2")
+            page.get_by_role("button", name="Save", exact=True).click()
+            page.wait_for_timeout(120)
+            with open(remount_file, "rb") as fh:
+                assert fh.read() == b"0", "Remounted Files view sent v2 before queued v1!"
+            page.evaluate("() => { window.__preHoldResolve(); window.__restoreR2Fetch(); }")
+            page.get_by_text("Saved remount.txt", exact=True).wait_for(timeout=5000)
+            with open(remount_file, "rb") as fh:
+                assert fh.read() == b"v2", "An old Files view overwrote the newer save after remount!"
+            page.get_by_test_id("ws-entry-b.txt").click()
+            page.wait_for_function(
+                "() => document.querySelector('[data-testid=\"ws-selected-file-path\"]')?.textContent === 'b.txt'",
+                timeout=5000,
+            )
+            page.get_by_test_id("ws-entry-remount.txt").click()
+            page.wait_for_function(
+                "() => document.querySelector('[data-testid=\"ws-selected-file-path\"]')?.textContent === 'remount.txt'",
+                timeout=5000,
             )
             assert editor.input_value() == "v2"
 

@@ -22,6 +22,28 @@ export interface WorkspaceFilesViewProps {
 
 type ActiveTab = "files" | "search" | "git";
 
+/**
+ * Module-scoped per-(workspaceId, path) write queue so unmounting & remounting
+ * WorkspaceFilesView (e.g. navigating to Chat and back to Files) preserves
+ * strict write ordering for in-flight saves to the same file.
+ */
+const workspaceFileSaveQueues = new Map<string, Promise<void>>();
+
+function enqueueFileWrite<T>(key: string, send: () => Promise<T>): Promise<T> {
+  const prev = workspaceFileSaveQueues.get(key) ?? Promise.resolve();
+  const result = prev.then(send);
+  const tail = result.then(
+    () => {},
+    () => {},
+  );
+  workspaceFileSaveQueues.set(key, tail);
+  return result.finally(() => {
+    if (workspaceFileSaveQueues.get(key) === tail) {
+      workspaceFileSaveQueues.delete(key);
+    }
+  });
+}
+
 export function WorkspaceFilesView({ token, projectId }: WorkspaceFilesViewProps) {
   const client = useMemo(
     () => createWorkspaceFilesClient("/api/plugins/workspace-files", token),
@@ -44,23 +66,7 @@ export function WorkspaceFilesView({ token, projectId }: WorkspaceFilesViewProps
     seq: 0,
   });
   const editRevisionRef = useRef(0);
-  const saveQueuesRef = useRef<Map<string, Promise<void>>>(new Map());
   const treeSeqRef = useRef(0);
-
-  const enqueueFileWrite = useCallback(<T,>(key: string, send: () => Promise<T>): Promise<T> => {
-    const prev = saveQueuesRef.current.get(key) ?? Promise.resolve();
-    const result = prev.then(send);
-    const tail = result.then(
-      () => {},
-      () => {},
-    );
-    saveQueuesRef.current.set(key, tail);
-    return result.finally(() => {
-      if (saveQueuesRef.current.get(key) === tail) {
-        saveQueuesRef.current.delete(key);
-      }
-    });
-  }, []);
 
   const [searchQuery, setSearchQuery] = useState("");
   const [searchMode, setSearchMode] = useState<"content" | "files">("content");
@@ -181,7 +187,7 @@ export function WorkspaceFilesView({ token, projectId }: WorkspaceFilesViewProps
         : prev,
     );
     setStatusMessage(`Saved ${updated.path}`);
-  }, [client, enqueueFileWrite, workspace, selectedFile, draftContent]);
+  }, [client, workspace, selectedFile, draftContent]);
 
   const loadGit = useCallback(
     async (wsId: string) => {
