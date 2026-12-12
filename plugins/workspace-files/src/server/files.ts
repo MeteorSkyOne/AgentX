@@ -176,9 +176,8 @@ export function writeWorkspaceFile(
   }
   const target = resolveWritableTarget(rootReal, rawRelPath, { createParents: true });
   const written = writeRegularFileBytesSafely(target.fullPath, bytes);
-  const effectiveHasBom = Boolean(options.hasBom || content.startsWith("\uFEFF"));
-  const cleanContent = content.startsWith("\uFEFF") ? content.slice(1) : content;
-  const effectiveLineEnding = options.lineEnding ?? detectLineEnding(cleanContent);
+  const effectiveHasBom = Boolean(options.hasBom);
+  const effectiveLineEnding = options.lineEnding ?? detectLineEnding(content);
   return {
     workspaceId,
     path: target.relPath,
@@ -187,11 +186,11 @@ export function writeWorkspaceFile(
     modifiedAt: written.modifiedAt,
     contentType: inferContentType(target.relPath, false),
     isBinary: false,
-    editable: true,
+    editable: effectiveLineEnding !== "mixed",
     encoding: "utf-8",
     hasBom: effectiveHasBom,
     lineEnding: effectiveLineEnding,
-    content: cleanContent,
+    content,
   };
 }
 

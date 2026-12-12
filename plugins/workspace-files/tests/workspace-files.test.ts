@@ -781,6 +781,63 @@ describe("@agentx/plugin-workspace-files (North Star #1 TDD)", () => {
         readFileSync(join(wsDir, "crlf.txt")).equals(Buffer.from("line1X\r\nline2\r\n", "utf8")),
       ).toBe(true);
 
+      // --- R2 P2: Mixed CRLF/LF is read-only & BOM followed by leading U+FEFF body is lossless ---
+      const mixedBytes = Buffer.from("a\r\nb\nc\r\n", "utf8");
+      writeFileSync(join(wsDir, "mixed.txt"), mixedBytes);
+      const mixedRes = await app.request(
+        "/api/plugins/workspace-files/workspaces/ws_r1/files?path=mixed.txt",
+      );
+      expect(mixedRes.status).toBe(200);
+      const mixedBody = (await mixedRes.json()) as WorkspaceFileResponse;
+      expect(mixedBody.editable).toBe(false);
+      expect(mixedBody.encoding).toBe("utf-8");
+      expect(mixedBody.lineEnding).toBe("mixed");
+      expect(readFileSync(join(wsDir, "mixed.txt")).equals(mixedBytes)).toBe(true);
+
+      const doubleBomBytes = Buffer.from([0xef, 0xbb, 0xbf, 0xef, 0xbb, 0xbf, 0x61, 0x0a]);
+      writeFileSync(join(wsDir, "double-bom.txt"), doubleBomBytes);
+      const doubleBomRes = await app.request(
+        "/api/plugins/workspace-files/workspaces/ws_r1/files?path=double-bom.txt",
+      );
+      expect(doubleBomRes.status).toBe(200);
+      const doubleBomBody = (await doubleBomRes.json()) as WorkspaceFileResponse;
+      expect(doubleBomBody.editable).toBe(true);
+      expect(doubleBomBody.hasBom).toBe(true);
+      expect(doubleBomBody.content).toBe("\uFEFFa\n");
+      const doubleBomSave1 = await app.request(
+        "/api/plugins/workspace-files/workspaces/ws_r1/files",
+        {
+          method: "PUT",
+          headers,
+          body: JSON.stringify({
+            path: "double-bom.txt",
+            content: doubleBomBody.content,
+            hasBom: doubleBomBody.hasBom,
+            lineEnding: doubleBomBody.lineEnding,
+          }),
+        },
+      );
+      expect(doubleBomSave1.status).toBe(200);
+      const doubleBomSaved1 = (await doubleBomSave1.json()) as WorkspaceFileResponse;
+      expect(doubleBomSaved1.hasBom).toBe(true);
+      expect(doubleBomSaved1.content).toBe("\uFEFFa\n");
+      expect(readFileSync(join(wsDir, "double-bom.txt")).equals(doubleBomBytes)).toBe(true);
+      const doubleBomSave2 = await app.request(
+        "/api/plugins/workspace-files/workspaces/ws_r1/files",
+        {
+          method: "PUT",
+          headers,
+          body: JSON.stringify({
+            path: "double-bom.txt",
+            content: doubleBomSaved1.content,
+            hasBom: doubleBomSaved1.hasBom,
+            lineEnding: doubleBomSaved1.lineEnding,
+          }),
+        },
+      );
+      expect(doubleBomSave2.status).toBe(200);
+      expect(readFileSync(join(wsDir, "double-bom.txt")).equals(doubleBomBytes)).toBe(true);
+
       // --- P2: Git literal pathspecs ([id].tsx MUST NOT match i.tsx!) ---
       const bracketDiffRes = await app.request(
         `/api/plugins/workspace-files/workspaces/ws_r1/git/diff?path=${encodeURIComponent("pages/[id].tsx")}`,

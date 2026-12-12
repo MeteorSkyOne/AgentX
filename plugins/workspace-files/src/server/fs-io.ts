@@ -18,13 +18,18 @@ export interface DecodedWorkspaceText {
 export function detectLineEnding(text: string): WorkspaceLineEnding {
   let crlf = 0;
   let bareLf = 0;
+  let bareCr = 0;
   for (let i = 0; i < text.length; i++) {
-    if (text.charCodeAt(i) === 0x0a) {
+    const ch = text.charCodeAt(i);
+    if (ch === 0x0a) {
       if (i > 0 && text.charCodeAt(i - 1) === 0x0d) crlf += 1;
       else bareLf += 1;
+    } else if (ch === 0x0d && text.charCodeAt(i + 1) !== 0x0a) {
+      bareCr += 1;
     }
   }
-  return crlf > 0 && bareLf === 0 ? "crlf" : "lf";
+  if ((crlf > 0 && bareLf > 0) || bareCr > 0) return "mixed";
+  return crlf > 0 ? "crlf" : "lf";
 }
 
 /**
@@ -52,25 +57,26 @@ export function decodeWorkspaceFileBytes(
   }
   const hasBom = bytes.length >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf;
   const content = hasBom && decoded.startsWith("\uFEFF") ? decoded.slice(1) : decoded;
+  const lineEnding = detectLineEnding(content);
   return {
-    editable: true,
+    editable: lineEnding !== "mixed",
     encoding: "utf-8",
     hasBom,
-    lineEnding: detectLineEnding(content),
+    lineEnding,
     content,
   };
 }
 
 /**
  * Serializes UTF-8 text while optionally restoring original CRLF line endings and UTF-8 BOM.
+ * `hasBom` is strictly independent of `content` so bodies starting with U+FEFF are never stripped.
  */
 export function encodeWorkspaceFileBytes(
   content: string,
   options: { hasBom?: boolean; lineEnding?: WorkspaceLineEnding } = {},
 ): Buffer {
   const normalized = options.lineEnding === "crlf" ? content.replace(/\r?\n/g, "\r\n") : content;
-  const withBom =
-    options.hasBom && !normalized.startsWith("\uFEFF") ? `\uFEFF${normalized}` : normalized;
+  const withBom = options.hasBom ? `\uFEFF${normalized}` : normalized;
   return Buffer.from(withBom, "utf8");
 }
 

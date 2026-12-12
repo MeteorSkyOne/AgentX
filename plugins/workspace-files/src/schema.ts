@@ -26,7 +26,7 @@ export type WorkspaceTreeResponse = z.infer<typeof WorkspaceTreeResponseSchema>;
 export const WorkspaceFileEncodingSchema = z.enum(["utf-8", "binary", "unsupported"]);
 export type WorkspaceFileEncoding = z.infer<typeof WorkspaceFileEncodingSchema>;
 
-export const WorkspaceLineEndingSchema = z.enum(["lf", "crlf"]);
+export const WorkspaceLineEndingSchema = z.enum(["lf", "crlf", "mixed"]);
 export type WorkspaceLineEnding = z.infer<typeof WorkspaceLineEndingSchema>;
 
 export const WorkspaceFileResponseSchema = z.object({

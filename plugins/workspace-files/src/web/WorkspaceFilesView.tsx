@@ -8,7 +8,11 @@ import type {
   WorkspaceTreeEntry,
 } from "../schema.ts";
 import { createWorkspaceFilesClient } from "./client.ts";
-import { WorkspaceGitPanel, WorkspaceSearchPanel } from "./WorkspacePanels.tsx";
+import {
+  WorkspaceFileEditorPane,
+  WorkspaceGitPanel,
+  WorkspaceSearchPanel,
+} from "./WorkspacePanels.tsx";
 
 export interface WorkspaceFilesViewProps {
   token?: string | null;
@@ -39,7 +43,24 @@ export function WorkspaceFilesView({ token, projectId }: WorkspaceFilesViewProps
     path: "",
     seq: 0,
   });
+  const editRevisionRef = useRef(0);
+  const saveQueuesRef = useRef<Map<string, Promise<void>>>(new Map());
   const treeSeqRef = useRef(0);
+
+  const enqueueFileWrite = useCallback(<T,>(key: string, send: () => Promise<T>): Promise<T> => {
+    const prev = saveQueuesRef.current.get(key) ?? Promise.resolve();
+    const result = prev.then(send);
+    const tail = result.then(
+      () => {},
+      () => {},
+    );
+    saveQueuesRef.current.set(key, tail);
+    return result.finally(() => {
+      if (saveQueuesRef.current.get(key) === tail) {
+        saveQueuesRef.current.delete(key);
+      }
+    });
+  }, []);
 
   const [searchQuery, setSearchQuery] = useState("");
   const [searchMode, setSearchMode] = useState<"content" | "files">("content");
@@ -74,6 +95,7 @@ export function WorkspaceFilesView({ token, projectId }: WorkspaceFilesViewProps
     async (wsId: string, relPath: string) => {
       const reqSeq = activeSelectionRef.current.seq + 1;
       activeSelectionRef.current = { workspaceId: wsId, path: relPath, seq: reqSeq };
+      editRevisionRef.current += 1;
       setLoadingFilePath(relPath);
       setSelectedFile(null);
       setDraftContent("");
@@ -95,6 +117,7 @@ export function WorkspaceFilesView({ token, projectId }: WorkspaceFilesViewProps
       }
       const data = await res.json();
       if (!isCurrent()) return;
+      editRevisionRef.current += 1;
       setLoadingFilePath(null);
       setSelectedFile(data);
       setDraftContent(data.editable ? data.content : "");
@@ -109,6 +132,7 @@ export function WorkspaceFilesView({ token, projectId }: WorkspaceFilesViewProps
     const saveHasBom = selectedFile.hasBom;
     const saveLineEnding = selectedFile.lineEnding;
     const saveSeq = activeSelectionRef.current.seq;
+    const saveEditRev = editRevisionRef.current;
     const saveContent = draftContent;
     if (
       activeSelectionRef.current.workspaceId !== saveWsId ||
@@ -116,27 +140,35 @@ export function WorkspaceFilesView({ token, projectId }: WorkspaceFilesViewProps
     ) {
       return;
     }
-    const isSameSelection = () => {
+    const isCurrentDraft = () => {
       const cur = activeSelectionRef.current;
-      return cur.seq === saveSeq && cur.workspaceId === saveWsId && cur.path === savePath;
+      return (
+        cur.seq === saveSeq &&
+        cur.workspaceId === saveWsId &&
+        cur.path === savePath &&
+        editRevisionRef.current === saveEditRev
+      );
     };
-    const res = await client.workspaces[":workspaceId"].files.$put({
-      param: { workspaceId: saveWsId },
-      json: {
-        path: savePath,
-        content: saveContent,
-        hasBom: saveHasBom,
-        lineEnding: saveLineEnding,
-      },
-    });
+    const fileKey = `${saveWsId}\0${savePath}`;
+    const res = await enqueueFileWrite(fileKey, () =>
+      client.workspaces[":workspaceId"].files.$put({
+        param: { workspaceId: saveWsId },
+        json: {
+          path: savePath,
+          content: saveContent,
+          hasBom: saveHasBom,
+          lineEnding: saveLineEnding,
+        },
+      }),
+    );
     if (!res.ok) {
-      if (isSameSelection()) {
+      if (isCurrentDraft()) {
         setErrorMessage(`Save failed (${res.status})`);
       }
       return;
     }
     const updated = await res.json();
-    if (!isSameSelection()) return;
+    if (!isCurrentDraft()) return;
     setSelectedFile((prev) =>
       prev && prev.path === updated.path
         ? {
@@ -149,7 +181,7 @@ export function WorkspaceFilesView({ token, projectId }: WorkspaceFilesViewProps
         : prev,
     );
     setStatusMessage(`Saved ${updated.path}`);
-  }, [client, workspace, selectedFile, draftContent]);
+  }, [client, enqueueFileWrite, workspace, selectedFile, draftContent]);
 
   const loadGit = useCallback(
     async (wsId: string) => {
@@ -178,6 +210,7 @@ export function WorkspaceFilesView({ token, projectId }: WorkspaceFilesViewProps
       path: "",
       seq: activeSelectionRef.current.seq + 1,
     };
+    editRevisionRef.current += 1;
     treeSeqRef.current += 1;
     setWorkspace(null);
     setEntries([]);
@@ -318,51 +351,17 @@ export function WorkspaceFilesView({ token, projectId }: WorkspaceFilesViewProps
             </div>
           </div>
 
-          <div
-            style={{
-              border: "1px solid #e5e7eb",
-              borderRadius: 6,
-              padding: 12,
-              display: "flex",
-              flexDirection: "column",
-              gap: 8,
+          <WorkspaceFileEditorPane
+            selectedFile={selectedFile}
+            loadingFilePath={loadingFilePath}
+            draftContent={draftContent}
+            onDraftChange={(next) => {
+              editRevisionRef.current += 1;
+              setDraftContent(next);
+              setStatusMessage(null);
             }}
-          >
-            {selectedFile ? (
-              <>
-                <div
-                  style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}
-                >
-                  <strong data-testid="ws-selected-file-path">{selectedFile.path}</strong>
-                  {selectedFile.editable ? (
-                    <button type="button" onClick={() => void handleSave()}>
-                      Save
-                    </button>
-                  ) : null}
-                </div>
-                {selectedFile.isBinary ? (
-                  <div data-testid="ws-file-readonly" style={{ color: "#6b7280" }}>
-                    Binary file ({selectedFile.size} bytes)
-                  </div>
-                ) : !selectedFile.editable ? (
-                  <div data-testid="ws-file-readonly" style={{ color: "#6b7280" }}>
-                    Unsupported text encoding (not valid UTF-8); file is read-only (
-                    {selectedFile.size} bytes)
-                  </div>
-                ) : (
-                  <textarea
-                    value={draftContent}
-                    onChange={(e) => setDraftContent(e.target.value)}
-                    style={{ flex: 1, fontFamily: "monospace", fontSize: 12, minHeight: 240 }}
-                  />
-                )}
-              </>
-            ) : loadingFilePath ? (
-              <div style={{ color: "#6b7280" }}>Loading {loadingFilePath}…</div>
-            ) : (
-              <div style={{ color: "#6b7280" }}>Select a file to inspect or edit.</div>
-            )}
-          </div>
+            onSave={() => void handleSave()}
+          />
         </div>
       ) : null}
 

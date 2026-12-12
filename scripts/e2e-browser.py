@@ -479,6 +479,11 @@ def main() -> None:
             bom_file = os.path.join(alice_ws_path, "bom.txt")
             latin1_file = os.path.join(alice_ws_path, "latin1.txt")
             crlf_file = os.path.join(alice_ws_path, "crlf.txt")
+            twice_file = os.path.join(alice_ws_path, "twice.txt")
+            reopen_file = os.path.join(alice_ws_path, "reopen.txt")
+            draft_file = os.path.join(alice_ws_path, "draft.txt")
+            mixed_file = os.path.join(alice_ws_path, "mixed.txt")
+            double_bom_file = os.path.join(alice_ws_path, "double-bom.txt")
             with open(sample_file, "w", encoding="utf-8") as fh:
                 fh.write("initial-e2e-content\n")
             with open(a_file, "wb") as fh:
@@ -491,6 +496,16 @@ def main() -> None:
                 fh.write(b"caf\xe9\n")
             with open(crlf_file, "wb") as fh:
                 fh.write(b"line1\r\nline2\r\n")
+            with open(twice_file, "wb") as fh:
+                fh.write(b"0")
+            with open(reopen_file, "wb") as fh:
+                fh.write(b"0")
+            with open(draft_file, "wb") as fh:
+                fh.write(b"0")
+            with open(mixed_file, "wb") as fh:
+                fh.write(b"a\r\nb\nc\r\n")
+            with open(double_bom_file, "wb") as fh:
+                fh.write(b"\xef\xbb\xbf\xef\xbb\xbfa\n")
 
             page.get_by_role("button", name="Files", exact=True).click()
             page.get_by_test_id("workspace-files-view").wait_for(timeout=5000)
@@ -620,9 +635,153 @@ def main() -> None:
             with open(crlf_file, "rb") as fh:
                 assert fh.read() == b"line1X\r\nline2\r\n", "CRLF line endings were converted to LF on Save!"
 
+            # Batch 4a R2 P1: Pre-send delayed PUT serialization for same-file consecutive saves, reopen-save, and stale Saved guard
+            page.evaluate(
+                """
+                () => {
+                  const origFetch = window.fetch.bind(window);
+                  window.__preHoldTarget = null;
+                  window.__preHoldResolve = null;
+                  window.__preHoldDone = false;
+                  window.__restoreR2Fetch = () => { window.fetch = origFetch; };
+                  window.fetch = async (input, init) => {
+                    const url = typeof input === 'string' ? input : input.url;
+                    const method = (init?.method || (typeof input !== 'string' ? input.method : 'GET') || 'GET').toUpperCase();
+                    if (method === 'PUT' && url.includes('/api/plugins/workspace-files/workspaces/') && url.endsWith('/files')) {
+                      const bodyText = typeof init?.body === 'string' ? init.body : '';
+                      if (window.__preHoldTarget && bodyText.includes(`"path":"${window.__preHoldTarget}"`)) {
+                        window.__preHoldTarget = null;
+                        await new Promise((resolve) => { window.__preHoldResolve = resolve; });
+                        const res = await origFetch(input, init);
+                        window.__preHoldDone = true;
+                        return res;
+                      }
+                    }
+                    return origFetch(input, init);
+                  };
+                }
+                """
+            )
+
+            # R2 Scenario 1: twice.txt -> edit v1 & Save (paused pre-send) -> edit v2 & Save -> release v1 -> disk & reopen MUST be v2
+            page.evaluate("() => { window.__preHoldTarget = 'twice.txt'; window.__preHoldResolve = null; window.__preHoldDone = false; }")
+            page.get_by_test_id("ws-entry-twice.txt").click()
+            page.wait_for_function(
+                "() => document.querySelector('[data-testid=\"ws-selected-file-path\"]')?.textContent === 'twice.txt'",
+                timeout=5000,
+            )
+            editor.fill("v1")
+            page.get_by_role("button", name="Save", exact=True).click()
+            page.wait_for_function("() => window.__preHoldResolve !== null", timeout=5000)
+            editor.fill("v2")
+            page.get_by_role("button", name="Save", exact=True).click()
+            page.wait_for_timeout(120)
+            with open(twice_file, "rb") as fh:
+                assert fh.read() == b"0", "Second PUT jumped ahead of queued first PUT!"
+            page.evaluate("() => { window.__preHoldResolve(); }")
+            page.get_by_text("Saved twice.txt", exact=True).wait_for(timeout=5000)
+            with open(twice_file, "rb") as fh:
+                assert fh.read() == b"v2", "Earlier PUT overwrote newer v2 on twice.txt!"
+            page.get_by_test_id("ws-entry-b.txt").click()
+            page.wait_for_function(
+                "() => document.querySelector('[data-testid=\"ws-selected-file-path\"]')?.textContent === 'b.txt'",
+                timeout=5000,
+            )
+            page.get_by_test_id("ws-entry-twice.txt").click()
+            page.wait_for_function(
+                "() => document.querySelector('[data-testid=\"ws-selected-file-path\"]')?.textContent === 'twice.txt'",
+                timeout=5000,
+            )
+            assert editor.input_value() == "v2"
+
+            # R2 Scenario 2: reopen.txt -> Save v1 (paused pre-send) -> switch to b.txt -> reopen -> Save v2 -> release v1 -> disk & reopen MUST be v2
+            page.evaluate("() => { window.__preHoldTarget = 'reopen.txt'; window.__preHoldResolve = null; window.__preHoldDone = false; }")
+            page.get_by_test_id("ws-entry-reopen.txt").click()
+            page.wait_for_function(
+                "() => document.querySelector('[data-testid=\"ws-selected-file-path\"]')?.textContent === 'reopen.txt'",
+                timeout=5000,
+            )
+            editor.fill("v1")
+            page.get_by_role("button", name="Save", exact=True).click()
+            page.wait_for_function("() => window.__preHoldResolve !== null", timeout=5000)
+            page.get_by_test_id("ws-entry-b.txt").click()
+            page.wait_for_function(
+                "() => document.querySelector('[data-testid=\"ws-selected-file-path\"]')?.textContent === 'b.txt'",
+                timeout=5000,
+            )
+            page.get_by_test_id("ws-entry-reopen.txt").click()
+            page.wait_for_function(
+                "() => document.querySelector('[data-testid=\"ws-selected-file-path\"]')?.textContent === 'reopen.txt'",
+                timeout=5000,
+            )
+            editor.fill("v2")
+            page.get_by_role("button", name="Save", exact=True).click()
+            page.evaluate("() => { window.__preHoldResolve(); }")
+            page.get_by_text("Saved reopen.txt", exact=True).wait_for(timeout=5000)
+            with open(reopen_file, "rb") as fh:
+                assert fh.read() == b"v2", "Switch+reopen earlier PUT overwrote newer v2!"
+            page.get_by_test_id("ws-entry-b.txt").click()
+            page.wait_for_function(
+                "() => document.querySelector('[data-testid=\"ws-selected-file-path\"]')?.textContent === 'b.txt'",
+                timeout=5000,
+            )
+            page.get_by_test_id("ws-entry-reopen.txt").click()
+            page.wait_for_function(
+                "() => document.querySelector('[data-testid=\"ws-selected-file-path\"]')?.textContent === 'reopen.txt'",
+                timeout=5000,
+            )
+            assert editor.input_value() == "v2"
+
+            # R2 Scenario 3: draft.txt -> Save v1 (paused) -> edit to v2 without saving -> release v1 -> MUST NOT display stale Saved!
+            page.evaluate("() => { window.__preHoldTarget = 'draft.txt'; window.__preHoldResolve = null; window.__preHoldDone = false; }")
+            page.get_by_test_id("ws-entry-draft.txt").click()
+            page.wait_for_function(
+                "() => document.querySelector('[data-testid=\"ws-selected-file-path\"]')?.textContent === 'draft.txt'",
+                timeout=5000,
+            )
+            editor.fill("v1")
+            page.get_by_role("button", name="Save", exact=True).click()
+            page.wait_for_function("() => window.__preHoldResolve !== null", timeout=5000)
+            editor.fill("v2")
+            page.evaluate("() => { window.__preHoldResolve(); }")
+            page.wait_for_function("() => window.__preHoldDone === true", timeout=5000)
+            page.evaluate("() => { window.__restoreR2Fetch(); }")
+            page.wait_for_timeout(150)
+            assert page.get_by_text("Saved draft.txt", exact=True).count() == 0, (
+                "Stale Saved status displayed on unsaved v2 draft!"
+            )
+            assert editor.input_value() == "v2"
+
+            # R2 P2: Mixed CRLF/LF read-only & BOM followed by leading U+FEFF lossless double-save
+            page.get_by_test_id("ws-entry-mixed.txt").click()
+            page.wait_for_function(
+                "() => document.querySelector('[data-testid=\"ws-selected-file-path\"]')?.textContent === 'mixed.txt'",
+                timeout=5000,
+            )
+            page.get_by_test_id("ws-file-readonly").wait_for(timeout=5000)
+            assert "Mixed line endings" in page.get_by_test_id("ws-file-readonly").inner_text()
+            assert page.get_by_role("button", name="Save", exact=True).count() == 0
+            assert editor.count() == 0
+            with open(mixed_file, "rb") as fh:
+                assert fh.read() == b"a\r\nb\nc\r\n"
+
+            page.get_by_test_id("ws-entry-double-bom.txt").click()
+            page.wait_for_function(
+                "() => document.querySelector('[data-testid=\"ws-selected-file-path\"]')?.textContent === 'double-bom.txt'",
+                timeout=5000,
+            )
+            page.get_by_role("button", name="Save", exact=True).click()
+            page.get_by_text("Saved double-bom.txt", exact=True).wait_for(timeout=5000)
+            with open(double_bom_file, "rb") as fh:
+                assert fh.read() == b"\xef\xbb\xbf\xef\xbb\xbfa\n", "Leading U+FEFF body char lost on first Save!"
+            page.get_by_role("button", name="Save", exact=True).click()
+            page.wait_for_timeout(150)
+            with open(double_bom_file, "rb") as fh:
+                assert fh.read() == b"\xef\xbb\xbf\xef\xbb\xbfa\n", "Leading U+FEFF body char lost on second Save!"
+
             page.get_by_role("button", name="Git", exact=True).click()
             page.get_by_text("This workspace is not a Git repository.", exact=True).wait_for(timeout=5000)
-            print("[e2e] M2 Batch 4a PASSED: Workspace Files plugin UI slot + save/open race + BOM/Latin-1/CRLF + Git")
+            print("[e2e] M2 Batch 4a PASSED: Workspace Files UI + save/open/consecutive races + BOM/double-BOM/Latin-1/CRLF/mixed + Git")
 
             browser.close()
 
