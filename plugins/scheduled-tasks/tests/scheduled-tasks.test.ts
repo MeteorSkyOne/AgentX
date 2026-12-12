@@ -68,6 +68,9 @@ function createHarness(options: {
     conversationId: string;
     body: string;
     metadata?: Record<string, unknown>;
+    replyMetadata?: Record<string, unknown>;
+    targetAgentIds?: readonly string[];
+    freshContext?: boolean;
   }> = [];
 
   const chatStub: ChatServiceContract = {
@@ -175,6 +178,10 @@ function createHarness(options: {
         conversationType: input.conversationType,
         conversationId: input.conversationId,
         body: input.body,
+        metadata: input.metadata,
+        replyMetadata: input.replyMetadata,
+        targetAgentIds: input.targetAgentIds,
+        freshContext: input.freshContext,
       });
       return {
         id,
@@ -186,12 +193,24 @@ function createHarness(options: {
         kind: "text",
         body: input.body,
         content: {},
-        metadata: {},
+        metadata: input.metadata ?? {},
         attachments: [],
         replyToId: null,
         createdAt: now,
         updatedAt: now,
       } satisfies Message;
+    },
+    dispatchMessage: async (input) => {
+      const message = await orchestratorStub.sendMessage(input);
+      const targetAgentIds = [...(input.targetAgentIds ?? [])];
+      return {
+        message,
+        targetAgentIds,
+        completion: Promise.resolve(
+          targetAgentIds.map((agentId) => ({ agentId, status: "completed" as const })),
+        ),
+        cancel: async () => {},
+      };
     },
     waitForIdle: async () => true,
   };
@@ -330,28 +349,24 @@ describe("@agentx/plugin-scheduled-tasks (North Star #1 TDD)", () => {
     };
 
     const activeUser: { current: User | null } = { current: null };
-    const { host, app, plugin, getScheduler, sentMessages, sessionResets, threads } = createHarness(
-      {
-        workspaces: [wsA, wsB],
-        projects: [projA],
-        channels: [chText, chForum],
-        agents: [agentA],
-        membersByConv: {
-          "channel:ch_text": [{ agent: agentA, runWorkspaceId: wsA.id }],
-          "channel:ch_forum": [{ agent: agentA, runWorkspaceId: wsA.id }],
-        },
-        orgsByUser: {
-          usr_owner: [
-            { id: "org_a", name: "Org A", role: "owner", createdAt: now, updatedAt: now },
-          ],
-          usr_member: [
-            { id: "org_a", name: "Org A", role: "member", createdAt: now, updatedAt: now },
-          ],
-          usr_bob: [{ id: "org_b", name: "Org B", role: "owner", createdAt: now, updatedAt: now }],
-        },
-        activeUser,
+    const { host, app, plugin, getScheduler, sentMessages, threads } = createHarness({
+      workspaces: [wsA, wsB],
+      projects: [projA],
+      channels: [chText, chForum],
+      agents: [agentA],
+      membersByConv: {
+        "channel:ch_text": [{ agent: agentA, runWorkspaceId: wsA.id }],
+        "channel:ch_forum": [{ agent: agentA, runWorkspaceId: wsA.id }],
       },
-    );
+      orgsByUser: {
+        usr_owner: [{ id: "org_a", name: "Org A", role: "owner", createdAt: now, updatedAt: now }],
+        usr_member: [
+          { id: "org_a", name: "Org A", role: "member", createdAt: now, updatedAt: now },
+        ],
+        usr_bob: [{ id: "org_b", name: "Org B", role: "owner", createdAt: now, updatedAt: now }],
+      },
+      activeUser,
+    });
     const jsonHeaders = { "content-type": "application/json" };
 
     try {
@@ -419,7 +434,7 @@ describe("@agentx/plugin-scheduled-tasks (North Star #1 TDD)", () => {
       );
       expect(memberEscalation.status).toBe(403);
 
-      // Run agent_prompt manually -> resets session (freshContext) + posts scheduled message with metadata
+      // Run agent_prompt manually -> dispatches with freshContext + explicit targetAgentIds + pre-creation metadata without mutating prompt
       const runAgentRes = await app.request(
         `/api/plugins/scheduled-tasks/tasks/${agentTask.id}/run`,
         {
@@ -428,15 +443,17 @@ describe("@agentx/plugin-scheduled-tasks (North Star #1 TDD)", () => {
       );
       expect(runAgentRes.status).toBe(200);
       await getScheduler()?.waitForActiveRuns();
-      expect(sessionResets.length).toBe(1);
       expect(sentMessages.length).toBe(1);
-      expect(sentMessages[0]?.body).toBe("@fakebot Summarize progress");
+      expect(sentMessages[0]?.body).toBe("Summarize progress");
+      expect(sentMessages[0]?.targetAgentIds).toEqual([agentA.id]);
+      expect(sentMessages[0]?.freshContext).toBe(true);
       expect(sentMessages[0]?.metadata).toMatchObject({
         scheduled: true,
         scheduledTaskId: agentTask.id,
         scheduledFreshContext: true,
         suppressNotifications: true,
       });
+      expect(sentMessages[0]?.replyMetadata).toEqual({ suppressNotifications: true });
 
       // Forum post task creates a new thread and records threadId + messageId
       const forumTaskRes = await app.request("/api/plugins/scheduled-tasks/projects/prj_a/tasks", {

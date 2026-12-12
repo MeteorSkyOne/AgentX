@@ -1,6 +1,8 @@
 import type { PluginEngine } from "@agentx/core";
 import { type ConversationType, IdPrefix, type Message, newId } from "@agentx/protocol";
 import type { ResolvedConversationMember } from "./chat-records.ts";
+import type { DispatchedAgentRunResult } from "./orchestrator-helpers.ts";
+import type { TurnExecutionOptions } from "./orchestrator-runner.ts";
 
 export class QueuedPromptNotFoundError extends Error {
   constructor(queueId: string) {
@@ -16,11 +18,20 @@ export class QueuedPromptNotSteerableError extends Error {
   }
 }
 
+export interface RunDispatchExtra {
+  options?: TurnExecutionOptions;
+  dispatchSignal?: AbortSignal;
+  onSettled?: (result: DispatchedAgentRunResult) => void;
+}
+
 export interface QueuedPrompt {
   queueId: string;
   key: string;
   message: Message;
   member: ResolvedConversationMember;
+  options?: TurnExecutionOptions;
+  dispatchSignal?: AbortSignal;
+  onSettled?: (result: DispatchedAgentRunResult) => void;
   createdAt: number;
   steering: boolean;
   canSteerNotifiedRunId: string | null;
@@ -83,12 +94,16 @@ export class PromptQueueManager {
     member: ResolvedConversationMember,
     canSteer: boolean,
     activeRunId?: string,
+    extra?: RunDispatchExtra,
   ): QueuedPrompt {
     const item: QueuedPrompt = {
       queueId: newId(IdPrefix.queue),
       key,
       message,
       member,
+      options: extra?.options,
+      dispatchSignal: extra?.dispatchSignal,
+      onSettled: extra?.onSettled,
       createdAt: Date.now(),
       steering: false,
       canSteerNotifiedRunId: canSteer && activeRunId ? activeRunId : null,
@@ -207,11 +222,34 @@ export class PromptQueueManager {
   }
 
   completeSteer(queueId: string): boolean {
-    return this.removeById(queueId, "steered") !== undefined;
+    const removed = this.removeById(queueId, "steered");
+    if (!removed) return false;
+    removed.onSettled?.({ agentId: removed.member.agent.id, status: "completed" });
+    return true;
   }
 
   removeUncertainSteer(queueId: string): boolean {
-    return this.removeById(queueId, "canceled") !== undefined;
+    const removed = this.removeById(queueId, "canceled");
+    if (!removed) return false;
+    removed.onSettled?.({
+      agentId: removed.member.agent.id,
+      status: "canceled",
+      error: "Steer outcome uncertain",
+    });
+    return true;
+  }
+
+  cancelById(queueId: string, reason: string): boolean {
+    const item = this.byId.get(queueId);
+    if (!item || item.steering) return false;
+    const removed = this.removeById(queueId, "canceled");
+    if (!removed) return false;
+    removed.onSettled?.({
+      agentId: removed.member.agent.id,
+      status: "canceled",
+      error: reason,
+    });
+    return true;
   }
 
   deleteById(
@@ -234,6 +272,11 @@ export class PromptQueueManager {
     }
     const removed = this.removeById(item.queueId, "canceled");
     if (!removed) throw new QueuedPromptNotFoundError(queueId);
+    removed.onSettled?.({
+      agentId: removed.member.agent.id,
+      status: "canceled",
+      error: "Queued prompt deleted",
+    });
     return removed;
   }
 
@@ -257,6 +300,11 @@ export class PromptQueueManager {
     }
     for (const item of removed) {
       this.emitRemoved(item, status);
+      item.onSettled?.({
+        agentId: item.member.agent.id,
+        status: "canceled",
+        error: "Queued prompt canceled",
+      });
     }
     return removed.length;
   }
@@ -272,6 +320,11 @@ export class PromptQueueManager {
     }
     for (const item of removed) {
       this.emitRemoved(item, status);
+      item.onSettled?.({
+        agentId: item.member.agent.id,
+        status: "canceled",
+        error: "Queued prompt canceled",
+      });
     }
     return removed.length;
   }

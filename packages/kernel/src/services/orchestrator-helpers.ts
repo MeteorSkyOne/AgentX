@@ -24,6 +24,25 @@ export interface SendMessageInput {
   senderId: string;
   body: string;
   replyToId?: string | null;
+  metadata?: Record<string, unknown>;
+  replyMetadata?: Record<string, unknown>;
+  targetAgentIds?: readonly string[];
+  freshContext?: boolean;
+  skipCommands?: boolean;
+}
+
+export interface DispatchedAgentRunResult {
+  agentId: string;
+  status: "completed" | "canceled" | "failed";
+  replyMessageId?: string;
+  error?: string;
+}
+
+export interface DispatchedMessageHandle {
+  message: Message;
+  targetAgentIds: string[];
+  completion: Promise<DispatchedAgentRunResult[]>;
+  cancel(reason?: string): Promise<void>;
 }
 
 export interface PendingInputRequestView {
@@ -67,6 +86,7 @@ export interface ActiveRun extends ActiveRunView {
   recycledForSteerRecovery?: boolean;
   terminalEmitted: boolean;
   terminalStatus?: "completed" | "canceled" | "failed";
+  terminalError?: string;
   completedMessageId?: string;
   completedBody?: string;
   interruptPromise?: Promise<void>;
@@ -348,7 +368,12 @@ export async function runTrackedAgentExecution(params: {
   member: ResolvedConversationMember;
   options?: TurnExecutionOptions;
   externalAbortSignal?: AbortSignal;
-}): Promise<{ status: "completed" | "canceled" | "failed"; messageId?: string; body: string }> {
+}): Promise<{
+  status: "completed" | "canceled" | "failed";
+  messageId?: string;
+  body: string;
+  error?: string;
+}> {
   const {
     engine,
     chat,
@@ -367,7 +392,13 @@ export async function runTrackedAgentExecution(params: {
   const { runId } = activeRun;
   activeRuns.set(key, activeRun);
   const onExternalAbort = () => {
-    void interruptActiveRun(activeRun, "Team canceled");
+    const reason =
+      externalAbortSignal?.reason instanceof Error
+        ? externalAbortSignal.reason.message
+        : typeof externalAbortSignal?.reason === "string" && externalAbortSignal.reason
+          ? externalAbortSignal.reason
+          : "Run canceled";
+    void interruptActiveRun(activeRun, reason);
   };
   if (externalAbortSignal) {
     if (externalAbortSignal.aborted) onExternalAbort();
@@ -390,6 +421,7 @@ export async function runTrackedAgentExecution(params: {
       status,
       messageId: activeRun.completedMessageId,
       body: activeRun.completedBody ?? "",
+      error: activeRun.terminalError,
     };
   } finally {
     externalAbortSignal?.removeEventListener("abort", onExternalAbort);

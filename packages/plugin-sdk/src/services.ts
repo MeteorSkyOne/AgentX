@@ -139,10 +139,32 @@ export interface OrchestratorSendMessageInputContract {
   senderId: string;
   body: string;
   replyToId?: string | null;
+  metadata?: Record<string, unknown>;
+  replyMetadata?: Record<string, unknown>;
+  targetAgentIds?: readonly string[];
+  freshContext?: boolean;
+  skipCommands?: boolean;
+}
+
+export interface DispatchedAgentRunResultContract {
+  agentId: string;
+  status: "completed" | "canceled" | "failed";
+  replyMessageId?: string;
+  error?: string;
+}
+
+export interface DispatchedMessageHandleContract {
+  message: Message;
+  targetAgentIds: string[];
+  completion: Promise<DispatchedAgentRunResultContract[]>;
+  cancel(reason?: string): Promise<void>;
 }
 
 export interface OrchestratorServiceContract {
   sendMessage(input: OrchestratorSendMessageInputContract): Promise<Message>;
+  dispatchMessage?(
+    input: OrchestratorSendMessageInputContract,
+  ): Promise<DispatchedMessageHandleContract>;
   waitForIdle(timeoutMs?: number): Promise<boolean>;
 }
 

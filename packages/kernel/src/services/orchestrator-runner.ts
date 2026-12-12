@@ -35,6 +35,8 @@ export interface TurnExecutionOptions {
   runtimeContext?: string;
   team?: TeamMetadata;
   resolveCompletionTeam?: (body: string) => TeamMetadata | undefined;
+  freshContext?: boolean;
+  replyMetadata?: Record<string, unknown>;
 }
 
 export async function runAgentTurn(
@@ -66,6 +68,10 @@ export async function runAgentTurn(
         : eventType === "run.canceled"
           ? "canceled"
           : "failed";
+    if (eventType === "run.failed") {
+      activeRun.terminalError =
+        typeof extra.error === "string" && extra.error ? extra.error : "Agent run failed";
+    }
     await engine.events.emit(eventType, {
       ...scope,
       runId,
@@ -110,10 +116,24 @@ export async function runAgentTurn(
       ...(runTeam ? { team: runTeam } : {}),
     });
 
-    const savedSession = isDbClosed()
-      ? null
-      : chat.getAgentSession(agent.id, message.conversationType, message.conversationId);
-    let previousSessionId = savedSession?.providerSessionId || undefined;
+    let previousSessionId: string | undefined;
+    if (options.freshContext) {
+      if (!isDbClosed()) {
+        chat.upsertAgentSession({
+          agentId: agent.id,
+          conversationType: message.conversationType,
+          conversationId: message.conversationId,
+          providerSessionId: "",
+          status: "idle",
+        });
+      }
+      previousSessionId = undefined;
+    } else {
+      const savedSession = isDbClosed()
+        ? null
+        : chat.getAgentSession(agent.id, message.conversationType, message.conversationId);
+      previousSessionId = savedSession?.providerSessionId || undefined;
+    }
 
     for (let attempt = 0; attempt < 2; attempt++) {
       const retryFreshSession = await executeSessionAttempt({
@@ -131,6 +151,7 @@ export async function runAgentTurn(
         systemPrompt: promptCtx.systemPrompt,
         runTeam,
         resolveCompletionTeam: options.resolveCompletionTeam,
+        replyMetadata: options.replyMetadata,
         previousSessionId,
         allowStaleRetry: attempt === 0 && Boolean(previousSessionId),
         emitTerminalOnce,
@@ -197,6 +218,7 @@ async function executeSessionAttempt(params: {
   systemPrompt: string;
   runTeam?: TeamMetadata;
   resolveCompletionTeam?: (body: string) => TeamMetadata | undefined;
+  replyMetadata?: Record<string, unknown>;
   previousSessionId?: string;
   allowStaleRetry: boolean;
   emitTerminalOnce: TerminalEmitter;
@@ -216,6 +238,7 @@ async function executeSessionAttempt(params: {
     systemPrompt,
     runTeam,
     resolveCompletionTeam,
+    replyMetadata,
     previousSessionId,
     allowStaleRetry,
     emitTerminalOnce,
@@ -310,6 +333,7 @@ async function executeSessionAttempt(params: {
           body: finalBody,
           replyToId: message.id,
           metadata: {
+            ...(replyMetadata ?? {}),
             runId,
             usage: ev.usage,
             goal: ev.goal ?? acc.lastGoal,

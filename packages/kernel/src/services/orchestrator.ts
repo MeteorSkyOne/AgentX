@@ -13,13 +13,15 @@ import {
   BackgroundTaskCoordinator,
   type BackgroundTaskDeps,
 } from "./orchestrator-background-tasks.ts";
-import { dispatchIncomingMessage } from "./orchestrator-events.ts";
+import { dispatchIncomingMessage, launchManagedRun } from "./orchestrator-events.ts";
 import {
   type ActiveRun,
   type ActiveRunView,
   buildActiveRunViews,
   buildPendingInputRequestViews,
   cancelRunTargets,
+  type DispatchedAgentRunResult,
+  type DispatchedMessageHandle,
   type PendingInputRequestView,
   type PendingQuestion,
   runKey,
@@ -32,6 +34,7 @@ import {
   QueuedPromptNotFoundError,
   QueuedPromptNotSteerableError,
   type QueuedPromptView,
+  type RunDispatchExtra,
 } from "./orchestrator-queue.ts";
 import type { TurnExecutionOptions } from "./orchestrator-runner.ts";
 import {
@@ -45,6 +48,8 @@ import type { CommandRegistry, RuntimeRegistry } from "./registries.ts";
 
 export {
   type ActiveRunView,
+  type DispatchedAgentRunResult,
+  type DispatchedMessageHandle,
   type PendingInputRequestView,
   QueuedPromptNotFoundError,
   QueuedPromptNotSteerableError,
@@ -135,6 +140,10 @@ export class OrchestratorService {
   }
 
   sendMessage(input: SendMessageInput): Promise<Message> {
+    return this.dispatchMessage(input).then((handle) => handle.message);
+  }
+
+  dispatchMessage(input: SendMessageInput): Promise<DispatchedMessageHandle> {
     return dispatchIncomingMessage({
       engine: this.engine,
       chat: this.chat,
@@ -153,7 +162,8 @@ export class OrchestratorService {
       },
       onReleaseSlot: (k) => this.releaseRunSlot(k),
       executeRun: (k, msg, member, opts, sig) => this.executeAgentRun(k, msg, member, opts, sig),
-      enqueueExternal: (msg, member) => this.enqueueExternal(msg, member),
+      enqueueExternal: (msg, member, extra) => this.enqueueExternal(msg, member, extra),
+      cancelQueuedPrompt: (qid, reason) => this.queue.cancelById(qid, reason),
       onDirectDelivery: (msgId) => this.queue.recordDeliveredMessage(msgId),
       input,
     });
@@ -250,9 +260,8 @@ export class OrchestratorService {
     agentId: string,
     taskId: string,
   ): Promise<BackgroundTaskOutput> {
-    const d = this.bgTaskDeps();
     return this.backgroundTaskCoordinator.readOutput(
-      d,
+      this.bgTaskDeps(),
       type,
       id,
       agentId,
@@ -267,9 +276,8 @@ export class OrchestratorService {
     agentId: string,
     taskId: string,
   ): Promise<void> {
-    const d = this.bgTaskDeps();
     return this.backgroundTaskCoordinator.stop(
-      d,
+      this.bgTaskDeps(),
       type,
       id,
       agentId,
@@ -365,41 +373,49 @@ export class OrchestratorService {
       return;
     }
     this.lastTerminalStatus.delete(key);
-    this.startRun(key, next.message, next.member);
+    this.startRun(key, next.message, next.member, {
+      options: next.options,
+      dispatchSignal: next.dispatchSignal,
+      onSettled: next.onSettled,
+    });
   }
 
-  private enqueueExternal(message: Message, member: ResolvedConversationMember): boolean {
+  private enqueueExternal(
+    message: Message,
+    member: ResolvedConversationMember,
+    extra?: RunDispatchExtra,
+  ): { deliveredDirectly: boolean; queueId?: string } {
     const key = runKey(message.conversationType, message.conversationId, member.agent.id);
     if (this.isSlotOccupied(key) || this.queue.hasItems(key)) {
       const activeRun = this.activeRuns.get(key);
       const canSteer = isMessageSteerable(message, activeRun, this.shuttingDown);
-      this.queue.enqueue(key, message, member, canSteer, activeRun?.runId);
-      return false;
+      const item = this.queue.enqueue(key, message, member, canSteer, activeRun?.runId, extra);
+      return { deliveredDirectly: false, queueId: item.queueId };
     }
-    this.startRun(key, message, member);
-    return true;
+    this.startRun(key, message, member, extra);
+    return { deliveredDirectly: true };
   }
 
-  private startRun(key: string, message: Message, member: ResolvedConversationMember): void {
-    this.lastTerminalStatus.delete(key);
-    this.queue.recordDeliveredMessage(message.id);
-    let effectiveStatus: "completed" | "canceled" | "failed" = "failed";
-    const task = this.executeAgentRun(key, message, member)
-      .then((res) => {
-        effectiveStatus = res.status;
-      })
-      .finally(() => {
-        this.inFlightPromises.delete(task);
-        if (this.shuttingDown) return;
-        this.lastTerminalStatus.set(key, effectiveStatus);
-        if ((this.inFlightSteers.get(key) ?? 0) > 0) return;
-        if (effectiveStatus === "failed") {
-          this.settleRunSlotAfterFailure(key);
-          return;
-        }
-        this.releaseRunSlot(key);
-      });
-    this.inFlightPromises.add(task);
+  private startRun(
+    key: string,
+    message: Message,
+    member: ResolvedConversationMember,
+    extra?: RunDispatchExtra,
+  ): void {
+    launchManagedRun({
+      key,
+      message,
+      member,
+      extra,
+      isShuttingDown: () => this.shuttingDown,
+      inFlightPromises: this.inFlightPromises,
+      lastTerminalStatus: this.lastTerminalStatus,
+      inFlightSteers: this.inFlightSteers,
+      recordDeliveredMessage: (msgId) => this.queue.recordDeliveredMessage(msgId),
+      executeAgentRun: (k, msg, mem, opts, sig) => this.executeAgentRun(k, msg, mem, opts, sig),
+      onReleaseSlot: (k) => this.releaseRunSlot(k),
+      onSettleFailure: (k) => this.settleRunSlotAfterFailure(k),
+    });
   }
 
   private executeAgentRun(
@@ -408,7 +424,12 @@ export class OrchestratorService {
     member: ResolvedConversationMember,
     options?: TurnExecutionOptions,
     externalAbortSignal?: AbortSignal,
-  ): Promise<{ status: "completed" | "canceled" | "failed"; messageId?: string; body: string }> {
+  ): Promise<{
+    status: "completed" | "canceled" | "failed";
+    messageId?: string;
+    body: string;
+    error?: string;
+  }> {
     return runTrackedAgentExecution({
       engine: this.engine,
       chat: this.chat,

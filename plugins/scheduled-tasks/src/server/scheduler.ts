@@ -352,9 +352,10 @@ export class ScheduledTaskScheduler {
           signal,
           nowMs: this.now(),
         });
+        status = outcome.status;
         messageId = outcome.messageId;
         threadId = outcome.threadId;
-        status = "completed";
+        error = outcome.error;
       }
     } catch (err) {
       status = "failed";

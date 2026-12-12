@@ -13,12 +13,15 @@ import type { ChatService } from "./chat.ts";
 import type { ResolvedConversationMember } from "./chat-records.ts";
 import {
   type ActiveRun,
+  type DispatchedAgentRunResult,
+  type DispatchedMessageHandle,
   dispatchSlashCommand,
   isAgentEnabled,
   type PendingQuestion,
   type SendMessageInput,
   selectTargetMembers,
 } from "./orchestrator-helpers.ts";
+import type { RunDispatchExtra } from "./orchestrator-queue.ts";
 import type { TurnExecutionOptions } from "./orchestrator-runner.ts";
 import { launchDiscussTeam, type TeamCoordinator } from "./orchestrator-team-coordinator.ts";
 import { parseDiscussCommand } from "./orchestrator-team-protocol.ts";
@@ -157,11 +160,21 @@ export async function dispatchIncomingMessage(params: {
     member: ResolvedConversationMember,
     opts?: TurnExecutionOptions,
     sig?: AbortSignal,
-  ) => Promise<{ status: "completed" | "canceled" | "failed"; messageId?: string; body: string }>;
-  enqueueExternal: (message: Message, member: ResolvedConversationMember) => boolean;
+  ) => Promise<{
+    status: "completed" | "canceled" | "failed";
+    messageId?: string;
+    body: string;
+    error?: string;
+  }>;
+  enqueueExternal: (
+    message: Message,
+    member: ResolvedConversationMember,
+    extra?: RunDispatchExtra,
+  ) => { deliveredDirectly: boolean; queueId?: string };
+  cancelQueuedPrompt: (queueId: string, reason: string) => boolean;
   onDirectDelivery: (messageId: string) => void;
   input: SendMessageInput;
-}): Promise<Message> {
+}): Promise<DispatchedMessageHandle> {
   const { engine, chat, input } = params;
   if (params.isShuttingDown()) {
     throw new Error("Orchestrator is shutting down; refusing new message");
@@ -175,36 +188,52 @@ export async function dispatchIncomingMessage(params: {
     body: input.body,
   });
 
-  const discuss = parseDiscussCommand(beforeSend.body);
-  if (discuss.isDiscuss) {
-    return launchDiscussTeam({
-      engine,
-      chat,
-      teamCoordinator: params.teamCoordinator,
-      inFlightPromises: params.inFlightPromises,
-      shutdownSignal: params.shutdownSignal,
-      isShuttingDown: params.isShuttingDown,
-      isSlotBusy: params.isTeamSlotBusy,
-      onBeforeStart: params.onBeforeTeamStart,
-      onReleaseSlot: params.onReleaseSlot,
-      executeRun: params.executeRun,
-      input,
-      targetHandles: discuss.targetHandles,
-      prompt: discuss.prompt,
-      startsOnNewLine: discuss.startsOnNewLine,
-    });
-  }
+  const skipCommands = Boolean(input.skipCommands || input.targetAgentIds !== undefined);
+  if (!skipCommands) {
+    const discuss = parseDiscussCommand(beforeSend.body);
+    if (discuss.isDiscuss) {
+      const msg = await launchDiscussTeam({
+        engine,
+        chat,
+        teamCoordinator: params.teamCoordinator,
+        inFlightPromises: params.inFlightPromises,
+        shutdownSignal: params.shutdownSignal,
+        isShuttingDown: params.isShuttingDown,
+        isSlotBusy: params.isTeamSlotBusy,
+        onBeforeStart: params.onBeforeTeamStart,
+        onReleaseSlot: params.onReleaseSlot,
+        executeRun: params.executeRun,
+        input,
+        targetHandles: discuss.targetHandles,
+        prompt: discuss.prompt,
+        startsOnNewLine: discuss.startsOnNewLine,
+      });
+      return {
+        message: msg,
+        targetAgentIds: [],
+        completion: Promise.resolve([]),
+        cancel: async () => {},
+      };
+    }
 
-  const trimmed = beforeSend.body.trim();
-  if (trimmed.startsWith("/")) {
-    const cmdResult = await dispatchSlashCommand({
-      engine,
-      chat,
-      commands: params.commands,
-      input,
-      trimmed,
-    });
-    if (cmdResult) return cmdResult;
+    const trimmed = beforeSend.body.trim();
+    if (trimmed.startsWith("/")) {
+      const cmdResult = await dispatchSlashCommand({
+        engine,
+        chat,
+        commands: params.commands,
+        input,
+        trimmed,
+      });
+      if (cmdResult) {
+        return {
+          message: cmdResult,
+          targetAgentIds: [],
+          completion: Promise.resolve([]),
+          cancel: async () => {},
+        };
+      }
+    }
   }
 
   const message = chat.createMessage({
@@ -215,16 +244,147 @@ export async function dispatchIncomingMessage(params: {
     senderId: input.senderId,
     body: beforeSend.body,
     replyToId: input.replyToId ?? null,
+    metadata: input.metadata,
   });
   const { orgId, conversationType, conversationId } = message;
   await engine.events.emit("message.created", { orgId, conversationType, conversationId, message });
+
   const members = chat
     .resolveConversationMembers(conversationType, conversationId)
     .filter((m) => isAgentEnabled(m.agent));
+
+  let targets: ResolvedConversationMember[];
+  if (input.targetAgentIds !== undefined) {
+    const byId = new Map(members.map((m) => [m.agent.id, m]));
+    const seen = new Set<string>();
+    targets = [];
+    for (const aid of input.targetAgentIds) {
+      if (seen.has(aid)) continue;
+      seen.add(aid);
+      const found = byId.get(aid);
+      if (found) targets.push(found);
+    }
+  } else {
+    targets = selectTargetMembers(members, beforeSend.body);
+  }
+
+  const turnOptions: TurnExecutionOptions | undefined =
+    input.freshContext || input.replyMetadata
+      ? {
+          ...(input.freshContext ? { freshContext: true } : {}),
+          ...(input.replyMetadata ? { replyMetadata: { ...input.replyMetadata } } : {}),
+        }
+      : undefined;
+
+  const dispatchAbort = new AbortController();
+  const queuedIds: string[] = [];
+  const targetPromises: Promise<DispatchedAgentRunResult>[] = [];
   let deliveredDirectly = false;
-  for (const member of selectTargetMembers(members, beforeSend.body)) {
-    if (params.enqueueExternal(message, member)) deliveredDirectly = true;
+
+  for (const member of targets) {
+    let settle!: (result: DispatchedAgentRunResult) => void;
+    let settled = false;
+    const p = new Promise<DispatchedAgentRunResult>((resolve) => {
+      settle = (res) => {
+        if (settled) return;
+        settled = true;
+        resolve(res);
+      };
+    });
+    targetPromises.push(p);
+
+    const enq = params.enqueueExternal(message, member, {
+      options: turnOptions,
+      dispatchSignal: dispatchAbort.signal,
+      onSettled: settle,
+    });
+    if (enq.deliveredDirectly) deliveredDirectly = true;
+    if (enq.queueId) queuedIds.push(enq.queueId);
   }
   if (deliveredDirectly) params.onDirectDelivery(message.id);
-  return message;
+
+  const completion = Promise.all(targetPromises);
+  const cancel = async (reason = "Dispatch canceled"): Promise<void> => {
+    if (!dispatchAbort.signal.aborted) {
+      dispatchAbort.abort(new Error(reason));
+    }
+    for (const qid of queuedIds) {
+      params.cancelQueuedPrompt(qid, reason);
+    }
+    await Promise.race([completion, Bun.sleep(1_000)]);
+  };
+
+  return {
+    message,
+    targetAgentIds: targets.map((m) => m.agent.id),
+    completion,
+    cancel,
+  };
+}
+
+export function launchManagedRun(params: {
+  key: string;
+  message: Message;
+  member: ResolvedConversationMember;
+  extra?: RunDispatchExtra;
+  isShuttingDown: () => boolean;
+  inFlightPromises: Set<Promise<void>>;
+  lastTerminalStatus: Map<string, "completed" | "canceled" | "failed">;
+  inFlightSteers: Map<string, number>;
+  recordDeliveredMessage: (messageId: string) => void;
+  executeAgentRun: (
+    key: string,
+    message: Message,
+    member: ResolvedConversationMember,
+    options?: TurnExecutionOptions,
+    externalAbortSignal?: AbortSignal,
+  ) => Promise<{
+    status: "completed" | "canceled" | "failed";
+    messageId?: string;
+    body: string;
+    error?: string;
+  }>;
+  onReleaseSlot: (key: string) => void;
+  onSettleFailure: (key: string) => void;
+}): void {
+  const { key, message, member, extra } = params;
+  if (extra?.dispatchSignal?.aborted) {
+    const reason =
+      extra.dispatchSignal.reason instanceof Error
+        ? extra.dispatchSignal.reason.message
+        : "Run canceled";
+    extra.onSettled?.({ agentId: member.agent.id, status: "canceled", error: reason });
+    if (!params.isShuttingDown()) params.onReleaseSlot(key);
+    return;
+  }
+  params.lastTerminalStatus.delete(key);
+  params.recordDeliveredMessage(message.id);
+  let effectiveStatus: "completed" | "canceled" | "failed" = "failed";
+  let replyMessageId: string | undefined;
+  let runError: string | undefined;
+  const task = params
+    .executeAgentRun(key, message, member, extra?.options, extra?.dispatchSignal)
+    .then((res) => {
+      effectiveStatus = res.status;
+      replyMessageId = res.messageId;
+      runError = res.error;
+    })
+    .finally(() => {
+      params.inFlightPromises.delete(task);
+      extra?.onSettled?.({
+        agentId: member.agent.id,
+        status: effectiveStatus,
+        replyMessageId,
+        error: runError,
+      });
+      if (params.isShuttingDown()) return;
+      params.lastTerminalStatus.set(key, effectiveStatus);
+      if ((params.inFlightSteers.get(key) ?? 0) > 0) return;
+      if (effectiveStatus === "failed") {
+        params.onSettleFailure(key);
+        return;
+      }
+      params.onReleaseSlot(key);
+    });
+  params.inFlightPromises.add(task);
 }
