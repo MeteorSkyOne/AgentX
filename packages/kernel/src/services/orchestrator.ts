@@ -5,6 +5,9 @@ import type { ResolvedConversationMember } from "./chat-records.ts";
 import {
   type ActiveRun,
   type ActiveRunView,
+  buildActiveRunViews,
+  buildPendingInputRequestViews,
+  dispatchSlashCommand,
   isAgentEnabled,
   type PendingInputRequestView,
   type PendingQuestion,
@@ -13,15 +16,17 @@ import {
   selectTargetMembers,
 } from "./orchestrator-helpers.ts";
 import {
-  isQueuedPromptSteerable,
   PromptQueueManager,
-  performDeleteQueuedPrompt,
-  performSteerQueuedPrompt,
   QueuedPromptNotFoundError,
   QueuedPromptNotSteerableError,
   type QueuedPromptView,
 } from "./orchestrator-queue.ts";
 import { runAgentTurn } from "./orchestrator-runner.ts";
+import {
+  isQueuedPromptSteerable,
+  performDeleteQueuedPrompt,
+  performSteerQueuedPrompt,
+} from "./orchestrator-steer.ts";
 import type { CommandRegistry, RuntimeRegistry } from "./registries.ts";
 
 export {
@@ -42,8 +47,12 @@ export class OrchestratorService {
   private readonly activeRuns = new Map<string, ActiveRun>();
   private readonly queue: PromptQueueManager;
   private readonly lastTerminalStatus = new Map<string, "completed" | "canceled" | "failed">();
+  private readonly inFlightSteers = new Map<string, number>();
   private readonly pendingQuestions = new Map<string, PendingQuestion>();
   private readonly inFlightPromises = new Set<Promise<void>>();
+  private readonly shutdownAbort = new AbortController();
+  private readonly steerTimeoutMs: number;
+  private readonly steerGraceAfterRunEndMs: number;
   private shuttingDown = false;
   private dbClosed = false;
 
@@ -52,11 +61,15 @@ export class OrchestratorService {
     chat: ChatService;
     runtimes: RuntimeRegistry;
     commands: CommandRegistry;
+    steerTimeoutMs?: number;
+    steerGraceAfterRunEndMs?: number;
   }) {
     this.engine = deps.engine;
     this.chat = deps.chat;
     this.runtimes = deps.runtimes;
     this.commands = deps.commands;
+    this.steerTimeoutMs = deps.steerTimeoutMs ?? 10_000;
+    this.steerGraceAfterRunEndMs = deps.steerGraceAfterRunEndMs ?? 500;
     this.queue = new PromptQueueManager(deps.engine);
   }
 
@@ -68,6 +81,9 @@ export class OrchestratorService {
   /** Stops accepting new runs and cancels queued prompts while letting active runs drain. */
   quiesce(): void {
     this.shuttingDown = true;
+    if (!this.shutdownAbort.signal.aborted) {
+      this.shutdownAbort.abort(new Error("Orchestrator shutting down"));
+    }
     this.lastTerminalStatus.clear();
     this.queue.clearAll("canceled");
   }
@@ -104,7 +120,13 @@ export class OrchestratorService {
 
     const trimmed = beforeSend.body.trim();
     if (trimmed.startsWith("/")) {
-      const cmdResult = await this.tryDispatchCommand(input, trimmed);
+      const cmdResult = await dispatchSlashCommand({
+        engine: this.engine,
+        chat: this.chat,
+        commands: this.commands,
+        input,
+        trimmed,
+      });
       if (cmdResult) return cmdResult;
     }
 
@@ -131,55 +153,21 @@ export class OrchestratorService {
 
     const targets = selectTargetMembers(members, beforeSend.body);
     for (const member of targets) {
-      this.enqueueOrDispatch(message, member);
+      this.enqueueExternal(message, member);
     }
 
     return message;
   }
 
   listActiveRuns(conversationType: ConversationType, conversationId: string): ActiveRunView[] {
-    const result: ActiveRunView[] = [];
-    for (const run of this.activeRuns.values()) {
-      if (run.conversationType === conversationType && run.conversationId === conversationId) {
-        result.push({
-          runId: run.runId,
-          agentId: run.agentId,
-          conversationType: run.conversationType,
-          conversationId: run.conversationId,
-          text: run.text,
-          thinking: run.thinking,
-          process: [...run.process],
-          goal: run.goal,
-          plan: run.plan,
-        });
-      }
-    }
-    return result;
+    return buildActiveRunViews(this.activeRuns, conversationType, conversationId);
   }
 
   listPendingInputRequests(
     conversationType: ConversationType,
     conversationId: string,
   ): PendingInputRequestView[] {
-    const result: PendingInputRequestView[] = [];
-    for (const pending of this.pendingQuestions.values()) {
-      if (
-        pending.conversationType === conversationType &&
-        pending.conversationId === conversationId
-      ) {
-        result.push({
-          questionId: pending.questionId,
-          runId: pending.runId,
-          agentId: pending.agentId,
-          conversationType: pending.conversationType,
-          conversationId: pending.conversationId,
-          question: pending.question,
-          options: pending.options,
-          createdAt: pending.createdAt,
-        });
-      }
-    }
-    return result;
+    return buildPendingInputRequestViews(this.pendingQuestions, conversationType, conversationId);
   }
 
   listQueuedPrompts(
@@ -196,16 +184,45 @@ export class OrchestratorService {
     conversationId: string,
     queueId: string,
   ): Promise<void> {
-    await performSteerQueuedPrompt({
+    const keyHint = this.queue
+      .list(conversationType, conversationId, () => false)
+      .find((q) => q.queueId === queueId.trim());
+    const trackedKey = keyHint
+      ? runKey(conversationType, conversationId, keyHint.agentId)
+      : undefined;
+    if (trackedKey) {
+      this.inFlightSteers.set(trackedKey, (this.inFlightSteers.get(trackedKey) ?? 0) + 1);
+    }
+
+    const steerTask = performSteerQueuedPrompt({
       engine: this.engine,
       queue: this.queue,
       activeRuns: this.activeRuns,
       isShuttingDown: () => this.shuttingDown,
-      onSettled: (key) => this.settleQueueAfterSteer(key),
+      shutdownSignal: this.shutdownAbort.signal,
+      steerTimeoutMs: this.steerTimeoutMs,
+      steerGraceAfterRunEndMs: this.steerGraceAfterRunEndMs,
       conversationType,
       conversationId,
       queueId,
     });
+
+    const settledTracker = steerTask.then(
+      () => {},
+      () => {},
+    );
+    this.inFlightPromises.add(settledTracker);
+    try {
+      await steerTask;
+    } finally {
+      if (trackedKey) {
+        const nextCount = (this.inFlightSteers.get(trackedKey) ?? 1) - 1;
+        if (nextCount <= 0) this.inFlightSteers.delete(trackedKey);
+        else this.inFlightSteers.set(trackedKey, nextCount);
+        this.settleQueueAfterSteer(trackedKey);
+      }
+      this.inFlightPromises.delete(settledTracker);
+    }
   }
 
   async deleteQueuedPrompt(
@@ -258,17 +275,25 @@ export class OrchestratorService {
     conversationId: string,
     agentId?: string,
   ): Promise<number> {
-    let canceled = 0;
-    for (const [key, run] of this.activeRuns.entries()) {
-      if (!key.startsWith(`${conversationType}:${conversationId}:`)) continue;
-      if (agentId && run.agentId !== agentId) continue;
+    // Snapshot ONLY runs already active when cancel is invoked so newly-dispatched queued runs
+    // started during an async interrupt() never get swept into the same cancel call.
+    const targets = Array.from(this.activeRuns.values()).filter(
+      (run) =>
+        run.conversationType === conversationType &&
+        run.conversationId === conversationId &&
+        (!agentId || run.agentId === agentId),
+    );
+    const interrupts: Promise<void>[] = [];
+    for (const run of targets) {
       run.abortController.abort(new Error("Canceled by user"));
       if (run.session?.interrupt) {
-        await run.session.interrupt().catch(() => {});
+        interrupts.push(run.session.interrupt().catch(() => {}));
       }
-      canceled++;
     }
-    return canceled;
+    if (interrupts.length > 0) {
+      await Promise.race([Promise.allSettled(interrupts), Bun.sleep(1_000)]);
+    }
+    return targets.length;
   }
 
   async waitForIdle(timeoutMs = 5_000): Promise<boolean> {
@@ -282,53 +307,10 @@ export class OrchestratorService {
     return true;
   }
 
-  private async tryDispatchCommand(
-    input: SendMessageInput,
-    trimmed: string,
-  ): Promise<Message | null> {
-    const parts = trimmed.slice(1).split(/\s+/);
-    const name = parts[0]?.toLowerCase();
-    if (!name) return null;
-
-    const cmd = this.commands.get(name);
-    if (!cmd) return null;
-
-    const targetHandles: string[] = [];
-    const argParts: string[] = [];
-    for (const part of parts.slice(1)) {
-      if (part.startsWith("@") && part.length > 1) {
-        targetHandles.push(part.slice(1).toLowerCase());
-      } else {
-        argParts.push(part);
-      }
-    }
-
-    const result = await cmd.execute({
-      orgId: input.orgId,
-      conversationType: input.conversationType,
-      conversationId: input.conversationId,
-      senderId: input.senderId,
-      rawArgs: argParts.join(" "),
-      targetHandles,
-    });
-
-    const reply = this.chat.createMessage({
-      orgId: input.orgId,
-      conversationType: input.conversationType,
-      conversationId: input.conversationId,
-      senderType: "system",
-      senderId: cmd.pluginId,
-      kind: "event",
-      body: result.body,
-      metadata: { command: name, ...(result.metadata ?? {}) },
-    });
-    await this.engine.events.emit("message.created", {
-      orgId: reply.orgId,
-      conversationType: reply.conversationType,
-      conversationId: reply.conversationId,
-      message: reply,
-    });
-    return reply;
+  private notifySteerReady(key: string): void {
+    this.queue.notifySteerReady(key, (item) =>
+      isQueuedPromptSteerable(item, this.activeRuns.get(item.key), this.shuttingDown),
+    );
   }
 
   private settleQueueAfterSteer(key: string): void {
@@ -350,23 +332,38 @@ export class OrchestratorService {
       return;
     }
     this.lastTerminalStatus.delete(key);
-    this.enqueueOrDispatch(next.message, next.member);
+    this.startRun(key, next.message, next.member);
   }
 
-  private enqueueOrDispatch(message: Message, member: ResolvedConversationMember): void {
-    const agent = member.agent;
-    const key = runKey(message.conversationType, message.conversationId, agent.id);
-    if (this.activeRuns.has(key)) {
+  private enqueueExternal(message: Message, member: ResolvedConversationMember): void {
+    const key = runKey(message.conversationType, message.conversationId, member.agent.id);
+    if (
+      this.activeRuns.has(key) ||
+      this.queue.hasItems(key) ||
+      (this.inFlightSteers.get(key) ?? 0) > 0
+    ) {
       const canSteer = isQueuedPromptSteerable(
-        { queueId: "", key, message, member, createdAt: 0, steering: false },
+        {
+          queueId: "",
+          key,
+          message,
+          member,
+          createdAt: 0,
+          steering: false,
+          canSteerNotified: false,
+        },
         this.activeRuns.get(key),
         this.shuttingDown,
       );
       this.queue.enqueue(key, message, member, canSteer);
       return;
     }
+    this.startRun(key, message, member);
+  }
 
+  private startRun(key: string, message: Message, member: ResolvedConversationMember): void {
     this.lastTerminalStatus.delete(key);
+    this.queue.recordDeliveredMessage(message.id);
     let terminalStatus: "completed" | "canceled" | "failed" = "failed";
     const task = this.executeAgentRun(key, message, member)
       .then((status) => {
@@ -403,6 +400,7 @@ export class OrchestratorService {
       thinking: "",
       process: [],
       abortController: new AbortController(),
+      runEndedAbort: new AbortController(),
       terminalEmitted: false,
     };
     this.activeRuns.set(key, activeRun);
@@ -415,6 +413,7 @@ export class OrchestratorService {
           runtimes: this.runtimes,
           pendingQuestions: this.pendingQuestions,
           isDbClosed: () => this.dbClosed,
+          onSteerReady: (k) => this.notifySteerReady(k),
         },
         key,
         message,
@@ -423,6 +422,9 @@ export class OrchestratorService {
       );
       return activeRun.terminalStatus ?? "failed";
     } finally {
+      if (!activeRun.runEndedAbort.signal.aborted) {
+        activeRun.runEndedAbort.abort(new Error("Active run ended"));
+      }
       this.activeRuns.delete(key);
       for (const [qId, pending] of Array.from(this.pendingQuestions.entries())) {
         if (pending.runId === runId) {

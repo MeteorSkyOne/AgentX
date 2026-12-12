@@ -144,12 +144,22 @@ export function ChatView() {
       if (!convId) throw new Error("No active conversation");
       return api.steerQueuedPrompt(convType, convId, queueId);
     },
+    onError: () => {
+      void queryClient.invalidateQueries({
+        queryKey: ["queued-prompts", userId, convType, convId],
+      });
+    },
   });
 
   const deleteQueueMutation = useMutation({
     mutationFn: (queueId: string) => {
       if (!convId) throw new Error("No active conversation");
       return api.deleteQueuedPrompt(convType, convId, queueId);
+    },
+    onError: () => {
+      void queryClient.invalidateQueries({
+        queryKey: ["queued-prompts", userId, convType, convId],
+      });
     },
   });
 

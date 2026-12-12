@@ -16,6 +16,8 @@ export interface CreateKernelOptions {
   logger?: Logger;
   shutdownDrainTimeoutMs?: number;
   shutdownPluginTimeoutMs?: number;
+  steerTimeoutMs?: number;
+  steerGraceAfterRunEndMs?: number;
   staticHandler?: (req: Request) => Promise<Response | null> | Response | null;
 }
 
@@ -86,7 +88,14 @@ export function createKernel(options: CreateKernelOptions): AgentXKernel {
   const runtimes = new RuntimeRegistry();
   const commands = new CommandRegistry();
   const mcp = new McpRegistry();
-  const orchestrator = new OrchestratorService({ engine, chat, runtimes, commands });
+  const orchestrator = new OrchestratorService({
+    engine,
+    chat,
+    runtimes,
+    commands,
+    steerTimeoutMs: options.steerTimeoutMs,
+    steerGraceAfterRunEndMs: options.steerGraceAfterRunEndMs,
+  });
   const pluginRouters = new PluginRouterRegistry({
     isAcceptingWork: (pluginId) => engine.isAcceptingWork(pluginId),
   });

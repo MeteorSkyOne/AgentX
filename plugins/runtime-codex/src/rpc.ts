@@ -188,6 +188,7 @@ export class CodexRpcClient {
           cleanup();
           reject(new Error(`Codex RPC "${method}" timed out after ${timeoutMs}ms`));
         }, timeoutMs);
+        timer.unref?.();
       }
     });
 

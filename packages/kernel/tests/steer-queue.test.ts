@@ -17,8 +17,10 @@ interface ControlledTurn {
   prompt: string;
   steered: string[];
   resolveTurn: (outcome: "completed" | "failed" | "canceled", text?: string) => void;
+  emitDelta: (text: string) => void;
   setSteerable: (ready: boolean) => void;
-  setSteerGate: (fn: ((input: RuntimeInput) => Promise<void>) | null) => void;
+  setSteerGate: (fn: ((input: RuntimeInput, signal?: AbortSignal) => Promise<void>) | null) => void;
+  setInterruptDelayMs: (ms: number) => void;
 }
 
 function createControlledRuntime(
@@ -57,7 +59,8 @@ function createControlledRuntime(
       let waiter: (() => void) | null = null;
       let done = false;
       let steerable = options.initialSteerable ?? options.supportsSteer;
-      let steerGate: ((input: RuntimeInput) => Promise<void>) | null = null;
+      let steerGate: ((input: RuntimeInput, signal?: AbortSignal) => Promise<void>) | null = null;
+      let interruptDelayMs = 0;
       let currentTurn: ControlledTurn | null = null;
 
       const push = (ev: RuntimeEvent) => {
@@ -93,11 +96,17 @@ function createControlledRuntime(
               prompt: input.prompt,
               steered: [],
               resolveTurn: finish,
+              emitDelta: (text) => {
+                push({ type: "delta", text });
+              },
               setSteerable: (ready) => {
                 steerable = ready;
               },
               setSteerGate: (fn) => {
                 steerGate = fn;
+              },
+              setInterruptDelayMs: (ms) => {
+                interruptDelayMs = ms;
               },
             };
             currentTurn = turn;
@@ -136,17 +145,20 @@ function createControlledRuntime(
         async respondToInputRequest() {},
         async interrupt() {
           currentTurn?.resolveTurn("canceled");
+          if (interruptDelayMs > 0) {
+            await Bun.sleep(interruptDelayMs);
+          }
         },
       };
 
       if (options.supportsSteer) {
         handle.canSteer = () => !done && steerable;
-        handle.steer = async (input: RuntimeInput) => {
+        handle.steer = async (input: RuntimeInput, signal?: AbortSignal) => {
           if (done || !steerable || !currentTurn) {
             throw new Error("No active turn to steer");
           }
           if (steerGate) {
-            await steerGate(input);
+            await steerGate(input, signal);
           }
           currentTurn.steered.push(input.prompt);
         };
@@ -714,6 +726,385 @@ describe("M2 Batch 3a: Orchestrator Steer & Queue Management (TDD)", () => {
 
       uDel();
       uRem();
+    } finally {
+      await kernel.shutdown();
+      rmSync(wsDir, { recursive: true, force: true });
+    }
+  });
+
+  test("M2 Batch 3a R1 fixes: new message cannot jump ahead of in-flight steer, single cancel only cancels existing run, steered shared message is preserved on delete, hanging steer unblocks without re-execution, and canSteer ready broadcasts", async () => {
+    const wsDir = mkdtempSync(join(tmpdir(), "agentx-steer-r1-"));
+    const kernel = createKernel({
+      dbPath: ":memory:",
+      setupToken: "tok-r1",
+      steerTimeoutMs: 250,
+      steerGraceAfterRunEndMs: 80,
+    });
+    const rtA = createControlledRuntime("rtA", { supportsSteer: true });
+    const rtB = createControlledRuntime("rtB", { supportsSteer: true });
+    const rtSlow = createControlledRuntime("rtSlow", {
+      supportsSteer: true,
+      initialSteerable: false,
+    });
+
+    kernel.engine.register(
+      definePlugin({
+        manifest: {
+          id: "@agentx/test-steer-r1",
+          name: "Test Steer R1",
+          version: "1.0.0",
+          inject: { required: ["runtimes"], optional: [] },
+          permissions: ["runtime:register"],
+          contributes: { runtimes: ["rtA", "rtB", "rtSlow"] },
+        },
+        async setup(ctx) {
+          const runtimes = ctx.service("runtimes");
+          await ctx.effect(() => runtimes.register(rtA.provider));
+          await ctx.effect(() => runtimes.register(rtB.provider));
+          await ctx.effect(() => runtimes.register(rtSlow.provider));
+        },
+      }),
+    );
+
+    try {
+      await kernel.start();
+      const { user, org, token } = await kernel.auth.setupAdmin({
+        setupToken: "tok-r1",
+        username: "admin",
+        displayName: "Admin",
+        password: "password123",
+      });
+      const ws = kernel.chat.createWorkspace({
+        orgId: org.id,
+        name: "WS",
+        path: wsDir,
+        createdBy: user.id,
+      });
+      const prj = kernel.chat.createProject({
+        orgId: org.id,
+        name: "Prj",
+        workspaceId: ws.id,
+        createdBy: user.id,
+      });
+      const chFifo = kernel.chat.createChannel({
+        orgId: org.id,
+        projectId: prj.id,
+        type: "text",
+        name: "fifo",
+      });
+      const chCancel = kernel.chat.createChannel({
+        orgId: org.id,
+        projectId: prj.id,
+        type: "text",
+        name: "cancel",
+      });
+      const chShared = kernel.chat.createChannel({
+        orgId: org.id,
+        projectId: prj.id,
+        type: "text",
+        name: "shared",
+      });
+      const chHang = kernel.chat.createChannel({
+        orgId: org.id,
+        projectId: prj.id,
+        type: "text",
+        name: "hang",
+      });
+      const chReady = kernel.chat.createChannel({
+        orgId: org.id,
+        projectId: prj.id,
+        type: "text",
+        name: "ready",
+      });
+
+      const botA = kernel.chat.createAgent({
+        orgId: org.id,
+        kind: "rtA",
+        name: "BotA",
+        handle: "bota",
+        configWorkspaceId: ws.id,
+      });
+      const botB = kernel.chat.createAgent({
+        orgId: org.id,
+        kind: "rtB",
+        name: "BotB",
+        handle: "botb",
+        configWorkspaceId: ws.id,
+      });
+      const botSlow = kernel.chat.createAgent({
+        orgId: org.id,
+        kind: "rtSlow",
+        name: "BotSlow",
+        handle: "botslow",
+        configWorkspaceId: ws.id,
+      });
+      kernel.chat.setConversationMembers("channel", chFifo.id, [{ agentId: botA.id }]);
+      kernel.chat.setConversationMembers("channel", chCancel.id, [{ agentId: botA.id }]);
+      kernel.chat.setConversationMembers("channel", chShared.id, [
+        { agentId: botA.id },
+        { agentId: botB.id },
+      ]);
+      kernel.chat.setConversationMembers("channel", chHang.id, [{ agentId: botA.id }]);
+      kernel.chat.setConversationMembers("channel", chReady.id, [{ agentId: botSlow.id }]);
+
+      const authHdr = { authorization: `Bearer ${token}`, "content-type": "application/json" };
+
+      // 1. P1 #1: New message C arriving while A is mid-steer after base completes MUST NOT jump ahead; waitForIdle MUST be false!
+      const executedFifo: string[] = [];
+      await kernel.orchestrator.sendMessage({
+        orgId: org.id,
+        conversationType: "channel",
+        conversationId: chFifo.id,
+        senderId: user.id,
+        body: "base",
+      });
+      const baseTurn = await rtA.waitForTurn(0);
+      executedFifo.push(baseTurn.prompt);
+
+      let rejectSteerA!: (err: Error) => void;
+      let steerAEntered!: () => void;
+      const steerAEnteredP = new Promise<void>((r) => {
+        steerAEntered = r;
+      });
+      baseTurn.setSteerGate(
+        () =>
+          new Promise<void>((_res, rej) => {
+            rejectSteerA = rej;
+            steerAEntered();
+          }),
+      );
+
+      await kernel.orchestrator.sendMessage({
+        orgId: org.id,
+        conversationType: "channel",
+        conversationId: chFifo.id,
+        senderId: user.id,
+        body: "A",
+      });
+      await kernel.orchestrator.sendMessage({
+        orgId: org.id,
+        conversationType: "channel",
+        conversationId: chFifo.id,
+        senderId: user.id,
+        body: "B",
+      });
+      const fifoQ = kernel.orchestrator.listQueuedPrompts("channel", chFifo.id);
+      const steerAP = kernel.orchestrator.steerQueuedPrompt(
+        "channel",
+        chFifo.id,
+        fifoQ[0]?.queueId ?? "",
+      );
+      await steerAEnteredP;
+
+      // base completes while steer(A) is still pending
+      baseTurn.resolveTurn("completed", "base-done");
+      await Bun.sleep(15);
+
+      // New message C arrives -> MUST enqueue behind [A, B], NOT start immediately!
+      await kernel.orchestrator.sendMessage({
+        orgId: org.id,
+        conversationType: "channel",
+        conversationId: chFifo.id,
+        senderId: user.id,
+        body: "C",
+      });
+      expect(await kernel.orchestrator.waitForIdle(20)).toBe(false);
+      expect(rtA.turns).toHaveLength(1);
+
+      // Now steer(A) fails explicitly -> order MUST be base -> A -> B -> C!
+      rejectSteerA(new Error("turn already completed"));
+      await expect(steerAP).rejects.toThrow("turn already completed");
+
+      for (let idx = 1; idx <= 3; idx++) {
+        const t = await rtA.waitForTurn(idx);
+        executedFifo.push(t.prompt);
+        t.resolveTurn("completed", `${t.prompt}-done`);
+      }
+      expect(await kernel.orchestrator.waitForIdle(2_000)).toBe(true);
+      expect(executedFifo).toEqual(["base", "A", "B", "C"]);
+
+      // 2. P1 #2: Single cancelRun() with delayed interrupt() MUST ONLY cancel base (canceled=1), leaving second & third running!
+      const startIdx = rtA.turns.length;
+      await kernel.orchestrator.sendMessage({
+        orgId: org.id,
+        conversationType: "channel",
+        conversationId: chCancel.id,
+        senderId: user.id,
+        body: "cancel-base",
+      });
+      const cBase = await rtA.waitForTurn(startIdx);
+      cBase.setInterruptDelayMs(120);
+
+      await kernel.orchestrator.sendMessage({
+        orgId: org.id,
+        conversationType: "channel",
+        conversationId: chCancel.id,
+        senderId: user.id,
+        body: "cancel-second",
+      });
+      await kernel.orchestrator.sendMessage({
+        orgId: org.id,
+        conversationType: "channel",
+        conversationId: chCancel.id,
+        senderId: user.id,
+        body: "cancel-third",
+      });
+
+      const cancelRes = await kernel.httpApp.request(
+        `/api/core/conversations/channel/${chCancel.id}/cancel`,
+        { method: "POST", headers: authHdr, body: JSON.stringify({}) },
+      );
+      expect(cancelRes.status).toBe(200);
+      expect((await cancelRes.json()) as { canceled: number }).toEqual({ canceled: 1 });
+
+      const cSecond = await rtA.waitForTurn(startIdx + 1);
+      expect(cSecond.prompt).toBe("cancel-second");
+      cSecond.resolveTurn("completed", "second-ok");
+
+      const cThird = await rtA.waitForTurn(startIdx + 2);
+      expect(cThird.prompt).toBe("cancel-third");
+      cThird.resolveTurn("completed", "third-ok");
+      expect(await kernel.orchestrator.waitForIdle(2_000)).toBe(true);
+
+      // 3. P1 #3: Multi-agent Steer(A, PIVOT) + A finishes + Remove(B, PIVOT) MUST preserve PIVOT in DB!
+      const sStartA = rtA.turns.length;
+      await kernel.orchestrator.sendMessage({
+        orgId: org.id,
+        conversationType: "channel",
+        conversationId: chShared.id,
+        senderId: user.id,
+        body: "multi-base",
+      });
+      const shA = await rtA.waitForTurn(sStartA);
+      const shB = await rtB.waitForTurn(0);
+
+      const pivotMsg = await kernel.orchestrator.sendMessage({
+        orgId: org.id,
+        conversationType: "channel",
+        conversationId: chShared.id,
+        senderId: user.id,
+        body: "PIVOT",
+      });
+      const sharedQ = kernel.orchestrator.listQueuedPrompts("channel", chShared.id);
+      const qA = sharedQ.find((q) => q.agentId === botA.id);
+      const qB = sharedQ.find((q) => q.agentId === botB.id);
+      expect(qA).toBeDefined();
+      expect(qB).toBeDefined();
+
+      // Steer A and complete A BEFORE deleting B's queued entry!
+      await kernel.orchestrator.steerQueuedPrompt("channel", chShared.id, qA?.queueId ?? "");
+      expect(shA.steered).toEqual(["PIVOT"]);
+      shA.resolveTurn("completed", "reply-to-pivot");
+      await Bun.sleep(20);
+
+      await kernel.orchestrator.deleteQueuedPrompt("channel", chShared.id, qB?.queueId ?? "");
+      shB.resolveTurn("completed", "done:multi-base");
+      expect(await kernel.orchestrator.waitForIdle(2_000)).toBe(true);
+
+      // PIVOT MUST still exist in SQLite!
+      expect(
+        kernel.chat.listMessages("channel", chShared.id).some((m) => m.id === pivotMsg.id),
+      ).toBe(true);
+
+      // 4. P1 #4: Unresponsive steer RPC after run completes -> aborts after grace, NEVER re-executes NO_ACK, dispatches next-item!
+      const hStart = rtA.turns.length;
+      await kernel.orchestrator.sendMessage({
+        orgId: org.id,
+        conversationType: "channel",
+        conversationId: chHang.id,
+        senderId: user.id,
+        body: "hang-base",
+      });
+      const hBase = await rtA.waitForTurn(hStart);
+      let sawAbortSignal = false;
+      hBase.setSteerGate(
+        (_input, sig) =>
+          new Promise<void>((_res, rej) => {
+            sig?.addEventListener(
+              "abort",
+              () => {
+                sawAbortSignal = true;
+                rej(sig.reason instanceof Error ? sig.reason : new Error("steer aborted"));
+              },
+              { once: true },
+            );
+          }),
+      );
+
+      const noAckMsg = await kernel.orchestrator.sendMessage({
+        orgId: org.id,
+        conversationType: "channel",
+        conversationId: chHang.id,
+        senderId: user.id,
+        body: "NO_ACK",
+      });
+      await kernel.orchestrator.sendMessage({
+        orgId: org.id,
+        conversationType: "channel",
+        conversationId: chHang.id,
+        senderId: user.id,
+        body: "next-item",
+      });
+      const hangQ = kernel.orchestrator.listQueuedPrompts("channel", chHang.id);
+      const hangSteerP = kernel.orchestrator.steerQueuedPrompt(
+        "channel",
+        chHang.id,
+        hangQ[0]?.queueId ?? "",
+      );
+      await Bun.sleep(15);
+      hBase.resolveTurn("completed", "hang-base-done");
+
+      await expect(hangSteerP).rejects.toThrow();
+      expect(sawAbortSignal).toBe(true);
+
+      // Next dispatched turn MUST be "next-item" (NO_ACK must NOT be re-executed!)
+      const hNext = await rtA.waitForTurn(hStart + 1);
+      expect(hNext.prompt).toBe("next-item");
+      hNext.resolveTurn("completed", "next-item-done");
+      expect(await kernel.orchestrator.waitForIdle(2_000)).toBe(true);
+      expect(kernel.orchestrator.listQueuedPrompts("channel", chHang.id)).toEqual([]);
+      // NO_ACK message preserved in DB since delivery was uncertain!
+      expect(kernel.chat.listMessages("channel", chHang.id).some((m) => m.id === noAckMsg.id)).toBe(
+        true,
+      );
+
+      // 5. P2: Runtime starts not steerable -> queue.added(canSteer=false) -> becomes steerable on delta -> emits queue.added(canSteer=true)!
+      const readyEvents: Array<{ queueId: string; canSteer: boolean }> = [];
+      const uReady = kernel.engine.events.subscribe("queue.added", "test-ready", (p) => {
+        const rec = p as { conversationId?: string; queueId: string; canSteer: boolean };
+        if (rec.conversationId === chReady.id) {
+          readyEvents.push({ queueId: rec.queueId, canSteer: rec.canSteer });
+        }
+      });
+
+      await kernel.orchestrator.sendMessage({
+        orgId: org.id,
+        conversationType: "channel",
+        conversationId: chReady.id,
+        senderId: user.id,
+        body: "slow-init-1",
+      });
+      const slowTurn = await rtSlow.waitForTurn(0);
+      await kernel.orchestrator.sendMessage({
+        orgId: org.id,
+        conversationType: "channel",
+        conversationId: chReady.id,
+        senderId: user.id,
+        body: "queued-during-init",
+      });
+      expect(readyEvents).toHaveLength(1);
+      expect(readyEvents[0]?.canSteer).toBe(false);
+
+      // Runtime becomes steerable and emits first real output delta
+      slowTurn.setSteerable(true);
+      slowTurn.emitDelta("now-ready");
+      await Bun.sleep(20);
+      expect(readyEvents.some((e) => e.canSteer === true)).toBe(true);
+      slowTurn.resolveTurn("completed", "slow-1-done");
+      const slowTurn2 = await rtSlow.waitForTurn(1);
+      slowTurn2.resolveTurn("completed", "slow-2-done");
+      expect(await kernel.orchestrator.waitForIdle(2_000)).toBe(true);
+      uReady();
     } finally {
       await kernel.shutdown();
       rmSync(wsDir, { recursive: true, force: true });

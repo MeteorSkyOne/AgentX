@@ -22,6 +22,7 @@ export interface TurnRunnerDeps {
   runtimes: RuntimeRegistry;
   pendingQuestions: Map<string, PendingQuestion>;
   isDbClosed: () => boolean;
+  onSteerReady?: (key: string) => void;
 }
 
 interface RunScope {
@@ -185,7 +186,7 @@ async function executeSessionAttempt(params: {
   emitTerminalOnce: TerminalEmitter;
 }): Promise<boolean> {
   const {
-    deps: { engine, chat, pendingQuestions, isDbClosed },
+    deps: { engine, chat, pendingQuestions, isDbClosed, onSteerReady },
     runtime,
     key,
     message,
@@ -223,6 +224,15 @@ async function executeSessionAttempt(params: {
     abortController.signal,
   );
   activeRun.session = session;
+  let notifiedSteerReady = false;
+  const checkSteerReady = () => {
+    if (notifiedSteerReady || !session.steer) return;
+    if (!session.canSteer || session.canSteer()) {
+      notifiedSteerReady = true;
+      onSteerReady?.(key);
+    }
+  };
+  checkSteerReady();
 
   let accumulated = "";
   let accumulatedThinking = "";
@@ -244,6 +254,7 @@ async function executeSessionAttempt(params: {
   try {
     for await (const ev of session.events()) {
       if (ev.type === "delta") {
+        checkSteerReady();
         if (ev.text || ev.thinking || ev.process?.length) sawAssistantOutput = true;
         if (ev.clearText) accumulated = "";
         accumulated += ev.text;
@@ -279,6 +290,7 @@ async function executeSessionAttempt(params: {
           });
         }
       } else if (ev.type === "input_request") {
+        checkSteerReady();
         sawAssistantOutput = true;
         const hookOut = await engine.hooks.run("inputRequest.beforeAsk", {
           runId,

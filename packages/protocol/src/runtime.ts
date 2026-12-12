@@ -103,6 +103,15 @@ export const RuntimeEventSchema = z.discriminatedUnion("type", [
 ]);
 export type RuntimeEvent = z.infer<typeof RuntimeEventSchema>;
 
+export class RuntimeSteerUncertainError extends Error {
+  readonly deliveryUnknown = true;
+
+  constructor(message: string) {
+    super(message);
+    this.name = "RuntimeSteerUncertainError";
+  }
+}
+
 export interface AgentSessionHandle {
   send(input: RuntimeInput, signal?: AbortSignal): Promise<void>;
   events(): AsyncIterable<RuntimeEvent>;
@@ -111,7 +120,7 @@ export interface AgentSessionHandle {
   close(): Promise<void>;
   respondToInputRequest(questionId: string, answer: string): Promise<void>;
   canSteer?(): boolean;
-  steer?(input: RuntimeInput): Promise<void>;
+  steer?(input: RuntimeInput, signal?: AbortSignal): Promise<void>;
   interrupt?(): Promise<void>;
   stopSubagent?(toolCallId: string): Promise<void>;
   adoptBackgroundTurn?(signal?: AbortSignal): Promise<void>;

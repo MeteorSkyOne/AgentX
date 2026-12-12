@@ -1,3 +1,4 @@
+import type { PluginEngine } from "@agentx/core";
 import type {
   Agent,
   AgentGoal,
@@ -5,10 +6,12 @@ import type {
   AgentSessionHandle,
   ConversationType,
   InputRequestOption,
+  Message,
   ProcessItem,
 } from "@agentx/protocol";
 import type { ChatService } from "./chat.ts";
 import type { ResolvedConversationMember } from "./chat-records.ts";
+import type { CommandRegistry } from "./registries.ts";
 
 export interface SendMessageInput {
   orgId: string;
@@ -53,6 +56,7 @@ export interface ActiveRun extends ActiveRunView {
   orgId: string;
   messageId: string;
   abortController: AbortController;
+  runEndedAbort: AbortController;
   terminalEmitted: boolean;
   terminalStatus?: "completed" | "canceled" | "failed";
   session?: AgentSessionHandle;
@@ -135,4 +139,104 @@ export function resolveRunWorkspaces(
 
 export function isAgentEnabled(agent: Agent): boolean {
   return agent.flags.enabled;
+}
+
+export function buildActiveRunViews(
+  activeRuns: Map<string, ActiveRun>,
+  conversationType: ConversationType,
+  conversationId: string,
+): ActiveRunView[] {
+  const result: ActiveRunView[] = [];
+  for (const run of activeRuns.values()) {
+    if (run.conversationType === conversationType && run.conversationId === conversationId) {
+      result.push({
+        runId: run.runId,
+        agentId: run.agentId,
+        conversationType: run.conversationType,
+        conversationId: run.conversationId,
+        text: run.text,
+        thinking: run.thinking,
+        process: [...run.process],
+        goal: run.goal,
+        plan: run.plan,
+      });
+    }
+  }
+  return result;
+}
+
+export function buildPendingInputRequestViews(
+  pendingQuestions: Map<string, PendingQuestion>,
+  conversationType: ConversationType,
+  conversationId: string,
+): PendingInputRequestView[] {
+  const result: PendingInputRequestView[] = [];
+  for (const q of pendingQuestions.values()) {
+    if (q.conversationType === conversationType && q.conversationId === conversationId) {
+      result.push({
+        questionId: q.questionId,
+        runId: q.runId,
+        agentId: q.agentId,
+        conversationType: q.conversationType,
+        conversationId: q.conversationId,
+        question: q.question,
+        options: q.options,
+        createdAt: q.createdAt,
+      });
+    }
+  }
+  return result;
+}
+
+export async function dispatchSlashCommand(deps: {
+  engine: PluginEngine;
+  chat: ChatService;
+  commands: CommandRegistry;
+  input: SendMessageInput;
+  trimmed: string;
+}): Promise<Message | null> {
+  const { engine, chat, commands, input, trimmed } = deps;
+  const parts = trimmed.slice(1).split(/\s+/);
+  const name = parts[0]?.toLowerCase();
+  if (!name) return null;
+
+  const cmd = commands.get(name);
+  if (!cmd) return null;
+
+  const targetHandles: string[] = [];
+  const argParts: string[] = [];
+  for (const part of parts.slice(1)) {
+    if (part.startsWith("@") && part.length > 1) {
+      targetHandles.push(part.slice(1).toLowerCase());
+    } else {
+      argParts.push(part);
+    }
+  }
+
+  const result = await cmd.execute({
+    orgId: input.orgId,
+    conversationType: input.conversationType,
+    conversationId: input.conversationId,
+    senderId: input.senderId,
+    rawArgs: argParts.join(" "),
+    targetHandles,
+  });
+
+  const reply = chat.createMessage({
+    orgId: input.orgId,
+    conversationType: input.conversationType,
+    conversationId: input.conversationId,
+    senderType: "system",
+    senderId: cmd.pluginId,
+    kind: "event",
+    body: result.body,
+    metadata: { command: name, ...(result.metadata ?? {}) },
+  });
+  await engine.events.emit("message.created", {
+    orgId: reply.orgId,
+    conversationType: reply.conversationType,
+    conversationId: reply.conversationId,
+    message: reply,
+  });
+  return reply;
 }

@@ -1,6 +1,6 @@
 import type { PluginEngine } from "@agentx/core";
 import type { PluginRouterRegistry } from "@agentx/plugin-sdk";
-import { ConversationTypeSchema, type User } from "@agentx/protocol";
+import { ConversationTypeSchema, RuntimeSteerUncertainError, type User } from "@agentx/protocol";
 import { Hono, type MiddlewareHandler } from "hono";
 import { z } from "zod";
 import {
@@ -388,6 +388,9 @@ export function createKernelHttpApp(deps: KernelHttpDeps) {
     }
     if (err instanceof QueuedPromptNotSteerableError) {
       return c.json({ error: err.message }, 409);
+    }
+    if (err instanceof RuntimeSteerUncertainError) {
+      return c.json({ error: err.message }, 504);
     }
     if (err instanceof z.ZodError) {
       return c.json({ error: "validation_error", issues: err.issues }, 400);

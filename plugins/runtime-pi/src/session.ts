@@ -1,10 +1,11 @@
-import type {
-  AgentSessionHandle,
-  ContextUsage,
-  ManagedProcess,
-  RuntimeEvent,
-  RuntimeInput,
-  StartSessionRequest,
+import {
+  type AgentSessionHandle,
+  type ContextUsage,
+  type ManagedProcess,
+  type RuntimeEvent,
+  type RuntimeInput,
+  RuntimeSteerUncertainError,
+  type StartSessionRequest,
 } from "@agentx/plugin-sdk";
 import { PiDialogTracker } from "./dialogs.ts";
 import { applyPiEvent, createPiTurnState, type PiTurnState } from "./events.ts";
@@ -21,7 +22,7 @@ import {
   parseCompactPrompt,
   renderPiPrompt,
 } from "./protocol.ts";
-import type { PiRpcClient } from "./rpc.ts";
+import { type PiRpcClient, PiRpcError } from "./rpc.ts";
 import { contextUsageFromStats } from "./usage.ts";
 
 export interface PiSessionOptions {
@@ -31,6 +32,7 @@ export interface PiSessionOptions {
   extensionEnabled: boolean;
   interruptTimeoutMs: number;
   statsTimeoutMs: number;
+  steerTimeoutMs?: number;
   onRecycle: () => Promise<void>;
 }
 
@@ -100,13 +102,25 @@ export class PiPersistentSession implements AgentSessionHandle {
     return Boolean(this.managed.isAlive && this.phase === "running" && !this.interruptSent);
   }
 
-  async steer(input: RuntimeInput): Promise<void> {
+  async steer(input: RuntimeInput, signal?: AbortSignal): Promise<void> {
     if (!this.managed.isAlive) throw new Error("pi process is not alive");
     if (this.phase !== "running") throw new Error("No active pi turn to steer");
+    if (signal?.aborted) {
+      throw signal.reason instanceof Error ? signal.reason : new Error("pi steer aborted");
+    }
     const cmd: PiRecord = { type: "steer", message: renderPiPrompt(input) };
     const images = buildPiImageContents(input.attachments);
     if (images.length > 0) cmd.images = images;
-    await this.rpc.call(cmd);
+    try {
+      await this.rpc.call(cmd, signal, this.opts.steerTimeoutMs ?? 10_000);
+    } catch (err) {
+      if (err instanceof PiRpcError) {
+        throw err;
+      }
+      await this.opts.onRecycle().catch(() => {});
+      const detail = err instanceof Error ? err.message : String(err);
+      throw new RuntimeSteerUncertainError(`pi steer delivery uncertain: ${detail}`);
+    }
   }
 
   async getContextUsage(): Promise<ContextUsage | null> {

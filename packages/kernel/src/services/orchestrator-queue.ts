@@ -1,8 +1,6 @@
 import type { PluginEngine } from "@agentx/core";
 import { type ConversationType, IdPrefix, type Message, newId } from "@agentx/protocol";
-import type { ChatService } from "./chat.ts";
 import type { ResolvedConversationMember } from "./chat-records.ts";
-import type { ActiveRun } from "./orchestrator-helpers.ts";
 
 export class QueuedPromptNotFoundError extends Error {
   constructor(queueId: string) {
@@ -25,6 +23,7 @@ export interface QueuedPrompt {
   member: ResolvedConversationMember;
   createdAt: number;
   steering: boolean;
+  canSteerNotified: boolean;
 }
 
 export interface QueuedPromptView {
@@ -40,17 +39,34 @@ export interface QueuedPromptView {
 
 export type QueueRemoveStatus = "dispatched" | "steered" | "canceled";
 
+const MAX_DELIVERED_MESSAGE_IDS = 10_000;
+
 /**
  * Manages per-(conversation, agent) FIFO prompt queues with in-flight steer locking,
- * scope validation, and ordered `queue.added` / `queue.removed` event emission.
+ * scope validation, delivered-message retention, and ordered `queue.added`/`queue.removed` events.
  */
 export class PromptQueueManager {
   private readonly queues = new Map<string, QueuedPrompt[]>();
   private readonly byId = new Map<string, QueuedPrompt>();
+  private readonly deliveredMessageIds = new Set<string>();
   private readonly engine: PluginEngine;
 
   constructor(engine: PluginEngine) {
     this.engine = engine;
+  }
+
+  recordDeliveredMessage(messageId: string): void {
+    if (!messageId) return;
+    if (this.deliveredMessageIds.has(messageId)) return;
+    this.deliveredMessageIds.add(messageId);
+    if (this.deliveredMessageIds.size > MAX_DELIVERED_MESSAGE_IDS) {
+      const oldest = this.deliveredMessageIds.values().next().value;
+      if (oldest !== undefined) this.deliveredMessageIds.delete(oldest);
+    }
+  }
+
+  isMessageDelivered(messageId: string): boolean {
+    return this.deliveredMessageIds.has(messageId);
   }
 
   enqueue(
@@ -66,24 +82,30 @@ export class PromptQueueManager {
       member,
       createdAt: Date.now(),
       steering: false,
+      canSteerNotified: canSteer,
     };
     const list = this.queues.get(key) ?? [];
     list.push(item);
     this.queues.set(key, list);
     this.byId.set(item.queueId, item);
-
-    void this.engine.events.emit("queue.added", {
-      orgId: message.orgId,
-      conversationType: message.conversationType,
-      conversationId: message.conversationId,
-      queueId: item.queueId,
-      messageId: message.id,
-      agentId: member.agent.id,
-      body: message.body,
-      canSteer,
-      createdAt: item.createdAt,
-    });
+    this.emitAdded(item, canSteer);
     return item;
+  }
+
+  /**
+   * Re-emits idempotent `queue.added` updates for queued items on `key` whose `canSteer`
+   * flipped from `false` to `true` once the runtime session became ready.
+   */
+  notifySteerReady(key: string, computeCanSteer: (item: QueuedPrompt) => boolean): void {
+    const list = this.queues.get(key);
+    if (!list || list.length === 0) return;
+    for (const item of list) {
+      if (item.canSteerNotified) continue;
+      if (computeCanSteer(item)) {
+        item.canSteerNotified = true;
+        this.emitAdded(item, true);
+      }
+    }
   }
 
   list(
@@ -136,10 +158,6 @@ export class PromptQueueManager {
     return head;
   }
 
-  /**
-   * Synchronously claims an item for steering so concurrent steer/delete/dequeue operations
-   * cannot race with the in-flight runtime steer RPC.
-   */
   beginSteer(
     conversationType: ConversationType,
     conversationId: string,
@@ -171,6 +189,10 @@ export class PromptQueueManager {
     return this.removeById(queueId, "steered") !== undefined;
   }
 
+  removeUncertainSteer(queueId: string): boolean {
+    return this.removeById(queueId, "canceled") !== undefined;
+  }
+
   deleteById(
     conversationType: ConversationType,
     conversationId: string,
@@ -194,10 +216,6 @@ export class PromptQueueManager {
     return removed;
   }
 
-  /**
-   * Clears queued items for `key` (e.g. after active run failed), preserving any item currently
-   * mid-`steer()` so its in-flight RPC can settle cleanly.
-   */
   clearKey(key: string, status: QueueRemoveStatus): number {
     const list = this.queues.get(key);
     if (!list || list.length === 0) return 0;
@@ -222,7 +240,6 @@ export class PromptQueueManager {
     return removed.length;
   }
 
-  /** Clears every queued prompt across all conversations (used on quiesce/shutdown). */
   clearAll(status: QueueRemoveStatus): number {
     const removed: QueuedPrompt[] = [];
     for (const [key, list] of Array.from(this.queues.entries())) {
@@ -259,6 +276,20 @@ export class PromptQueueManager {
     return item;
   }
 
+  private emitAdded(item: QueuedPrompt, canSteer: boolean): void {
+    void this.engine.events.emit("queue.added", {
+      orgId: item.message.orgId,
+      conversationType: item.message.conversationType,
+      conversationId: item.message.conversationId,
+      queueId: item.queueId,
+      messageId: item.message.id,
+      agentId: item.member.agent.id,
+      body: item.message.body,
+      canSteer,
+      createdAt: item.createdAt,
+    });
+  }
+
   private emitRemoved(item: QueuedPrompt, status: QueueRemoveStatus): void {
     void this.engine.events.emit("queue.removed", {
       orgId: item.message.orgId,
@@ -266,140 +297,6 @@ export class PromptQueueManager {
       conversationId: item.message.conversationId,
       queueId: item.queueId,
       status,
-    });
-  }
-}
-
-export function isQueuedPromptSteerable(
-  item: QueuedPrompt,
-  activeRun: ActiveRun | undefined,
-  shuttingDown: boolean,
-): boolean {
-  if (shuttingDown || item.steering || item.message.attachments.length > 0) return false;
-  const session = activeRun?.session;
-  if (
-    !activeRun ||
-    !session?.steer ||
-    activeRun.abortController.signal.aborted ||
-    activeRun.terminalEmitted ||
-    !session.isAlive()
-  ) {
-    return false;
-  }
-  return session.canSteer ? session.canSteer() : true;
-}
-
-export async function performSteerQueuedPrompt(params: {
-  engine: PluginEngine;
-  queue: PromptQueueManager;
-  activeRuns: Map<string, ActiveRun>;
-  isShuttingDown: () => boolean;
-  onSettled: (key: string) => void;
-  conversationType: ConversationType;
-  conversationId: string;
-  queueId: string;
-}): Promise<void> {
-  const {
-    engine,
-    queue,
-    activeRuns,
-    isShuttingDown,
-    onSettled,
-    conversationType,
-    conversationId,
-    queueId,
-  } = params;
-
-  if (isShuttingDown()) {
-    throw new Error("Orchestrator is shutting down; refusing steer");
-  }
-  const item = queue.beginSteer(conversationType, conversationId, queueId);
-  const key = item.key;
-
-  try {
-    if (item.message.attachments.length > 0) {
-      throw new QueuedPromptNotSteerableError("Queued prompts with attachments cannot be steered");
-    }
-    const activeRun = activeRuns.get(key);
-    const session = activeRun?.session;
-    if (
-      !activeRun ||
-      !session?.steer ||
-      activeRun.abortController.signal.aborted ||
-      activeRun.terminalEmitted ||
-      !session.isAlive() ||
-      (session.canSteer && !session.canSteer())
-    ) {
-      throw new QueuedPromptNotSteerableError(
-        `Active run for agent "${item.member.agent.handle}" is not currently steerable`,
-      );
-    }
-
-    const targetRunId = activeRun.runId;
-    const promptCtx = await engine.hooks.run("prompt.beforeBuild", {
-      orgId: item.message.orgId,
-      conversationType: item.message.conversationType,
-      conversationId: item.message.conversationId,
-      agentId: item.member.agent.id,
-      prompt: item.message.body,
-      systemPrompt: item.member.agent.systemPrompt,
-    });
-
-    const currentRun = activeRuns.get(key);
-    if (
-      isShuttingDown() ||
-      !currentRun ||
-      currentRun.runId !== targetRunId ||
-      currentRun.session !== session ||
-      currentRun.abortController.signal.aborted ||
-      currentRun.terminalEmitted ||
-      !session.isAlive() ||
-      (session.canSteer && !session.canSteer())
-    ) {
-      throw new QueuedPromptNotSteerableError("Active run ended before steer could be delivered");
-    }
-
-    await session.steer({ prompt: promptCtx.prompt, attachments: [] });
-    queue.completeSteer(item.queueId);
-    onSettled(key);
-  } catch (err) {
-    queue.abortSteer(item.queueId);
-    onSettled(key);
-    throw err;
-  }
-}
-
-export async function performDeleteQueuedPrompt(params: {
-  engine: PluginEngine;
-  chat: ChatService;
-  queue: PromptQueueManager;
-  activeRuns: Map<string, ActiveRun>;
-  isDbClosed: () => boolean;
-  conversationType: ConversationType;
-  conversationId: string;
-  queueId: string;
-}): Promise<void> {
-  const { engine, chat, queue, activeRuns, isDbClosed, conversationType, conversationId, queueId } =
-    params;
-  const removed = queue.deleteById(conversationType, conversationId, queueId);
-  if (isDbClosed()) return;
-
-  const msgId = removed.message.id;
-  const stillQueued = queue.hasMessageReference(msgId);
-  let stillActive = false;
-  for (const run of activeRuns.values()) {
-    if (run.messageId === msgId) {
-      stillActive = true;
-      break;
-    }
-  }
-  if (!stillQueued && !stillActive && !chat.hasRepliesToMessage(msgId)) {
-    chat.deleteMessage(msgId);
-    await engine.events.emit("message.deleted", {
-      orgId: removed.message.orgId,
-      conversationType: removed.message.conversationType,
-      conversationId: removed.message.conversationId,
-      messageId: msgId,
     });
   }
 }

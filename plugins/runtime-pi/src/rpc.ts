@@ -153,6 +153,7 @@ export class PiRpcClient {
           cleanup();
           reject(new Error(`pi RPC "${command}" timed out after ${timeoutMs}ms`));
         }, timeoutMs);
+        timer.unref?.();
       }
     });
 

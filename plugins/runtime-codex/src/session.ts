@@ -1,10 +1,11 @@
-import type {
-  AgentGoal,
-  AgentSessionHandle,
-  ManagedProcess,
-  RuntimeEvent,
-  RuntimeInput,
-  StartSessionRequest,
+import {
+  type AgentGoal,
+  type AgentSessionHandle,
+  type ManagedProcess,
+  type RuntimeEvent,
+  type RuntimeInput,
+  RuntimeSteerUncertainError,
+  type StartSessionRequest,
 } from "@agentx/plugin-sdk";
 import { PendingInputTracker } from "./input-requests.ts";
 import { applyCodexNotification, createTurnNotificationState } from "./notifications.ts";
@@ -19,13 +20,14 @@ import {
   isStaleCodexThreadError,
   strField,
 } from "./protocol.ts";
-import type { CodexRpcClient, JsonRpcMessage } from "./rpc.ts";
+import { type CodexRpcClient, JsonRpcError, type JsonRpcMessage } from "./rpc.ts";
 
 export interface CodexSessionOptions {
   req: StartSessionRequest;
   fallbackSessionId: string;
   resumedThreadId?: string;
   interruptTimeoutMs: number;
+  steerTimeoutMs?: number;
   onRecycle: () => Promise<void>;
 }
 
@@ -34,6 +36,7 @@ export class CodexPersistentSession implements AgentSessionHandle {
   private readonly rpc: CodexRpcClient;
   private readonly req: StartSessionRequest;
   private readonly interruptTimeoutMs: number;
+  private readonly steerTimeoutMs: number;
   private readonly onRecycle: () => Promise<void>;
   private readonly eventQueue: RuntimeEvent[] = [];
   private readonly closeAbort = new AbortController();
@@ -52,6 +55,7 @@ export class CodexPersistentSession implements AgentSessionHandle {
     this.rpc = rpc;
     this.req = options.req;
     this.interruptTimeoutMs = options.interruptTimeoutMs;
+    this.steerTimeoutMs = options.steerTimeoutMs ?? 10_000;
     this.onRecycle = options.onRecycle;
     this.threadId = options.resumedThreadId ?? "";
     this.sessionId = options.resumedThreadId || options.fallbackSessionId;
@@ -91,18 +95,35 @@ export class CodexPersistentSession implements AgentSessionHandle {
     );
   }
 
-  async steer(input: RuntimeInput): Promise<void> {
+  async steer(input: RuntimeInput, signal?: AbortSignal): Promise<void> {
     if (!this.managed.isAlive) {
       throw new Error("Codex app-server process is not alive");
     }
     if (!this.threadId || !this.activeTurnId) {
       throw new Error("No active Codex turn to steer");
     }
-    await this.rpc.call("turn/steer", {
-      threadId: this.threadId,
-      expectedTurnId: this.activeTurnId,
-      input: buildCodexUserInput(input),
-    });
+    if (signal?.aborted) {
+      throw signal.reason instanceof Error ? signal.reason : new Error("Codex steer aborted");
+    }
+    try {
+      await this.rpc.call(
+        "turn/steer",
+        {
+          threadId: this.threadId,
+          expectedTurnId: this.activeTurnId,
+          input: buildCodexUserInput(input),
+        },
+        signal,
+        this.steerTimeoutMs,
+      );
+    } catch (err) {
+      if (err instanceof JsonRpcError) {
+        throw err;
+      }
+      await this.onRecycle().catch(() => {});
+      const detail = err instanceof Error ? err.message : String(err);
+      throw new RuntimeSteerUncertainError(`Codex steer delivery uncertain: ${detail}`);
+    }
   }
 
   send(input: RuntimeInput, signal?: AbortSignal): Promise<void> {

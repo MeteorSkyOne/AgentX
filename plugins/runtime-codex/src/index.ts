@@ -70,6 +70,7 @@ export function createCodexRuntimePlugin(options: CodexRuntimeOptions = {}) {
             fallbackSessionId: resumedThreadId || `codex:${req.sessionKey}`,
             resumedThreadId,
             interruptTimeoutMs: options.interruptTimeoutMs ?? 1_500,
+            steerTimeoutMs: options.steerTimeoutMs ?? 10_000,
             onRecycle: () => pool.remove(req.sessionKey),
           });
         },

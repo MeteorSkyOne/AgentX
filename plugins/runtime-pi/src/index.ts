@@ -41,6 +41,7 @@ export function createPiRuntimePlugin(options: PiRuntimeOptions = {}) {
   const interruptTimeoutMs = options.interruptTimeoutMs ?? 5_000;
   const startupTimeoutMs = options.startupTimeoutMs ?? 30_000;
   const statsTimeoutMs = options.statsTimeoutMs ?? 5_000;
+  const steerTimeoutMs = options.steerTimeoutMs ?? 10_000;
 
   return definePlugin({
     manifest: {
@@ -118,6 +119,7 @@ export function createPiRuntimePlugin(options: PiRuntimeOptions = {}) {
             extensionEnabled: Boolean(extensionPath),
             interruptTimeoutMs,
             statsTimeoutMs,
+            steerTimeoutMs,
             onRecycle: () => pool.remove(key),
           });
         },

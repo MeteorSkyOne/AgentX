@@ -25,6 +25,7 @@ export interface PiRuntimeOptions {
   interruptTimeoutMs?: number;
   startupTimeoutMs?: number;
   statsTimeoutMs?: number;
+  steerTimeoutMs?: number;
   sessionDir?: string;
   agentDir?: string;
   extensionDir?: string;
