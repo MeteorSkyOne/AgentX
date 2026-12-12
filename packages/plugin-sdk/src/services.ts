@@ -13,6 +13,7 @@ import type {
   Workspace,
 } from "@agentx/protocol";
 import type { PluginRouterRegistry } from "./http.ts";
+import type { PluginDatabaseContract } from "./plugin-db.ts";
 
 export interface RuntimeRegistryContract {
   register(provider: AgentRuntimeProvider): Disposer;
@@ -102,6 +103,7 @@ declare module "@agentx/core" {
   interface ServiceMap {
     auth: AuthServiceContract;
     chat: ChatServiceContract;
+    db: PluginDatabaseContract;
     runtimes: RuntimeRegistryContract;
     commands: CommandRegistryContract;
     mcp: McpRegistryContract;

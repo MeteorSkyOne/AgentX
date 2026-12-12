@@ -618,4 +618,105 @@ describe("@agentx/plugin-sdk ProcessPool", () => {
       rmSync(base, { recursive: true, force: true });
     }
   });
+
+  test("SqlitePluginDatabase enforces p_<prefix>_* migration namespace, idempotency, nested transactions, and closed guard", async () => {
+    const host = createTestHost();
+    try {
+      const handle = host.db.forPlugin("roadmap");
+      expect(handle.tablePrefix).toBe("p_roadmap_");
+
+      // Disallowed DDL targets (kernel table, other plugin prefix, schema-qualified, PRAGMA, ATTACH)
+      expect(() =>
+        handle.migrate([
+          { version: 1, name: "bad-core", upSql: "CREATE TABLE users (id TEXT PRIMARY KEY);" },
+        ]),
+      ).toThrow(/must start with "p_roadmap_"/);
+      expect(() =>
+        handle.migrate([
+          {
+            version: 1,
+            name: "bad-other-plugin",
+            upSql: "CREATE TABLE p_metrics_runs (id TEXT PRIMARY KEY);",
+          },
+        ]),
+      ).toThrow(/must start with "p_roadmap_"/);
+      expect(() =>
+        handle.migrate([
+          {
+            version: 1,
+            name: "bad-schema",
+            upSql: "CREATE TABLE main.p_roadmap_x (id TEXT PRIMARY KEY);",
+          },
+        ]),
+      ).toThrow(/schema-qualified/);
+      expect(() =>
+        handle.migrate([{ version: 1, name: "bad-pragma", upSql: "PRAGMA foreign_keys = OFF;" }]),
+      ).toThrow(/Disallowed SQL control statement/);
+
+      // Valid versioned migrations (run out of order in input array -> applied in version order & idempotent!)
+      const migrations = [
+        {
+          version: 2,
+          name: "add-idx",
+          upSql: `
+            -- Comment mentioning DROP TABLE users should be ignored
+            CREATE INDEX p_roadmap_items_name_idx ON p_roadmap_items(name);
+          `,
+        },
+        {
+          version: 1,
+          name: "init",
+          upSql: `
+            CREATE TABLE p_roadmap_items (
+              id TEXT PRIMARY KEY,
+              name TEXT NOT NULL DEFAULT 'drop table users'
+            );
+          `,
+        },
+      ];
+      handle.migrate(migrations);
+      // Idempotent re-run must succeed without re-applying
+      handle.migrate(migrations);
+
+      // Nested SAVEPOINT transaction: inner rollback preserves outer work
+      handle.transaction(() => {
+        handle.run("INSERT INTO p_roadmap_items (id, name) VALUES (?, ?)", "i1", "kept");
+        expect(() =>
+          handle.transaction(() => {
+            handle.run("INSERT INTO p_roadmap_items (id, name) VALUES (?, ?)", "i2", "rolled-back");
+            throw new Error("boom");
+          }),
+        ).toThrow("boom");
+      });
+
+      const rows = handle.all<{ id: string; name: string }>(
+        "SELECT id, name FROM p_roadmap_items ORDER BY id",
+      );
+      expect(rows).toEqual([{ id: "i1", name: "kept" }]);
+
+      // Failed migration rolls back atomically
+      expect(() =>
+        handle.migrate([
+          ...migrations,
+          {
+            version: 3,
+            name: "broken-v3",
+            upSql: `
+              CREATE TABLE p_roadmap_temp (id TEXT PRIMARY KEY);
+              CREATE TABLE p_roadmap_temp (id TEXT PRIMARY KEY);
+            `,
+          },
+        ]),
+      ).toThrow();
+      expect(
+        handle.get("SELECT name FROM sqlite_master WHERE type='table' AND name='p_roadmap_temp'"),
+      ).toBeNull();
+
+      await host.close();
+      expect(handle.isClosed).toBe(true);
+      expect(() => handle.all("SELECT * FROM p_roadmap_items")).toThrow(/closed/);
+    } finally {
+      await host.close();
+    }
+  });
 });

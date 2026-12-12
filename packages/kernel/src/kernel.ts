@@ -1,5 +1,5 @@
 import { type Logger, PluginEngine } from "@agentx/core";
-import { PluginRouterRegistry } from "@agentx/plugin-sdk";
+import { PluginRouterRegistry, SqlitePluginDatabase } from "@agentx/plugin-sdk";
 import { IdPrefix, newId } from "@agentx/protocol";
 import type { ServerWebSocket } from "bun";
 import { type KernelDatabase, openKernelDatabase } from "./db/database.ts";
@@ -37,6 +37,7 @@ export interface AgentXKernel {
   readonly engine: PluginEngine;
   readonly auth: AuthService;
   readonly chat: ChatService;
+  readonly pluginDb: SqlitePluginDatabase;
   readonly storage: PluginStorageService;
   readonly runtimes: RuntimeRegistry;
   readonly commands: CommandRegistry;
@@ -76,6 +77,7 @@ function extractEventScope(payload: unknown): {
 
 export function createKernel(options: CreateKernelOptions): AgentXKernel {
   const db = openKernelDatabase(options.dbPath);
+  const pluginDb = new SqlitePluginDatabase(db.sqlite);
   const storage = new PluginStorageService(db);
   const engine = new PluginEngine({
     logger: options.logger,
@@ -107,6 +109,7 @@ export function createKernel(options: CreateKernelOptions): AgentXKernel {
   // Expose stable core services to plugins via `ctx.service(...)`
   engine.provideHostService("auth", auth);
   engine.provideHostService("chat", chat);
+  engine.provideHostService("db", pluginDb);
   engine.provideHostService("storage", storage);
   engine.provideHostService("runtimes", runtimes);
   engine.provideHostService("commands", commands);
@@ -175,6 +178,7 @@ export function createKernel(options: CreateKernelOptions): AgentXKernel {
     engine,
     auth,
     chat,
+    pluginDb,
     storage,
     runtimes,
     commands,
@@ -349,6 +353,7 @@ export function createKernel(options: CreateKernelOptions): AgentXKernel {
         // 6. Seal late DB writes, close WS/HTTP, then close SQLite.
         orchestrator.markDatabaseClosed();
         storage.markClosed();
+        pluginDb.markClosed();
         logoutDisposer?.();
         logoutDisposer = undefined;
         for (const dispose of wsDisposers) dispose();

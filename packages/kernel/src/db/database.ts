@@ -198,6 +198,14 @@ CREATE TABLE IF NOT EXISTS plugin_kv (
   updated_at INTEGER NOT NULL,
   PRIMARY KEY (plugin_id, scope_key, key)
 );
+
+CREATE TABLE IF NOT EXISTS plugin_migrations (
+  plugin_id TEXT NOT NULL,
+  version INTEGER NOT NULL,
+  name TEXT NOT NULL,
+  applied_at INTEGER NOT NULL,
+  PRIMARY KEY (plugin_id, version)
+);
 `;
 
 export function openKernelDatabase(filePath: string): KernelDatabase {

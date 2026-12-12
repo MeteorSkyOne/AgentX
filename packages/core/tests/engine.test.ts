@@ -40,15 +40,15 @@ describe("PluginEngine lifecycle & topology", () => {
 
     // Register consumer BEFORE provider
     engine.register(
-      makePlugin({ id: "consumer", inject: { required: ["db"], optional: [] } }, (ctx) => {
-        const db = ctx.service("db") as { ok: boolean };
+      makePlugin({ id: "consumer", inject: { required: ["mockDb"], optional: [] } }, (ctx) => {
+        const db = ctx.service("mockDb") as { ok: boolean };
         expect(db.ok).toBe(true);
         order.push("consumer");
       }),
     );
     engine.register(
-      makePlugin({ id: "provider", provides: ["db"] }, (ctx) => {
-        ctx.provide("db", { ok: true });
+      makePlugin({ id: "provider", provides: ["mockDb"] }, (ctx) => {
+        ctx.provide("mockDb", { ok: true });
         order.push("provider");
       }),
     );
@@ -306,17 +306,20 @@ describe("PluginEngine lifecycle & topology", () => {
 
     // Register Consumer BEFORE DB provider.
     engine.register(
-      makePlugin({ id: "consumer", inject: { required: ["db"], optional: [] } }, async (ctx) => {
-        await ctx.effect(() => () => {
-          // DB must still be alive when consumer cleans up.
-          expect(engine.services.has("db")).toBe(true);
-          stopOrder.push("consumer");
-        });
-      }),
+      makePlugin(
+        { id: "consumer", inject: { required: ["mockDb"], optional: [] } },
+        async (ctx) => {
+          await ctx.effect(() => () => {
+            // DB must still be alive when consumer cleans up.
+            expect(engine.services.has("mockDb")).toBe(true);
+            stopOrder.push("consumer");
+          });
+        },
+      ),
     );
     engine.register(
-      makePlugin({ id: "db", provides: ["db"] }, async (ctx) => {
-        ctx.provide("db", { open: true });
+      makePlugin({ id: "db", provides: ["mockDb"] }, async (ctx) => {
+        ctx.provide("mockDb", { open: true });
         await ctx.effect(() => () => {
           stopOrder.push("db");
         });
