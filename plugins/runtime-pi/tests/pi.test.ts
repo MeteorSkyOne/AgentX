@@ -971,25 +971,24 @@ for await (const chunk of Bun.stdin.stream()) {
       expect(sawConfirmDeny).toBe(true);
       expect(evDeny.some((e) => e.type === "failed")).toBe(true);
 
-      // 2b. P1 #2 (Cancel): new_session confirm dialog -> abort while awaiting confirm -> single canceled, recycled cleanly!
+      // 2b. P1 #2 (Cancel): new_session confirm dialog -> standalone interrupt() WITHOUT AbortSignal -> single canceled, recycled cleanly!
       const sCancel = await provider.startSession(
         makeBaseReq({ sessionKey: "r2-pi", workspacePath: wsA, previousSessionId: "" }),
       );
-      const ac = new AbortController();
       const evCancel: RuntimeEvent[] = [];
       let sawConfirmCancel = false;
-      const pCancel = sCancel.send({ prompt: "AFTER_CANCEL", attachments: [] }, ac.signal);
+      const pCancel = sCancel.send({ prompt: "AFTER_CANCEL", attachments: [] });
       for await (const ev of sCancel.events()) {
         evCancel.push(ev);
         if (ev.type === "input_request") {
           sawConfirmCancel = true;
-          ac.abort();
           await sCancel.interrupt?.();
         }
       }
       await pCancel;
       expect(sawConfirmCancel).toBe(true);
       expect(evCancel.filter((e) => e.type === "canceled")).toHaveLength(1);
+      expect(evCancel.some((e) => e.type === "failed")).toBe(false);
 
       // 2c. P1 #2 (Confirm): rebuild process in wsA, then trigger new_session -> answer "Confirm" -> receives native UUID!
       const sInit = await provider.startSession(

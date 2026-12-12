@@ -181,7 +181,7 @@ export class PiPersistentSession implements AgentSessionHandle {
         this.sessionId = encodePiProviderSessionId(prepared.sessionId, this.opts.req.workspacePath);
       }
       if (prepared.model) this.model = prepared.model;
-      if (signal.aborted) {
+      if (signal.aborted || this.interruptSent) {
         await this.cancelPromptPending();
         return;
       }
@@ -194,7 +194,7 @@ export class PiPersistentSession implements AgentSessionHandle {
 
       await this.executePrompt(input, signal);
     } catch (err) {
-      if (signal.aborted) {
+      if (signal.aborted || this.interruptSent) {
         await this.handleAbortForCurrentPhase();
       } else {
         const message = err instanceof Error ? err.message : String(err);
