@@ -97,6 +97,28 @@ export function isPathWithinAllowedRoots(
   return realRoots.some((rootPrefix) => realTarget.startsWith(rootPrefix));
 }
 
+function decodeBoundedUtf8Tail(
+  bytes: Uint8Array,
+  limit: number,
+  truncated: boolean,
+): BackgroundTaskOutput {
+  // `{ stream: true }` drops any incomplete multi-byte UTF-8 sequence at EOF of an actively
+  // written file instead of expanding it into a 3-byte replacement character.
+  const text = new TextDecoder("utf-8", { fatal: false }).decode(bytes, { stream: true });
+  const encoded = Buffer.from(text, "utf8");
+  if (encoded.length <= limit) {
+    return { output: text, truncated };
+  }
+  let start = encoded.length - limit;
+  while (start < encoded.length && ((encoded[start] ?? 0) & 0xc0) === 0x80) {
+    start += 1;
+  }
+  return {
+    output: encoded.subarray(start).toString("utf8"),
+    truncated: true,
+  };
+}
+
 function isEnoent(err: unknown): boolean {
   return (
     typeof err === "object" &&
@@ -191,8 +213,7 @@ export async function readBoundedTaskOutputFile(
     }
     const rawSlice = totalRead === toRead ? buf : buf.subarray(0, totalRead);
     if (offset === 0) {
-      const text = new TextDecoder("utf-8", { fatal: false }).decode(rawSlice);
-      return { output: text, truncated: false };
+      return decodeBoundedUtf8Tail(rawSlice, limit, false);
     }
 
     const prevByte = rawSlice[0];
@@ -215,17 +236,7 @@ export async function readBoundedTaskOutputFile(
       }
     }
 
-    let text = new TextDecoder("utf-8", { fatal: false }).decode(tailBytes);
-    // Guarantee re-encoded UTF-8 never exceeds `limit` bytes even on invalid binary input.
-    if (Buffer.byteLength(text, "utf8") > limit) {
-      const chars = Array.from(text);
-      let drop = 0;
-      while (drop < chars.length && Buffer.byteLength(chars.slice(drop).join(""), "utf8") > limit) {
-        drop += 1;
-      }
-      text = chars.slice(drop).join("");
-    }
-    return { output: text, truncated: true };
+    return decodeBoundedUtf8Tail(tailBytes, limit, true);
   } catch (err) {
     if (err instanceof BackgroundTaskOutputAccessError) throw err;
     if (isEnoent(err)) return { output: "", truncated: false };

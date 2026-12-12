@@ -136,10 +136,16 @@ export class RuntimeRegistry {
     this.unbindBackgroundHandler(provider.kind);
     const handler = this.bgHandler;
     let active = true;
-    const rawDispose = provider.onBackgroundTurn((sessionKey, options) => {
-      if (!active || this.runtimes.get(provider.kind) !== provider) return false;
-      return handler(sessionKey, provider.kind, options);
-    });
+    let rawDispose: Disposer;
+    try {
+      rawDispose = provider.onBackgroundTurn((sessionKey, options) => {
+        if (!active || this.runtimes.get(provider.kind) !== provider) return false;
+        return handler(sessionKey, provider.kind, options);
+      });
+    } catch (err) {
+      active = false;
+      throw err;
+    }
     this.bgDisposers.set(provider.kind, () => {
       active = false;
       rawDispose();
@@ -168,10 +174,16 @@ export class RuntimeRegistry {
     this.unbindBackgroundTasksHandler(provider.kind);
     const handler = this.bgTasksHandler;
     let active = true;
-    const rawDispose = provider.onBackgroundTasks((sessionKey, tasks) => {
-      if (!active || this.runtimes.get(provider.kind) !== provider) return;
-      handler(sessionKey, provider.kind, tasks);
-    });
+    let rawDispose: Disposer;
+    try {
+      rawDispose = provider.onBackgroundTasks((sessionKey, tasks) => {
+        if (!active || this.runtimes.get(provider.kind) !== provider) return;
+        handler(sessionKey, provider.kind, tasks);
+      });
+    } catch (err) {
+      active = false;
+      throw err;
+    }
     this.bgTaskDisposers.set(provider.kind, () => {
       active = false;
       rawDispose();

@@ -98,6 +98,17 @@ export class PendingStopTracker {
     const lateTaskId = pending ? undefined : this.timedOutStops.get(requestId);
     if (!pending && !lateTaskId) return { kind: "ignored" };
 
+    const subtype = str(resp, "subtype").toLowerCase();
+    const inner = asRecord(resp?.response);
+    const innerBehavior = str(inner, "behavior").toLowerCase();
+    const denied =
+      subtype === "error" || subtype === "deny" || subtype === "denied" || innerBehavior === "deny";
+    const confirmed = !denied && subtype === "success";
+    if (!denied && !confirmed) {
+      // Unrecognized/incomplete control_response: keep waiting for explicit confirmation or timeout.
+      return { kind: "ignored" };
+    }
+
     if (pending) {
       this.pendingStops.delete(requestId);
       pending.cleanup();
@@ -105,9 +116,6 @@ export class PendingStopTracker {
       this.timedOutStops.delete(requestId);
     }
 
-    const subtype = str(resp, "subtype").toLowerCase();
-    const inner = asRecord(resp?.response);
-    const denied = subtype === "error" || str(inner, "behavior").toLowerCase() === "deny";
     if (denied) {
       const errMsg =
         str(resp, "error") || str(inner, "message") || "Claude rejected stop_task request";

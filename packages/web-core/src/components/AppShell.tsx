@@ -70,9 +70,11 @@ export function AppShell() {
       ws = new WebSocket(`${proto}//${location.host}/api/ws?token=${encodeURIComponent(token)}`);
       ws.onopen = () => {
         backoffMs = 250;
-        // Always sync background tasks on first open too so tasks started while initial WS
-        // connection was retrying are recovered immediately.
-        void queryClient.invalidateQueries({ queryKey: ["background-tasks"] });
+        // Cancel any stale in-flight initial GET before invalidating so a slow pre-open snapshot
+        // cannot resolve after first WS connect and hide tasks started while WS was retrying.
+        void queryClient
+          .cancelQueries({ queryKey: ["background-tasks"] })
+          .then(() => queryClient.invalidateQueries({ queryKey: ["background-tasks"] }));
         // On reconnect, re-sync messages, pending questions, active runs, and queues
         if (connectedOnce) {
           void queryClient.invalidateQueries({ queryKey: ["messages"] });

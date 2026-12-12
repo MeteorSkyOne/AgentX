@@ -80,6 +80,21 @@ rl.on("line", (raw) => {
       });
       return;
     }
+    if (taskId === "deny_subtype_task") {
+      emit({
+        type: "control_response",
+        response: { subtype: "deny", request_id: msg.request_id, error: "Denied by policy" },
+      });
+      return;
+    }
+    if (taskId === "malformed_ack_task") {
+      // Malformed control_response without explicit subtype:"success" MUST NOT confirm stop!
+      emit({
+        type: "control_response",
+        response: { request_id: msg.request_id },
+      });
+      return;
+    }
     if (taskId === "silent_task") {
       // Intentionally do NOT send control_response so caller times out (504)!
       return;
@@ -206,7 +221,7 @@ rl.on("line", (raw) => {
     const base = taskOutputBase();
     const tasksDir = join(base, sid, "tasks");
     mkdirSync(tasksDir, { recursive: true });
-    for (const tid of ["refused_task", "silent_task", "late_confirm_task", "notify_first_task"]) {
+    for (const tid of ["refused_task", "deny_subtype_task", "malformed_ack_task", "silent_task", "late_confirm_task", "notify_first_task"]) {
       const f = join(tasksDir, tid + ".output");
       writeFileSync(f, "running:" + tid + "\\n");
       emit({
@@ -589,11 +604,45 @@ describe("M2 Batch 3d: Kernel + Claude persistent Background Tasks integration (
       expect(sendRes.status).toBe(201);
       expect(await kernel.orchestrator.waitForIdle(2_000)).toBe(true);
       expect((await getTasks()).map((t) => t.id).sort()).toEqual([
+        "deny_subtype_task",
         "late_confirm_task",
+        "malformed_ack_task",
         "notify_first_task",
         "refused_task",
         "silent_task",
       ]);
+
+      // 1a. subtype:"deny" -> HTTP 409 AND task stays running & output readable!
+      const denySubtypeRes = await kernel.httpApp.request(
+        `/api/core/conversations/channel/${ch.id}/background-tasks/${agent.id}/deny_subtype_task/stop`,
+        { method: "POST", headers },
+      );
+      expect(denySubtypeRes.status).toBe(409);
+      expect((await getTasks()).some((t) => t.id === "deny_subtype_task")).toBe(true);
+      expect(
+        (
+          await kernel.httpApp.request(
+            `/api/core/conversations/channel/${ch.id}/background-tasks/${agent.id}/deny_subtype_task/output`,
+            { headers },
+          )
+        ).status,
+      ).toBe(200);
+
+      // 1b. Malformed control_response (only request_id, no explicit success) -> NOT confirmed -> HTTP 504 & stays running!
+      const malformedRes = await kernel.httpApp.request(
+        `/api/core/conversations/channel/${ch.id}/background-tasks/${agent.id}/malformed_ack_task/stop`,
+        { method: "POST", headers },
+      );
+      expect(malformedRes.status).toBe(504);
+      expect((await getTasks()).some((t) => t.id === "malformed_ack_task")).toBe(true);
+      expect(
+        (
+          await kernel.httpApp.request(
+            `/api/core/conversations/channel/${ch.id}/background-tasks/${agent.id}/malformed_ack_task/output`,
+            { headers },
+          )
+        ).status,
+      ).toBe(200);
 
       // 1. Rejected stop -> HTTP 409 AND task stays running & output readable!
       const refusedRes = await kernel.httpApp.request(
@@ -649,7 +698,12 @@ describe("M2 Batch 3d: Kernel + Claude persistent Background Tasks integration (
       expect((await getTasks()).some((t) => t.id === "notify_first_task")).toBe(false);
       await Bun.sleep(50);
       // Late control_response(success) for notify_first_task causes no errors; remaining tasks untouched!
-      expect((await getTasks()).map((t) => t.id).sort()).toEqual(["refused_task", "silent_task"]);
+      expect((await getTasks()).map((t) => t.id).sort()).toEqual([
+        "deny_subtype_task",
+        "malformed_ack_task",
+        "refused_task",
+        "silent_task",
+      ]);
 
       // 5. Retrying stop on previously-rejected task succeeds cleanly (200) and removes it!
       const retryRefusedRes = await kernel.httpApp.request(
@@ -657,7 +711,11 @@ describe("M2 Batch 3d: Kernel + Claude persistent Background Tasks integration (
         { method: "POST", headers },
       );
       expect(retryRefusedRes.status).toBe(200);
-      expect((await getTasks()).map((t) => t.id)).toEqual(["silent_task"]);
+      expect((await getTasks()).map((t) => t.id).sort()).toEqual([
+        "deny_subtype_task",
+        "malformed_ack_task",
+        "silent_task",
+      ]);
 
       // 6. Special path/env helpers: long path (>200 chars), symlink realpath, merged env precedence, trailing punctuation
       expect(

@@ -523,6 +523,47 @@ describe("@agentx/plugin-sdk ProcessPool", () => {
       expect(asciiRes.output.endsWith("\n")).toBe(true);
       expect(Buffer.byteLength(asciiRes.output, "utf8")).toBe(65_536);
 
+      // 2c. Batch 3d R2 P1 regressions: O(n) non-UTF-8 truncation & re-encoded byte ceiling on ALL branches!
+      // (a) Exact 65536B file ending with an incomplete trailing 3-byte UTF-8 sequence (in-progress write)
+      const incompleteTailFile = join(allowedDir, "sess", "tasks", "incomplete-tail.output");
+      const incompleteTailBuf = Buffer.alloc(65_536, 0x61);
+      incompleteTailBuf[65_535] = 0xe6; // lead byte of 3-byte UTF-8 char not yet flushed
+      writeFileSync(incompleteTailFile, incompleteTailBuf);
+      const incompleteRes = await readBoundedTaskOutputFile(incompleteTailFile, {
+        allowedRoots: [allowedDir],
+      });
+      expect(Buffer.byteLength(incompleteRes.output, "utf8")).toBeLessThanOrEqual(65_536);
+      expect(incompleteRes.output.includes("\uFFFD")).toBe(false);
+
+      // (b) 60,000B Latin-1 file (offset === 0) whose UTF-8 replacement encoding expands past 64KiB
+      const smallLatin1File = join(allowedDir, "sess", "tasks", "latin1-60k.output");
+      const smallLatin1Buf = Buffer.alloc(60_000);
+      for (let i = 0; i < smallLatin1Buf.length; i++) {
+        smallLatin1Buf[i] = i % 5 === 0 ? 0xff : 0x61;
+      }
+      writeFileSync(smallLatin1File, smallLatin1Buf);
+      const smallLatin1Res = await readBoundedTaskOutputFile(smallLatin1File, {
+        allowedRoots: [allowedDir],
+      });
+      expect(smallLatin1Res.truncated).toBe(true);
+      expect(Buffer.byteLength(smallLatin1Res.output, "utf8")).toBeLessThanOrEqual(65_536);
+
+      // (c) 65,550B Latin-1 single-line file: MUST stay <= 64KiB AND finish in O(n) without blocking event loop!
+      const bigLatin1File = join(allowedDir, "sess", "tasks", "latin1-65550.output");
+      const bigLatin1Buf = Buffer.alloc(65_550);
+      for (let i = 0; i < bigLatin1Buf.length; i++) {
+        bigLatin1Buf[i] = i % 5 === 0 ? 0xff : 0x61;
+      }
+      writeFileSync(bigLatin1File, bigLatin1Buf);
+      const tLatinStart = Date.now();
+      const bigLatin1Res = await readBoundedTaskOutputFile(bigLatin1File, {
+        allowedRoots: [allowedDir],
+      });
+      const latinElapsedMs = Date.now() - tLatinStart;
+      expect(bigLatin1Res.truncated).toBe(true);
+      expect(Buffer.byteLength(bigLatin1Res.output, "utf8")).toBeLessThanOrEqual(65_536);
+      expect(latinElapsedMs).toBeLessThan(200);
+
       // 3. Missing in-bounds file returns empty output (e.g. CLI cleaned up temp file)
       const missingInBounds = join(allowedDir, "sess", "tasks", "gone.output");
       expect(

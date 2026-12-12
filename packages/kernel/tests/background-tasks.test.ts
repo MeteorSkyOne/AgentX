@@ -756,6 +756,86 @@ describe("M2 Batch 3d: Orchestrator Background Tasks, HTTP/WS Isolation, and Lif
       expect(kernel.orchestrator.listBackgroundTasks("channel", ch.id).map((t) => t.id)).toEqual([
         "v2_task",
       ]);
+
+      // --- R2 P2 #1: SAME provider object throws in onBackgroundTasks/onBackgroundTurn then retries ---
+      const sameObjCapturedTasks: Array<(sessionKey: string, tasks: BackgroundTask[]) => void> = [];
+      const sameObjCapturedTurns: Array<(sessionKey: string) => boolean> = [];
+      let shouldThrowTasks = true;
+      let shouldThrowTurn = true;
+      const retryableProvider: AgentRuntimeProvider = {
+        kind: "rt_retry_same_obj",
+        displayName: "RetrySameObj",
+        onBackgroundTurn(handler) {
+          sameObjCapturedTurns.push(handler);
+          if (shouldThrowTurn) {
+            shouldThrowTurn = false;
+            throw new Error("turn subscribe boom");
+          }
+          return () => {};
+        },
+        onBackgroundTasks(handler) {
+          sameObjCapturedTasks.push(handler);
+          if (shouldThrowTasks) {
+            shouldThrowTasks = false;
+            throw new Error("tasks subscribe boom");
+          }
+          return () => {};
+        },
+        async startSession(): Promise<AgentSessionHandle> {
+          throw new Error("not used");
+        },
+      };
+      const agentRetry = kernel.chat.createAgent({
+        orgId: org.id,
+        kind: "rt_retry_same_obj",
+        name: "RetrySame",
+        handle: "retrysame",
+        configWorkspaceId: ws.id,
+        defaultWorkspaceId: ws.id,
+      });
+      kernel.chat.setConversationMembers("channel", ch.id, [
+        { agentId: agentB.id },
+        { agentId: agentRetry.id },
+      ]);
+      const retryKey = `channel:${ch.id}:${agentRetry.id}`;
+      // First attempt throws in onBackgroundTurn
+      expect(() => kernel.runtimes.register(retryableProvider)).toThrow("turn subscribe boom");
+      // Second attempt succeeds in onBackgroundTurn, throws in onBackgroundTasks
+      expect(() => kernel.runtimes.register(retryableProvider)).toThrow("tasks subscribe boom");
+      // Third attempt registers SAME provider object cleanly
+      kernel.runtimes.register(retryableProvider);
+      expect(sameObjCapturedTasks.length).toBe(2);
+      expect(sameObjCapturedTurns.length).toBe(3);
+
+      // Register live task through the active callback
+      sameObjCapturedTasks[1]?.(retryKey, [makeTask({ id: "current_task", startedAt: 1_000 })]);
+      expect(
+        kernel.orchestrator
+          .listBackgroundTasks("channel", ch.id)
+          .filter((t) => t.agentId === agentRetry.id)
+          .map((t) => t.id),
+      ).toEqual(["current_task"]);
+
+      // Invoking stale callback from the failed registration attempt MUST NOT clear or overwrite!
+      sameObjCapturedTasks[0]?.(retryKey, []);
+      expect(
+        kernel.orchestrator
+          .listBackgroundTasks("channel", ch.id)
+          .filter((t) => t.agentId === agentRetry.id)
+          .map((t) => t.id),
+      ).toEqual(["current_task"]);
+      sameObjCapturedTasks[0]?.(retryKey, [
+        makeTask({ id: "stale_from_failed_reg", startedAt: 500 }),
+      ]);
+      expect(
+        kernel.orchestrator
+          .listBackgroundTasks("channel", ch.id)
+          .filter((t) => t.agentId === agentRetry.id)
+          .map((t) => t.id),
+      ).toEqual(["current_task"]);
+      // Stale onBackgroundTurn callbacks from failed attempts must also return false!
+      expect(sameObjCapturedTurns[0]?.(retryKey)).toBe(false);
+      expect(sameObjCapturedTurns[1]?.(retryKey)).toBe(false);
       void leakyKey;
       void disposeOld;
     } finally {
