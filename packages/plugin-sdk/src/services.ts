@@ -3,6 +3,7 @@ import type {
   AgentRuntimeProvider,
   ConversationType,
   McpToolDescriptor,
+  Organization,
   PluginConfigScope,
   PluginConfigScopeType,
   SlashCommandDescriptor,
@@ -69,8 +70,14 @@ export interface PluginStorageContract {
   getMergedConfig(pluginId: string, scope?: PluginConfigScope): Record<string, unknown>;
 }
 
+export interface AuthServiceContract {
+  isOrgMember(userId: string, orgId: string): boolean;
+  listOrganizationsForUser(userId: string): Organization[];
+}
+
 declare module "@agentx/core" {
   interface ServiceMap {
+    auth: AuthServiceContract;
     runtimes: RuntimeRegistryContract;
     commands: CommandRegistryContract;
     mcp: McpRegistryContract;

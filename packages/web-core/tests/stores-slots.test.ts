@@ -3,7 +3,11 @@ import { useAuthStore } from "../src/stores/authStore.ts";
 import { useLayoutStore } from "../src/stores/layoutStore.ts";
 import { useNavStore } from "../src/stores/navStore.ts";
 import { useSlotStore } from "../src/stores/slotStore.ts";
-import { useStreamStore } from "../src/stores/streamStore.ts";
+import {
+  selectQuestionsForConversation,
+  selectRunsForConversation,
+  useStreamStore,
+} from "../src/stores/streamStore.ts";
 
 const DummyA = () => null;
 const DummyB = () => null;
@@ -77,6 +81,72 @@ describe("@agentx/web-core Zustand stores & UI Slot Registry (TDD)", () => {
     useStreamStore.getState().applyEvent("run.completed", { runId: "run_1", agentId: "agt_1" });
     expect(useStreamStore.getState().runs.run_1).toBeUndefined();
     expect(useStreamStore.getState().pendingQuestions.q_1).toBeUndefined();
+  });
+
+  test("useStreamStore isolates streaming runs and pending questions across channels and supports refresh hydration", () => {
+    useStreamStore.getState().reset();
+
+    useStreamStore
+      .getState()
+      .applyEvent(
+        "run.started",
+        { runId: "run_a", agentId: "agt_1" },
+        { conversationType: "channel", conversationId: "chn_a" },
+      );
+    useStreamStore
+      .getState()
+      .applyEvent(
+        "run.delta",
+        { runId: "run_a", agentId: "agt_1", text: "In channel A" },
+        { conversationType: "channel", conversationId: "chn_a" },
+      );
+    useStreamStore.getState().applyEvent(
+      "run.input_request",
+      {
+        runId: "run_a",
+        agentId: "agt_1",
+        questionId: "ir_a",
+        question: "Allow in A?",
+        options: [],
+      },
+      { conversationType: "channel", conversationId: "chn_a" },
+    );
+
+    // Channel B must NOT see Channel A's streaming run or pending question!
+    const state = useStreamStore.getState();
+    expect(selectRunsForConversation(state.runs, "channel", "chn_a")).toHaveLength(1);
+    expect(selectRunsForConversation(state.runs, "channel", "chn_b")).toHaveLength(0);
+    expect(selectQuestionsForConversation(state.pendingQuestions, "channel", "chn_a")).toHaveLength(
+      1,
+    );
+    expect(selectQuestionsForConversation(state.pendingQuestions, "channel", "chn_b")).toHaveLength(
+      0,
+    );
+
+    // Hydrate pending questions for channel B (simulates page reload recovery)
+    useStreamStore.getState().hydratePendingQuestions("channel", "chn_b", [
+      {
+        runId: "run_b",
+        agentId: "agt_2",
+        questionId: "ir_b",
+        question: "Recovered B?",
+        options: [{ label: "yes" }],
+      },
+    ]);
+    expect(
+      selectQuestionsForConversation(
+        useStreamStore.getState().pendingQuestions,
+        "channel",
+        "chn_b",
+      ),
+    ).toHaveLength(1);
+    expect(
+      selectQuestionsForConversation(
+        useStreamStore.getState().pendingQuestions,
+        "channel",
+        "chn_a",
+      ),
+    ).toHaveLength(1);
   });
 
   test("auth, nav, and layout stores manage independent client slices cleanly", () => {

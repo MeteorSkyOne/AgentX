@@ -1,6 +1,7 @@
 import type {
   AgentGoal,
   AgentPlan,
+  ConversationType,
   InputRequestPayload,
   KernelEventPayloads,
   KernelEventType,
@@ -8,9 +9,16 @@ import type {
 } from "@agentx/protocol";
 import { create } from "zustand";
 
+export interface ConversationScope {
+  conversationType?: ConversationType;
+  conversationId?: string;
+}
+
 export interface ActiveStreamRun {
   runId: string;
   agentId: string;
+  conversationType?: ConversationType;
+  conversationId?: string;
   text: string;
   thinking: string;
   process: ProcessItem[];
@@ -18,25 +26,67 @@ export interface ActiveStreamRun {
   plan?: AgentPlan;
 }
 
+export interface ScopedPendingQuestion extends InputRequestPayload {
+  conversationType?: ConversationType;
+  conversationId?: string;
+}
+
 export interface StreamState {
   runs: Record<string, ActiveStreamRun>;
-  pendingQuestions: Record<string, InputRequestPayload>;
-  applyEvent<K extends KernelEventType>(type: K, payload: KernelEventPayloads[K]): void;
+  pendingQuestions: Record<string, ScopedPendingQuestion>;
+  applyEvent<K extends KernelEventType>(
+    type: K,
+    payload: KernelEventPayloads[K],
+    scope?: ConversationScope,
+  ): void;
+  hydratePendingQuestions(
+    conversationType: ConversationType,
+    conversationId: string,
+    items: ScopedPendingQuestion[],
+  ): void;
   resolveQuestion(questionId: string): void;
   reset(): void;
+}
+
+export function selectRunsForConversation(
+  runs: Record<string, ActiveStreamRun>,
+  conversationType: ConversationType,
+  conversationId: string,
+): ActiveStreamRun[] {
+  return Object.values(runs).filter(
+    (r) => r.conversationType === conversationType && r.conversationId === conversationId,
+  );
+}
+
+export function selectQuestionsForConversation(
+  pendingQuestions: Record<string, ScopedPendingQuestion>,
+  conversationType: ConversationType,
+  conversationId: string,
+): ScopedPendingQuestion[] {
+  return Object.values(pendingQuestions).filter(
+    (q) => q.conversationType === conversationType && q.conversationId === conversationId,
+  );
 }
 
 export const useStreamStore = create<StreamState>((set) => ({
   runs: {},
   pendingQuestions: {},
-  applyEvent(type, payload) {
+  applyEvent(type, payload, scope) {
     set((state) => {
       if (type === "run.started") {
         const p = payload as KernelEventPayloads["run.started"];
         return {
           runs: {
             ...state.runs,
-            [p.runId]: { runId: p.runId, agentId: p.agentId, text: "", thinking: "", process: [] },
+            [p.runId]: {
+              runId: p.runId,
+              agentId: p.agentId,
+              conversationType: scope?.conversationType,
+              conversationId: scope?.conversationId,
+              text: "",
+              thinking: "",
+              process: [],
+            },
           },
         };
       }
@@ -45,6 +95,8 @@ export const useStreamStore = create<StreamState>((set) => ({
         const prev = state.runs[p.runId] ?? {
           runId: p.runId,
           agentId: p.agentId,
+          conversationType: scope?.conversationType,
+          conversationId: scope?.conversationId,
           text: "",
           thinking: "",
           process: [],
@@ -54,6 +106,8 @@ export const useStreamStore = create<StreamState>((set) => ({
             ...state.runs,
             [p.runId]: {
               ...prev,
+              conversationType: prev.conversationType ?? scope?.conversationType,
+              conversationId: prev.conversationId ?? scope?.conversationId,
               text: p.clearText ? p.text : prev.text + p.text,
               thinking: p.thinking ? prev.thinking + p.thinking : prev.thinking,
               process: p.process ? [...prev.process, ...p.process] : prev.process,
@@ -79,20 +133,45 @@ export const useStreamStore = create<StreamState>((set) => ({
       if (type === "run.input_request") {
         const p = payload as KernelEventPayloads["run.input_request"];
         return {
-          pendingQuestions: { ...state.pendingQuestions, [p.questionId]: p },
+          pendingQuestions: {
+            ...state.pendingQuestions,
+            [p.questionId]: {
+              ...p,
+              conversationType: scope?.conversationType,
+              conversationId: scope?.conversationId,
+            },
+          },
         };
       }
       if (type === "run.completed" || type === "run.canceled" || type === "run.failed") {
         const p = payload as { runId: string };
         const nextRuns = { ...state.runs };
         delete nextRuns[p.runId];
-        const nextQuestions: Record<string, InputRequestPayload> = {};
+        const nextQuestions: Record<string, ScopedPendingQuestion> = {};
         for (const [qid, q] of Object.entries(state.pendingQuestions)) {
           if (q.runId !== p.runId) nextQuestions[qid] = q;
         }
         return { runs: nextRuns, pendingQuestions: nextQuestions };
       }
       return state;
+    });
+  },
+  hydratePendingQuestions(conversationType, conversationId, items) {
+    set((state) => {
+      const next: Record<string, ScopedPendingQuestion> = {};
+      for (const [qid, q] of Object.entries(state.pendingQuestions)) {
+        if (q.conversationType !== conversationType || q.conversationId !== conversationId) {
+          next[qid] = q;
+        }
+      }
+      for (const item of items) {
+        next[item.questionId] = {
+          ...item,
+          conversationType,
+          conversationId,
+        };
+      }
+      return { pendingQuestions: next };
     });
   },
   resolveQuestion(questionId) {

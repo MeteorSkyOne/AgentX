@@ -2,6 +2,7 @@ import {
   type Agent,
   AgentFlagsSchema,
   AgentMcpConfigSchema,
+  type Attachment,
   type ConversationType,
   IdPrefix,
   type Message,
@@ -9,9 +10,9 @@ import {
   type SenderType,
   type SystemPromptMode,
 } from "@agentx/protocol";
-import { and, asc, eq } from "drizzle-orm";
+import { and, desc, eq, inArray, lt, or, sql } from "drizzle-orm";
 import type { KernelDatabase } from "../db/database.ts";
-import { agentSessions, agents, conversationMembers, messages } from "../db/schema.ts";
+import { agentSessions, agents, attachments, conversationMembers, messages } from "../db/schema.ts";
 
 export function createAgentRecord(
   kdb: KernelDatabase,
@@ -232,25 +233,85 @@ export function createMessageRecord(
   };
 }
 
+export interface ListMessagesOptions {
+  limit?: number;
+  before?: string;
+}
+
 export function listMessageRecords(
   kdb: KernelDatabase,
   conversationType: ConversationType,
   conversationId: string,
-  limit = 100,
+  limitOrOptions: number | ListMessagesOptions = 100,
 ): Message[] {
-  return kdb.db
+  const limit =
+    typeof limitOrOptions === "number"
+      ? limitOrOptions
+      : Math.min(Math.max(limitOrOptions.limit ?? 100, 1), 500);
+  const beforeId = typeof limitOrOptions === "number" ? undefined : limitOrOptions.before?.trim();
+
+  const baseCond = and(
+    eq(messages.conversationType, conversationType),
+    eq(messages.conversationId, conversationId),
+  );
+
+  let whereCond = baseCond;
+  if (beforeId) {
+    const cursor = kdb.db
+      .select({
+        id: messages.id,
+        createdAt: messages.createdAt,
+        rowid: sql<number>`rowid`,
+      })
+      .from(messages)
+      .where(and(eq(messages.id, beforeId), baseCond))
+      .get();
+    if (cursor) {
+      whereCond = and(
+        baseCond,
+        or(
+          lt(messages.createdAt, cursor.createdAt),
+          and(eq(messages.createdAt, cursor.createdAt), sql`rowid < ${cursor.rowid}`),
+        ),
+      );
+    }
+  }
+
+  // Fetch the newest page in DESC order using stable tie-breaker (createdAt, rowid), then reverse to ASC.
+  const rows = kdb.db
     .select()
     .from(messages)
-    .where(
-      and(
-        eq(messages.conversationType, conversationType),
-        eq(messages.conversationId, conversationId),
-      ),
-    )
-    .orderBy(asc(messages.createdAt))
+    .where(whereCond)
+    .orderBy(desc(messages.createdAt), sql`rowid DESC`)
     .limit(limit)
     .all()
-    .map(mapMessageRow);
+    .reverse();
+
+  if (rows.length === 0) return [];
+
+  const msgIds = rows.map((r) => r.id);
+  const attRows = kdb.db
+    .select()
+    .from(attachments)
+    .where(inArray(attachments.messageId, msgIds))
+    .all();
+
+  const attByMessage = new Map<string, Attachment[]>();
+  for (const a of attRows) {
+    const list = attByMessage.get(a.messageId) ?? [];
+    list.push({
+      id: a.id,
+      messageId: a.messageId,
+      filename: a.filename,
+      contentType: a.contentType,
+      kind: (a.kind === "image" || a.kind === "text" ? a.kind : "file") as Attachment["kind"],
+      sizeBytes: a.sizeBytes,
+      createdAt: a.createdAt,
+    });
+    attByMessage.set(a.messageId, list);
+  }
+
+  return rows.map((r) => mapMessageRow(r, attByMessage.get(r.id) ?? []));
 }
 
 export function updateMessageRecord(
@@ -278,7 +339,10 @@ export function updateMessageRecord(
   });
 }
 
-export function mapMessageRow(r: typeof messages.$inferSelect): Message {
+export function mapMessageRow(
+  r: typeof messages.$inferSelect,
+  msgAttachments: Attachment[] = [],
+): Message {
   return {
     id: r.id,
     orgId: r.orgId,
@@ -291,7 +355,7 @@ export function mapMessageRow(r: typeof messages.$inferSelect): Message {
     content: r.contentJson ? parseJson(r.contentJson, undefined) : undefined,
     metadata: parseJson(r.metadataJson, {}),
     replyToId: r.replyToId ?? null,
-    attachments: [],
+    attachments: msgAttachments,
     createdAt: r.createdAt,
     updatedAt: r.updatedAt,
   };

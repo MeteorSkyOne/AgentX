@@ -21,6 +21,7 @@ import {
   createAgentRecord,
   createMessageRecord,
   getAgentSessionRecord,
+  type ListMessagesOptions,
   listDirectConversationMembers,
   listMessageRecords,
   mapAgentRow,
@@ -389,8 +390,12 @@ export class ChatService {
     return createMessageRecord(this.kdb, input);
   }
 
-  listMessages(conversationType: ConversationType, conversationId: string, limit = 100): Message[] {
-    return listMessageRecords(this.kdb, conversationType, conversationId, limit);
+  listMessages(
+    conversationType: ConversationType,
+    conversationId: string,
+    limitOrOptions: number | ListMessagesOptions = 100,
+  ): Message[] {
+    return listMessageRecords(this.kdb, conversationType, conversationId, limitOrOptions);
   }
 
   updateMessage(id: string, patch: { body?: string; metadata?: Record<string, unknown> }): Message {

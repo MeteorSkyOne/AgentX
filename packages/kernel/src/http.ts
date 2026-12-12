@@ -3,6 +3,13 @@ import type { PluginRouterRegistry } from "@agentx/plugin-sdk";
 import { ConversationTypeSchema, type User } from "@agentx/protocol";
 import { Hono, type MiddlewareHandler } from "hono";
 import { z } from "zod";
+import {
+  extractBearerToken,
+  HttpError,
+  sanitizeAgentForApi,
+  zJson,
+  zQuery,
+} from "./http-helpers.ts";
 import type { AuthService } from "./services/auth.ts";
 import type { ChatService } from "./services/chat.ts";
 import type { OrchestratorService } from "./services/orchestrator.ts";
@@ -16,18 +23,86 @@ export interface KernelHttpDeps {
   runtimes: RuntimeRegistry;
   commands: CommandRegistry;
   pluginRouters: PluginRouterRegistry;
+  staticHandler?: (req: Request) => Promise<Response | null> | Response | null;
 }
 
 type KernelEnv = { Variables: { user: User } };
 
-function extractBearerToken(authHeader?: string): string | null {
-  if (!authHeader) return null;
-  const match = authHeader.match(/^Bearer\s+(.+)$/i);
-  return match?.[1]?.trim() ?? null;
-}
+const SetupSchema = z.object({
+  setupToken: z.string(),
+  username: z.string(),
+  displayName: z.string(),
+  password: z.string(),
+  orgName: z.string().optional(),
+});
+
+const LoginSchema = z.object({ username: z.string(), password: z.string() });
+const WorkspaceCreateSchema = z.object({
+  name: z.string().min(1),
+  path: z.string().min(1),
+  type: z.string().optional(),
+});
+const ProjectCreateSchema = z.object({ name: z.string().min(1), workspaceId: z.string().min(1) });
+const AgentCreateSchema = z.object({
+  kind: z.string().min(1),
+  name: z.string().min(1),
+  handle: z.string().min(1),
+  description: z.string().optional(),
+  systemPrompt: z.string().optional(),
+  systemPromptMode: z.enum(["append", "replace"]).optional(),
+  model: z.string().optional(),
+  effort: z.string().optional(),
+  configWorkspaceId: z.string().min(1),
+  defaultWorkspaceId: z.string().nullable().optional(),
+});
+const ChannelCreateSchema = z.object({
+  name: z.string().min(1),
+  type: z.enum(["text", "forum"]).default("text"),
+});
+const ThreadCreateSchema = z.object({ title: z.string().min(1) });
+const MembersUpdateSchema = z.object({
+  members: z.array(
+    z.object({ agentId: z.string().min(1), runWorkspaceId: z.string().nullable().optional() }),
+  ),
+});
+const MessageQuerySchema = z.object({
+  limit: z.coerce.number().int().min(1).max(500).optional(),
+  before: z.string().optional(),
+});
+const MessageCreateSchema = z.object({
+  body: z.string().min(1),
+  replyToId: z.string().nullable().optional(),
+});
+const InputResponseSchema = z.object({ questionId: z.string().min(1), answer: z.string() });
+const CancelBodySchema = z.object({ agentId: z.string().optional() }).optional();
 
 export function createKernelHttpApp(deps: KernelHttpDeps) {
-  const { engine, auth, chat, orchestrator, runtimes, commands, pluginRouters } = deps;
+  const { engine, auth, chat, orchestrator, runtimes, commands, pluginRouters, staticHandler } =
+    deps;
+
+  const requireOrgMember = (userId: string, orgId: string): void => {
+    if (!auth.isOrgMember(userId, orgId)) {
+      throw new HttpError(403, "forbidden");
+    }
+  };
+
+  const validateMembersInOrg = (
+    orgId: string,
+    members: Array<{ agentId: string; runWorkspaceId?: string | null }>,
+  ): void => {
+    for (const m of members) {
+      const agent = chat.getAgent(m.agentId);
+      if (!agent || agent.orgId !== orgId) {
+        throw new HttpError(400, `Invalid agent "${m.agentId}" for organization`);
+      }
+      if (m.runWorkspaceId) {
+        const ws = chat.getWorkspace(m.runWorkspaceId);
+        if (!ws || ws.orgId !== orgId) {
+          throw new HttpError(400, `Invalid runWorkspaceId "${m.runWorkspaceId}" for organization`);
+        }
+      }
+    }
+  };
 
   const authMiddleware: MiddlewareHandler<KernelEnv> = async (c, next) => {
     const token = extractBearerToken(c.req.header("authorization"));
@@ -41,23 +116,12 @@ export function createKernelHttpApp(deps: KernelHttpDeps) {
 
   const authRoutes = new Hono<KernelEnv>()
     .get("/status", (c) => c.json(auth.getStatus()))
-    .post("/setup", async (c) => {
-      const body = z
-        .object({
-          setupToken: z.string(),
-          username: z.string(),
-          displayName: z.string(),
-          password: z.string(),
-          orgName: z.string().optional(),
-        })
-        .parse(await c.req.json());
-      const res = await auth.setupAdmin(body);
+    .post("/setup", zJson(SetupSchema), async (c) => {
+      const res = await auth.setupAdmin(c.req.valid("json"));
       return c.json(res, 200);
     })
-    .post("/login", async (c) => {
-      const body = z
-        .object({ username: z.string(), password: z.string() })
-        .parse(await c.req.json());
+    .post("/login", zJson(LoginSchema), async (c) => {
+      const body = c.req.valid("json");
       const res = await auth.login(body.username, body.password);
       return c.json(res, 200);
     })
@@ -71,12 +135,17 @@ export function createKernelHttpApp(deps: KernelHttpDeps) {
     .use("*", authMiddleware)
     .get("/me", (c) => c.json({ user: c.get("user") }))
     .get("/orgs", (c) => c.json(auth.listOrganizationsForUser(c.get("user").id)))
-    .post("/orgs/:orgId/workspaces", async (c) => {
-      const body = z
-        .object({ name: z.string().min(1), path: z.string().min(1), type: z.string().optional() })
-        .parse(await c.req.json());
+    .get("/orgs/:orgId/workspaces", (c) => {
+      const orgId = c.req.param("orgId");
+      requireOrgMember(c.get("user").id, orgId);
+      return c.json(chat.listWorkspaces(orgId));
+    })
+    .post("/orgs/:orgId/workspaces", zJson(WorkspaceCreateSchema), (c) => {
+      const orgId = c.req.param("orgId");
+      requireOrgMember(c.get("user").id, orgId);
+      const body = c.req.valid("json");
       const ws = chat.createWorkspace({
-        orgId: c.req.param("orgId"),
+        orgId,
         name: body.name,
         path: body.path,
         type: body.type,
@@ -84,131 +153,169 @@ export function createKernelHttpApp(deps: KernelHttpDeps) {
       });
       return c.json(ws, 201);
     })
-    .get("/orgs/:orgId/projects", (c) => c.json(chat.listProjects(c.req.param("orgId"))))
-    .post("/orgs/:orgId/projects", async (c) => {
-      const body = z
-        .object({ name: z.string().min(1), workspaceId: z.string().min(1) })
-        .parse(await c.req.json());
+    .get("/orgs/:orgId/projects", (c) => {
+      const orgId = c.req.param("orgId");
+      requireOrgMember(c.get("user").id, orgId);
+      return c.json(chat.listProjects(orgId));
+    })
+    .post("/orgs/:orgId/projects", zJson(ProjectCreateSchema), (c) => {
+      const orgId = c.req.param("orgId");
+      requireOrgMember(c.get("user").id, orgId);
+      const body = c.req.valid("json");
+      const ws = chat.getWorkspace(body.workspaceId);
+      if (!ws || ws.orgId !== orgId) {
+        throw new HttpError(400, "Invalid workspaceId for organization");
+      }
       const prj = chat.createProject({
-        orgId: c.req.param("orgId"),
+        orgId,
         name: body.name,
         workspaceId: body.workspaceId,
         createdBy: c.get("user").id,
       });
       return c.json(prj, 201);
     })
-    .get("/orgs/:orgId/agents", (c) => c.json(chat.listAgents(c.req.param("orgId"))))
-    .post("/orgs/:orgId/agents", async (c) => {
-      const body = z
-        .object({
-          kind: z.string().min(1),
-          name: z.string().min(1),
-          handle: z.string().min(1),
-          description: z.string().optional(),
-          systemPrompt: z.string().optional(),
-          systemPromptMode: z.enum(["append", "replace"]).optional(),
-          model: z.string().optional(),
-          effort: z.string().optional(),
-          configWorkspaceId: z.string().min(1),
-          defaultWorkspaceId: z.string().nullable().optional(),
-        })
-        .parse(await c.req.json());
-      const agent = chat.createAgent({ orgId: c.req.param("orgId"), ...body });
-      return c.json(agent, 201);
+    .get("/orgs/:orgId/agents", (c) => {
+      const orgId = c.req.param("orgId");
+      requireOrgMember(c.get("user").id, orgId);
+      return c.json(chat.listAgents(orgId).map(sanitizeAgentForApi));
     })
-    .get("/projects/:projectId/channels", (c) =>
-      c.json(chat.listChannels(c.req.param("projectId"))),
-    )
-    .post("/projects/:projectId/channels", async (c) => {
-      const body = z
-        .object({ name: z.string().min(1), type: z.enum(["text", "forum"]).default("text") })
-        .parse(await c.req.json());
-      const projectId = c.req.param("projectId");
-      const orgs = auth.listOrganizationsForUser(c.get("user").id);
-      const orgId = orgs[0]?.id;
-      if (!orgId) return c.json({ error: "organization_not_found" }, 404);
-      const ch = chat.createChannel({ orgId, projectId, type: body.type, name: body.name });
+    .post("/orgs/:orgId/agents", zJson(AgentCreateSchema), (c) => {
+      const orgId = c.req.param("orgId");
+      requireOrgMember(c.get("user").id, orgId);
+      const body = c.req.valid("json");
+      const cfgWs = chat.getWorkspace(body.configWorkspaceId);
+      if (!cfgWs || cfgWs.orgId !== orgId) {
+        throw new HttpError(400, "Invalid configWorkspaceId for organization");
+      }
+      if (body.defaultWorkspaceId) {
+        const defWs = chat.getWorkspace(body.defaultWorkspaceId);
+        if (!defWs || defWs.orgId !== orgId) {
+          throw new HttpError(400, "Invalid defaultWorkspaceId for organization");
+        }
+      }
+      const agent = chat.createAgent({ orgId, ...body });
+      return c.json(sanitizeAgentForApi(agent), 201);
+    })
+    .get("/projects/:projectId/channels", (c) => {
+      const project = chat.getProject(c.req.param("projectId"));
+      if (!project) throw new HttpError(404, "project_not_found");
+      requireOrgMember(c.get("user").id, project.orgId);
+      return c.json(chat.listChannels(project.id));
+    })
+    .post("/projects/:projectId/channels", zJson(ChannelCreateSchema), (c) => {
+      const project = chat.getProject(c.req.param("projectId"));
+      if (!project) throw new HttpError(404, "project_not_found");
+      requireOrgMember(c.get("user").id, project.orgId);
+      const body = c.req.valid("json");
+      const ch = chat.createChannel({
+        orgId: project.orgId,
+        projectId: project.id,
+        type: body.type,
+        name: body.name,
+      });
       return c.json(ch, 201);
     })
-    .get("/channels/:channelId/threads", (c) => c.json(chat.listThreads(c.req.param("channelId"))))
-    .post("/channels/:channelId/threads", async (c) => {
-      const body = z
-        .object({ title: z.string().min(1), projectId: z.string().min(1) })
-        .parse(await c.req.json());
-      const orgId = auth.listOrganizationsForUser(c.get("user").id)[0]?.id;
-      if (!orgId) return c.json({ error: "organization_not_found" }, 404);
+    .get("/channels/:channelId/threads", (c) => {
+      const channel = chat.getChannel(c.req.param("channelId"));
+      if (!channel) throw new HttpError(404, "channel_not_found");
+      requireOrgMember(c.get("user").id, channel.orgId);
+      return c.json(chat.listThreads(channel.id));
+    })
+    .post("/channels/:channelId/threads", zJson(ThreadCreateSchema), (c) => {
+      const channel = chat.getChannel(c.req.param("channelId"));
+      if (!channel) throw new HttpError(404, "channel_not_found");
+      requireOrgMember(c.get("user").id, channel.orgId);
+      const body = c.req.valid("json");
       const thr = chat.createThread({
-        orgId,
-        projectId: body.projectId,
-        channelId: c.req.param("channelId"),
+        orgId: channel.orgId,
+        projectId: channel.projectId,
+        channelId: channel.id,
         title: body.title,
         createdBy: c.get("user").id,
       });
       return c.json(thr, 201);
     })
-    .put("/channels/:channelId/members", async (c) => {
-      const body = z
-        .object({
-          members: z.array(
-            z.object({ agentId: z.string(), runWorkspaceId: z.string().nullable().optional() }),
-          ),
-        })
-        .parse(await c.req.json());
-      chat.setConversationMembers("channel", c.req.param("channelId"), body.members);
+    .get("/channels/:channelId/members", (c) => {
+      const channel = chat.getChannel(c.req.param("channelId"));
+      if (!channel) throw new HttpError(404, "channel_not_found");
+      requireOrgMember(c.get("user").id, channel.orgId);
+      return c.json(
+        chat.resolveConversationMembers("channel", channel.id).map((m) => ({
+          agent: sanitizeAgentForApi(m.agent),
+          runWorkspaceId: m.runWorkspaceId,
+        })),
+      );
+    })
+    .put("/channels/:channelId/members", zJson(MembersUpdateSchema), (c) => {
+      const channel = chat.getChannel(c.req.param("channelId"));
+      if (!channel) throw new HttpError(404, "channel_not_found");
+      requireOrgMember(c.get("user").id, channel.orgId);
+      const body = c.req.valid("json");
+      validateMembersInOrg(channel.orgId, body.members);
+      chat.setConversationMembers("channel", channel.id, body.members);
       return c.json({ ok: true });
     })
-    .put("/threads/:threadId/members", async (c) => {
-      const body = z
-        .object({
-          members: z.array(
-            z.object({ agentId: z.string(), runWorkspaceId: z.string().nullable().optional() }),
-          ),
-        })
-        .parse(await c.req.json());
-      chat.setConversationMembers("thread", c.req.param("threadId"), body.members);
+    .put("/threads/:threadId/members", zJson(MembersUpdateSchema), (c) => {
+      const thread = chat.getThread(c.req.param("threadId"));
+      if (!thread) throw new HttpError(404, "thread_not_found");
+      requireOrgMember(c.get("user").id, thread.orgId);
+      const body = c.req.valid("json");
+      validateMembersInOrg(thread.orgId, body.members);
+      chat.setConversationMembers("thread", thread.id, body.members);
       return c.json({ ok: true });
     })
-    .get("/conversations/:type/:id/messages", (c) => {
+    .get("/conversations/:type/:id/messages", zQuery(MessageQuerySchema), (c) => {
       const type = ConversationTypeSchema.parse(c.req.param("type"));
-      return c.json(chat.listMessages(type, c.req.param("id")));
+      const convId = c.req.param("id");
+      const orgId = chat.resolveConversationOrgId(type, convId);
+      if (!orgId) throw new HttpError(404, "conversation_not_found");
+      requireOrgMember(c.get("user").id, orgId);
+      const q = c.req.valid("query");
+      return c.json(chat.listMessages(type, convId, { limit: q.limit, before: q.before }));
     })
-    .post("/conversations/:type/:id/messages", async (c) => {
+    .post("/conversations/:type/:id/messages", zJson(MessageCreateSchema), async (c) => {
       const type = ConversationTypeSchema.parse(c.req.param("type"));
-      const body = z
-        .object({ body: z.string().min(1), replyToId: z.string().nullable().optional() })
-        .parse(await c.req.json());
-      const orgId = auth.listOrganizationsForUser(c.get("user").id)[0]?.id;
-      if (!orgId) return c.json({ error: "organization_not_found" }, 404);
+      const convId = c.req.param("id");
+      const orgId = chat.resolveConversationOrgId(type, convId);
+      if (!orgId) throw new HttpError(404, "conversation_not_found");
+      requireOrgMember(c.get("user").id, orgId);
+      const body = c.req.valid("json");
       const msg = await orchestrator.sendMessage({
         orgId,
         conversationType: type,
-        conversationId: c.req.param("id"),
+        conversationId: convId,
         senderId: c.get("user").id,
         body: body.body,
         replyToId: body.replyToId,
       });
       return c.json(msg, 201);
     })
-    .post("/conversations/:type/:id/input-response", async (c) => {
+    .get("/conversations/:type/:id/input-requests", (c) => {
       const type = ConversationTypeSchema.parse(c.req.param("type"));
-      const body = z
-        .object({ questionId: z.string().min(1), answer: z.string() })
-        .parse(await c.req.json());
-      await orchestrator.respondToInputRequest(
-        type,
-        c.req.param("id"),
-        body.questionId,
-        body.answer,
-      );
+      const convId = c.req.param("id");
+      const orgId = chat.resolveConversationOrgId(type, convId);
+      if (!orgId) throw new HttpError(404, "conversation_not_found");
+      requireOrgMember(c.get("user").id, orgId);
+      return c.json(orchestrator.listPendingInputRequests(type, convId));
+    })
+    .post("/conversations/:type/:id/input-response", zJson(InputResponseSchema), async (c) => {
+      const type = ConversationTypeSchema.parse(c.req.param("type"));
+      const convId = c.req.param("id");
+      const orgId = chat.resolveConversationOrgId(type, convId);
+      if (!orgId) throw new HttpError(404, "conversation_not_found");
+      requireOrgMember(c.get("user").id, orgId);
+      const body = c.req.valid("json");
+      await orchestrator.respondToInputRequest(type, convId, body.questionId, body.answer);
       return c.json({ ok: true });
     })
     .post("/conversations/:type/:id/cancel", async (c) => {
       const type = ConversationTypeSchema.parse(c.req.param("type"));
-      const body = z
-        .object({ agentId: z.string().optional() })
-        .optional()
-        .parse(await c.req.json().catch(() => undefined));
-      const canceled = await orchestrator.cancelRun(type, c.req.param("id"), body?.agentId);
+      const convId = c.req.param("id");
+      const orgId = chat.resolveConversationOrgId(type, convId);
+      if (!orgId) throw new HttpError(404, "conversation_not_found");
+      requireOrgMember(c.get("user").id, orgId);
+      const body = CancelBodySchema.parse(await c.req.json().catch(() => undefined));
+      const canceled = await orchestrator.cancelRun(type, convId, body?.agentId);
       return c.json({ canceled });
     })
     .get("/commands", (c) => c.json(commands.list()))
@@ -221,12 +328,33 @@ export function createKernelHttpApp(deps: KernelHttpDeps) {
     .route("/api/core", authed)
     .route("/api/plugins", pluginRouters.createDispatcher(authMiddleware as MiddlewareHandler));
 
+  if (staticHandler) {
+    app.get("*", async (c) => {
+      if (c.req.path.startsWith("/api/")) {
+        return c.json({ error: "not_found" }, 404);
+      }
+      const res = await staticHandler(c.req.raw);
+      if (res) return res;
+      return c.notFound();
+    });
+  }
+
   app.onError((err, c) => {
+    if (err instanceof HttpError) {
+      return c.json({ error: err.message }, err.status);
+    }
     if (err instanceof z.ZodError) {
       return c.json({ error: "validation_error", issues: err.issues }, 400);
     }
     const message = err instanceof Error ? err.message : String(err);
-    const status = message.toLowerCase().includes("invalid") ? 400 : 500;
+    const lower = message.toLowerCase();
+    const status = lower.includes("already set up")
+      ? 409
+      : lower.includes("shutting down")
+        ? 503
+        : lower.includes("invalid") || lower.includes("must be at least")
+          ? 400
+          : 500;
     return c.json({ error: message }, status);
   });
 

@@ -27,10 +27,18 @@ export interface AuthSessionResult {
 export class AuthService {
   readonly setupToken: string;
   private readonly kdb: KernelDatabase;
+  private readonly logoutListeners = new Set<(tokenHash: string) => void>();
 
   constructor(kdb: KernelDatabase, options: AuthServiceOptions = {}) {
     this.kdb = kdb;
     this.setupToken = options.setupToken ?? randomBytes(24).toString("hex");
+  }
+
+  onLogout(listener: (tokenHash: string) => void): () => void {
+    this.logoutListeners.add(listener);
+    return () => {
+      this.logoutListeners.delete(listener);
+    };
   }
 
   getStatus(): { needsSetup: boolean } {
@@ -58,7 +66,12 @@ export class AuthService {
     const orgId = newId(IdPrefix.org);
     const passwordHash = await Bun.password.hash(input.password, { algorithm: "bcrypt", cost: 4 });
 
-    this.kdb.sqlite.transaction(() => {
+    const commitSetup = this.kdb.sqlite.transaction(() => {
+      const existing = this.kdb.db.select({ id: users.id }).from(users).limit(1).get();
+      if (existing) {
+        throw new Error("Admin account is already set up");
+      }
+
       this.kdb.db
         .insert(users)
         .values({
@@ -91,7 +104,8 @@ export class AuthService {
           createdAt: now,
         })
         .run();
-    })();
+    });
+    commitSetup.immediate();
 
     const token = this.createSessionToken(userId, now);
     const user: User = {
@@ -136,6 +150,10 @@ export class AuthService {
   }
 
   authenticate(rawToken: string): User | null {
+    return this.authenticateSession(rawToken)?.user ?? null;
+  }
+
+  authenticateSession(rawToken: string): { user: User; tokenHash: string } | null {
     const token = rawToken.trim();
     if (!token) return null;
     const tokenHash = hashToken(token);
@@ -152,21 +170,38 @@ export class AuthService {
     if (!row) return null;
 
     return {
-      id: row.id,
-      username: row.username,
-      displayName: row.displayName,
-      createdAt: row.createdAt,
-      updatedAt: row.updatedAt,
+      tokenHash,
+      user: {
+        id: row.id,
+        username: row.username,
+        displayName: row.displayName,
+        createdAt: row.createdAt,
+        updatedAt: row.updatedAt,
+      },
     };
   }
 
   logout(rawToken: string): void {
     const token = rawToken.trim();
     if (!token) return;
-    this.kdb.db
-      .delete(apiSessions)
-      .where(eq(apiSessions.tokenHash, hashToken(token)))
-      .run();
+    const tokenHash = hashToken(token);
+    this.kdb.db.delete(apiSessions).where(eq(apiSessions.tokenHash, tokenHash)).run();
+    for (const listener of this.logoutListeners) {
+      try {
+        listener(tokenHash);
+      } catch {
+        // Isolate logout hook failures
+      }
+    }
+  }
+
+  isOrgMember(userId: string, orgId: string): boolean {
+    const row = this.kdb.db
+      .select({ role: orgMembers.role })
+      .from(orgMembers)
+      .where(and(eq(orgMembers.orgId, orgId), eq(orgMembers.userId, userId)))
+      .get();
+    return Boolean(row);
   }
 
   listOrganizationsForUser(userId: string): Organization[] {

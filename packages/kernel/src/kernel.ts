@@ -1,5 +1,7 @@
 import { type Logger, PluginEngine } from "@agentx/core";
 import { PluginRouterRegistry } from "@agentx/plugin-sdk";
+import { IdPrefix, newId } from "@agentx/protocol";
+import type { ServerWebSocket } from "bun";
 import { type KernelDatabase, openKernelDatabase } from "./db/database.ts";
 import { createKernelHttpApp, type KernelApiRoutes } from "./http.ts";
 import { AuthService } from "./services/auth.ts";
@@ -13,6 +15,13 @@ export interface CreateKernelOptions {
   setupToken?: string;
   logger?: Logger;
   shutdownDrainTimeoutMs?: number;
+  staticHandler?: (req: Request) => Promise<Response | null> | Response | null;
+}
+
+interface WsClientData {
+  userId: string;
+  tokenHash: string;
+  orgIds: string[];
 }
 
 export interface AgentXKernel {
@@ -30,6 +39,31 @@ export interface AgentXKernel {
   start(): ReturnType<PluginEngine["startAll"]>;
   listen(port: number, hostname?: string): ReturnType<typeof Bun.serve>;
   shutdown(): Promise<void>;
+}
+
+function extractEventScope(payload: unknown): {
+  orgId?: string;
+  conversationType?: string;
+  conversationId?: string;
+} {
+  if (typeof payload !== "object" || payload === null) return {};
+  const obj = payload as Record<string, unknown>;
+  if (typeof obj.orgId === "string") {
+    return {
+      orgId: obj.orgId,
+      conversationType: typeof obj.conversationType === "string" ? obj.conversationType : undefined,
+      conversationId: typeof obj.conversationId === "string" ? obj.conversationId : undefined,
+    };
+  }
+  const msg = obj.message as Record<string, unknown> | undefined;
+  if (msg && typeof msg.orgId === "string") {
+    return {
+      orgId: msg.orgId,
+      conversationType: typeof msg.conversationType === "string" ? msg.conversationType : undefined,
+      conversationId: typeof msg.conversationId === "string" ? msg.conversationId : undefined,
+    };
+  }
+  return {};
 }
 
 export function createKernel(options: CreateKernelOptions): AgentXKernel {
@@ -71,10 +105,13 @@ export function createKernel(options: CreateKernelOptions): AgentXKernel {
     runtimes,
     commands,
     pluginRouters,
+    staticHandler: options.staticHandler,
   });
 
   let activeServer: ReturnType<typeof Bun.serve> | undefined;
   let wsDisposers: Array<() => void> = [];
+  let logoutDisposer: (() => void) | undefined;
+  const socketsByToken = new Map<string, Set<ServerWebSocket<WsClientData>>>();
   let shutdownPromise: Promise<void> | undefined;
   const shutdownDrainTimeoutMs = options.shutdownDrainTimeoutMs ?? 2_000;
 
@@ -97,7 +134,7 @@ export function createKernel(options: CreateKernelOptions): AgentXKernel {
       if (activeServer) {
         throw new Error("Kernel HTTP server is already listening");
       }
-      const server = Bun.serve<{ userId: string }>({
+      const server = Bun.serve<WsClientData>({
         port,
         hostname,
         fetch(req, srv) {
@@ -107,11 +144,20 @@ export function createKernel(options: CreateKernelOptions): AgentXKernel {
               url.searchParams.get("token") ??
               req.headers.get("authorization")?.replace(/^Bearer\s+/i, "") ??
               "";
-            const user = auth.authenticate(token);
-            if (!user) {
+            const session = auth.authenticateSession(token);
+            if (!session) {
               return new Response(JSON.stringify({ error: "unauthorized" }), { status: 401 });
             }
-            if (srv.upgrade(req, { data: { userId: user.id } })) {
+            const orgIds = auth.listOrganizationsForUser(session.user.id).map((o) => o.id);
+            if (
+              srv.upgrade(req, {
+                data: {
+                  userId: session.user.id,
+                  tokenHash: session.tokenHash,
+                  orgIds,
+                },
+              })
+            ) {
               return undefined;
             }
             return new Response("WebSocket upgrade failed", { status: 400 });
@@ -120,10 +166,45 @@ export function createKernel(options: CreateKernelOptions): AgentXKernel {
         },
         websocket: {
           open(ws) {
-            ws.subscribe("events");
+            let bucket = socketsByToken.get(ws.data.tokenHash);
+            if (!bucket) {
+              bucket = new Set();
+              socketsByToken.set(ws.data.tokenHash, bucket);
+            }
+            bucket.add(ws);
+            for (const orgId of ws.data.orgIds) {
+              ws.subscribe(`org:${orgId}`);
+            }
+          },
+          close(ws) {
+            const bucket = socketsByToken.get(ws.data.tokenHash);
+            if (bucket) {
+              bucket.delete(ws);
+              if (bucket.size === 0) socketsByToken.delete(ws.data.tokenHash);
+            }
           },
           message() {},
         },
+      });
+
+      logoutDisposer = auth.onLogout((tokenHash) => {
+        const bucket = socketsByToken.get(tokenHash);
+        if (!bucket) return;
+        for (const ws of Array.from(bucket)) {
+          for (const orgId of ws.data.orgIds) {
+            try {
+              ws.unsubscribe(`org:${orgId}`);
+            } catch {
+              // ignore
+            }
+          }
+          try {
+            ws.close(4001, "logged_out");
+          } catch {
+            // ignore
+          }
+        }
+        socketsByToken.delete(tokenHash);
       });
 
       const broadcastEvents = [
@@ -144,7 +225,20 @@ export function createKernel(options: CreateKernelOptions): AgentXKernel {
       ];
       wsDisposers = broadcastEvents.map((evtName) =>
         engine.events.subscribe(evtName, "__ws_hub__", (payload) => {
-          server.publish("events", JSON.stringify({ type: evtName, payload, ts: Date.now() }));
+          const scope = extractEventScope(payload);
+          if (!scope.orgId) return;
+          const now = Date.now();
+          const envelope = {
+            id: newId(IdPrefix.event),
+            type: evtName,
+            orgId: scope.orgId,
+            conversationType: scope.conversationType,
+            conversationId: scope.conversationId,
+            payload,
+            createdAt: now,
+            ts: now,
+          };
+          server.publish(`org:${scope.orgId}`, JSON.stringify(envelope));
         }),
       );
 
@@ -154,20 +248,27 @@ export function createKernel(options: CreateKernelOptions): AgentXKernel {
     shutdown() {
       if (shutdownPromise) return shutdownPromise;
       shutdownPromise = (async () => {
-        // 1. Quiesce: stop accepting new runs while keeping HTTP/WS open for in-flight answers/cancels.
         orchestrator.quiesce();
-        // 2. Bounded drain wait for active runs to finish naturally.
         const drained = await orchestrator.waitForIdle(shutdownDrainTimeoutMs);
-        // 3. Actively cancel remaining runs if drain window elapsed.
         if (!drained) {
           await orchestrator.cancelAllRuns();
           await orchestrator.waitForIdle(500);
         }
-        // 4. Shutdown runtimes and plugins in reverse dependency order.
         await engine.shutdownAll();
-        // 5. Close WebSocket listeners, HTTP server, and SQLite.
+        logoutDisposer?.();
+        logoutDisposer = undefined;
         for (const dispose of wsDisposers) dispose();
         wsDisposers = [];
+        for (const bucket of socketsByToken.values()) {
+          for (const ws of bucket) {
+            try {
+              ws.close(1001, "shutdown");
+            } catch {
+              // ignore
+            }
+          }
+        }
+        socketsByToken.clear();
         if (activeServer) {
           activeServer.stop(true);
           activeServer = undefined;

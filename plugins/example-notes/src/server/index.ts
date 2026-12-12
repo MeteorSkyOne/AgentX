@@ -9,7 +9,7 @@ export const exampleNotesPlugin = definePlugin({
     name: "Example Notes",
     version: "2.0.0",
     description: "Autonomous full-stack reference plugin: Hono RPC + KV + /note + Hook + UI Slot",
-    inject: { required: ["httpRouterRegistry", "storage", "commands"], optional: [] },
+    inject: { required: ["httpRouterRegistry", "storage", "commands"], optional: ["auth"] },
     permissions: ["http:routes", "storage:kv", "orchestrator:intercept"],
     contributes: {
       commands: ["note"],
@@ -20,8 +20,9 @@ export const exampleNotesPlugin = definePlugin({
     const routers = ctx.service("httpRouterRegistry");
     const storage = ctx.service("storage");
     const commands = ctx.service("commands");
+    const auth = ctx.optionalService("auth");
 
-    const routes = createNotesRouter(storage);
+    const routes = createNotesRouter(storage, auth);
     await ctx.effect(() => routers.register(ctx.pluginId, routes));
 
     await ctx.effect(() =>
@@ -34,15 +35,15 @@ export const exampleNotesPlugin = definePlugin({
         async execute(cmdCtx) {
           const text = cmdCtx.rawArgs.trim();
           if (!text) return { body: "Usage: /note <text>" };
-          const note = saveNote(storage, { title: text.slice(0, 80), body: text });
+          const note = saveNote(storage, { title: text.slice(0, 80), body: text }, cmdCtx.orgId);
           return { body: `Saved note \`${note.id}\`: ${note.title}` };
         },
       }),
     );
 
-    ctx.hooks.use<{ body: string }>("message.beforeSend", (payload) => {
+    ctx.hooks.use<{ orgId?: string; body: string }>("message.beforeSend", (payload) => {
       const nextBody = payload.body.replace(NOTE_REF_RE, (full, id: string) => {
-        const found = getNote(storage, id);
+        const found = getNote(storage, id, payload.orgId) ?? getNote(storage, id);
         return found ? `[Note: ${found.title}]` : full;
       });
       return { ...payload, body: nextBody };
