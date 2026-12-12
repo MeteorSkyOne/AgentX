@@ -138,7 +138,6 @@ async function runStart(
   }
 
   const server = kernel.listen(port, host);
-  writeOut(`AgentX v${AGENTX_VERSION} listening on http://${server.hostname}:${server.port}\n`);
 
   await new Promise<void>((resolve) => {
     const stop = () => {
@@ -146,6 +145,7 @@ async function runStart(
     };
     process.once("SIGINT", stop);
     process.once("SIGTERM", stop);
+    writeOut(`AgentX v${AGENTX_VERSION} listening on http://${server.hostname}:${server.port}\n`);
   });
   return 0;
 }

@@ -136,8 +136,11 @@ export interface StopPluginOptions {
   force?: boolean;
   /** Automatically stop active plugins that depend on services provided by this plugin first. */
   cascade?: boolean;
+  quiesceTimeoutMs?: number;
   drainTimeoutMs?: number;
   disposeTimeoutMs?: number;
-  /** Overall deadline budget (ms) for shutdownAll across all plugins. */
+  /** Overall relative deadline budget (ms) for stopping plugin(s). */
   totalTimeoutMs?: number;
+  /** Absolute epoch ms timestamp by which quiesce, drain, and dispose must conclude. */
+  deadlineAt?: number;
 }

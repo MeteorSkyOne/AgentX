@@ -779,4 +779,58 @@ describe("Kernel Workspace Resolution, Graceful Shutdown, and InputRequest Isola
     expect(lateError).toBeInstanceOf(Error);
     expect((lateError as Error).message).toContain("Plugin storage is closed");
   });
+
+  test("P1 #1 (R5): kernel.shutdown() honors shutdownPluginTimeoutMs with hanging onQuiesce and 4 hanging disposers", async () => {
+    const kernel = createKernel({
+      dbPath: ":memory:",
+      setupToken: "tok-deadline",
+      shutdownPluginTimeoutMs: 100,
+    });
+    let syncDisposerRan = false;
+
+    kernel.engine.register(
+      definePlugin({
+        manifest: {
+          id: "@agentx/test-hanging-quiesce",
+          name: "Hanging Quiesce",
+          version: "1.0.0",
+        },
+        async setup(ctx) {
+          ctx.onQuiesce(async () => {
+            await new Promise<void>(() => {});
+          });
+          await ctx.effect(() => () => {
+            syncDisposerRan = true;
+          });
+        },
+      }),
+    );
+
+    kernel.engine.register(
+      definePlugin({
+        manifest: {
+          id: "@agentx/test-four-hangs",
+          name: "Four Hangs",
+          version: "1.0.0",
+        },
+        async setup(ctx) {
+          for (let i = 0; i < 4; i++) {
+            await ctx.effect(() => async () => {
+              await new Promise<void>(() => {});
+            });
+          }
+        },
+      }),
+    );
+
+    await kernel.start();
+    const t0 = Date.now();
+    await kernel.shutdown();
+    const elapsed = Date.now() - t0;
+
+    // Must finish within the single 100ms total budget (+ small scheduling slack), NEVER hang or wait 4x100ms
+    expect(elapsed).toBeLessThan(250);
+    expect(syncDisposerRan).toBe(true);
+    expect(kernel.storage.isClosed()).toBe(true);
+  });
 });

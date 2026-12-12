@@ -332,4 +332,63 @@ describe("PluginEngine lifecycle & topology", () => {
     await engine.shutdownAll();
     expect(stopOrder).toEqual(["consumer", "db"]);
   });
+
+  test("P1 #1 (R5): enforces absolute totalTimeoutMs across hanging onQuiesce, hanging drain, and multiple hanging disposers", async () => {
+    const warnings: string[] = [];
+    const errors: string[] = [];
+    const engine = new PluginEngine({
+      logger: {
+        debug: () => {},
+        info: () => {},
+        warn: (msg) => warnings.push(msg),
+        error: (msg) => errors.push(msg),
+      },
+    });
+
+    let syncCleaned = false;
+    let secondPluginCleaned = false;
+
+    engine.register(
+      makePlugin({ id: "second-plugin" }, async (ctx) => {
+        await ctx.effect(() => () => {
+          secondPluginCleaned = true;
+        });
+      }),
+    );
+
+    engine.register(
+      makePlugin({ id: "hanging-quiesce-and-disposers" }, async (ctx) => {
+        ctx.onQuiesce(async () => {
+          await new Promise<void>(() => {});
+        });
+        ctx.onDrain(async () => {
+          await new Promise<void>(() => {});
+        });
+        // Register a fast sync cleanup FIRST (runs LAST in LIFO)
+        await ctx.effect(() => () => {
+          syncCleaned = true;
+        });
+        // Register 4 permanently hanging disposers
+        for (let i = 0; i < 4; i++) {
+          await ctx.effect(() => async () => {
+            await new Promise<void>(() => {});
+          });
+        }
+      }),
+    );
+
+    await engine.startAll();
+    const t0 = Date.now();
+    await engine.shutdownAll({ totalTimeoutMs: 100, drainTimeoutMs: 250, disposeTimeoutMs: 100 });
+    const elapsed = Date.now() - t0;
+
+    // Must complete near the single 100ms total budget (NOT hang forever on onQuiesce and NOT wait 4x100ms!)
+    expect(elapsed).toBeLessThan(250);
+    expect(syncCleaned).toBe(true);
+    expect(secondPluginCleaned).toBe(true);
+    expect(engine.getSnapshot("hanging-quiesce-and-disposers").state).toBe("stopped");
+    expect(engine.getSnapshot("second-plugin").state).toBe("stopped");
+    expect(warnings.some((m) => m.includes("quiesce"))).toBe(true);
+    expect(errors.length).toBeGreaterThanOrEqual(4);
+  });
 });

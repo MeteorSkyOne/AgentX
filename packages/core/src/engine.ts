@@ -124,19 +124,26 @@ export class PluginEngine {
       return record.activeStop;
     }
 
+    const deadlineAt =
+      options.deadlineAt ??
+      (options.totalTimeoutMs !== undefined && options.totalTimeoutMs > 0
+        ? Date.now() + options.totalTimeoutMs
+        : undefined);
+
     // Signal cooperative cancellation if setup() is currently in flight.
     if (record.scope.getState() === "starting") {
       record.stopRequestedDuringStart = true;
-      void record.scope.quiesce();
+      void record.scope.quiesce({ timeoutMs: options.quiesceTimeoutMs, deadlineAt });
     }
 
-    const stopPromise = this.enqueueOp(record, () => this.doStopPlugin(record, options)).finally(
-      () => {
-        if (record.activeStop === stopPromise) {
-          record.activeStop = undefined;
-        }
-      },
-    );
+    const stopOptions = deadlineAt !== undefined ? { ...options, deadlineAt } : options;
+    const stopPromise = this.enqueueOp(record, () =>
+      this.doStopPlugin(record, stopOptions),
+    ).finally(() => {
+      if (record.activeStop === stopPromise) {
+        record.activeStop = undefined;
+      }
+    });
     record.activeStop = stopPromise;
     return stopPromise;
   }
@@ -186,29 +193,18 @@ export class PluginEngine {
       orderedIds = Array.from(this.plugins.keys()).reverse();
     }
 
-    const deadline =
-      options.totalTimeoutMs !== undefined && options.totalTimeoutMs > 0
+    const deadlineAt =
+      options.deadlineAt ??
+      (options.totalTimeoutMs !== undefined && options.totalTimeoutMs > 0
         ? Date.now() + options.totalTimeoutMs
-        : undefined;
+        : undefined);
 
     for (const id of orderedIds) {
-      let drainTimeoutMs = options.drainTimeoutMs;
-      let disposeTimeoutMs = options.disposeTimeoutMs;
-      if (deadline !== undefined) {
-        const remaining = deadline - Date.now();
-        const drainCap = Math.max(1, remaining);
-        const disposeCap = Math.max(50, remaining);
-        drainTimeoutMs =
-          drainTimeoutMs !== undefined ? Math.min(drainTimeoutMs, drainCap) : drainCap;
-        disposeTimeoutMs =
-          disposeTimeoutMs !== undefined ? Math.min(disposeTimeoutMs, disposeCap) : disposeCap;
-      }
       await this.stopPlugin(id, {
         ...options,
         force: options.force ?? false,
         cascade: false,
-        drainTimeoutMs,
-        disposeTimeoutMs,
+        deadlineAt,
       });
     }
   }
@@ -313,11 +309,17 @@ export class PluginEngine {
     const state = record.scope.getState();
     if (state === "stopped" || state === "registered") return;
 
+    const deadlineAt =
+      options.deadlineAt ??
+      (options.totalTimeoutMs !== undefined && options.totalTimeoutMs > 0
+        ? Date.now() + options.totalTimeoutMs
+        : undefined);
+
     const activeDependents = this.findActiveDependents(pluginId);
     if (activeDependents.length > 0) {
       if (options.cascade) {
         for (const depId of activeDependents) {
-          await this.stopPlugin(depId, options);
+          await this.stopPlugin(depId, { ...options, deadlineAt });
         }
       } else if (!options.force) {
         throw new PluginLifecycleError(
@@ -334,13 +336,17 @@ export class PluginEngine {
 
     // Three-phase shutdown: Quiesce (reject new work) -> Drain (finish in-flight) -> Dispose (LIFO).
     await this.transitionState(record, "draining");
-    await record.scope.quiesce();
+    await record.scope.quiesce({ timeoutMs: options.quiesceTimeoutMs, deadlineAt });
     await record.scope.drain({
       force: options.force ?? false,
       timeoutMs: options.drainTimeoutMs,
+      deadlineAt,
     });
 
-    const report = await record.scope.disposeEffects(options.disposeTimeoutMs);
+    const report = await record.scope.disposeEffects({
+      timeoutMs: options.disposeTimeoutMs,
+      deadlineAt,
+    });
     if (report.errors.length > 0) {
       this.logger.warn(
         `Plugin "${pluginId}" stopped with ${report.errors.length} cleanup error(s)`,
