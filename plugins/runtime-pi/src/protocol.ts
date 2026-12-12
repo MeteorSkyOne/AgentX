@@ -43,30 +43,55 @@ export interface PiModeState {
   yolo: boolean;
 }
 
-const WORKSPACE_SCOPED_SESSION_RE = /^agentx-w([0-9a-f]{8})-/;
+const WORKSPACE_ENVELOPE_RE = /^piw:([0-9a-f]{8}):(.+)$/;
+const LEGACY_WORKSPACE_SCOPED_RE = /^agentx-w([0-9a-f]{8})-/;
 
 export function piWorkspaceTag(workspacePath: string): string {
   const normalized = workspacePath.trim() ? resolve(workspacePath.trim()) : "";
   return createHash("sha256").update(normalized).digest("hex").slice(0, 8);
 }
 
+/**
+ * Wraps any raw pi session ID (whether AgentX-generated or native UUID from `new_session`)
+ * with the current workspace hash so persisted provider session IDs never leak across workspaces.
+ */
+export function encodePiProviderSessionId(rawSessionId: string, workspacePath?: string): string {
+  const trimmed = rawSessionId.trim();
+  if (!trimmed) return "";
+  const match = WORKSPACE_ENVELOPE_RE.exec(trimmed);
+  const raw = match?.[2]?.trim() ?? trimmed;
+  if (!raw) return "";
+  if (workspacePath === undefined) return raw;
+  return `piw:${piWorkspaceTag(workspacePath)}:${raw}`;
+}
+
+/**
+ * Validates a persisted provider session ID against `workspacePath` and returns the raw
+ * pi session ID to pass to `--session-id`, or `""` when switching workspaces / invalid.
+ */
 export function usablePreviousPiSessionId(id: string | undefined, workspacePath?: string): string {
   const trimmed = (id ?? "").trim();
   if (!trimmed || trimmed.startsWith("pi:")) return "";
+  const envMatch = WORKSPACE_ENVELOPE_RE.exec(trimmed);
+  if (envMatch) {
+    const tag = envMatch[1];
+    const raw = envMatch[2]?.trim() ?? "";
+    if (!raw) return "";
+    if (workspacePath !== undefined && tag !== piWorkspaceTag(workspacePath)) {
+      return "";
+    }
+    return raw;
+  }
   if (workspacePath !== undefined) {
-    const match = WORKSPACE_SCOPED_SESSION_RE.exec(trimmed);
-    if (match && match[1] !== piWorkspaceTag(workspacePath)) {
-      // Workspace switched: allocate an explicit new session ID instead of silently forking history under the old ID.
+    const legacyMatch = LEGACY_WORKSPACE_SCOPED_RE.exec(trimmed);
+    if (legacyMatch && legacyMatch[1] !== piWorkspaceTag(workspacePath)) {
       return "";
     }
   }
   return trimmed;
 }
 
-export function newPiSessionId(workspacePath?: string): string {
-  if (workspacePath !== undefined) {
-    return `agentx-w${piWorkspaceTag(workspacePath)}-${randomBytes(8).toString("hex")}`;
-  }
+export function newPiSessionId(): string {
   return `agentx-${randomBytes(12).toString("hex")}`;
 }
 

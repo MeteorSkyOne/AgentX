@@ -1,4 +1,5 @@
 import type { ContextUsage, RuntimeEvent, StartSessionRequest } from "@agentx/plugin-sdk";
+import { applyPiEvent, createPiTurnState } from "./events.ts";
 import {
   clampThinkingLevel,
   findModel,
@@ -57,12 +58,16 @@ export async function awaitRpcWithEvents<T>(params: {
   while (!outcome) {
     if (signal.aborted) return { kind: "aborted" };
     const read = await rpc.nextEvent(loopSignal);
-    if (outcome) return outcome;
-    if (signal.aborted) return { kind: "aborted" };
-    if (read.kind === "eof") return { kind: "eof" };
     if (read.kind === "event") {
+      // Never drop an event already dequeued from rpc.inbox even if rpcPromise settled in the same tick.
       await onEvent(read.rec);
+      if (signal.aborted) return { kind: "aborted" };
+      if (outcome) return outcome;
+      continue;
     }
+    if (signal.aborted) return { kind: "aborted" };
+    if (outcome) return outcome;
+    if (read.kind === "eof") return { kind: "eof" };
   }
   return outcome;
 }
@@ -79,13 +84,33 @@ export async function preparePiTurn(params: {
   extensionEnabled: boolean;
   signal: AbortSignal;
   pushEvent: (ev: RuntimeEvent) => void;
+  onUIRequest: (rec: PiRecord, aborted: boolean) => Promise<void>;
 }): Promise<PreparePiTurnResult> {
-  const { rpc, req, needsNewSession, extensionEnabled, signal, pushEvent } = params;
+  const { rpc, req, needsNewSession, extensionEnabled, signal, pushEvent, onUIRequest } = params;
   const out: PreparePiTurnResult = {};
 
   if (needsNewSession) {
-    const switchRes = await rpc.callMap({ type: "new_session" }, signal);
-    if (switchRes?.cancelled === true) {
+    const switchPromise = rpc.callMap({ type: "new_session" });
+    const switchWait = await awaitRpcWithEvents({
+      rpc,
+      rpcPromise: switchPromise,
+      signal,
+      onEvent: async (rec) => {
+        if (strVal(rec, "type") === "extension_ui_request") {
+          await onUIRequest(rec, signal.aborted);
+        }
+      },
+    });
+    if (switchWait.kind === "aborted") {
+      throw new Error("pi new_session aborted");
+    }
+    if (switchWait.kind === "eof") {
+      throw new Error(
+        rpc.stderrText ? `pi exited: ${rpc.stderrText}` : "pi exited during new_session",
+      );
+    }
+    if (switchWait.kind === "error") throw switchWait.error;
+    if (switchWait.value?.cancelled === true) {
       throw new Error(
         "pi new_session was cancelled by an extension; refusing to reuse previous session context",
       );
@@ -178,6 +203,86 @@ export async function finalizePiCompactResult(params: {
   const context = (await getContextUsage()) ?? undefined;
   const usage = new PiUsageAccumulator().toRuntimeUsage(Date.now() - startedAtMs, context);
   return { type: "completed", text, usage };
+}
+
+/**
+ * Runs a `/compact` RPC concurrently with event pumping, and synchronizes abort/recycle on cancel.
+ */
+export async function runPiCompactTurn(params: {
+  rpc: PiRpcClient;
+  instructions: string;
+  signal: AbortSignal;
+  interruptTimeoutMs: number;
+  isInterrupted: () => boolean;
+  interrupt: () => Promise<void>;
+  cancelDialogs: () => Promise<void>;
+  declineDialog: (rec: PiRecord) => Promise<void>;
+  onUIRequest: (rec: PiRecord, aborted: boolean) => Promise<void>;
+  onRecycle: () => Promise<void>;
+  getContextUsage: () => Promise<ContextUsage | null>;
+  pushEvent: (ev: RuntimeEvent) => void;
+}): Promise<void> {
+  const {
+    rpc,
+    instructions,
+    signal,
+    interruptTimeoutMs,
+    isInterrupted,
+    interrupt,
+    cancelDialogs,
+    declineDialog,
+    onUIRequest,
+    onRecycle,
+    getContextUsage,
+    pushEvent,
+  } = params;
+  const cmd: PiRecord = { type: "compact" };
+  if (instructions) cmd.customInstructions = instructions;
+  const startedAtMs = Date.now();
+  const compactPromise = rpc.callMap(cmd);
+  let sawCompactionEnd = false;
+  const state = createPiTurnState();
+
+  const waitRes = await awaitRpcWithEvents({
+    rpc,
+    rpcPromise: compactPromise,
+    signal,
+    onEvent: async (rec) => {
+      if (strVal(rec, "type") === "extension_ui_request") {
+        await onUIRequest(rec, signal.aborted);
+        return;
+      }
+      if (strVal(rec, "type") === "compaction_end") sawCompactionEnd = true;
+      for (const ev of applyPiEvent(rec, state).events) pushEvent(ev);
+    },
+  });
+
+  if (waitRes.kind === "aborted" || signal.aborted || isInterrupted()) {
+    await interrupt();
+    await cancelDialogs();
+    const confirmed = await synchronizePiCompactCancel({
+      rpc,
+      compactPromise,
+      alreadyEnded: sawCompactionEnd,
+      timeoutMs: interruptTimeoutMs,
+      declineDialog,
+    });
+    if (!confirmed) await onRecycle().catch(() => {});
+    pushEvent({ type: "canceled" });
+    return;
+  }
+  if (waitRes.kind === "eof") {
+    const detail = rpc.stderrText ? `pi exited: ${rpc.stderrText}` : "pi exited";
+    pushEvent({ type: "failed", error: `compact: ${detail}` });
+    return;
+  }
+  const ev = await finalizePiCompactResult({
+    result: waitRes.kind === "ok" ? waitRes.value : undefined,
+    error: waitRes.kind === "error" ? waitRes.error : undefined,
+    startedAtMs,
+    getContextUsage,
+  });
+  pushEvent(ev);
 }
 
 /**

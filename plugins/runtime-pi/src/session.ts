@@ -11,12 +11,16 @@ import { applyPiEvent, createPiTurnState, type PiTurnState } from "./events.ts";
 import { type PiRecord, strVal } from "./model.ts";
 import {
   awaitRpcWithEvents,
-  finalizePiCompactResult,
   preparePiTurn,
-  synchronizePiCompactCancel,
+  runPiCompactTurn,
   synchronizePiRunningCancel,
 } from "./prepare.ts";
-import { buildPiImageContents, parseCompactPrompt, renderPiPrompt } from "./protocol.ts";
+import {
+  buildPiImageContents,
+  encodePiProviderSessionId,
+  parseCompactPrompt,
+  renderPiPrompt,
+} from "./protocol.ts";
 import type { PiRpcClient } from "./rpc.ts";
 import { contextUsageFromStats } from "./usage.ts";
 
@@ -71,10 +75,10 @@ export class PiPersistentSession implements AgentSessionHandle {
   async interrupt(): Promise<void> {
     if (this.interruptSent || !this.managed.isAlive) return;
     this.interruptSent = true;
-    if (this.phase === "prompt_pending") {
-      // Prompt has not confirmed `disposition: "started"` yet; abort would be a no-op AND replying
-      // `cancelled: true` to a pending input-hook dialog could unblock the extension to return
-      // `{ action: "continue" }` before SIGTERM lands. Drop local dialogs and recycle immediately.
+    if (this.phase === "preparing" || this.phase === "prompt_pending") {
+      // An in-flight `new_session` or `prompt` RPC has not started the agent turn yet; abort would
+      // be a no-op AND replying `cancelled: true` to a pending dialog could unblock an extension to
+      // mutate session state or continue before SIGTERM lands. Drop local dialogs and recycle.
       this.dialogs.clear();
       await this.opts.onRecycle().catch(() => {});
       return;
@@ -171,11 +175,14 @@ export class PiPersistentSession implements AgentSessionHandle {
         extensionEnabled: this.opts.extensionEnabled,
         signal,
         pushEvent: (ev) => this.pushEvent(ev),
+        onUIRequest: (rec, aborted) => this.handleUI(rec, aborted),
       });
-      if (prepared.sessionId) this.sessionId = prepared.sessionId;
+      if (prepared.sessionId) {
+        this.sessionId = encodePiProviderSessionId(prepared.sessionId, this.opts.req.workspacePath);
+      }
       if (prepared.model) this.model = prepared.model;
       if (signal.aborted) {
-        this.pushEvent({ type: "canceled" });
+        await this.cancelPromptPending();
         return;
       }
 
@@ -201,55 +208,21 @@ export class PiPersistentSession implements AgentSessionHandle {
   }
 
   private async executeCompact(instructions: string, signal: AbortSignal): Promise<void> {
-    const cmd: PiRecord = { type: "compact" };
-    if (instructions) cmd.customInstructions = instructions;
-    const startedAtMs = Date.now();
     this.phase = "compacting";
-
-    const compactPromise = this.rpc.callMap(cmd);
-    let sawCompactionEnd = false;
-    const state = createPiTurnState();
-
-    const waitRes = await awaitRpcWithEvents({
+    await runPiCompactTurn({
       rpc: this.rpc,
-      rpcPromise: compactPromise,
+      instructions,
       signal,
-      onEvent: async (rec) => {
-        if (strVal(rec, "type") === "extension_ui_request") {
-          await this.handleUI(rec, signal.aborted);
-          return;
-        }
-        if (strVal(rec, "type") === "compaction_end") sawCompactionEnd = true;
-        const applied = applyPiEvent(rec, state);
-        for (const ev of applied.events) this.pushEvent(ev);
-      },
-    });
-
-    if (waitRes.kind === "aborted" || signal.aborted || this.interruptSent) {
-      await this.interrupt();
-      await this.dialogs.cancelAll(this.rpc);
-      const confirmed = await synchronizePiCompactCancel({
-        rpc: this.rpc,
-        compactPromise,
-        alreadyEnded: sawCompactionEnd,
-        timeoutMs: this.opts.interruptTimeoutMs,
-        declineDialog: (rec) => this.dialogs.decline(rec, this.rpc),
-      });
-      if (!confirmed) await this.opts.onRecycle().catch(() => {});
-      this.pushEvent({ type: "canceled" });
-      return;
-    }
-    if (waitRes.kind === "eof") {
-      this.pushEvent({ type: "failed", error: `compact: ${this.exitDetail("pi exited")}` });
-      return;
-    }
-    const ev = await finalizePiCompactResult({
-      result: waitRes.kind === "ok" ? waitRes.value : undefined,
-      error: waitRes.kind === "error" ? waitRes.error : undefined,
-      startedAtMs,
+      interruptTimeoutMs: this.opts.interruptTimeoutMs,
+      isInterrupted: () => this.interruptSent,
+      interrupt: () => this.interrupt(),
+      cancelDialogs: () => this.dialogs.cancelAll(this.rpc),
+      declineDialog: (rec) => this.dialogs.decline(rec, this.rpc),
+      onUIRequest: (rec, aborted) => this.handleUI(rec, aborted),
+      onRecycle: () => this.opts.onRecycle(),
       getContextUsage: () => this.getContextUsage(),
+      pushEvent: (ev) => this.pushEvent(ev),
     });
-    this.pushEvent(ev);
   }
 
   private async executePrompt(input: RuntimeInput, signal: AbortSignal): Promise<void> {
@@ -348,7 +321,7 @@ export class PiPersistentSession implements AgentSessionHandle {
 
   private async handleUI(rec: PiRecord, aborted: boolean): Promise<void> {
     const allow = !aborted && !this.interruptSent && !this.closeAbort.signal.aborted;
-    if (!allow && this.phase === "prompt_pending") return;
+    if (!allow && (this.phase === "preparing" || this.phase === "prompt_pending")) return;
     await this.dialogs.handleRequest({
       rec,
       allow,
@@ -374,7 +347,7 @@ export class PiPersistentSession implements AgentSessionHandle {
       await this.cancelRunningTurn();
       return;
     }
-    if (this.phase === "prompt_pending") {
+    if (this.phase === "preparing" || this.phase === "prompt_pending") {
       await this.cancelPromptPending();
       return;
     }

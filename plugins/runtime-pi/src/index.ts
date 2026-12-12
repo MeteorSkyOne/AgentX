@@ -10,6 +10,7 @@ import { ensurePiExtensionFile } from "./extension-source.ts";
 import {
   buildPiArgs,
   computePiSignature,
+  encodePiProviderSessionId,
   newPiSessionId,
   type PiRuntimeOptions,
   usablePreviousPiSessionId,
@@ -79,7 +80,7 @@ export function createPiRuntimePlugin(options: PiRuntimeOptions = {}) {
           }
           const key = req.sessionKey || req.agentId;
           const prevSessionId = usablePreviousPiSessionId(req.previousSessionId, req.workspacePath);
-          const startSessionId = prevSessionId || newPiSessionId(req.workspacePath);
+          const startSessionId = prevSessionId || newPiSessionId();
           const signature = computePiSignature(req, options, extensionPath);
           const args = buildPiArgs(req, startSessionId, options, extensionPath);
 
@@ -106,13 +107,13 @@ export function createPiRuntimePlugin(options: PiRuntimeOptions = {}) {
             );
           }
 
-          const effectiveSessionId = !wasAlreadyReady
+          const effectiveRawSessionId = !wasAlreadyReady
             ? rpc.sessionId || startSessionId
             : prevSessionId || rpc.sessionId || startSessionId;
 
           return new PiPersistentSession(managed, rpc, {
             req,
-            sessionId: effectiveSessionId,
+            sessionId: encodePiProviderSessionId(effectiveRawSessionId, req.workspacePath),
             needsNewSession: wasAlreadyReady && prevSessionId === "",
             extensionEnabled: Boolean(extensionPath),
             interruptTimeoutMs,

@@ -10,12 +10,14 @@ import {
   clampThinkingLevel,
   computePiSignature,
   createPiRuntimePlugin,
+  encodePiProviderSessionId,
   findModel,
   matchesModel,
   parseCompactPrompt,
   planStateFromArgs,
   splitModelThinking,
   thinkingLevelForEffort,
+  usablePreviousPiSessionId,
 } from "../src/index.ts";
 
 function makeBaseReq(overrides: Partial<StartSessionRequest> = {}): StartSessionRequest {
@@ -426,7 +428,8 @@ for await (const chunk of Bun.stdin.stream()) {
       const comp5 = ev5.find((e) => e.type === "completed");
       expect(comp5?.type === "completed" && comp5.text).toContain(`PID=${pid1}`);
       expect(comp5?.type === "completed" && comp5.text).toContain("SID=agentx-pi-new");
-      expect(s5.currentSessionId()).toBe("agentx-pi-new");
+      expect(s5.currentSessionId()).toBe(encodePiProviderSessionId("agentx-pi-new", tmpdir()));
+      expect(usablePreviousPiSessionId(s5.currentSessionId(), tmpdir())).toBe("agentx-pi-new");
 
       await host.close();
       expect(runtimes.has("pi")).toBe(false);
@@ -789,6 +792,261 @@ for await (const chunk of Bun.stdin.stream()) {
       for await (const ev of sWsB.events()) evWsB.push(ev);
       await pWsB;
       expect(sWsB.currentSessionId()).not.toBe(sidA);
+    } finally {
+      await host.close();
+      rmSync(wsA, { recursive: true, force: true });
+      rmSync(wsB, { recursive: true, force: true });
+      try {
+        unlinkSync(mockScript);
+      } catch {
+        // ignore
+      }
+    }
+  });
+
+  test("M2 Batch 2a R2 fixes: same-batch RPC response + events never drop dialogs/settled, new_session confirm handles allow/deny/cancel, and native UUID preserves workspace isolation", async () => {
+    const mockScript = join(tmpdir(), `mock-pi-r2-${Date.now()}.ts`);
+    const wsA = mkdtempSync(join(tmpdir(), "pi-r2-wsa-"));
+    const wsB = mkdtempSync(join(tmpdir(), "pi-r2-wsb-"));
+    await Bun.write(
+      mockScript,
+      `
+const decoder = new TextDecoder();
+let buf = "";
+const sidIdx = process.argv.indexOf("--session-id");
+let sessionId = sidIdx >= 0 ? process.argv[sidIdx + 1] : "agentx-r2";
+let pendingSwitch = null;
+let pendingUiId = null;
+
+function send(o) {
+  process.stdout.write(JSON.stringify(o) + "\\n");
+}
+function sendBatch(list) {
+  process.stdout.write(list.map((o) => JSON.stringify(o)).join("\\n") + "\\n");
+}
+
+for await (const chunk of Bun.stdin.stream()) {
+  buf += decoder.decode(chunk);
+  let i;
+  while ((i = buf.indexOf("\\n")) >= 0) {
+    const line = buf.slice(0, i).trim();
+    buf = buf.slice(i + 1);
+    if (!line) continue;
+    const msg = JSON.parse(line);
+
+    if (msg.type === "extension_ui_response") {
+      if (pendingSwitch && msg.id === pendingSwitch.uiId) {
+        const sw = pendingSwitch;
+        pendingSwitch = null;
+        if (msg.confirmed === true) {
+          sessionId = "01a269c9-d149-4f3b-9c8a-000000000001";
+          send({ id: sw.rpcId, type: "response", command: "new_session", success: true, data: { cancelled: false } });
+        } else {
+          send({ id: sw.rpcId, type: "response", command: "new_session", success: true, data: { cancelled: true } });
+        }
+      } else if (pendingUiId && msg.id === pendingUiId) {
+        pendingUiId = null;
+        const reply = "ANSWER=" + (msg.value ?? msg.confirmed ?? "cancelled");
+        sendBatch([
+          { type: "message_start", message: { role: "assistant" } },
+          { type: "message_update", assistantMessageEvent: { type: "text_delta", delta: reply } },
+          { type: "message_end", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: reply }] } },
+          { type: "agent_settled", aborted: false },
+        ]);
+      }
+      continue;
+    }
+
+    const id = msg.id;
+    if (msg.type === "get_state") {
+      send({ id, type: "response", command: "get_state", success: true, data: { sessionId, model: { provider: "openai", id: "gpt-5.4" }, thinkingLevel: "low" } });
+    } else if (msg.type === "get_session_stats") {
+      send({ id, type: "response", command: "get_session_stats", success: true, data: {} });
+    } else if (msg.type === "new_session") {
+      // Emit confirm dialog BEFORE resolving new_session RPC!
+      const uiId = "ns_confirm_" + Date.now();
+      pendingSwitch = { rpcId: id, uiId };
+      send({ type: "extension_ui_request", id: uiId, method: "confirm", title: "Reset?", message: "Are you sure?" });
+    } else if (msg.type === "prompt") {
+      const prompt = msg.message ?? "";
+      if (prompt.startsWith("BATCH_UI_AFTER")) {
+        pendingUiId = "ui_after_" + Date.now();
+        sendBatch([
+          { id, type: "response", command: "prompt", success: true, data: { disposition: "started" } },
+          { type: "extension_ui_request", id: pendingUiId, method: "select", title: "Choose?", options: ["A", "B"] },
+        ]);
+      } else if (prompt.startsWith("BATCH_ERR_RESP_UI")) {
+        pendingUiId = "ui_mid_" + Date.now();
+        sendBatch([
+          { type: "extension_error", error: "non-fatal warn" },
+          { id, type: "response", command: "prompt", success: true, data: { disposition: "started" } },
+          { type: "extension_ui_request", id: pendingUiId, method: "select", title: "Choose2?", options: ["X", "Y"] },
+        ]);
+      } else if (prompt.startsWith("BATCH_SETTLED")) {
+        sendBatch([
+          { id, type: "response", command: "prompt", success: true, data: { disposition: "started" } },
+          { type: "message_start", message: { role: "assistant" } },
+          { type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "FAST_OK" } },
+          { type: "message_end", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "FAST_OK" }] } },
+          { type: "agent_settled", aborted: false },
+        ]);
+      } else {
+        sendBatch([
+          { id, type: "response", command: "prompt", success: true, data: { disposition: "started" } },
+          { type: "message_start", message: { role: "assistant" } },
+          { type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "SID=" + sessionId } },
+          { type: "message_end", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "SID=" + sessionId }] } },
+          { type: "agent_settled", aborted: false },
+        ]);
+      }
+    }
+  }
+}
+`,
+    );
+
+    const host = createTestHost();
+    const runtimes = new Map<string, AgentRuntimeProvider>();
+    host.engine.provideHostService("runtimes", {
+      register(provider: AgentRuntimeProvider) {
+        runtimes.set(provider.kind, provider);
+        return () => {
+          runtimes.delete(provider.kind);
+        };
+      },
+      get: (k: string) => runtimes.get(k),
+      list: () => [],
+    });
+
+    host.engine.register(
+      createPiRuntimePlugin({
+        command: process.execPath,
+        prefixArgs: ["run", mockScript],
+        interruptTimeoutMs: 150,
+      }),
+    );
+
+    try {
+      await host.start();
+      const provider = runtimes.get("pi");
+      if (!provider) throw new Error("pi provider not registered");
+
+      // 1. P1 #1: Run all 3 same-batch stdout permutations 5x each -> 0 dropped dialogs, 0 dropped agent_settled!
+      let prevSid = "";
+      for (let i = 0; i < 5; i++) {
+        for (const prompt of ["BATCH_UI_AFTER", "BATCH_ERR_RESP_UI", "BATCH_SETTLED"] as const) {
+          const s = await provider.startSession(
+            makeBaseReq({ sessionKey: "r2-pi", workspacePath: wsA, previousSessionId: prevSid }),
+          );
+          const evs: RuntimeEvent[] = [];
+          const p = s.send({ prompt, attachments: [] });
+          for await (const ev of s.events()) {
+            evs.push(ev);
+            if (ev.type === "input_request") {
+              await s.respondToInputRequest(ev.request.questionId, "A");
+            }
+          }
+          await p;
+          const comp = evs.find((e) => e.type === "completed");
+          expect(comp?.type).toBe("completed");
+          prevSid = s.currentSessionId();
+        }
+      }
+
+      // 2a. P1 #2 (Deny): new_session confirm dialog -> answer "Cancel" -> explicit failed error!
+      const sDeny = await provider.startSession(
+        makeBaseReq({ sessionKey: "r2-pi", workspacePath: wsA, previousSessionId: "" }),
+      );
+      const evDeny: RuntimeEvent[] = [];
+      let sawConfirmDeny = false;
+      const pDeny = sDeny.send({ prompt: "AFTER_DENY", attachments: [] });
+      for await (const ev of sDeny.events()) {
+        evDeny.push(ev);
+        if (ev.type === "input_request") {
+          sawConfirmDeny = true;
+          await sDeny.respondToInputRequest(ev.request.questionId, "Cancel");
+        }
+      }
+      await pDeny;
+      expect(sawConfirmDeny).toBe(true);
+      expect(evDeny.some((e) => e.type === "failed")).toBe(true);
+
+      // 2b. P1 #2 (Cancel): new_session confirm dialog -> abort while awaiting confirm -> single canceled, recycled cleanly!
+      const sCancel = await provider.startSession(
+        makeBaseReq({ sessionKey: "r2-pi", workspacePath: wsA, previousSessionId: "" }),
+      );
+      const ac = new AbortController();
+      const evCancel: RuntimeEvent[] = [];
+      let sawConfirmCancel = false;
+      const pCancel = sCancel.send({ prompt: "AFTER_CANCEL", attachments: [] }, ac.signal);
+      for await (const ev of sCancel.events()) {
+        evCancel.push(ev);
+        if (ev.type === "input_request") {
+          sawConfirmCancel = true;
+          ac.abort();
+          await sCancel.interrupt?.();
+        }
+      }
+      await pCancel;
+      expect(sawConfirmCancel).toBe(true);
+      expect(evCancel.filter((e) => e.type === "canceled")).toHaveLength(1);
+
+      // 2c. P1 #2 (Confirm): rebuild process in wsA, then trigger new_session -> answer "Confirm" -> receives native UUID!
+      const sInit = await provider.startSession(
+        makeBaseReq({ sessionKey: "r2-pi", workspacePath: wsA }),
+      );
+      const pInit = sInit.send({ prompt: "WARM", attachments: [] });
+      for await (const _ of sInit.events()) {
+        // drain
+      }
+      await pInit;
+
+      const sConfirm = await provider.startSession(
+        makeBaseReq({ sessionKey: "r2-pi", workspacePath: wsA, previousSessionId: "" }),
+      );
+      const evConfirm: RuntimeEvent[] = [];
+      let sawConfirmAllow = false;
+      const pConfirm = sConfirm.send({ prompt: "AFTER_CONFIRM", attachments: [] });
+      for await (const ev of sConfirm.events()) {
+        evConfirm.push(ev);
+        if (ev.type === "input_request") {
+          sawConfirmAllow = true;
+          await sConfirm.respondToInputRequest(ev.request.questionId, "Confirm");
+        }
+      }
+      await pConfirm;
+      expect(sawConfirmAllow).toBe(true);
+      const compConfirm = evConfirm.find((e) => e.type === "completed");
+      expect(compConfirm?.type === "completed" && compConfirm.text).toContain(
+        "01a269c9-d149-4f3b-9c8a-000000000001",
+      );
+      const uuidSidA = sConfirm.currentSessionId();
+
+      // 3. P2: Native UUID from new_session in wsA MUST NOT be reused when switching wsA -> wsB -> wsA!
+      const sWsB = await provider.startSession(
+        makeBaseReq({ sessionKey: "r2-pi", workspacePath: wsB, previousSessionId: uuidSidA }),
+      );
+      const evWsB: RuntimeEvent[] = [];
+      const pWsB = sWsB.send({ prompt: "IN_B", attachments: [] });
+      for await (const ev of sWsB.events()) evWsB.push(ev);
+      await pWsB;
+      const compWsB = evWsB.find((e) => e.type === "completed");
+      expect(compWsB?.type === "completed" && compWsB.text).not.toContain(
+        "01a269c9-d149-4f3b-9c8a-000000000001",
+      );
+      const sidB = sWsB.currentSessionId();
+      expect(sidB).not.toBe(uuidSidA);
+
+      // Returning wsB -> wsA MUST also allocate a fresh session (never resurrecting old wsA UUID)!
+      const sBackA = await provider.startSession(
+        makeBaseReq({ sessionKey: "r2-pi", workspacePath: wsA, previousSessionId: sidB }),
+      );
+      const evBackA: RuntimeEvent[] = [];
+      const pBackA = sBackA.send({ prompt: "BACK_IN_A", attachments: [] });
+      for await (const ev of sBackA.events()) evBackA.push(ev);
+      await pBackA;
+      expect(sBackA.currentSessionId()).not.toBe(uuidSidA);
+      expect(sBackA.currentSessionId()).not.toBe(sidB);
     } finally {
       await host.close();
       rmSync(wsA, { recursive: true, force: true });
