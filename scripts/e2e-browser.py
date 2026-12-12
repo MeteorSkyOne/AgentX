@@ -47,6 +47,8 @@ def main() -> None:
 
     port = find_free_port()
     tmp_dir = tempfile.mkdtemp(prefix="agentx-v2-r2-e2e-")
+    ws_e2e_dir = os.path.join(tmp_dir, "ws-e2e")
+    os.makedirs(ws_e2e_dir, exist_ok=True)
     db_path = os.path.join(tmp_dir, "agentx.db")
 
     proc = subprocess.Popen(
@@ -125,7 +127,7 @@ def main() -> None:
 
             # Create Alice's project & channel & send a secret message
             page.get_by_placeholder("New project name").fill("AliceProject")
-            page.get_by_placeholder("Workspace path (e.g. /tmp)").fill("/tmp")
+            page.get_by_placeholder("Workspace path (e.g. /tmp)").fill(ws_e2e_dir)
             page.get_by_role("button", name="+ Project").click()
             page.get_by_placeholder("Channel name").wait_for(timeout=5000)
             page.get_by_placeholder("Channel name").fill("alice-secret")
@@ -467,6 +469,29 @@ def main() -> None:
             assert page.get_by_text("PAG-MSG-6", exact=True).is_visible(), "Gap detected: PAG-MSG-6 disappeared!"
             assert page.get_by_text("PAG-MSG-7", exact=True).is_visible()
             print("[e2e] P1 #9 PASSED: 105 + Load earlier + 106th message rendered with ZERO pagination gap")
+
+            # M2 Batch 4a: Workspace Files plugin UI slot (browse, open, edit & save, search, git tab)
+            ws_list = api_req(base_url, f"/api/core/orgs/{org_id}/workspaces", alice_token)
+            alice_ws_path = ws_list[0]["path"]
+            sample_file = os.path.join(alice_ws_path, "e2e-hello.txt")
+            with open(sample_file, "w", encoding="utf-8") as fh:
+                fh.write("initial-e2e-content\n")
+
+            page.get_by_role("button", name="Files", exact=True).click()
+            page.get_by_test_id("workspace-files-view").wait_for(timeout=5000)
+            page.get_by_test_id("ws-entry-e2e-hello.txt").wait_for(timeout=5000)
+            page.get_by_test_id("ws-entry-e2e-hello.txt").click()
+            editor = page.locator('[data-testid="workspace-files-view"] textarea')
+            editor.wait_for(timeout=5000)
+            assert "initial-e2e-content" in editor.input_value()
+            editor.fill("edited-in-chromium-e2e\n")
+            page.get_by_role("button", name="Save", exact=True).click()
+            page.get_by_text("Saved e2e-hello.txt", exact=True).wait_for(timeout=5000)
+            with open(sample_file, "r", encoding="utf-8") as fh:
+                assert fh.read() == "edited-in-chromium-e2e\n"
+            page.get_by_role("button", name="Git", exact=True).click()
+            page.get_by_text("This workspace is not a Git repository.", exact=True).wait_for(timeout=5000)
+            print("[e2e] M2 Batch 4a PASSED: Workspace Files plugin UI slot browsed, edited, saved, and checked Git")
 
             browser.close()
 

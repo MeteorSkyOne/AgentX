@@ -1,0 +1,174 @@
+import { type Dirent, readdirSync } from "node:fs";
+import { join } from "node:path";
+import type { WorkspaceSearchResponse, WorkspaceSearchResult } from "../schema.ts";
+import { WorkspaceFilesError } from "./fs-guard.ts";
+import { readRegularFileSafely } from "./fs-io.ts";
+
+const MAX_SEARCH_LIMIT = 200;
+const DEFAULT_SEARCH_LIMIT = 100;
+const MAX_SEARCH_QUERY_LEN = 200;
+const MAX_SEARCH_FILE_BYTES = 1024 * 1024;
+const MAX_SEARCH_VISITED = 20_000;
+const SEARCH_TIMEOUT_MS = 3_000;
+const PREVIEW_MAX_CHARS = 240;
+
+const DEFAULT_IGNORED_SEARCH_DIRS = new Set([".git", "node_modules"]);
+
+export interface SearchWorkspaceOptions {
+  query: string;
+  mode: "files" | "content";
+  includeHidden: boolean;
+  caseSensitive: boolean;
+  regex: boolean;
+  limit: number;
+}
+
+function buildLineMatcher(opts: SearchWorkspaceOptions): (line: string) => number {
+  const q = opts.query;
+  if (opts.regex) {
+    let re: RegExp;
+    try {
+      re = new RegExp(q, opts.caseSensitive ? "" : "i");
+    } catch {
+      throw new WorkspaceFilesError(400, "invalid_regex", "Invalid search regular expression");
+    }
+    return (line: string) => {
+      const m = re.exec(line);
+      return m ? m.index + 1 : 0;
+    };
+  }
+  const needle = opts.caseSensitive ? q : q.toLowerCase();
+  return (line: string) => {
+    const hay = opts.caseSensitive ? line : line.toLowerCase();
+    const idx = hay.indexOf(needle);
+    return idx >= 0 ? idx + 1 : 0;
+  };
+}
+
+export async function searchWorkspace(
+  rootReal: string,
+  workspaceId: string,
+  options: SearchWorkspaceOptions,
+  signal?: AbortSignal,
+): Promise<WorkspaceSearchResponse> {
+  const query = options.query.trim();
+  if (!query) {
+    throw new WorkspaceFilesError(400, "invalid_query", "Search query is required");
+  }
+  if (query.length > MAX_SEARCH_QUERY_LEN) {
+    throw new WorkspaceFilesError(
+      400,
+      "invalid_query",
+      `Search query exceeds ${MAX_SEARCH_QUERY_LEN} characters`,
+    );
+  }
+  const limit = Math.min(Math.max(1, options.limit || DEFAULT_SEARCH_LIMIT), MAX_SEARCH_LIMIT);
+  const matcher = buildLineMatcher({ ...options, query });
+
+  const results: WorkspaceSearchResult[] = [];
+  let truncated = false;
+  let visited = 0;
+  const deadline = Date.now() + SEARCH_TIMEOUT_MS;
+  const queue: Array<{ absDir: string; relDir: string }> = [{ absDir: rootReal, relDir: "" }];
+
+  while (queue.length > 0 && !truncated) {
+    if (signal?.aborted) {
+      throw new WorkspaceFilesError(503, "aborted", "Search aborted");
+    }
+    if (Date.now() > deadline) {
+      truncated = true;
+      break;
+    }
+    const next = queue.shift();
+    if (!next) break;
+
+    let entries: Dirent[];
+    try {
+      entries = readdirSync(next.absDir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+
+    entries.sort((a, b) => String(a.name).localeCompare(String(b.name)));
+    for (const dirent of entries) {
+      if (signal?.aborted) {
+        throw new WorkspaceFilesError(503, "aborted", "Search aborted");
+      }
+      visited += 1;
+      if (visited > MAX_SEARCH_VISITED || Date.now() > deadline) {
+        truncated = true;
+        break;
+      }
+      if (visited % 128 === 0) {
+        await Bun.sleep(0);
+      }
+
+      const name = String(dirent.name);
+      if (dirent.isSymbolicLink()) continue;
+      if (dirent.isDirectory()) {
+        if (name === ".git") continue;
+        if (
+          !options.includeHidden &&
+          (name.startsWith(".") || DEFAULT_IGNORED_SEARCH_DIRS.has(name))
+        ) {
+          continue;
+        }
+        const relPath = next.relDir ? `${next.relDir}/${name}` : name;
+        queue.push({ absDir: join(next.absDir, name), relDir: relPath });
+        continue;
+      }
+      if (!dirent.isFile()) continue;
+      if (!options.includeHidden && name.startsWith(".")) continue;
+
+      const relPath = next.relDir ? `${next.relDir}/${name}` : name;
+      if (options.mode === "files") {
+        if (matcher(relPath) > 0) {
+          results.push({ path: relPath, name });
+          if (results.length >= limit) {
+            truncated = true;
+            break;
+          }
+        }
+        continue;
+      }
+
+      const fullPath = join(next.absDir, name);
+      let file: ReturnType<typeof readRegularFileSafely>;
+      try {
+        file = readRegularFileSafely(fullPath, MAX_SEARCH_FILE_BYTES);
+      } catch {
+        continue;
+      }
+      if (file.isBinary) continue;
+      const text = new TextDecoder("utf-8", { fatal: false }).decode(file.bytes);
+      const lines = text.split(/\r?\n/);
+      for (let i = 0; i < lines.length; i++) {
+        const line = lines[i] ?? "";
+        const col = matcher(line);
+        if (col > 0) {
+          results.push({
+            path: relPath,
+            name,
+            line: i + 1,
+            column: col,
+            preview:
+              line.length > PREVIEW_MAX_CHARS ? `${line.slice(0, PREVIEW_MAX_CHARS)}…` : line,
+          });
+          if (results.length >= limit) {
+            truncated = true;
+            break;
+          }
+        }
+      }
+      if (truncated) break;
+    }
+  }
+
+  return {
+    workspaceId,
+    query,
+    mode: options.mode,
+    results,
+    truncated,
+  };
+}

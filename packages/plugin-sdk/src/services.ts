@@ -1,12 +1,16 @@
 import type { Disposer } from "@agentx/core";
 import type {
   AgentRuntimeProvider,
+  Channel,
   ConversationType,
   McpToolDescriptor,
   Organization,
   PluginConfigScope,
   PluginConfigScopeType,
+  Project,
   SlashCommandDescriptor,
+  Thread,
+  Workspace,
 } from "@agentx/protocol";
 import type { PluginRouterRegistry } from "./http.ts";
 
@@ -75,9 +79,29 @@ export interface AuthServiceContract {
   listOrganizationsForUser(userId: string): Organization[];
 }
 
+export interface ChatServiceContract {
+  getWorkspace(id: string): Workspace | null;
+  listWorkspaces(orgId: string): Workspace[];
+  getProject(projectId: string): Project | null;
+  listProjects(orgId: string): Project[];
+  getChannel(channelId: string): Channel | null;
+  listChannels(projectId: string): Channel[];
+  getThread(threadId: string): Thread | null;
+  listThreads(channelId: string): Thread[];
+  resolveConversationOrgId(
+    conversationType: ConversationType,
+    conversationId: string,
+  ): string | null;
+  resolveConversationProject(
+    conversationType: ConversationType,
+    conversationId: string,
+  ): Project | null;
+}
+
 declare module "@agentx/core" {
   interface ServiceMap {
     auth: AuthServiceContract;
+    chat: ChatServiceContract;
     runtimes: RuntimeRegistryContract;
     commands: CommandRegistryContract;
     mcp: McpRegistryContract;
