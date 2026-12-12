@@ -144,6 +144,8 @@ export interface OrchestratorSendMessageInputContract {
   targetAgentIds?: readonly string[];
   freshContext?: boolean;
   skipCommands?: boolean;
+  allowSteer?: boolean;
+  signal?: AbortSignal;
 }
 
 export interface DispatchedAgentRunResultContract {

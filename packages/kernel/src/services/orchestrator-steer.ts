@@ -33,7 +33,9 @@ export function isQueuedPromptSteerable(
   activeRun: ActiveRun | undefined,
   shuttingDown: boolean,
 ): boolean {
-  return !item.steering && isMessageSteerable(item.message, activeRun, shuttingDown);
+  return (
+    item.allowSteer && !item.steering && isMessageSteerable(item.message, activeRun, shuttingDown)
+  );
 }
 
 export async function performSteerQueuedPrompt(params: {
@@ -93,6 +95,11 @@ export async function performSteerQueuedPrompt(params: {
   };
 
   try {
+    if (!item.allowSteer) {
+      throw new QueuedPromptNotSteerableError(
+        `Queued prompt "${item.queueId}" does not allow steering`,
+      );
+    }
     if (item.message.attachments.length > 0) {
       throw new QueuedPromptNotSteerableError("Queued prompts with attachments cannot be steered");
     }

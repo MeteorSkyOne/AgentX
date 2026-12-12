@@ -1,7 +1,6 @@
 import type { Disposer, PluginEngine } from "@agentx/core";
 import type {
   BackgroundTask,
-  BackgroundTaskOutput,
   BackgroundTurnOfferOptions,
   ConversationType,
   Message,
@@ -22,6 +21,7 @@ import {
   cancelRunTargets,
   type DispatchedAgentRunResult,
   type DispatchedMessageHandle,
+  isAgentEnabled,
   type PendingInputRequestView,
   type PendingQuestion,
   runKey,
@@ -214,12 +214,7 @@ export class OrchestratorService {
     });
   }
 
-  respondToInputRequest(
-    type: ConversationType,
-    id: string,
-    questionId: string,
-    answer: string,
-  ): Promise<void> {
+  respondToInputRequest(type: ConversationType, id: string, questionId: string, answer: string) {
     return submitInputRequestAnswer(this.pendingQuestions, type, id, questionId, answer);
   }
 
@@ -254,12 +249,7 @@ export class OrchestratorService {
     return this.backgroundTaskCoordinator.list(type, id);
   }
 
-  readBackgroundTaskOutput(
-    type: ConversationType,
-    id: string,
-    agentId: string,
-    taskId: string,
-  ): Promise<BackgroundTaskOutput> {
+  readBackgroundTaskOutput(type: ConversationType, id: string, agentId: string, taskId: string) {
     return this.backgroundTaskCoordinator.readOutput(
       this.bgTaskDeps(),
       type,
@@ -270,12 +260,7 @@ export class OrchestratorService {
     );
   }
 
-  stopBackgroundTask(
-    type: ConversationType,
-    id: string,
-    agentId: string,
-    taskId: string,
-  ): Promise<void> {
+  stopBackgroundTask(type: ConversationType, id: string, agentId: string, taskId: string) {
     return this.backgroundTaskCoordinator.stop(
       this.bgTaskDeps(),
       type,
@@ -367,16 +352,21 @@ export class OrchestratorService {
 
   private dispatchNextQueued(key: string): void {
     if (this.shuttingDown || this.isSlotOccupied(key)) return;
-    const next = this.queue.dequeueNext(key);
+    const next = this.queue.dequeueNextEligible(key, (type, id, agentId) =>
+      this.chat
+        .resolveConversationMembers(type, id)
+        .find((m) => m.agent.id === agentId && isAgentEnabled(m.agent)),
+    );
     if (!next) {
       if (!this.queue.hasItems(key)) this.lastTerminalStatus.delete(key);
       return;
     }
     this.lastTerminalStatus.delete(key);
-    this.startRun(key, next.message, next.member, {
-      options: next.options,
-      dispatchSignal: next.dispatchSignal,
-      onSettled: next.onSettled,
+    this.startRun(key, next.item.message, next.member, {
+      options: next.item.options,
+      dispatchSignal: next.item.dispatchSignal,
+      onSettled: next.item.onSettled,
+      allowSteer: next.item.allowSteer,
     });
   }
 
@@ -388,7 +378,8 @@ export class OrchestratorService {
     const key = runKey(message.conversationType, message.conversationId, member.agent.id);
     if (this.isSlotOccupied(key) || this.queue.hasItems(key)) {
       const activeRun = this.activeRuns.get(key);
-      const canSteer = isMessageSteerable(message, activeRun, this.shuttingDown);
+      const allowSteer = extra?.allowSteer ?? true;
+      const canSteer = allowSteer && isMessageSteerable(message, activeRun, this.shuttingDown);
       const item = this.queue.enqueue(key, message, member, canSteer, activeRun?.runId, extra);
       return { deliveredDirectly: false, queueId: item.queueId };
     }
@@ -424,12 +415,7 @@ export class OrchestratorService {
     member: ResolvedConversationMember,
     options?: TurnExecutionOptions,
     externalAbortSignal?: AbortSignal,
-  ): Promise<{
-    status: "completed" | "canceled" | "failed";
-    messageId?: string;
-    body: string;
-    error?: string;
-  }> {
+  ) {
     return runTrackedAgentExecution({
       engine: this.engine,
       chat: this.chat,

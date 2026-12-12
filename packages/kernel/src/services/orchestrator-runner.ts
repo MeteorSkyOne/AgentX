@@ -101,6 +101,10 @@ export async function runAgentTurn(
       prompt: options.promptOverride ?? message.body,
       systemPrompt: agent.systemPrompt,
     });
+    if (abortController.signal.aborted) {
+      await emitTerminalOnce("run.canceled");
+      return;
+    }
 
     await engine.hooks.run("run.beforeStart", {
       runId,
@@ -108,6 +112,10 @@ export async function runAgentTurn(
       kind: agent.kind,
       model: agent.model,
     });
+    if (abortController.signal.aborted) {
+      await emitTerminalOnce("run.canceled");
+      return;
+    }
 
     await engine.events.emit("run.started", {
       ...scope,
@@ -115,6 +123,10 @@ export async function runAgentTurn(
       agentId: agent.id,
       ...(runTeam ? { team: runTeam } : {}),
     });
+    if (abortController.signal.aborted) {
+      await emitTerminalOnce("run.canceled");
+      return;
+    }
 
     let previousSessionId: string | undefined;
     if (options.freshContext) {
@@ -136,6 +148,7 @@ export async function runAgentTurn(
     }
 
     for (let attempt = 0; attempt < 2; attempt++) {
+      if (abortController.signal.aborted) break;
       const retryFreshSession = await executeSessionAttempt({
         deps,
         runtime,
@@ -153,6 +166,7 @@ export async function runAgentTurn(
         resolveCompletionTeam: options.resolveCompletionTeam,
         replyMetadata: options.replyMetadata,
         previousSessionId,
+        freshContext: attempt > 0 || Boolean(options.freshContext),
         allowStaleRetry: attempt === 0 && Boolean(previousSessionId),
         emitTerminalOnce,
       });
@@ -220,6 +234,7 @@ async function executeSessionAttempt(params: {
   resolveCompletionTeam?: (body: string) => TeamMetadata | undefined;
   replyMetadata?: Record<string, unknown>;
   previousSessionId?: string;
+  freshContext: boolean;
   allowStaleRetry: boolean;
   emitTerminalOnce: TerminalEmitter;
 }): Promise<boolean> {
@@ -240,6 +255,7 @@ async function executeSessionAttempt(params: {
     resolveCompletionTeam,
     replyMetadata,
     previousSessionId,
+    freshContext,
     allowStaleRetry,
     emitTerminalOnce,
   } = params;
@@ -262,11 +278,16 @@ async function executeSessionAttempt(params: {
       env: agent.env,
       sessionKey: key,
       previousSessionId,
+      ...(freshContext ? { freshContext: true } : {}),
       runtimeConfig: agent.runtimeConfig,
     },
     abortController.signal,
   );
   activeRun.session = session;
+  if (abortController.signal.aborted) {
+    await emitTerminalOnce("run.canceled");
+    return false;
+  }
   let notifiedSteerReady = false;
   const checkSteerReady = () => {
     if (notifiedSteerReady || !session.steer) return;

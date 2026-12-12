@@ -22,6 +22,7 @@ export interface RunDispatchExtra {
   options?: TurnExecutionOptions;
   dispatchSignal?: AbortSignal;
   onSettled?: (result: DispatchedAgentRunResult) => void;
+  allowSteer?: boolean;
 }
 
 export interface QueuedPrompt {
@@ -32,6 +33,7 @@ export interface QueuedPrompt {
   options?: TurnExecutionOptions;
   dispatchSignal?: AbortSignal;
   onSettled?: (result: DispatchedAgentRunResult) => void;
+  allowSteer: boolean;
   createdAt: number;
   steering: boolean;
   canSteerNotifiedRunId: string | null;
@@ -104,6 +106,7 @@ export class PromptQueueManager {
       options: extra?.options,
       dispatchSignal: extra?.dispatchSignal,
       onSettled: extra?.onSettled,
+      allowSteer: extra?.allowSteer ?? true,
       createdAt: Date.now(),
       steering: false,
       canSteerNotifiedRunId: canSteer && activeRunId ? activeRunId : null,
@@ -175,6 +178,47 @@ export class PromptQueueManager {
   hasItems(key: string): boolean {
     const list = this.queues.get(key);
     return Boolean(list && list.length > 0);
+  }
+
+  /**
+   * Pops the next eligible queued prompt for `key`, re-resolving current conversation membership,
+   * enabled status, and workspace binding on each candidate. Canceled or no-longer-eligible items
+   * are settled immediately without starting any runtime or touching sessions.
+   */
+  dequeueNextEligible(
+    key: string,
+    resolveFreshMember: (
+      conversationType: ConversationType,
+      conversationId: string,
+      agentId: string,
+    ) => ResolvedConversationMember | undefined,
+  ): { item: QueuedPrompt; member: ResolvedConversationMember } | undefined {
+    while (true) {
+      const next = this.dequeueNext(key);
+      if (!next) return undefined;
+      if (next.dispatchSignal?.aborted) {
+        const reason =
+          next.dispatchSignal.reason instanceof Error
+            ? next.dispatchSignal.reason.message
+            : "Run canceled";
+        next.onSettled?.({ agentId: next.member.agent.id, status: "canceled", error: reason });
+        continue;
+      }
+      const freshMember = resolveFreshMember(
+        next.message.conversationType,
+        next.message.conversationId,
+        next.member.agent.id,
+      );
+      if (!freshMember) {
+        next.onSettled?.({
+          agentId: next.member.agent.id,
+          status: "failed",
+          error: `Target agent "${next.member.agent.handle}" is no longer an enabled member of the conversation`,
+        });
+        continue;
+      }
+      return { item: next, member: freshMember };
+    }
   }
 
   /**

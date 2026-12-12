@@ -115,6 +115,9 @@ export async function executeAgentOrForumTask(params: {
       if (!chat.createThread) {
         throw new Error("Host chat service does not support creating forum threads");
       }
+      if (signal.aborted) {
+        throw new Error("scheduled task canceled");
+      }
       const title = renderPostTitle(task.postTitle, task.name, task.timezone, nowMs);
       const thread = chat.createThread({
         orgId: task.orgId,
@@ -186,6 +189,8 @@ export async function executeAgentOrForumTask(params: {
       targetAgentIds: targetMembers.map((m) => m.agent.id),
       freshContext: task.freshContext,
       skipCommands: true,
+      allowSteer: false,
+      signal,
     };
 
     if (!orchestrator.dispatchMessage) {

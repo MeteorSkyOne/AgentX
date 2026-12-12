@@ -179,6 +179,13 @@ export async function dispatchIncomingMessage(params: {
   if (params.isShuttingDown()) {
     throw new Error("Orchestrator is shutting down; refusing new message");
   }
+  const abortError = (sig?: AbortSignal): Error =>
+    sig?.reason instanceof Error
+      ? sig.reason
+      : new Error(typeof sig?.reason === "string" && sig.reason ? sig.reason : "Dispatch canceled");
+  if (input.signal?.aborted) {
+    throw abortError(input.signal);
+  }
 
   const beforeSend = await engine.hooks.run("message.beforeSend", {
     orgId: input.orgId,
@@ -187,6 +194,13 @@ export async function dispatchIncomingMessage(params: {
     senderId: input.senderId,
     body: input.body,
   });
+
+  if (params.isShuttingDown()) {
+    throw new Error("Orchestrator is shutting down; refusing new message");
+  }
+  if (input.signal?.aborted) {
+    throw abortError(input.signal);
+  }
 
   const skipCommands = Boolean(input.skipCommands || input.targetAgentIds !== undefined);
   if (!skipCommands) {
@@ -268,6 +282,24 @@ export async function dispatchIncomingMessage(params: {
     targets = selectTargetMembers(members, beforeSend.body);
   }
 
+  if (input.signal?.aborted || params.isShuttingDown()) {
+    const reason = input.signal?.aborted
+      ? abortError(input.signal).message
+      : "Orchestrator is shutting down";
+    return {
+      message,
+      targetAgentIds: targets.map((m) => m.agent.id),
+      completion: Promise.resolve(
+        targets.map((m) => ({
+          agentId: m.agent.id,
+          status: "canceled" as const,
+          error: reason,
+        })),
+      ),
+      cancel: async () => {},
+    };
+  }
+
   const turnOptions: TurnExecutionOptions | undefined =
     input.freshContext || input.replyMetadata
       ? {
@@ -280,6 +312,17 @@ export async function dispatchIncomingMessage(params: {
   const queuedIds: string[] = [];
   const targetPromises: Promise<DispatchedAgentRunResult>[] = [];
   let deliveredDirectly = false;
+
+  const abortDispatch = (reason: string) => {
+    if (!dispatchAbort.signal.aborted) {
+      dispatchAbort.abort(new Error(reason));
+    }
+    for (const qid of queuedIds) {
+      params.cancelQueuedPrompt(qid, reason);
+    }
+  };
+  const onInputAbort = () => abortDispatch(abortError(input.signal).message);
+  input.signal?.addEventListener("abort", onInputAbort, { once: true });
 
   for (const member of targets) {
     let settle!: (result: DispatchedAgentRunResult) => void;
@@ -297,20 +340,18 @@ export async function dispatchIncomingMessage(params: {
       options: turnOptions,
       dispatchSignal: dispatchAbort.signal,
       onSettled: settle,
+      allowSteer: input.allowSteer,
     });
     if (enq.deliveredDirectly) deliveredDirectly = true;
     if (enq.queueId) queuedIds.push(enq.queueId);
   }
   if (deliveredDirectly) params.onDirectDelivery(message.id);
 
-  const completion = Promise.all(targetPromises);
+  const completion = Promise.all(targetPromises).finally(() => {
+    input.signal?.removeEventListener("abort", onInputAbort);
+  });
   const cancel = async (reason = "Dispatch canceled"): Promise<void> => {
-    if (!dispatchAbort.signal.aborted) {
-      dispatchAbort.abort(new Error(reason));
-    }
-    for (const qid of queuedIds) {
-      params.cancelQueuedPrompt(qid, reason);
-    }
+    abortDispatch(reason);
     await Promise.race([completion, Bun.sleep(1_000)]);
   };
 

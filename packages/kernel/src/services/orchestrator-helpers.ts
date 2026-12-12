@@ -29,6 +29,8 @@ export interface SendMessageInput {
   targetAgentIds?: readonly string[];
   freshContext?: boolean;
   skipCommands?: boolean;
+  allowSteer?: boolean;
+  signal?: AbortSignal;
 }
 
 export interface DispatchedAgentRunResult {
