@@ -13,6 +13,7 @@ import {
   buildConfigTargetKey,
   canSavePluginConfig,
   createInitialPluginConfigFormState,
+  enqueuePluginConfigRead,
   enqueuePluginConfigWrite,
   resolveTypedEnumValue,
 } from "./pluginConfigFormState.ts";
@@ -77,9 +78,15 @@ export function PluginConfigForm({
       setFormState(nextState);
       if (!targetKey) return;
 
-      void api
-        .pluginConfig(pluginId, scopeType, effectiveScopeId)
+      void enqueuePluginConfigRead(
+        targetKey,
+        () => api.pluginConfig(pluginId, scopeType, effectiveScopeId),
+        () =>
+          formStateRef.current.activeLoadSeq === loadSeq &&
+          formStateRef.current.targetKey === targetKey,
+      )
         .then((res) => {
+          if (!res) return;
           setFormState((prev) => {
             const updated = applyConfigLoadSuccess(
               prev,

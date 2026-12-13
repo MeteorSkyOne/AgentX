@@ -4247,8 +4247,9 @@ def main() -> None:
             save_btn = cfg_form.get_by_role("button", name="Save Config", exact=True)
             assert save_btn.is_visible() and save_btn.is_enabled(), "Save Config button stayed stuck on Saving...!"
 
-            # R3 P1 #6: Delayed Org PUT #1 -> switch to Global -> save Global independently -> switch back to Org -> save SECOND
-            # -> PUT #2 waits strictly behind PUT #1 -> API readback confirms SECOND is persisted (never overwritten by late FIRST)
+            # R3 P1 #6 & R4 P1 #2: Delayed Org PUT #1 -> switch to Global -> save Global independently -> switch back to Org
+            # -> Org GET waits for PUT #1 before becoming editable -> restores FIRST_DELAYED -> editing ONLY retries=2 preserves FIRST_DELAYED in DB!
+            # Also covers Close & reopen form while PUT is in flight editing a different field.
             held_org_puts = []
             captured_org_id = ""
 
@@ -4270,6 +4271,7 @@ def main() -> None:
                     timeout=5000,
                 )
                 cfg_form.get_by_label("Greeting").fill("FIRST_DELAYED")
+                cfg_form.get_by_label("Retries").fill("1")
                 cfg_form.get_by_role("button", name="Save Config", exact=True).click()
                 page.wait_for_timeout(150)
                 assert len(held_org_puts) == 1, f"Expected 1 held Org PUT, got {len(held_org_puts)}"
@@ -4285,33 +4287,72 @@ def main() -> None:
                 cfg_form.get_by_text("Configuration saved").wait_for(timeout=5000)
                 assert api_req(base_url, "/api/core/plugins/e2e-ext-widget/config?scopeType=global", alice_token)["config"]["greeting"] == "GLOBAL_CONCURRENT"
 
-                # Return to Org, submit SECOND while FIRST is still pending -> MUST serialize strictly behind FIRST
+                # Return to Org while PUT #1 is still pending -> MUST wait for PUT #1 instead of loading stale fields
                 cfg_form.get_by_label("Config scope for e2e-ext-widget").select_option("org")
+                page.wait_for_timeout(150)
+                assert cfg_form.get_by_role("button", name="Save Config", exact=True).is_disabled(), (
+                    "Org form became editable with stale pre-write config while PUT #1 was still in flight!"
+                )
+
+                # Release PUT #1 -> Org GET runs after PUT #1 and restores FIRST_DELAYED / 1
+                held_org_puts.pop(0).continue_()
                 page.wait_for_function(
-                    "() => document.querySelector('[data-testid=\"plugin-config-form-e2e-ext-widget\"] input[aria-label=\"Greeting\"]')?.disabled === false",
+                    "() => document.querySelector('[data-testid=\"plugin-config-form-e2e-ext-widget\"] input[aria-label=\"Greeting\"]')?.value === 'FIRST_DELAYED'",
                     timeout=5000,
                 )
-                cfg_form.get_by_label("Greeting").fill("SECOND_CONFIRMED")
-                cfg_form.get_by_role("button", name="Save Config", exact=True).click()
-                page.wait_for_timeout(150)
-                assert len(held_org_puts) == 1, f"PUT #2 raced PUT #1 on the wire! held={len(held_org_puts)}"
+                assert cfg_form.get_by_label("Retries").input_value() == "1"
 
-                # Release PUT #1 -> PUT #2 is then dispatched -> release PUT #2 -> DB MUST equal SECOND_CONFIRMED
-                held_org_puts.pop(0).continue_()
+                # Edit ONLY Retries -> 2 (do NOT touch Greeting) -> Save -> DB MUST preserve greeting='FIRST_DELAYED' AND retries=2
+                cfg_form.get_by_label("Retries").fill("2")
+                cfg_form.get_by_role("button", name="Save Config", exact=True).click()
                 deadline_put2 = time.time() + 5
                 while len(held_org_puts) == 0 and time.time() < deadline_put2:
                     page.wait_for_timeout(50)
-                assert len(held_org_puts) == 1, "PUT #2 was not dispatched after PUT #1 settled!"
+                assert len(held_org_puts) == 1
                 held_org_puts.pop(0).continue_()
                 cfg_form.get_by_text("Configuration saved").wait_for(timeout=5000)
-                assert cfg_form.get_by_label("Greeting").input_value() == "SECOND_CONFIRMED"
                 org_db_cfg = api_req(
                     base_url,
                     f"/api/core/plugins/e2e-ext-widget/config?scopeType=org&scopeId={captured_org_id}",
                     alice_token,
                 )["config"]
-                assert org_db_cfg["greeting"] == "SECOND_CONFIRMED", (
-                    f"Late FIRST PUT overwrote SECOND in DB: {org_db_cfg}"
+                assert org_db_cfg["greeting"] == "FIRST_DELAYED" and org_db_cfg["retries"] == 2, (
+                    f"Multi-field update lost saved greeting across scope switch: {org_db_cfg}"
+                )
+
+                # Close & reopen form while PUT is in flight -> edit ONLY Retries=3 -> MUST preserve greeting='REMOUNT_FIRST'
+                cfg_form.get_by_label("Greeting").fill("REMOUNT_FIRST")
+                cfg_form.get_by_role("button", name="Save Config", exact=True).click()
+                page.wait_for_timeout(150)
+                assert len(held_org_puts) == 1
+                cfg_form.get_by_role("button", name="Close", exact=True).click()
+                ext_card.get_by_role("button", name="Configure", exact=True).click()
+                cfg_form = page.get_by_test_id("plugin-config-form-e2e-ext-widget")
+                cfg_form.wait_for(timeout=5000)
+                page.wait_for_timeout(150)
+                assert cfg_form.get_by_role("button", name="Save Config", exact=True).is_disabled(), (
+                    "Reopened form became editable with stale pre-write config!"
+                )
+                held_org_puts.pop(0).continue_()
+                page.wait_for_function(
+                    "() => document.querySelector('[data-testid=\"plugin-config-form-e2e-ext-widget\"] input[aria-label=\"Greeting\"]')?.value === 'REMOUNT_FIRST'",
+                    timeout=5000,
+                )
+                cfg_form.get_by_label("Retries").fill("3")
+                cfg_form.get_by_role("button", name="Save Config", exact=True).click()
+                deadline_put3 = time.time() + 5
+                while len(held_org_puts) == 0 and time.time() < deadline_put3:
+                    page.wait_for_timeout(50)
+                assert len(held_org_puts) == 1
+                held_org_puts.pop(0).continue_()
+                cfg_form.get_by_text("Configuration saved").wait_for(timeout=5000)
+                org_db_cfg2 = api_req(
+                    base_url,
+                    f"/api/core/plugins/e2e-ext-widget/config?scopeType=org&scopeId={captured_org_id}",
+                    alice_token,
+                )["config"]
+                assert org_db_cfg2["greeting"] == "REMOUNT_FIRST" and org_db_cfg2["retries"] == 3, (
+                    f"Multi-field update lost saved greeting across Close/reopen: {org_db_cfg2}"
                 )
             finally:
                 page.unroute("**/api/core/plugins/e2e-ext-widget/config*", hold_org_put)

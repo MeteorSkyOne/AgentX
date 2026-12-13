@@ -270,3 +270,23 @@ export function enqueuePluginConfigWrite<T>(targetKey: string, run: () => Promis
 export function resetPluginConfigWriteQueues(): void {
   targetWriteQueues.clear();
 }
+
+/**
+ * Waits for any queued writes targeting `targetKey` to settle before issuing a GET load so
+ * returning to a scope or reopening the form never reads stale pre-write fields and overwrites
+ * another field's saved update. Independent targets load concurrently without blocking.
+ */
+export async function enqueuePluginConfigRead<T>(
+  targetKey: string,
+  run: () => Promise<T>,
+  shouldContinue?: () => boolean,
+): Promise<T | null> {
+  if (!targetKey) return run();
+  for (;;) {
+    const pending = targetWriteQueues.get(targetKey);
+    if (!pending) break;
+    await pending;
+    if (shouldContinue && !shouldContinue()) return null;
+  }
+  return run();
+}

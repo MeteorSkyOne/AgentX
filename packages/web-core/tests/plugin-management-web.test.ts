@@ -10,6 +10,7 @@ import {
   buildConfigTargetKey,
   canSavePluginConfig,
   createInitialPluginConfigFormState,
+  enqueuePluginConfigRead,
   enqueuePluginConfigWrite,
   resetPluginConfigWriteQueues,
   resolveTypedEnumValue,
@@ -568,5 +569,71 @@ describe("ExternalPluginWebLoader lifecycle, slot cleanup, and async race safety
     await expect(fail1).rejects.toThrow("transient 503");
     expect(await ok2).toBe("THIRD");
     expect(dbByTarget.get(orgKey)).toBe("THIRD");
+  });
+
+  test("R4 P1 #2: same-target GET waits for pending writes across scope switches and remounts while independent scopes load immediately", async () => {
+    resetPluginConfigWriteQueues();
+    const orgKey = buildConfigTargetKey("tok_r4", "ext-widget", "org", "org_1");
+    const globalKey = buildConfigTargetKey("tok_r4", "ext-widget", "global", "org_1");
+
+    const db: Record<string, Record<string, unknown>> = {
+      [orgKey]: { greeting: "BASE", retries: 1 },
+      [globalKey]: { greeting: "GLOBAL", retries: 5 },
+    };
+    const putGate = Promise.withResolvers<void>();
+    const events: string[] = [];
+
+    // 1. Start Org PUT #1 changing greeting BASE -> FIRST (held in flight)
+    const put1 = enqueuePluginConfigWrite(orgKey, async () => {
+      events.push("put1-start");
+      await putGate.promise;
+      db[orgKey] = { greeting: "FIRST", retries: 1 };
+      events.push("put1-done");
+      return db[orgKey];
+    });
+    await Promise.resolve();
+
+    // 2. Switch to Global: GET Global runs IMMEDIATELY without waiting for Org PUT #1
+    const globalData = await enqueuePluginConfigRead(globalKey, async () => {
+      events.push("get-global");
+      return { ...db[globalKey] };
+    });
+    expect(globalData).toEqual({ greeting: "GLOBAL", retries: 5 });
+    expect(events).toEqual(["put1-start", "get-global"]);
+
+    // 3. Switch back to Org (or close & reopen form): GET Org MUST wait for PUT #1
+    let abandonedCalled = false;
+    const abandonedRead = enqueuePluginConfigRead(
+      orgKey,
+      async () => {
+        abandonedCalled = true;
+        return { ...db[orgKey] };
+      },
+      () => false,
+    );
+    const activeRead = enqueuePluginConfigRead(orgKey, async () => {
+      events.push("get-org");
+      return { ...db[orgKey] };
+    });
+
+    await Bun.sleep(20);
+    expect(events).toEqual(["put1-start", "get-global"]);
+
+    // Release PUT #1 -> activeRead observes { greeting: "FIRST", retries: 1 }, abandonedRead skips GET
+    putGate.resolve();
+    await put1;
+    expect(await abandonedRead).toBeNull();
+    expect(abandonedCalled).toBe(false);
+    const restored = await activeRead;
+    expect(restored).toEqual({ greeting: "FIRST", retries: 1 });
+    expect(events).toEqual(["put1-start", "get-global", "put1-done", "get-org"]);
+
+    // 4. Editing only retries=2 and saving preserves greeting="FIRST"
+    const nextDraft = { ...restored, retries: 2 };
+    await enqueuePluginConfigWrite(orgKey, async () => {
+      db[orgKey] = nextDraft;
+      return db[orgKey];
+    });
+    expect(db[orgKey]).toEqual({ greeting: "FIRST", retries: 2 });
   });
 });
