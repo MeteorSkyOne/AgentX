@@ -32,6 +32,7 @@ export interface LocalPluginsLoadOptions {
   startupSignal?: AbortSignal;
   processTracker?: BridgeProcessTracker;
   disabledIds?: ReadonlySet<string>;
+  persistedProvides?: ReadonlyMap<string, readonly string[]>;
 }
 
 export interface LoadedLocalPlugin {
@@ -153,38 +154,32 @@ export async function loadLocalDirectoryPluginEntries(
       const origin = installMeta?.origin;
       const manifestPath = join(dir, "plugin.json");
       const manifestCheck = inspectDeclarationFile(manifestPath, !installMeta, "plugin.json");
+      const pushDirStub = (manifest: PluginManifest, msg: string) =>
+        loaded.push({
+          definition: createFailingPluginStub(manifest, msg),
+          source,
+          origin,
+          pluginDir: dir,
+        });
       let fileManifest: PluginManifest | undefined;
       let hintDecl: MinimalHintDeclaration | undefined;
 
       if (manifestCheck.state === "corrupt") {
         const msg = `Failed to parse plugin manifest "${manifestPath}": ${manifestCheck.reason}`;
         if (installMeta) {
-          loaded.push({
-            definition: createFailingPluginStub(installMeta.manifest, msg),
-            source,
-            origin,
-            pluginDir: dir,
-          });
+          pushDirStub(installMeta.manifest, msg);
           continue;
         }
         throw new Error(msg);
       }
-      if (manifestCheck.state === "valid") {
-        fileManifest = manifestCheck.manifest;
-      } else if (manifestCheck.state === "hint") {
-        hintDecl = manifestCheck;
-      }
+      if (manifestCheck.state === "valid") fileManifest = manifestCheck.manifest;
+      else if (manifestCheck.state === "hint") hintDecl = manifestCheck;
 
       if (installMeta && fileManifest && installMeta.id !== fileManifest.id) {
-        loaded.push({
-          definition: createFailingPluginStub(
-            installMeta.manifest,
-            `Plugin manifest ID mismatch: install metadata declares "${installMeta.id}" but plugin.json declares "${fileManifest.id}"`,
-          ),
-          source,
-          origin,
-          pluginDir: dir,
-        });
+        pushDirStub(
+          installMeta.manifest,
+          `Plugin manifest ID mismatch: install metadata declares "${installMeta.id}" but plugin.json declares "${fileManifest.id}"`,
+        );
         continue;
       }
 
@@ -194,44 +189,21 @@ export async function loadLocalDirectoryPluginEntries(
         if (pkgCheck.state === "corrupt") {
           const msg = `Failed to parse plugin manifest "${pkgPath}": ${pkgCheck.reason}`;
           if (installMeta) {
-            loaded.push({
-              definition: createFailingPluginStub(installMeta.manifest, msg),
-              source,
-              origin,
-              pluginDir: dir,
-            });
+            pushDirStub(installMeta.manifest, msg);
             continue;
           }
           throw new Error(msg);
         }
-        if (pkgCheck.state === "valid") {
-          if (installMeta && installMeta.id !== pkgCheck.manifest.id) {
-            loaded.push({
-              definition: createFailingPluginStub(
-                installMeta.manifest,
-                `Plugin manifest ID mismatch: install metadata declares "${installMeta.id}" but package.json#agentx declares "${pkgCheck.manifest.id}"`,
-              ),
-              source,
-              origin,
-              pluginDir: dir,
-            });
-            continue;
-          }
-          fileManifest = pkgCheck.manifest;
-        } else if (pkgCheck.state === "hint") {
+        if (pkgCheck.state === "valid" || pkgCheck.state === "hint") {
           if (installMeta && installMeta.id !== pkgCheck.id) {
-            loaded.push({
-              definition: createFailingPluginStub(
-                installMeta.manifest,
-                `Plugin manifest ID mismatch: install metadata declares "${installMeta.id}" but package.json#agentx declares "${pkgCheck.id}"`,
-              ),
-              source,
-              origin,
-              pluginDir: dir,
-            });
+            pushDirStub(
+              installMeta.manifest,
+              `Plugin manifest ID mismatch: install metadata declares "${installMeta.id}" but package.json#agentx declares "${pkgCheck.id}"`,
+            );
             continue;
           }
-          hintDecl = pkgCheck;
+          if (pkgCheck.state === "valid") fileManifest = pkgCheck.manifest;
+          else hintDecl = pkgCheck;
         }
       }
 
@@ -277,7 +249,10 @@ export async function loadLocalDirectoryPluginEntries(
 
       if (declaredId && options.disabledIds?.has(declaredId)) {
         const lazyManifest =
-          declaredManifest ?? (hintDecl ? createHintPlaceholderManifest(hintDecl) : undefined);
+          declaredManifest ??
+          (hintDecl
+            ? createHintPlaceholderManifest(hintDecl, options.persistedProvides?.get(hintDecl.id))
+            : undefined);
         if (lazyManifest) {
           loaded.push({
             ...createLazyLocalPluginEntry(lazyManifest, target, {
@@ -361,7 +336,10 @@ export async function loadLocalDirectoryPluginEntries(
         const placeholderManifest =
           sidecar.inspection.state === "valid"
             ? sidecar.inspection.manifest
-            : createHintPlaceholderManifest(sidecar.inspection);
+            : createHintPlaceholderManifest(
+                sidecar.inspection,
+                options.persistedProvides?.get(sidecar.inspection.id),
+              );
         if (options.disabledIds?.has(sidecar.inspection.id)) {
           loaded.push({
             ...createLazyLocalPluginEntry(placeholderManifest, target, {
@@ -422,5 +400,22 @@ export async function loadLocalDirectoryPlugins(
   options: LocalPluginsLoadOptions = {},
 ): Promise<PluginDefinition<unknown>[]> {
   const entries = await loadLocalDirectoryPluginEntries(pluginsDir, options);
-  return entries.map((e) => e.definition);
+  return entries.map((e) => {
+    const resolveDef = e.resolveDefinition;
+    if (!resolveDef) return e.definition;
+    return {
+      manifest: e.definition.manifest,
+      async setup(ctx) {
+        if (ctx.signal.aborted) return;
+        const resolved = await resolveDef(ctx.signal);
+        if (ctx.signal.aborted) return;
+        if (!resolved) {
+          throw new Error(
+            `Lazy plugin "${e.definition.manifest.id}" resolver returned no definition`,
+          );
+        }
+        return resolved.setup(ctx);
+      },
+    };
+  });
 }

@@ -23,6 +23,7 @@ import {
   type PluginRegistrationMeta,
   persistManagedPluginRow,
   readPersistedConfigSchema,
+  readPersistedProvidesMap,
   resolveSafeWebEntryPath,
   type StoredPluginMeta,
   snapshotToFallbackManifest,
@@ -132,6 +133,10 @@ export class PluginManagerService {
       .where(eq(plugins.enabled, false))
       .all();
     return new Set(rows.map((r) => r.id));
+  }
+
+  getPersistedProvidesMap(): Map<string, string[]> {
+    return readPersistedProvidesMap(this.kdb);
   }
 
   listPlugins(): ManagedPluginInfo[] {

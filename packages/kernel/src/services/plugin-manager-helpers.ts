@@ -259,6 +259,29 @@ export function setInstalledPluginEnabled(
   }
 }
 
+export function readPersistedProvidesMap(kdb: KernelDatabase): Map<string, string[]> {
+  const map = new Map<string, string[]>();
+  const rows = kdb.db
+    .select({ id: pluginsTable.id, manifestJson: pluginsTable.manifestJson })
+    .from(pluginsTable)
+    .all();
+  for (const row of rows) {
+    if (!row.manifestJson) continue;
+    try {
+      const parsed = JSON.parse(row.manifestJson) as { provides?: unknown };
+      if (Array.isArray(parsed?.provides)) {
+        const provides = parsed.provides.filter(
+          (s): s is string => typeof s === "string" && s.trim().length > 0,
+        );
+        if (provides.length > 0) map.set(row.id, provides);
+      }
+    } catch {
+      // ignore invalid persisted JSON
+    }
+  }
+  return map;
+}
+
 export function readPersistedConfigSchema(
   kdb: KernelDatabase,
   pluginId: string,

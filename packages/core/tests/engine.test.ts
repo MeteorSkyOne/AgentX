@@ -3198,4 +3198,56 @@ describe("R15 global shutdown of queued stops", () => {
     expect(engine4.getSnapshot("cyc-a").state).toBe("stopped");
     expect(engine4.getSnapshot("cyc-b").state).toBe("stopped");
   });
+
+  test("M3 Batch 8 R6 P2 #1 & #3: explicit reload replacement clears unconsumed lazy resolver and null resolution without cancellation fails instead of activating", async () => {
+    for (const mode of ["lazy-replace", "lazy-replace-after-cancel", "null"] as const) {
+      const engine = new PluginEngine({ logger: silentLogger });
+      const ran: string[] = [];
+      let calls = 0;
+      const entered = Promise.withResolvers<void>();
+      const makeVer = (v: number) =>
+        makePlugin({ id: "probe", version: `${v}.0.0` }, () => {
+          ran.push(`setup${v}`);
+        });
+
+      engine.register(makeVer(0), {
+        resolveDefinition: async (signal) => {
+          calls++;
+          if (mode === "null") return null;
+          if (mode === "lazy-replace-after-cancel" && calls === 1) {
+            entered.resolve();
+            await new Promise<void>((resolve) =>
+              signal.addEventListener("abort", () => resolve(), { once: true }),
+            );
+            return null;
+          }
+          return makeVer(1);
+        },
+      });
+
+      if (mode === "lazy-replace-after-cancel") {
+        const firstStart = engine.startPlugin("probe");
+        await entered.promise;
+        await engine.stopPlugin("probe");
+        await firstStart;
+      }
+
+      if (mode === "null") {
+        await expect(engine.startPlugin("probe")).rejects.toThrow();
+        const snap = engine.getSnapshot("probe");
+        expect(snap.state).toBe("failed");
+        expect(engine.isAcceptingWork("probe")).toBe(false);
+        expect(ran).toEqual([]);
+        expect(calls).toBe(1);
+      } else {
+        await engine.reloadPlugin("probe", makeVer(2));
+        const snap = engine.getSnapshot("probe");
+        expect(snap.version).toBe("2.0.0");
+        expect(snap.state).toBe("active");
+        expect(ran).toEqual(["setup2"]);
+        expect(calls).toBe(mode === "lazy-replace" ? 0 : 1);
+      }
+      await engine.shutdownAll();
+    }
+  });
 });

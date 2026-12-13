@@ -151,18 +151,21 @@ export function inspectStandaloneSidecarManifest(
   return null;
 }
 
-export function createHintPlaceholderManifest(hint: {
-  id: string;
-  mcpTools: string[];
-  serverEntry?: string;
-}): PluginManifest {
+export function createHintPlaceholderManifest(
+  hint: {
+    id: string;
+    mcpTools: string[];
+    serverEntry?: string;
+  },
+  persistedProvides?: readonly string[],
+): PluginManifest {
   return PluginManifestSchema.parse({
     id: hint.id,
     name: hint.id,
     version: "0.0.0",
     engineVersion: "^2.0.0",
     mode: "in-process",
-    provides: [],
+    provides: persistedProvides ? [...persistedProvides] : [],
     inject: { required: [], optional: [] },
     permissions: [],
     ...(hint.serverEntry ? { entry: { server: hint.serverEntry } } : {}),

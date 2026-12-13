@@ -2829,4 +2829,152 @@ export default ({} && { manifest: ${JSON.stringify(m)}, setup() { w(${JSON.strin
       rmSync(dir, { recursive: true, force: true });
     }
   }, 30_000);
+
+  test("R6 P1 #3 & P2 #2: disabled minimal-hint provider preserves persisted provides for host restart and loadLocalDirectoryPlugins() keeps lazy activation", async () => {
+    const { loadLocalDirectoryPlugins } = await import("../src/builtins.ts");
+    const dir = mkdtempSync(join(tmpdir(), "agentx-cli-r6-topo-"));
+    try {
+      // 1. P1 #3: disabling a minimal-hint provider (sidecar / dir plugin.json / dir package.json#agentx)
+      //    must NOT crash host restart; unrelated plugins start, consumer fails cleanly without setup().
+      for (const mode of ["full", "hint", "dir", "pkg"] as const) {
+        const sub = join(dir, `prov-${mode}`);
+        const dataDir = join(sub, "data");
+        const dbPath = join(dataDir, "agentx.db");
+        const pluginsDir = join(dataDir, "plugins");
+        const log = join(sub, "consumer.log");
+        mkdirSync(pluginsDir, { recursive: true });
+
+        const providerM = {
+          id: "provider",
+          name: "provider",
+          version: "1.0.0",
+          engineVersion: "^2.0.0",
+          mode: "in-process",
+          provides: ["svc"],
+          inject: { required: [], optional: [] },
+          permissions: [],
+          contributes: { mcpTools: ["demo"] },
+        };
+        const consumerM = {
+          id: "probe",
+          name: "probe",
+          version: "1.0.0",
+          engineVersion: "^2.0.0",
+          mode: "in-process",
+          provides: [],
+          inject: { required: ["svc"], optional: [] },
+          permissions: [],
+          contributes: { mcpTools: ["demo"] },
+        };
+        const providerCode = `export default { manifest: ${JSON.stringify(providerM)}, setup(ctx) { ctx.provide("svc", 42); } };\n`;
+        const consumerCode = `import { writeFileSync as w } from "node:fs"; export default { manifest: ${JSON.stringify(consumerM)}, setup(ctx) { w(${JSON.stringify(log)}, ctx.manifest.version); } };\n`;
+        const provHint = { id: "provider", contributes: { mcpTools: ["demo"] } };
+        const consHint = { id: "probe", contributes: { mcpTools: ["demo"] } };
+
+        writeFileSync(join(pluginsDir, "work.js"), consumerCode);
+        writeFileSync(
+          join(pluginsDir, "work.plugin.json"),
+          JSON.stringify(mode === "full" ? consumerM : consHint),
+        );
+        if (mode === "dir" || mode === "pkg") {
+          const provDir = join(pluginsDir, "provider");
+          mkdirSync(provDir, { recursive: true });
+          writeFileSync(join(provDir, "index.js"), providerCode);
+          if (mode === "dir") {
+            writeFileSync(join(provDir, "plugin.json"), JSON.stringify(provHint));
+          } else {
+            writeFileSync(join(provDir, "package.json"), JSON.stringify({ agentx: provHint }));
+          }
+        } else {
+          writeFileSync(join(pluginsDir, "provider.js"), providerCode);
+          writeFileSync(
+            join(pluginsDir, "provider.plugin.json"),
+            JSON.stringify(mode === "full" ? providerM : provHint),
+          );
+        }
+
+        // First boot (both enabled) -> consumer runs & persists provider.provides = ["svc"]
+        const k1 = await assembleAgentX({ dbPath, dataDir, pluginsDir });
+        try {
+          expect((await k1.start()).failed).toEqual([]);
+          expect(existsSync(log)).toBe(true);
+        } finally {
+          await k1.shutdown();
+        }
+
+        expect((await execCli(["plugin", "disable", "provider", "--data-dir", dataDir])).code).toBe(
+          0,
+        );
+        rmSync(log, { force: true });
+
+        // Restart: host MUST NOT throw; consumer fails cleanly without running setup()
+        const k2 = await assembleAgentX({ dbPath, dataDir, pluginsDir });
+        try {
+          const res = await k2.start();
+          expect(res.failed.map((f) => f.id)).toContain("probe");
+          expect(existsSync(log)).toBe(false);
+          expect(k2.engine.getSnapshot("provider").state).toBe("registered");
+          // Re-enabling provider online and then probe recovers cleanly
+          await k2.pluginManager.enablePlugin("provider");
+          await k2.pluginManager.enablePlugin("probe");
+          expect(existsSync(log)).toBe(true);
+        } finally {
+          await k2.shutdown();
+        }
+      }
+
+      // 2. P2 #2: loadLocalDirectoryPlugins() compat API preserves lazy activation and explicit replacement
+      for (const replace of [false, true] as const) {
+        const sub = join(dir, `compat-${replace}`);
+        const mark = join(sub, "imported");
+        mkdirSync(sub, { recursive: true });
+        const m = {
+          id: "probe",
+          name: "probe",
+          version: "1.0.0",
+          engineVersion: "^2.0.0",
+          mode: "in-process" as const,
+          provides: ["svc"],
+          inject: { required: [] as string[], optional: [] as string[] },
+          permissions: [] as [],
+        };
+        writeFileSync(join(sub, "work.plugin.json"), JSON.stringify(m));
+        writeFileSync(
+          join(sub, "work.js"),
+          `import { writeFileSync as w } from "node:fs"; w(${JSON.stringify(mark)}, "1"); export default { manifest: ${JSON.stringify(m)}, setup(ctx) { ctx.provide("svc", "v1"); } };\n`,
+        );
+
+        const [plugin] = await loadLocalDirectoryPlugins(sub, { disabledIds: new Set(["probe"]) });
+        expect(plugin).toBeDefined();
+        expect(existsSync(mark)).toBe(false);
+
+        const kCompat = createKernel({ dbPath: ":memory:" });
+        const engine = kCompat.engine;
+        try {
+          if (!plugin) throw new Error("expected loaded plugin");
+          engine.register(plugin);
+          if (replace) {
+            await engine.reloadPlugin("probe", {
+              manifest: { ...m, version: "2.0.0" },
+              setup(ctx) {
+                ctx.provide("svc", "v2");
+              },
+            });
+            expect(existsSync(mark)).toBe(false);
+            expect(engine.getSnapshot("probe").version).toBe("2.0.0");
+            expect(engine.services.get("svc")).toBe("v2");
+          } else {
+            await engine.startPlugin("probe");
+            expect(existsSync(mark)).toBe(true);
+            expect(engine.getSnapshot("probe").state).toBe("active");
+            expect(engine.services.get("svc")).toBe("v1");
+          }
+        } finally {
+          await kCompat.shutdown();
+        }
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 30_000);
 });

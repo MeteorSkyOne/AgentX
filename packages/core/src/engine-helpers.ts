@@ -313,6 +313,8 @@ export function applyReloadReplacement<TConfig>(
     setup: replacement.setup as PluginDefinition<unknown>["setup"],
   };
   record.permissions = new Set(manifest.permissions);
+  record.resolveDefinition = undefined;
+  record.onDefinitionResolved?.(manifest);
 }
 
 export async function resolveLazyPluginDefinition(
@@ -320,12 +322,16 @@ export async function resolveLazyPluginDefinition(
   scope: PluginScope,
 ): Promise<boolean> {
   if (!record.resolveDefinition) return true;
-  const resolved = await record.resolveDefinition(scope.signal);
-  if (!resolved || record.stopRequestedDuringStart || scope.isClosed) return false;
   const pluginId = record.definition.manifest.id;
+  const resolved = await record.resolveDefinition(scope.signal);
+  if (record.stopRequestedDuringStart || scope.isClosed) return false;
+  if (!resolved) {
+    throw new PluginLifecycleError(
+      pluginId,
+      `Lazy plugin "${pluginId}" resolver returned no definition`,
+    );
+  }
   applyReloadReplacement(pluginId, record, resolved);
-  record.resolveDefinition = undefined;
-  record.onDefinitionResolved?.(record.definition.manifest);
   return true;
 }
 
