@@ -15,8 +15,7 @@ import {
   createHintPlaceholderManifest,
   findHintMismatchInDir,
   findManifestMismatch,
-  inspectDeclarationFile,
-  inspectPackageJsonAgentx,
+  inspectPluginDirDeclarations,
   inspectStandaloneSidecarManifest,
   type MinimalHintDeclaration,
   readInstallMeta,
@@ -153,8 +152,6 @@ export async function loadLocalDirectoryPluginEntries(
       const installMeta = readInstallMeta(dir);
       const source: Exclude<PluginSource, "builtin"> = installMeta?.source ?? "local";
       const origin = installMeta?.origin;
-      const manifestPath = join(dir, "plugin.json");
-      const manifestCheck = inspectDeclarationFile(manifestPath, !installMeta, "plugin.json");
       const pushDirStub = (manifest: PluginManifest, msg: string) =>
         loaded.push({
           definition: createFailingPluginStub(manifest, msg),
@@ -162,52 +159,24 @@ export async function loadLocalDirectoryPluginEntries(
           origin,
           pluginDir: dir,
         });
-      let fileManifest: PluginManifest | undefined;
-      let hintDecl: MinimalHintDeclaration | undefined;
 
-      if (manifestCheck.state === "corrupt") {
-        const msg = `Failed to parse plugin manifest "${manifestPath}": ${manifestCheck.reason}`;
+      const decl = inspectPluginDirDeclarations(dir, {
+        allowMinimalPluginJson: !installMeta,
+        installMeta,
+        ignoreUnrelatedPackageJson: true,
+      });
+      if (decl.kind === "ignore") continue;
+      if (decl.kind === "corrupt") {
+        const msg = `Failed to parse plugin manifest "${decl.path}": ${decl.reason}`;
         if (installMeta) {
           pushDirStub(installMeta.manifest, msg);
           continue;
         }
         throw new Error(msg);
       }
-      if (manifestCheck.state === "valid") fileManifest = manifestCheck.manifest;
-      else if (manifestCheck.state === "hint") hintDecl = manifestCheck;
 
-      if (installMeta && fileManifest && installMeta.id !== fileManifest.id) {
-        pushDirStub(
-          installMeta.manifest,
-          `Plugin manifest ID mismatch: install metadata declares "${installMeta.id}" but plugin.json declares "${fileManifest.id}"`,
-        );
-        continue;
-      }
-
-      if (!fileManifest && !hintDecl) {
-        const pkgPath = join(dir, "package.json");
-        const pkgCheck = inspectPackageJsonAgentx(pkgPath, true);
-        if (pkgCheck.state === "corrupt") {
-          const msg = `Failed to parse plugin manifest "${pkgPath}": ${pkgCheck.reason}`;
-          if (installMeta) {
-            pushDirStub(installMeta.manifest, msg);
-            continue;
-          }
-          throw new Error(msg);
-        }
-        if (pkgCheck.state === "valid" || pkgCheck.state === "hint") {
-          if (installMeta && installMeta.id !== pkgCheck.id) {
-            pushDirStub(
-              installMeta.manifest,
-              `Plugin manifest ID mismatch: install metadata declares "${installMeta.id}" but package.json#agentx declares "${pkgCheck.id}"`,
-            );
-            continue;
-          }
-          if (pkgCheck.state === "valid") fileManifest = pkgCheck.manifest;
-          else hintDecl = pkgCheck;
-        }
-      }
-
+      const fileManifest = decl.fileManifest;
+      const hintDecl = decl.hintDecl;
       const declaredManifest = fileManifest ?? installMeta?.manifest;
       const declaredId = declaredManifest?.id ?? hintDecl?.id;
 
@@ -221,12 +190,15 @@ export async function loadLocalDirectoryPluginEntries(
           source,
           origin,
           pluginDir: dir,
-          webEntryPath: resolveSafeWebEntryPath(dir, declaredManifest.entry?.web),
+          webEntryPath: resolveSafeWebEntryPath(
+            dir,
+            declaredManifest.entry?.web ?? decl.effectiveWebEntry,
+          ),
         });
         continue;
       }
 
-      const declaredWebEntry = declaredManifest?.entry?.web ?? hintDecl?.webEntry;
+      const declaredWebEntry = declaredManifest?.entry?.web ?? decl.effectiveWebEntry;
       const entryResolved = resolveUnifiedDirServerEntry(
         dir,
         declaredManifest?.entry?.server,

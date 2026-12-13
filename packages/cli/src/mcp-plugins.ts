@@ -14,8 +14,7 @@ import {
 import {
   findHintMismatchInDir,
   findManifestMismatch,
-  inspectDeclarationFile,
-  inspectPackageJsonAgentx,
+  inspectPluginDirDeclarations,
   inspectStandaloneSidecarManifest,
   type MinimalHintDeclaration,
   readInstallMeta,
@@ -154,145 +153,42 @@ export async function loadMcpToolLocalPluginEntries(
       const installMeta = readInstallMeta(dir);
       const source: Exclude<PluginSource, "builtin"> = installMeta?.source ?? "local";
       const origin = installMeta?.origin;
-      const manifestCheck = inspectDeclarationFile(join(dir, "plugin.json"), true, "plugin.json");
+      const decl = inspectPluginDirDeclarations(dir, {
+        allowMinimalPluginJson: !installMeta,
+        installMeta,
+        ignoreUnrelatedPackageJson: true,
+      });
+      if (decl.kind !== "ok") continue;
 
-      if (manifestCheck.state === "corrupt") continue;
+      const declaredManifest = decl.fileManifest ?? installMeta?.manifest;
+      const hintDecl = decl.hintDecl;
+      const declaredId = declaredManifest?.id ?? hintDecl?.id;
+      if (!declaredId) continue;
+      if (options.disabledIds?.has(declaredId)) continue;
 
-      if (manifestCheck.state === "hint") {
-        if (installMeta && installMeta.id !== manifestCheck.id) continue;
-        if (options.disabledIds?.has(manifestCheck.id)) continue;
-        const resolved = resolveUnifiedDirServerEntry(
-          dir,
-          installMeta?.manifest.entry?.server,
-          manifestCheck.serverEntry,
-        );
-        if (resolved.kind !== "ok") continue;
-        const plugin = await importValidatedMcpPlugin(resolved.target, {
-          declared: installMeta?.manifest,
-          hint: manifestCheck,
-          dir,
-        });
-        if (plugin) {
-          loaded.push({
-            definition: plugin,
-            source,
-            origin,
-            pluginDir: dir,
-            webEntryPath: resolveSafeWebEntryPath(dir, plugin.manifest.entry?.web),
-          });
-        }
-        continue;
-      }
-
-      if (manifestCheck.state === "valid") {
-        const fileManifest = manifestCheck.manifest;
-        if (installMeta && installMeta.id !== fileManifest.id) continue;
-        if (options.disabledIds?.has(fileManifest.id)) continue;
-
-        if (fileManifest.mode === "out-of-process") {
-          const oop = buildOutOfProcessMcpEntry(fileManifest, dir, source, origin, options);
-          if (oop) loaded.push(oop);
-          continue;
-        }
-
-        const declaresMcpTools =
-          hasNonEmptyMcpToolsList(fileManifest as unknown as Record<string, unknown>) ||
-          hasNonEmptyMcpToolsList(readJsonFileSafe(join(dir, "package.json")));
-        if (!declaresMcpTools) continue;
-        const resolved = resolveUnifiedDirServerEntry(
-          dir,
-          fileManifest.entry?.server ?? installMeta?.manifest.entry?.server,
-        );
-        if (resolved.kind !== "ok") continue;
-        const plugin = await importValidatedMcpPlugin(resolved.target, { declared: fileManifest });
-        if (plugin) {
-          loaded.push({
-            definition: plugin,
-            source,
-            origin,
-            pluginDir: dir,
-            webEntryPath: resolveSafeWebEntryPath(dir, plugin.manifest.entry?.web),
-          });
-        }
-        continue;
-      }
-
-      // manifestCheck.state === "missing": check package.json#agentx and installMeta BEFORE importing
-      const pkgCheck = inspectPackageJsonAgentx(join(dir, "package.json"), true);
-      if (pkgCheck.state === "corrupt") continue;
-
-      if (pkgCheck.state === "valid") {
-        if (installMeta && installMeta.id !== pkgCheck.id) continue;
-        if (options.disabledIds?.has(pkgCheck.id)) continue;
-        if (pkgCheck.manifest.mode === "out-of-process") {
-          const oop = buildOutOfProcessMcpEntry(pkgCheck.manifest, dir, source, origin, options);
-          if (oop) loaded.push(oop);
-          continue;
-        }
-        if (!hasNonEmptyMcpToolsList(pkgCheck.manifest as unknown as Record<string, unknown>)) {
-          continue;
-        }
-        const resolved = resolveUnifiedDirServerEntry(
-          dir,
-          pkgCheck.manifest.entry?.server ?? installMeta?.manifest.entry?.server,
-        );
-        if (resolved.kind !== "ok") continue;
-        const plugin = await importValidatedMcpPlugin(resolved.target, {
-          declared: pkgCheck.manifest,
-        });
-        if (plugin) {
-          loaded.push({
-            definition: plugin,
-            source,
-            origin,
-            pluginDir: dir,
-            webEntryPath: resolveSafeWebEntryPath(dir, plugin.manifest.entry?.web),
-          });
-        }
-        continue;
-      }
-
-      if (pkgCheck.state === "hint") {
-        if (installMeta && installMeta.id !== pkgCheck.id) continue;
-        if (options.disabledIds?.has(pkgCheck.id)) continue;
-        const resolved = resolveUnifiedDirServerEntry(
-          dir,
-          installMeta?.manifest.entry?.server,
-          pkgCheck.serverEntry,
-        );
-        if (resolved.kind !== "ok") continue;
-        const plugin = await importValidatedMcpPlugin(resolved.target, {
-          declared: installMeta?.manifest,
-          hint: pkgCheck,
-          dir,
-        });
-        if (plugin) {
-          loaded.push({
-            definition: plugin,
-            source,
-            origin,
-            pluginDir: dir,
-            webEntryPath: resolveSafeWebEntryPath(dir, plugin.manifest.entry?.web),
-          });
-        }
-        continue;
-      }
-
-      // Neither plugin.json nor package.json#agentx exists; check installMeta
-      if (!installMeta) continue;
-      if (options.disabledIds?.has(installMeta.id)) continue;
-      if (installMeta.manifest.mode === "out-of-process") {
-        const oop = buildOutOfProcessMcpEntry(installMeta.manifest, dir, source, origin, options);
+      if (declaredManifest?.mode === "out-of-process") {
+        const oop = buildOutOfProcessMcpEntry(declaredManifest, dir, source, origin, options);
         if (oop) loaded.push(oop);
         continue;
       }
-      if (!hasNonEmptyMcpToolsList(installMeta.manifest as unknown as Record<string, unknown>)) {
-        continue;
-      }
-      const resolved = resolveUnifiedDirServerEntry(dir, installMeta.manifest.entry?.server);
+
+      const declaresMcpTools =
+        (hintDecl !== undefined && hintDecl.mcpTools.length > 0) ||
+        (declaredManifest !== undefined &&
+          hasNonEmptyMcpToolsList(declaredManifest as unknown as Record<string, unknown>)) ||
+        hasNonEmptyMcpToolsList(readJsonFileSafe(join(dir, "package.json")));
+      if (!declaresMcpTools) continue;
+
+      const resolved = resolveUnifiedDirServerEntry(
+        dir,
+        declaredManifest?.entry?.server,
+        hintDecl?.serverEntry,
+      );
       if (resolved.kind !== "ok") continue;
       const plugin = await importValidatedMcpPlugin(resolved.target, {
-        declared: installMeta.manifest,
+        declared: declaredManifest,
+        hint: hintDecl,
+        dir,
       });
       if (plugin) {
         loaded.push({
@@ -300,7 +196,10 @@ export async function loadMcpToolLocalPluginEntries(
           source,
           origin,
           pluginDir: dir,
-          webEntryPath: resolveSafeWebEntryPath(dir, plugin.manifest.entry?.web),
+          webEntryPath: resolveSafeWebEntryPath(
+            dir,
+            plugin.manifest.entry?.web ?? decl.effectiveWebEntry,
+          ),
         });
       }
       continue;

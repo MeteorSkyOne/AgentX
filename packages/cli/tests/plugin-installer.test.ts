@@ -3580,4 +3580,219 @@ export async function setup(ctx) {
       rmSync(dir, { recursive: true, force: true });
     }
   }, 30_000);
+
+  test("R8 P1 #2 & P2 #3: unifies dual plugin.json + package.json#agentx entry.server and entry.web across install/host/MCP and isolates unrelated scratch dirs with malformed package.json", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "agentx-cli-r8-dual-"));
+    try {
+      const makeM = (version = "1.0.0") => ({
+        id: "probe",
+        name: "probe",
+        version,
+        engineVersion: "^2.0.0",
+        mode: "in-process",
+        provides: [] as string[],
+        inject: { required: ["mcp"], optional: [] as string[] },
+        permissions: ["mcp:register"],
+        contributes: { mcpTools: ["demo"] },
+      });
+
+      const callMcpDemo = async (dataDir: string) => {
+        let out = "";
+        const code = await runCli(["mcp", "--data-dir", dataDir], {
+          input: new ReadableStream<Uint8Array>({
+            start(c) {
+              c.enqueue(
+                new TextEncoder().encode(
+                  '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"demo","arguments":{}}}\n',
+                ),
+              );
+              c.close();
+            },
+          }),
+          writeOut: (s) => {
+            out += s;
+          },
+          writeErr: () => {},
+        });
+        return { code, out };
+      };
+
+      // 1. P1 #2A: Dual plugin.json + package.json#agentx entry.server (both present & absent)
+      for (const mode of ["dual", "dual-absent"] as const) {
+        const sub = join(dir, `server-${mode}`);
+        const dataDir = join(sub, "data");
+        const dbPath = join(dataDir, "agentx.db");
+        const pluginsDir = join(dataDir, "plugins");
+        const src = join(sub, "src");
+        const indexLog = join(sub, "index.log");
+        const mainLog = join(sub, "main.log");
+        mkdirSync(src, { recursive: true });
+
+        const makeCode = (m: Record<string, unknown>, logPath: string, label: string) =>
+          `import { writeFileSync as w } from "node:fs";
+export default {
+  manifest: ${JSON.stringify(m)},
+  async setup(ctx) {
+    w(${JSON.stringify(logPath)}, ${JSON.stringify(label)});
+    await ctx.effect(() => ctx.service("mcp").register({
+      name: "demo",
+      pluginId: "probe",
+      description: "demo",
+      inputJsonSchema: { type: "object", properties: {} },
+      execute: async () => ({ content: [{ type: "text", text: ${JSON.stringify(label)} }] }),
+    }));
+  }
+};\n`;
+
+        const v1 = makeM("1.0.0");
+        writeFileSync(join(src, "plugin.json"), JSON.stringify(v1));
+        writeFileSync(join(src, "index.js"), makeCode(v1, indexLog, "MAIN"));
+        expect((await execCli(["plugin", "install", src, "--data-dir", dataDir])).code).toBe(0);
+
+        const dest = join(pluginsDir, "probe");
+        const notes = join(dest, "notes");
+        writeFileSync(notes, "preserve");
+
+        const v2 = makeM("2.0.0");
+        writeFileSync(join(src, "plugin.json"), JSON.stringify(v2));
+        writeFileSync(join(src, "index.js"), makeCode(v2, indexLog, "MAIN"));
+        writeFileSync(
+          join(src, "package.json"),
+          JSON.stringify({
+            agentx: {
+              id: "probe",
+              contributes: v2.contributes,
+              entry: { server: "main.js" },
+            },
+          }),
+        );
+        if (mode === "dual") {
+          writeFileSync(join(src, "main.js"), makeCode(v2, mainLog, "ALT"));
+        }
+
+        const upg = await execCli(["plugin", "install", src, "--force", "--data-dir", dataDir]);
+        const meta = JSON.parse(readFileSync(join(dest, ".agentx-install.json"), "utf8")) as {
+          version: string;
+        };
+        if (mode === "dual") {
+          expect(upg.code).toBe(0);
+          expect(meta.version).toBe("2.0.0");
+          const k = await assembleAgentX({ dbPath, dataDir, pluginsDir });
+          try {
+            expect((await k.start()).failed).toEqual([]);
+          } finally {
+            await k.shutdown();
+          }
+          expect(existsSync(indexLog)).toBe(false);
+          expect(existsSync(mainLog)).toBe(true);
+          const mcp = await callMcpDemo(dataDir);
+          expect(mcp.code).toBe(0);
+          expect(mcp.out).toContain('"ALT"');
+        } else {
+          expect(upg.code).toBe(1);
+          expect(existsSync(notes)).toBe(true);
+          expect(meta.version).toBe("1.0.0");
+        }
+      }
+
+      // 2. P1 #2B: Dual plugin.json (without entry.web) + package.json#agentx (with entry.web)
+      {
+        const sub = join(dir, "web-dual");
+        const dataDir = join(sub, "data");
+        const dbPath = join(dataDir, "agentx.db");
+        const pluginsDir = join(dataDir, "plugins");
+        const src = join(sub, "src");
+        mkdirSync(src, { recursive: true });
+
+        const m = {
+          id: "probe",
+          name: "probe",
+          version: "1.0.0",
+          engineVersion: "^2.0.0",
+          mode: "in-process",
+          provides: [] as string[],
+          inject: { required: [] as string[], optional: [] as string[] },
+          permissions: [] as string[],
+          contributes: { mcpTools: ["demo"] },
+        };
+        writeFileSync(join(src, "plugin.json"), JSON.stringify(m));
+        writeFileSync(
+          join(src, "package.json"),
+          JSON.stringify({
+            agentx: { id: "probe", contributes: m.contributes, entry: { web: "web.js" } },
+          }),
+        );
+        writeFileSync(join(src, "web.js"), "export const web = 1;\n");
+        writeFileSync(
+          join(src, "index.js"),
+          `export default { manifest: ${JSON.stringify(m)}, setup() {} };\n`,
+        );
+        expect((await execCli(["plugin", "install", src, "--data-dir", dataDir])).code).toBe(0);
+
+        let token = "";
+        const k1 = await assembleAgentX({ dbPath, dataDir, pluginsDir });
+        try {
+          expect((await k1.start()).failed).toEqual([]);
+          const admin = await k1.auth.setupAdmin({
+            setupToken: k1.auth.setupToken,
+            username: "admin",
+            displayName: "Admin",
+            password: "password123",
+            orgName: "Primary",
+          });
+          token = admin.token;
+          const r1 = await k1.httpApp.request("/api/plugins/probe/web/entry.js", {
+            headers: { authorization: `Bearer ${token}` },
+          });
+          expect(r1.status).toBe(200);
+        } finally {
+          await k1.shutdown();
+        }
+
+        expect((await execCli(["plugin", "disable", "probe", "--data-dir", dataDir])).code).toBe(0);
+        const k2 = await assembleAgentX({ dbPath, dataDir, pluginsDir });
+        try {
+          expect((await k2.start()).failed).toEqual([]);
+          const en = await k2.httpApp.request("/api/core/plugins/probe/enable", {
+            method: "POST",
+            headers: { authorization: `Bearer ${token}` },
+          });
+          expect(en.status).toBe(200);
+          const body = (await en.json()) as { state?: string; hasWebEntry?: boolean };
+          expect(body.state).toBe("active");
+          expect(body.hasWebEntry).toBe(true);
+          const r2 = await k2.httpApp.request("/api/plugins/probe/web/entry.js", {
+            headers: { authorization: `Bearer ${token}` },
+          });
+          expect(r2.status).toBe(200);
+        } finally {
+          await k2.shutdown();
+        }
+      }
+
+      // 3. P2 #3: Unrelated scratch dir with malformed package.json does not break host startup
+      {
+        const sub = join(dir, "scratch");
+        const dataDir = join(sub, "data");
+        const dbPath = join(dataDir, "agentx.db");
+        const pluginsDir = join(dataDir, "plugins");
+        mkdirSync(join(pluginsDir, "scratch"), { recursive: true });
+        writeFileSync(join(pluginsDir, "scratch/package.json"), '{"name":');
+        writeFileSync(
+          join(pluginsDir, "work.js"),
+          `export default { manifest: ${JSON.stringify({ ...makeM("1.0.0"), id: "other", name: "other" })}, setup() {} };\n`,
+        );
+
+        const k = await assembleAgentX({ dbPath, dataDir, pluginsDir });
+        try {
+          expect((await k.start()).failed).toEqual([]);
+          expect(k.engine.getSnapshot("other").state).toBe("active");
+        } finally {
+          await k.shutdown();
+        }
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 45_000);
 });

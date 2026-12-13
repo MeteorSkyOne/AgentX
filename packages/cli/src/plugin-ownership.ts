@@ -1,16 +1,22 @@
-import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
-import { isAbsolute, join, relative, resolve } from "node:path";
+import { existsSync, lstatSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { join, resolve } from "node:path";
 import { type PluginManifest, PluginManifestSchema, type PluginSource } from "@agentx/plugin-sdk";
 import { PLUGIN_ID_RE, PLUGIN_INSTALL_META_FILE } from "./plugin-installer-stage.ts";
 import {
   extractStaticModuleManifestId,
-  findHintMismatch,
   inspectDeclarationFile,
   inspectPackageJsonAgentx,
   inspectStandaloneSidecarManifest,
-  type MinimalHintDeclaration,
 } from "./plugin-manifest-inspect.ts";
 
+export {
+  findHintMismatchInDir,
+  inspectPluginDirDeclarations,
+  type PluginDirDeclarationResolution,
+  resolveConfinedServerEntry,
+  resolveUnifiedDirServerEntry,
+  type UnifiedServerEntryResult,
+} from "./plugin-dir-declarations.ts";
 export {
   createHintPlaceholderManifest,
   type DeclarationFileInspection,
@@ -231,86 +237,4 @@ export async function assertNoForeignPluginIdConflict(
       }
     }
   }
-}
-
-export function resolveConfinedServerEntry(
-  pluginDir: string,
-  declared: string,
-): string | undefined {
-  const trimmed = declared.trim();
-  if (!trimmed || isAbsolute(trimmed)) return undefined;
-  let rootReal: string;
-  try {
-    rootReal = realpathSync(pluginDir);
-  } catch {
-    return undefined;
-  }
-  const full = resolve(rootReal, trimmed);
-  if (!existsSync(full)) return undefined;
-  let targetReal: string;
-  try {
-    targetReal = realpathSync(full);
-  } catch {
-    return undefined;
-  }
-  const rel = relative(rootReal, targetReal);
-  if (!rel || rel.startsWith("..") || isAbsolute(rel)) return undefined;
-  return targetReal;
-}
-
-export type UnifiedServerEntryResult =
-  | { kind: "ok"; target: string }
-  | { kind: "missing" }
-  | { kind: "conflict"; reason: string };
-
-/**
- * Resolves a plugin directory's server entrypoint consistently across Install, Host, and MCP.
- * Fails closed (`conflict`) if both a manifest and a hint declare `entry.server` pointing to
- * different files.
- */
-export function resolveUnifiedDirServerEntry(
-  pluginDir: string,
-  declaredServerEntry?: string,
-  hintServerEntry?: string,
-): UnifiedServerEntryResult {
-  if (declaredServerEntry && hintServerEntry) {
-    const declaredPath = resolveConfinedServerEntry(pluginDir, declaredServerEntry);
-    const hintPath = resolveConfinedServerEntry(pluginDir, hintServerEntry);
-    if (!declaredPath || !hintPath || declaredPath !== hintPath) {
-      return {
-        kind: "conflict",
-        reason: `Plugin entry.server conflict: manifest declares "${declaredServerEntry}" but hint declares "${hintServerEntry}"`,
-      };
-    }
-    return { kind: "ok", target: declaredPath };
-  }
-  const chosen = declaredServerEntry ?? hintServerEntry;
-  if (chosen) {
-    const resolved = resolveConfinedServerEntry(pluginDir, chosen);
-    return resolved ? { kind: "ok", target: resolved } : { kind: "missing" };
-  }
-  const fallback = ["index.ts", "index.mjs", "index.js"]
-    .map((f) => join(pluginDir, f))
-    .find((p) => existsSync(p));
-  return fallback ? { kind: "ok", target: fallback } : { kind: "missing" };
-}
-
-export function findHintMismatchInDir(
-  hint: MinimalHintDeclaration,
-  exported: PluginManifest,
-  pluginDir?: string,
-  sourceLabel = "entrypoint",
-): string | null {
-  return findHintMismatch(
-    hint,
-    exported,
-    sourceLabel,
-    pluginDir
-      ? (decl, exp) => {
-          const a = resolveConfinedServerEntry(pluginDir, decl);
-          const b = resolveConfinedServerEntry(pluginDir, exp);
-          return a !== undefined && b !== undefined ? a === b : decl.trim() === exp.trim();
-        }
-      : undefined,
-  );
 }

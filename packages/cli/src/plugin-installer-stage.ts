@@ -22,7 +22,8 @@ import {
 import {
   findHintMismatchInDir,
   findManifestMismatch,
-  inspectPackageJsonAgentx,
+  inspectPluginDirDeclarations,
+  type MinimalHintDeclaration,
 } from "./plugin-ownership.ts";
 
 export const PLUGIN_INSTALL_META_FILE = ".agentx-install.json";
@@ -100,13 +101,11 @@ export function classifyPluginSource(rawSpec: string): {
 
 function isBareGitRepoDir(dirPath: string): boolean {
   try {
-    if (!statSync(dirPath).isDirectory()) return false;
     return (
+      statSync(dirPath).isDirectory() &&
       existsSync(join(dirPath, "HEAD")) &&
       existsSync(join(dirPath, "objects")) &&
-      !existsSync(join(dirPath, "plugin.json")) &&
-      !existsSync(join(dirPath, "index.ts")) &&
-      !existsSync(join(dirPath, "index.js"))
+      !["plugin.json", "index.ts", "index.js"].some((f) => existsSync(join(dirPath, f)))
     );
   } catch {
     return false;
@@ -226,9 +225,12 @@ function findDefaultServerEntry(stageDir: string): string | undefined {
 async function validateDeclaredInProcessEntry(
   stageDir: string,
   manifest: PluginManifest,
+  explicitServerEntry?: string,
+  hintDecl?: MinimalHintDeclaration,
 ): Promise<void> {
   if (manifest.mode !== "in-process") return;
-  const serverRel = manifest.entry?.server ?? findDefaultServerEntry(stageDir);
+  const serverRel =
+    explicitServerEntry ?? manifest.entry?.server ?? findDefaultServerEntry(stageDir);
   if (!serverRel) {
     throw new Error('In-process plugin is missing entry file ("entry.server" or index.ts/js)');
   }
@@ -239,38 +241,40 @@ async function validateDeclaredInProcessEntry(
   );
   const mismatch = findManifestMismatch(manifest, moduleManifest, `"${serverRel}"`);
   if (mismatch) throw new Error(mismatch);
+  if (hintDecl) {
+    const hintMismatch = findHintMismatchInDir(
+      hintDecl,
+      moduleManifest,
+      stageDir,
+      `"${serverRel}"`,
+    );
+    if (hintMismatch) throw new Error(hintMismatch);
+  }
 }
 
 export async function discoverAndValidateManifest(stageDir: string): Promise<PluginManifest> {
-  const manifestPath = join(stageDir, "plugin.json");
-  const pkgCheck = inspectPackageJsonAgentx(join(stageDir, "package.json"), true);
-  if (pkgCheck.state === "corrupt") {
-    throw new Error(`Failed to parse plugin manifest "package.json#agentx": ${pkgCheck.reason}`);
+  const decl = inspectPluginDirDeclarations(stageDir, {
+    allowMinimalPluginJson: false,
+    ignoreUnrelatedPackageJson: false,
+  });
+  if (decl.kind === "corrupt") {
+    throw new Error(`Failed to parse plugin manifest "${decl.path}": ${decl.reason}`);
   }
-  let manifest: PluginManifest;
+  if (decl.kind !== "ok") {
+    throw new Error(`Unable to inspect plugin declarations in "${stageDir}"`);
+  }
 
-  if (existsSync(manifestPath)) {
-    const raw: unknown = JSON.parse(readFileSync(manifestPath, "utf8"));
-    manifest = PluginManifestSchema.parse(raw);
-    if (pkgCheck.state === "valid") {
-      const dualMismatch = findManifestMismatch(
-        manifest,
-        pkgCheck.manifest,
-        '"package.json#agentx"',
-      );
-      if (dualMismatch) throw new Error(dualMismatch);
-    } else if (pkgCheck.state === "hint") {
-      const hintMismatch = findHintMismatchInDir(pkgCheck, manifest, stageDir, '"plugin.json"');
-      if (hintMismatch) throw new Error(hintMismatch);
-    }
-    await validateDeclaredInProcessEntry(stageDir, manifest);
-  } else if (pkgCheck.state === "valid") {
-    manifest = pkgCheck.manifest;
-    await validateDeclaredInProcessEntry(stageDir, manifest);
+  let manifest: PluginManifest;
+  if (decl.fileManifest) {
+    manifest = decl.fileManifest;
+    await validateDeclaredInProcessEntry(
+      stageDir,
+      manifest,
+      decl.effectiveServerEntry,
+      decl.hintDecl,
+    );
   } else {
-    const entryFile =
-      (pkgCheck.state === "hint" ? pkgCheck.serverEntry : undefined) ??
-      findDefaultServerEntry(stageDir);
+    const entryFile = decl.effectiveServerEntry ?? findDefaultServerEntry(stageDir);
     if (!entryFile) {
       throw new Error(
         'Plugin directory must contain "plugin.json", "package.json#agentx", or an index.ts/mjs/js entrypoint',
@@ -278,20 +282,29 @@ export async function discoverAndValidateManifest(stageDir: string): Promise<Plu
     }
     const imported = await importStageModuleManifest(stageDir, entryFile, "entrypoint");
     manifest = imported.manifest;
-    if (pkgCheck.state === "hint") {
-      const hintMismatch = findHintMismatchInDir(pkgCheck, manifest, stageDir, `"${entryFile}"`);
+    if (decl.hintDecl) {
+      const hintMismatch = findHintMismatchInDir(
+        decl.hintDecl,
+        manifest,
+        stageDir,
+        `"${entryFile}"`,
+      );
       if (hintMismatch) throw new Error(hintMismatch);
     }
     if (manifest.mode === "in-process" && manifest.entry?.server) {
       const finalEntryAbs = assertConfinedFile(stageDir, manifest.entry.server, "entry.server");
       if (finalEntryAbs !== imported.entryAbs) {
-        await validateDeclaredInProcessEntry(stageDir, manifest);
+        await validateDeclaredInProcessEntry(
+          stageDir,
+          manifest,
+          manifest.entry.server,
+          decl.hintDecl,
+        );
       }
     }
   }
 
-  const effectiveWebEntry =
-    manifest.entry?.web ?? (pkgCheck.state === "hint" ? pkgCheck.webEntry : undefined);
+  const effectiveWebEntry = manifest.entry?.web ?? decl.effectiveWebEntry;
   if (effectiveWebEntry) {
     const webFile = assertConfinedFile(stageDir, effectiveWebEntry, "entry.web");
     const ext = extname(webFile).toLowerCase();
@@ -411,35 +424,23 @@ export async function stageFromNpm(
     cpSync(pkgDir, stageDir, { recursive: true, dereference: true });
 
     const nmRoot = join(npmRoot, "node_modules");
-    const pkgParts = pkgName.split("/");
-    const isScoped = pkgParts.length === 2 && (pkgParts[0] ?? "").startsWith("@");
-    const scopeDir = isScoped ? (pkgParts[0] ?? "") : "";
-    const shortName = isScoped ? (pkgParts[1] ?? "") : (pkgParts[0] ?? "");
-    const nmEntries = readdirSync(nmRoot).filter((n) => !n.startsWith("."));
-
-    for (const entry of nmEntries) {
-      if (!isScoped && entry === shortName) continue;
-      if (isScoped && entry === scopeDir) {
-        const scopePath = join(nmRoot, scopeDir);
-        const scopedChildren = readdirSync(scopePath).filter(
-          (child) => !child.startsWith(".") && child !== shortName,
-        );
-        if (scopedChildren.length > 0) {
-          mkdirSync(join(stageDir, "node_modules", scopeDir), { recursive: true });
-          for (const child of scopedChildren) {
-            cpSync(join(scopePath, child), join(stageDir, "node_modules", scopeDir, child), {
-              recursive: true,
-              dereference: true,
-            });
-          }
+    const [firstPart = "", secondPart] = pkgName.split("/");
+    const isScoped = secondPart !== undefined && firstPart.startsWith("@");
+    const copyDep = (src: string, dest: string) => {
+      mkdirSync(resolve(dest, ".."), { recursive: true });
+      cpSync(src, dest, { recursive: true, dereference: true });
+    };
+    for (const entry of readdirSync(nmRoot).filter((n) => !n.startsWith("."))) {
+      if (!isScoped && entry === firstPart) continue;
+      if (isScoped && entry === firstPart) {
+        for (const child of readdirSync(join(nmRoot, entry)).filter(
+          (c) => !c.startsWith(".") && c !== secondPart,
+        )) {
+          copyDep(join(nmRoot, entry, child), join(stageDir, "node_modules", entry, child));
         }
         continue;
       }
-      mkdirSync(join(stageDir, "node_modules"), { recursive: true });
-      cpSync(join(nmRoot, entry), join(stageDir, "node_modules", entry), {
-        recursive: true,
-        dereference: true,
-      });
+      copyDep(join(nmRoot, entry), join(stageDir, "node_modules", entry));
     }
   } finally {
     rmSync(npmRoot, { recursive: true, force: true });
