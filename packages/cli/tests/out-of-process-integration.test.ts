@@ -1,12 +1,20 @@
 import { describe, expect, test } from "bun:test";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import {
+  cpSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createKernel } from "@agentx/kernel";
 import { createMcpBridgePlugin } from "@agentx/plugin-mcp-bridge";
 import fakeRuntimePlugin from "@agentx/plugin-runtime-fake";
 import { loadLocalDirectoryPlugins } from "../src/builtins.ts";
-import { runCli } from "../src/cli.ts";
+import { assembleAgentX, runCli } from "../src/cli.ts";
 import { loadMcpToolLocalPlugins } from "../src/mcp-plugins.ts";
 
 const EXAMPLE_PY_DIR = resolve(import.meta.dir, "../../../plugins/example-python-hello");
@@ -280,6 +288,267 @@ for line in sys.stdin:
       if (firstPid > 0) expect(isPidAlive(firstPid)).toBe(false);
       if (reloadedPid > 0) expect(isPidAlive(reloadedPid)).toBe(false);
       rmSync(dir, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  test("R1 P2 #3: unexpected Python exit transitions plugin to failed, revokes tools/hooks/routes so chat continues, and reload restores full behavior", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "agentx-oop-crash-"));
+    const dataDir = join(dir, "data");
+    const dbPath = join(dataDir, "agentx.db");
+    const pluginsDir = join(dataDir, "plugins");
+    const pyTargetDir = join(pluginsDir, "example-python-hello");
+    mkdirSync(pyTargetDir, { recursive: true });
+    cpSync(EXAMPLE_PY_DIR, pyTargetDir, { recursive: true });
+
+    const kernel = await assembleAgentX({
+      dbPath,
+      dataDir,
+      pluginsDir,
+      setupToken: "setup-oop-crash",
+    });
+    const startRes = await kernel.start();
+    expect(startRes.failed).toEqual([]);
+    const server = kernel.listen(0, "127.0.0.1");
+    const baseUrl = `http://127.0.0.1:${server.port}`;
+
+    try {
+      const setup = await kernel.auth.setupAdmin({
+        setupToken: "setup-oop-crash",
+        username: "admin",
+        displayName: "Admin",
+        password: "password123",
+        orgName: "Crash Org",
+      });
+      const ws = kernel.chat.createWorkspace({
+        orgId: setup.org.id,
+        name: "ws",
+        path: dir,
+        createdBy: setup.user.id,
+      });
+      const project = kernel.chat.createProject({
+        orgId: setup.org.id,
+        name: "proj",
+        workspaceId: ws.id,
+        createdBy: setup.user.id,
+      });
+      const channel = kernel.chat.createChannel({
+        orgId: setup.org.id,
+        projectId: project.id,
+        type: "text",
+        name: "general",
+      });
+
+      const sendRegular = () =>
+        kernel.orchestrator.sendMessage({
+          orgId: setup.org.id,
+          conversationType: "channel",
+          conversationId: channel.id,
+          senderId: setup.user.id,
+          body: "regular message",
+        });
+
+      const healthBefore = (await fetch(`${baseUrl}/api/plugins/example-python-hello/health`).then(
+        (r) => r.json(),
+      )) as { pid: number };
+      expect(healthBefore.pid).toBeGreaterThan(0);
+      expect((await sendRegular()).body).toBe("regular message");
+      expect(kernel.mcp.get("py_echo")).toBeDefined();
+
+      // Kill Python child unexpectedly
+      process.kill(healthBefore.pid, "SIGTERM");
+      for (
+        let i = 0;
+        i < 60 && kernel.engine.getSnapshot("example-python-hello").state !== "failed";
+        i++
+      ) {
+        await Bun.sleep(20);
+      }
+
+      // Plugin transitions to failed, MCP tool & HTTP route & fail_closed hook are cleanly revoked
+      expect(kernel.engine.getSnapshot("example-python-hello").state).toBe("failed");
+      expect(kernel.mcp.get("py_echo")).toBeUndefined();
+      expect((await sendRegular()).body).toBe("regular message");
+      const healthAfterCrash = await fetch(`${baseUrl}/api/plugins/example-python-hello/health`);
+      expect(healthAfterCrash.status).toBe(404);
+
+      // Reload restores plugin to active and re-enables fail_closed hook & tools
+      await kernel.engine.reloadPlugin("example-python-hello");
+      expect(kernel.engine.getSnapshot("example-python-hello").state).toBe("active");
+      expect(kernel.mcp.get("py_echo")).toBeDefined();
+      expect((await sendRegular()).body).toBe("regular message");
+      await expect(
+        kernel.orchestrator.sendMessage({
+          orgId: setup.org.id,
+          conversationType: "channel",
+          conversationId: channel.id,
+          senderId: setup.user.id,
+          body: "blocked [py-block]",
+        }),
+      ).rejects.toThrow(/Blocked by Python plugin hook/);
+      expect((await fetch(`${baseUrl}/api/plugins/example-python-hello/health`)).status).toBe(200);
+    } finally {
+      server.stop(true);
+      await kernel.shutdown();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 20_000);
+
+  test("R1 P1 #2: CLI start & mcp reap stubborn Python plugins on slow-init SIGTERM, double SIGTERM, and listen failure", async () => {
+    const bundleDir = mkdtempSync(join(tmpdir(), "agentx-oop-cli-bundle-"));
+    const bundleFile = join(bundleDir, "cli.js");
+    const buildProc = Bun.spawn(
+      [
+        process.execPath,
+        "build",
+        resolve(import.meta.dir, "../src/index.ts"),
+        "--target=bun",
+        `--outfile=${bundleFile}`,
+      ],
+      { stdout: "pipe", stderr: "pipe" },
+    );
+    expect(await buildProc.exited).toBe(0);
+
+    const makeStubbornPlugin = (pluginsDir: string, phase: "init" | "double") => {
+      const pDir = join(pluginsDir, "probe");
+      mkdirSync(pDir, { recursive: true });
+      writeFileSync(
+        join(pDir, "plugin.json"),
+        JSON.stringify({
+          id: "probe",
+          name: "Probe",
+          version: "1.0.0",
+          mode: "out-of-process",
+          process: {
+            command: "python3",
+            args: ["-u", "plugin.py", phase],
+            startupTimeoutMs: 10_000,
+            gracefulKillTimeoutMs: 250,
+          },
+          contributes: { mcpTools: ["probe_tool"] },
+        }),
+      );
+      writeFileSync(
+        join(pDir, "plugin.py"),
+        `import json, os, pathlib, signal, subprocess, sys, time
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+gc = subprocess.Popen(["python3", "-u", "-c", "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(30)"])
+pathlib.Path("gc.pid").write_text(str(gc.pid))
+for line in sys.stdin:
+    m = json.loads(line)
+    if m.get("method") == "plugin/initialize":
+        pathlib.Path("pid").write_text(str(os.getpid()))
+        if sys.argv[1] == "init":
+            time.sleep(6)
+        print(json.dumps({"jsonrpc": "2.0", "id": m["id"], "result": {"protocolVersion": "2.0"}}), flush=True)
+    elif m.get("method") == "plugin/drain":
+        print(json.dumps({"jsonrpc": "2.0", "id": m["id"], "result": {}}), flush=True)
+    elif m.get("method") == "plugin/shutdown":
+        pathlib.Path("shutdown").touch()
+        time.sleep(6)
+`,
+      );
+      return pDir;
+    };
+
+    const waitForFile = async (filePath: string, timeoutMs = 4_000) => {
+      const deadline = Date.now() + timeoutMs;
+      while (Date.now() < deadline) {
+        if (existsSync(filePath) && readFileSync(filePath, "utf8").trim().length > 0) return;
+        await Bun.sleep(15);
+      }
+      throw new Error(`Timed out waiting for ${filePath}`);
+    };
+
+    const runScenario = async (mode: "start" | "mcp", phase: "init" | "double") => {
+      const td = mkdtempSync(join(tmpdir(), `agentx-oop-sig-${mode}-${phase}-`));
+      const pDir = makeStubbornPlugin(join(td, "plugins"), phase);
+      const args = [
+        process.execPath,
+        bundleFile,
+        mode,
+        "--data-dir",
+        td,
+        ...(mode === "start" ? ["--port", "0"] : []),
+      ];
+      const proc = Bun.spawn(args, { stdin: "pipe", stdout: "pipe", stderr: "pipe" });
+      let childPid = 0;
+      let gcPid = 0;
+      try {
+        await waitForFile(join(pDir, "pid"));
+        childPid = Number(readFileSync(join(pDir, "pid"), "utf8").trim());
+        gcPid = Number(readFileSync(join(pDir, "gc.pid"), "utf8").trim());
+
+        if (phase === "double") {
+          const reader = proc.stdout.getReader();
+          const dec = new TextDecoder();
+          let buf = "";
+          while (!buf.includes("listening on")) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            buf += dec.decode(value, { stream: true });
+          }
+          reader.releaseLock();
+        }
+
+        const t0 = Date.now();
+        proc.kill("SIGTERM");
+        if (phase === "double") {
+          const deadline = Date.now() + 2_000;
+          while (Date.now() < deadline && !existsSync(join(pDir, "shutdown"))) {
+            await Bun.sleep(10);
+          }
+          proc.kill("SIGTERM");
+        }
+        const exitCode = await proc.exited;
+        const elapsed = Date.now() - t0;
+        expect(exitCode).toBe(0);
+        expect(elapsed).toBeLessThan(2_500);
+        await Bun.sleep(100);
+        expect(isPidAlive(childPid)).toBe(false);
+        expect(isPidAlive(gcPid)).toBe(false);
+      } finally {
+        try {
+          proc.kill("SIGKILL");
+        } catch {}
+        if (childPid > 0) {
+          try {
+            process.kill(-childPid, "SIGKILL");
+          } catch {}
+        }
+        rmSync(td, { recursive: true, force: true });
+      }
+    };
+
+    try {
+      await runScenario("start", "init");
+      await runScenario("start", "double");
+      await runScenario("mcp", "init");
+
+      // Listen failure (port already occupied) cleans up started out-of-process child cleanly
+      const occupied = Bun.serve({
+        port: 0,
+        hostname: "127.0.0.1",
+        fetch: () => new Response("ok"),
+      });
+      const tdFail = mkdtempSync(join(tmpdir(), "agentx-oop-listen-fail-"));
+      try {
+        const pDir = makeStubbornPlugin(join(tdFail, "plugins"), "double");
+        const errOut: string[] = [];
+        const rc = await runCli(
+          ["start", "--data-dir", tdFail, "--port", String(occupied.port), "--host", "127.0.0.1"],
+          { writeOut: () => {}, writeErr: (s) => errOut.push(s) },
+        );
+        expect(rc).toBe(1);
+        expect(errOut.join("")).toContain("AgentX start failed");
+        const pid = Number(readFileSync(join(pDir, "pid"), "utf8").trim());
+        await Bun.sleep(100);
+        expect(isPidAlive(pid)).toBe(false);
+      } finally {
+        occupied.stop(true);
+        rmSync(tdFail, { recursive: true, force: true });
+      }
+    } finally {
+      rmSync(bundleDir, { recursive: true, force: true });
     }
   }, 30_000);
 });

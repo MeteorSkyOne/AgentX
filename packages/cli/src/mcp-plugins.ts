@@ -99,6 +99,7 @@ function resolveLocalPluginEntry(
  */
 export async function loadMcpToolLocalPlugins(
   pluginsDir: string,
+  options: { startupSignal?: AbortSignal } = {},
 ): Promise<PluginDefinition<unknown>[]> {
   if (!existsSync(pluginsDir)) return [];
   const loaded: PluginDefinition<unknown>[] = [];
@@ -112,7 +113,10 @@ export async function loadMcpToolLocalPlugins(
         const parsed = PluginManifestSchema.safeParse(pluginJson);
         if (!parsed.success) continue;
         loaded.push(
-          createOutOfProcessPlugin(parsed.data, { pluginDir: dir }) as PluginDefinition<unknown>,
+          createOutOfProcessPlugin(parsed.data, {
+            pluginDir: dir,
+            startupSignal: options.startupSignal,
+          }) as PluginDefinition<unknown>,
         );
         continue;
       }

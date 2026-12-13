@@ -293,6 +293,7 @@ export class PluginEngine {
       services: this.services,
       configReader: this.configReader,
       getService: (name) => this.getService(name),
+      reportFault: (error) => this.faultPlugin(record, scope, error),
     });
 
     try {
@@ -321,6 +322,21 @@ export class PluginEngine {
       await this.transitionState(record, "failed", message);
       throw err;
     }
+  }
+
+  private faultPlugin(record: RegisteredPlugin, scope: PluginScope, error: string): Promise<void> {
+    if (record.scope !== scope || scope.getState() !== "active") return Promise.resolve();
+    return this.enqueueOp(record, async () => {
+      if (record.scope !== scope || scope.getState() !== "active") return;
+      const pluginId = record.definition.manifest.id;
+      this.logger.error(`Plugin "${pluginId}" reported a runtime fault; unwinding capabilities`, {
+        pluginId,
+        error,
+      });
+      await scope.quiesce({ timeoutMs: 250 });
+      await scope.disposeEffects({ timeoutMs: 2_000 });
+      await this.transitionState(record, "failed", error);
+    });
   }
 
   private async doStopPlugin(record: RegisteredPlugin, options: StopPluginOptions): Promise<void> {

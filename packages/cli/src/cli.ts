@@ -13,6 +13,7 @@ export interface AssembleOptions {
   dataDir?: string;
   setupToken?: string;
   pluginsDir?: string;
+  startupSignal?: AbortSignal;
 }
 
 export async function assembleAgentX(options: AssembleOptions): Promise<AgentXKernel> {
@@ -25,11 +26,17 @@ export async function assembleAgentX(options: AssembleOptions): Promise<AgentXKe
     staticHandler: createStaticWebHandler(),
   });
 
-  for (const plugin of getBuiltinPlugins({ dbPath: options.dbPath, dataDir: options.dataDir })) {
+  for (const plugin of getBuiltinPlugins({
+    dbPath: options.dbPath,
+    dataDir: options.dataDir,
+    startupSignal: options.startupSignal,
+  })) {
     kernel.engine.register(plugin);
   }
   if (options.pluginsDir) {
-    const locals = await loadLocalDirectoryPlugins(options.pluginsDir);
+    const locals = await loadLocalDirectoryPlugins(options.pluginsDir, {
+      startupSignal: options.startupSignal,
+    });
     for (const plugin of locals) {
       kernel.engine.register(plugin);
     }
@@ -70,7 +77,7 @@ export async function runCli(argv: string[], io: CliIO = {}): Promise<number> {
   }
 
   if (cmd === "start") {
-    return runStart(argv.slice(1), writeOut, writeErr);
+    return runStart(argv.slice(1), writeOut, writeErr, io.signal);
   }
 
   writeErr(`Unknown command: ${cmd}\n`);
@@ -115,6 +122,7 @@ async function runStart(
   args: string[],
   writeOut: (s: string) => void,
   writeErr: (s: string) => void,
+  externalSignal?: AbortSignal,
 ): Promise<number> {
   let dataDir = process.env.AGENTX_DATA_DIR ?? join(homedir(), ".agentx-v2");
   let port = Number(process.env.AGENTX_PORT ?? 3000);
@@ -140,25 +148,67 @@ async function runStart(
   if (!dbPath) dbPath = join(dataDir, "agentx.db");
   if (!pluginsDir) pluginsDir = join(dataDir, "plugins");
 
-  const kernel = await assembleAgentX({ dbPath, dataDir, pluginsDir });
-  const startRes = await kernel.start();
-  if (startRes.failed.length > 0) {
-    writeErr(`Some plugins failed to start: ${JSON.stringify(startRes.failed)}\n`);
+  const controller = new AbortController();
+  let resolveWait: (() => void) | null = null;
+  const triggerStop = () => {
+    controller.abort();
+    resolveWait?.();
+  };
+  const onExternalAbort = () => triggerStop();
+  const onSigInt = () => triggerStop();
+  const onSigTerm = () => triggerStop();
+
+  if (externalSignal) {
+    if (externalSignal.aborted) controller.abort();
+    else externalSignal.addEventListener("abort", onExternalAbort, { once: true });
   }
+  // Register idempotent signal handlers BEFORE assembling/starting out-of-process plugins
+  // and keep them attached until kernel.shutdown() finishes reaping detached process groups.
+  process.on("SIGINT", onSigInt);
+  process.on("SIGTERM", onSigTerm);
 
-  if (kernel.auth.getStatus().needsSetup) {
-    writeOut(`Initial admin setup token: ${kernel.auth.setupToken}\n`);
-  }
+  let kernel: AgentXKernel | null = null;
+  try {
+    if (controller.signal.aborted) return 0;
+    kernel = await assembleAgentX({
+      dbPath,
+      dataDir,
+      pluginsDir,
+      startupSignal: controller.signal,
+    });
+    if (controller.signal.aborted) return 0;
 
-  const server = kernel.listen(port, host);
+    const startRes = await kernel.start();
+    if (controller.signal.aborted) return 0;
+    if (startRes.failed.length > 0) {
+      writeErr(`Some plugins failed to start: ${JSON.stringify(startRes.failed)}\n`);
+    }
 
-  await new Promise<void>((resolve) => {
-    const stop = () => {
-      void kernel.shutdown().finally(resolve);
-    };
-    process.once("SIGINT", stop);
-    process.once("SIGTERM", stop);
+    if (kernel.auth.getStatus().needsSetup) {
+      writeOut(`Initial admin setup token: ${kernel.auth.setupToken}\n`);
+    }
+
+    const server = kernel.listen(port, host);
     writeOut(`AgentX v${AGENTX_VERSION} listening on http://${server.hostname}:${server.port}\n`);
-  });
-  return 0;
+
+    if (!controller.signal.aborted) {
+      await new Promise<void>((resolve) => {
+        resolveWait = resolve;
+        if (controller.signal.aborted) resolve();
+      });
+    }
+    return 0;
+  } catch (err) {
+    if (controller.signal.aborted) return 0;
+    writeErr(`AgentX start failed: ${err instanceof Error ? err.message : String(err)}\n`);
+    return 1;
+  } finally {
+    try {
+      if (kernel) await kernel.shutdown();
+    } finally {
+      process.off("SIGINT", onSigInt);
+      process.off("SIGTERM", onSigTerm);
+      externalSignal?.removeEventListener("abort", onExternalAbort);
+    }
+  }
 }

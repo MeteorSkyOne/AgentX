@@ -23,6 +23,30 @@ export interface OutOfProcessPluginOptions {
   requestTimeoutMs?: number;
   gracefulKillTimeoutMs?: number;
   hostEnv?: NodeJS.ProcessEnv;
+  /** Optional CLI/host startup cancellation signal propagated into `plugin/initialize`. */
+  startupSignal?: AbortSignal;
+}
+
+function combineAbortSignals(
+  primary: AbortSignal,
+  secondary?: AbortSignal,
+): { signal: AbortSignal; cleanup: () => void } {
+  if (!secondary) return { signal: primary, cleanup: () => {} };
+  const ctrl = new AbortController();
+  const abort = () => ctrl.abort();
+  if (primary.aborted || secondary.aborted) {
+    ctrl.abort();
+    return { signal: ctrl.signal, cleanup: () => {} };
+  }
+  primary.addEventListener("abort", abort, { once: true });
+  secondary.addEventListener("abort", abort, { once: true });
+  return {
+    signal: ctrl.signal,
+    cleanup: () => {
+      primary.removeEventListener("abort", abort);
+      secondary.removeEventListener("abort", abort);
+    },
+  };
 }
 
 const KNOWN_KERNEL_EVENTS = new Set<string>([
@@ -82,6 +106,9 @@ export function createOutOfProcessPlugin(
   return {
     manifest,
     async setup(ctx: PluginContext<Record<string, unknown>>) {
+      if (options.startupSignal?.aborted || ctx.signal.aborted) {
+        throw new Error(`Out-of-process plugin "${ctx.pluginId}" startup cancelled`);
+      }
       const cwd = resolveConfinedCwd(options.pluginDir, procCfg.cwd);
       const env = buildBridgeChildEnv(procCfg.env, options.hostEnv);
       const secretsToRedact = procCfg.env ? Object.values(procCfg.env) : [];
@@ -109,11 +136,15 @@ export function createOutOfProcessPlugin(
           if (method === "host/log") handleHostLogNotification(ctx, params);
         },
         onUnexpectedExit: (code, stderrTail) => {
+          accepting = false;
           ctx.logger.warn("Out-of-process plugin exited unexpectedly", {
             pluginId: ctx.pluginId,
             code,
             ...(stderrTail ? { stderr: stderrTail } : {}),
           });
+          void ctx.reportFault(
+            `Out-of-process plugin "${ctx.pluginId}" exited unexpectedly (code ${String(code)})`,
+          );
         },
       });
 
@@ -147,17 +178,23 @@ export function createOutOfProcessPlugin(
         }
       });
 
-      const rawInit = await transport.request(
-        "plugin/initialize",
-        {
-          protocolVersion: BRIDGE_PROTOCOL_VERSION,
-          pluginId: ctx.pluginId,
-          version: manifest.version,
-          permissions: manifest.permissions,
-          config: ctx.getConfig(),
-        },
-        { timeoutMs: startupTimeoutMs, signal: ctx.signal },
-      );
+      const initSignal = combineAbortSignals(ctx.signal, options.startupSignal);
+      let rawInit: unknown;
+      try {
+        rawInit = await transport.request(
+          "plugin/initialize",
+          {
+            protocolVersion: BRIDGE_PROTOCOL_VERSION,
+            pluginId: ctx.pluginId,
+            version: manifest.version,
+            permissions: manifest.permissions,
+            config: ctx.getConfig(),
+          },
+          { timeoutMs: startupTimeoutMs, signal: initSignal.signal },
+        );
+      } finally {
+        initSignal.cleanup();
+      }
 
       const init = BridgeInitializeResultSchema.parse(rawInit);
 
@@ -274,6 +311,10 @@ export function createOutOfProcessPlugin(
 
       if (init.httpRoutes.length > 0) {
         await registerBridgedHttpRoutes(ctx, transport, init.httpRoutes, () => accepting);
+      }
+
+      if (!transport.isAlive) {
+        throw new Error(`Out-of-process plugin "${ctx.pluginId}" exited during setup`);
       }
     },
   };

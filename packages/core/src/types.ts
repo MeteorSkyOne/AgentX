@@ -113,6 +113,14 @@ export interface PluginContext<TConfig = Record<string, unknown>> {
 
   /** Read merged configuration for this plugin at an optional org/project/channel scope. */
   getConfig(scope?: PluginConfigScope): TConfig;
+
+  /**
+   * Reports an unrecoverable runtime fault after setup (e.g., an out-of-process child
+   * exited unexpectedly). Unwinds all registered effects in LIFO order and transitions
+   * the plugin state to "failed" so broken hooks/routes/tools are cleanly revoked until
+   * reloaded or restarted.
+   */
+  reportFault(error: string): Promise<void>;
 }
 
 export interface PluginDefinition<TConfig = Record<string, unknown>> {

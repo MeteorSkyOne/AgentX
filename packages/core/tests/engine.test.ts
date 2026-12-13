@@ -523,4 +523,46 @@ describe("PluginEngine lifecycle & topology", () => {
     expect(elapsed).toBeGreaterThanOrEqual(40);
     expect(elapsed).toBeLessThan(300);
   });
+
+  test("reportFault unwinds active plugin effects in LIFO order, transitions to failed, ignores stale scopes, and allows reload recovery", async () => {
+    const engine = new PluginEngine({ logger: silentLogger });
+    const trace: string[] = [];
+    const faults: Array<(err: string) => Promise<void>> = [];
+
+    engine.register(
+      makePlugin({ id: "faultable", permissions: ["orchestrator:intercept"] }, async (ctx) => {
+        faults.push((err) => ctx.reportFault(err));
+        await ctx.effect(() => () => {
+          trace.push("first-registered");
+        });
+        await ctx.effect(() =>
+          ctx.hooks.use("msg.beforeSend", () => {
+            throw new Error("should not run after fault");
+          }),
+        );
+        await ctx.effect(() => () => {
+          trace.push("last-registered");
+        });
+      }),
+    );
+
+    await engine.startAll();
+    expect(engine.getSnapshot("faultable").state).toBe("active");
+
+    await faults[0]?.("child exited unexpectedly");
+    expect(engine.getSnapshot("faultable").state).toBe("failed");
+    expect(engine.getSnapshot("faultable").error).toContain("child exited unexpectedly");
+    expect(trace).toEqual(["last-registered", "first-registered"]);
+    // Hook was cleanly unwound on fault
+    expect(await engine.hooks.run("msg.beforeSend", "ok")).toBe("ok");
+
+    // Reload recovers cleanly to active
+    await engine.reloadPlugin("faultable");
+    expect(engine.getSnapshot("faultable").state).toBe("active");
+
+    // Stale generation reportFault must NOT affect the reloaded active generation
+    await faults[0]?.("stale crash");
+    expect(engine.getSnapshot("faultable").state).toBe("active");
+    await engine.shutdownAll();
+  });
 });

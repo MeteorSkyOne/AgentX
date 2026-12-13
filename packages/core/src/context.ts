@@ -23,6 +23,7 @@ export interface ContextFactoryDeps {
   services: ServiceRegistry;
   configReader: ConfigReader;
   getService: <K extends string>(name: K) => ServiceType<K>;
+  reportFault: (error: string) => Promise<void>;
 }
 
 /**
@@ -40,6 +41,7 @@ export function createPluginContext(deps: ContextFactoryDeps): PluginContext<unk
     services,
     configReader,
     getService,
+    reportFault,
   } = deps;
   const pluginId = manifest.id;
 
@@ -139,5 +141,6 @@ export function createPluginContext(deps: ContextFactoryDeps): PluginContext<unk
     },
     assertPermission,
     getConfig: (configScope?: PluginConfigScope) => configReader.get(pluginId, configScope),
+    reportFault,
   };
 }

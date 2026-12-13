@@ -196,7 +196,9 @@ export async function runMcpCommand(args: string[], io: McpCommandIO = {}): Prom
       })) {
         kernel.engine.register(plugin);
       }
-      const localMcpPlugins = await loadMcpToolLocalPlugins(pluginsDir);
+      const localMcpPlugins = await loadMcpToolLocalPlugins(pluginsDir, {
+        startupSignal: controller.signal,
+      });
       if (controller.signal.aborted) return 0;
       for (const plugin of localMcpPlugins) {
         kernel.engine.register(plugin);

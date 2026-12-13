@@ -30,6 +30,7 @@ export {
 export interface BuiltinPluginsOptions {
   dbPath?: string;
   dataDir?: string;
+  startupSignal?: AbortSignal;
 }
 
 export function getBuiltinPlugins(
@@ -50,6 +51,7 @@ export function getBuiltinPlugins(
     createMcpBridgePlugin({
       dbPath: options.dbPath,
       dataDir: options.dataDir,
+      startupSignal: options.startupSignal,
     }) as PluginDefinition<unknown>,
     workspaceFilesPlugin as PluginDefinition<unknown>,
     terminalPlugin as PluginDefinition<unknown>,
@@ -62,8 +64,13 @@ export function getBuiltinPlugins(
  * out-of-process JSON-RPC 2.0 plugins (`plugin.json` with `"mode": "out-of-process"`).
  * Works both in dev mode and inside `bun build --compile` single binaries.
  */
+export interface LocalPluginsLoadOptions {
+  startupSignal?: AbortSignal;
+}
+
 export async function loadLocalDirectoryPlugins(
   pluginsDir: string,
+  options: LocalPluginsLoadOptions = {},
 ): Promise<PluginDefinition<unknown>[]> {
   if (!existsSync(pluginsDir)) return [];
   const loaded: PluginDefinition<unknown>[] = [];
@@ -78,7 +85,10 @@ export async function loadLocalDirectoryPlugins(
           if (raw && typeof raw === "object" && raw.mode === "out-of-process") {
             const manifest = PluginManifestSchema.parse(raw);
             loaded.push(
-              createOutOfProcessPlugin(manifest, { pluginDir: dir }) as PluginDefinition<unknown>,
+              createOutOfProcessPlugin(manifest, {
+                pluginDir: dir,
+                startupSignal: options.startupSignal,
+              }) as PluginDefinition<unknown>,
             );
             continue;
           }
