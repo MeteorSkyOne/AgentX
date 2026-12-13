@@ -140,6 +140,15 @@ export function bindInFlightUnwindingScope(
     record.scope.tightenShutdownDeadline(deadlineAt);
     unwindingScope = record.scope;
   }
+  if (
+    record.currentStop?.phase === "accepted" &&
+    record.currentStop.acceptedScope === record.scope &&
+    (Boolean(cascadeGuard) ||
+      (record.runningOpTail !== undefined && record.runningOpTail === record.opQueue))
+  ) {
+    applyDeadlineToStopEntry(record.currentStop, deadlineAt);
+    unwindingScope = record.currentStop.acceptedScope;
+  }
   if (record.scope.getState() === "starting") {
     record.scope.tightenShutdownDeadline(deadlineAt);
     if (!record.stopRequestedDuringStart) {

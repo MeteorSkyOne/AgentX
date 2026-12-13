@@ -1826,4 +1826,116 @@ describe("PluginEngine lifecycle & topology", () => {
       }
     }
   });
+
+  test("R9 P2: external stop tightens an accepted guarded cascade stop without leaking across queued reload", async () => {
+    // 1. Direct target, force target, upstream source, global shutdown, and coalesced follow-up
+    //    all tighten an already-accepted guarded cascade/fault stop immediately.
+    for (const action of ["cascade", "fault"] as const) {
+      for (const mode of ["target", "force", "coalesce", "source", "global"] as const) {
+        const engine = new PluginEngine({ logger: silentLogger });
+        const enteredDispose = Promise.withResolvers<void>();
+        let reportFault!: (err: string) => Promise<void>;
+        let probeCtx!: { getShutdownDeadlineAt?: () => number | undefined };
+
+        engine.register(
+          makePlugin({ id: "src", provides: ["svc"] }, (ctx) => {
+            reportFault = (err) => ctx.reportFault(err);
+            ctx.provide("svc", {});
+          }),
+        );
+        engine.register(
+          makePlugin({ id: "p", inject: { required: ["svc"], optional: [] } }, async (ctx) => {
+            probeCtx = ctx;
+            await ctx.effect(() => async () => {
+              enteredDispose.resolve();
+              await Bun.sleep(450);
+            });
+          }),
+        );
+
+        await engine.startAll();
+        const root =
+          action === "cascade"
+            ? engine.stopPlugin("src", { cascade: true, totalTimeoutMs: 2_500 })
+            : reportFault("src fault");
+        await enteredDispose.promise;
+
+        const startedAt = Date.now();
+        let follow: Promise<void>;
+        if (mode === "source") {
+          follow = engine.stopPlugin("src", { totalTimeoutMs: 100 });
+        } else if (mode === "global") {
+          follow = engine.shutdownAll({ totalTimeoutMs: 100 });
+        } else if (mode === "coalesce") {
+          const firstFollow = engine.stopPlugin("p", { totalTimeoutMs: 300 });
+          follow = engine.stopPlugin("p", { totalTimeoutMs: 100 });
+          expect(follow).toBe(firstFollow);
+        } else {
+          follow = engine.stopPlugin("p", { force: mode === "force", totalTimeoutMs: 100 });
+        }
+
+        const remaining =
+          (probeCtx.getShutdownDeadlineAt?.() ?? Number.POSITIVE_INFINITY) - startedAt;
+        await follow;
+        const elapsed = Date.now() - startedAt;
+        await root;
+
+        expect(remaining).toBeGreaterThanOrEqual(0);
+        expect(remaining).toBeLessThanOrEqual(150);
+        expect(elapsed).toBeLessThan(280);
+        expect(engine.getSnapshot("p").state).toBe("stopped");
+        await engine.shutdownAll({ force: true });
+      }
+    }
+
+    // 2. Cross-reload isolation: an external stop queued AFTER reloadPlugin("p", v2) must NOT
+    //    tighten v1's already-accepted guarded cascade scope.
+    {
+      const engine = new PluginEngine({ logger: silentLogger });
+      const enteredV1Dispose = Promise.withResolvers<void>();
+      const releaseV1Dispose = Promise.withResolvers<void>();
+      let v1Ctx!: { getShutdownDeadlineAt?: () => number | undefined };
+      let v2Starts = 0;
+
+      engine.register(
+        makePlugin({ id: "src", provides: ["svc"] }, (ctx) => {
+          ctx.provide("svc", {});
+        }),
+      );
+      engine.register(
+        makePlugin(
+          { id: "p", version: "1.0.0", inject: { required: ["svc"], optional: [] } },
+          async (ctx) => {
+            v1Ctx = ctx;
+            await ctx.effect(() => async () => {
+              enteredV1Dispose.resolve();
+              await releaseV1Dispose.promise;
+            });
+          },
+        ),
+      );
+
+      await engine.startAll();
+      const root = engine.stopPlugin("src", { cascade: true, totalTimeoutMs: 2_500 });
+      await enteredV1Dispose.promise;
+
+      const v1DeadlineBefore = v1Ctx.getShutdownDeadlineAt?.();
+      expect(v1DeadlineBefore).toBeDefined();
+
+      const reload = engine.reloadPlugin(
+        "p",
+        makePlugin({ id: "p", version: "2.0.0" }, () => {
+          v2Starts++;
+        }),
+      );
+      const stopV2 = engine.stopPlugin("p", { totalTimeoutMs: 50 });
+
+      expect(v1Ctx.getShutdownDeadlineAt?.()).toBe(v1DeadlineBefore);
+      releaseV1Dispose.resolve();
+      await Promise.all([root, reload, stopV2]);
+      expect(v2Starts).toBe(1);
+      expect(engine.getSnapshot("p").version).toBe("2.0.0");
+      expect(engine.getSnapshot("p").state).toBe("stopped");
+    }
+  });
 });
