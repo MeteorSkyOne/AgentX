@@ -183,6 +183,34 @@ describe("@agentx/plugin-diagrams Mermaid & D2 renderers (TDD)", () => {
     expect(altY - loopY).toBeGreaterThanOrEqual(24);
     expect(elseY - altY).toBeGreaterThanOrEqual(40);
 
+    // P2 #2 (R3): Participant names starting with directive keywords (activate*, title-*, etc.)
+    // must NOT be silently dropped as directives, while real directives remain accepted.
+    for (const participantName of [
+      "notification-service",
+      "activateService",
+      "title-service",
+      "deactivate-worker",
+      "autonumber_svc",
+    ]) {
+      const svg = sanitizeSvg(
+        renderMermaidSvg(`
+          sequenceDiagram
+            autonumber
+            title: Flow for ${participantName}
+            participant ${participantName}
+            participant API
+            activate ${participantName}
+            ${participantName}->>API: request
+            API-->>${participantName}: response
+            deactivate ${participantName}
+        `),
+      );
+      const msgs = Array.from(svg.matchAll(/data-seq-from="([^"]+)" data-seq-to="([^"]+)"/g)).map(
+        (m) => `${m[1]}->${m[2]}`,
+      );
+      expect(msgs).toEqual([`${participantName}->API`, `API->${participantName}`]);
+    }
+
     // P2 #1 (R2): Mermaid label with XML-illegal control char is rejected end-to-end by DiagramRenderService
     const renderSvc = new DiagramRenderService();
     const disposeSvc = renderSvc.arm();

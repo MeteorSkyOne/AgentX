@@ -29,6 +29,8 @@ const SEQUENCE_ARROWS: ReadonlyArray<{
 ];
 
 const VALID_PARTICIPANT_ID_RE = /^[A-Za-z0-9_][A-Za-z0-9_.-]*$/;
+const SEQUENCE_DIRECTIVE_RE =
+  /^(?:autonumber|(?:activate|deactivate)\s+[A-Za-z0-9_.-]+|title(?:\s*:.*|\s+.*))$/i;
 const SEQ_FRAME_HEADER_H = 30;
 const SEQ_BRANCH_DIVIDER_H = 26;
 const SEQ_ITEM_ROW_H = 54;
@@ -97,7 +99,30 @@ export function parseSequenceDiagram(lines: Array<{ text: string; lineNo: number
   };
 
   for (const { text, lineNo } of lines) {
-    if (/^(?:autonumber|activate|deactivate|title\b)/i.test(text)) continue;
+    // Match valid message lines BEFORE directive skips so participants named e.g.
+    // `activateService`, `title-service`, or `deactivate-worker` are never dropped.
+    const parsedMsg = parseSequenceMessageLine(text);
+    if (parsedMsg) {
+      ensureParticipant(parsedMsg.from);
+      ensureParticipant(parsedMsg.to);
+      if (items.length >= MAX_SEQUENCE_ITEMS) {
+        throw new DiagramRenderError(400, "diagram_complexity_limit", "Too many sequence messages");
+      }
+      items.push({
+        kind: "message",
+        from: parsedMsg.from,
+        to: parsedMsg.to,
+        label: parsedMsg.label,
+        dashed: parsedMsg.dashed,
+        head: parsedMsg.head,
+        arrow: parsedMsg.arrow,
+        yOffset: cursorY + 32,
+      });
+      cursorY += SEQ_ITEM_ROW_H;
+      continue;
+    }
+
+    if (SEQUENCE_DIRECTIVE_RE.test(text)) continue;
 
     const frameStart = /^(loop|alt|opt|par|critical|break|rect)(?:\s+(.*))?$/i.exec(text);
     if (frameStart?.[1]) {
@@ -180,27 +205,6 @@ export function parseSequenceDiagram(lines: Array<{ text: string; lineNo: number
           : posWord.startsWith("right")
             ? "right"
             : "over",
-      });
-      cursorY += SEQ_ITEM_ROW_H;
-      continue;
-    }
-
-    const parsedMsg = parseSequenceMessageLine(text);
-    if (parsedMsg) {
-      ensureParticipant(parsedMsg.from);
-      ensureParticipant(parsedMsg.to);
-      if (items.length >= MAX_SEQUENCE_ITEMS) {
-        throw new DiagramRenderError(400, "diagram_complexity_limit", "Too many sequence messages");
-      }
-      items.push({
-        kind: "message",
-        from: parsedMsg.from,
-        to: parsedMsg.to,
-        label: parsedMsg.label,
-        dashed: parsedMsg.dashed,
-        head: parsedMsg.head,
-        arrow: parsedMsg.arrow,
-        yOffset: cursorY + 32,
       });
       cursorY += SEQ_ITEM_ROW_H;
       continue;
