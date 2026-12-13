@@ -3,7 +3,7 @@ import {
   AgentGoalSchema,
   AgentPlanSchema,
   BackgroundTaskSchema,
-  type ConversationTypeSchema,
+  ConversationTypeSchema,
   MessageSchema,
   ProcessItemSchema,
   TeamMetadataSchema,
@@ -100,6 +100,9 @@ export const KernelEventMapSchema = {
   "plugin.custom": z.object({
     pluginId: z.string(),
     name: z.string(),
+    orgId: NonEmptyIdSchema.optional(),
+    conversationType: ConversationTypeSchema.optional(),
+    conversationId: NonEmptyIdSchema.optional(),
     data: z.unknown(),
   }),
 } as const;

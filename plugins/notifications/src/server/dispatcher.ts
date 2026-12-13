@@ -5,7 +5,19 @@ import {
   type Message,
   newId,
 } from "@agentx/protocol";
-import { isNotificationSuppressed, isTeamDiscussionMetadata } from "../schema.ts";
+import {
+  isNotificationSuppressed,
+  isTeamDiscussionMetadata,
+  type NotificationCreatedEventData,
+} from "../schema.ts";
+import {
+  asRecord,
+  buildInputRequestWebhookBasePayload,
+  buildMessageWebhookBasePayload,
+  buildTestWebhookPayload,
+  readConversationType,
+  readString,
+} from "./dispatcher-payloads.ts";
 import type { ClaimedDelivery, NotificationsStore } from "./store.ts";
 import {
   DEFAULT_WEBHOOK_TIMEOUT_MS,
@@ -20,23 +32,6 @@ const INBOX_BODY_LIMIT = 300;
 const MAX_SUPPRESSED_TRIGGERS = 4_096;
 const DEFAULT_DRAIN_GRACE_MS = 400;
 
-function asRecord(value: unknown): Record<string, unknown> | undefined {
-  if (value && typeof value === "object" && !Array.isArray(value)) {
-    return value as Record<string, unknown>;
-  }
-  return undefined;
-}
-
-function readString(rec: Record<string, unknown> | undefined, key: string): string {
-  const value = rec?.[key];
-  return typeof value === "string" ? value.trim() : "";
-}
-
-function readConversationType(rec: Record<string, unknown> | undefined): ConversationType | null {
-  const value = rec?.conversationType;
-  return value === "channel" || value === "thread" || value === "dm" ? value : null;
-}
-
 export interface NotificationsDispatcherOptions {
   chat: ChatServiceContract;
   store: NotificationsStore;
@@ -44,6 +39,7 @@ export interface NotificationsDispatcherOptions {
   now?: () => number;
   webhookTimeoutMs?: number;
   drainGraceMs?: number;
+  emitNotificationCreated?: (event: NotificationCreatedEventData) => void;
 }
 
 export class NotificationsDispatcher {
@@ -53,6 +49,7 @@ export class NotificationsDispatcher {
   private readonly now: () => number;
   private readonly webhookTimeoutMs: number;
   private readonly drainGraceMs: number;
+  private readonly emitNotificationCreated?: (event: NotificationCreatedEventData) => void;
 
   private readonly inFlight = new Set<Promise<void>>();
   private readonly pendingDeliveryIds = new Set<string>();
@@ -68,6 +65,7 @@ export class NotificationsDispatcher {
     this.now = options.now ?? (() => Date.now());
     this.webhookTimeoutMs = options.webhookTimeoutMs ?? DEFAULT_WEBHOOK_TIMEOUT_MS;
     this.drainGraceMs = options.drainGraceMs ?? DEFAULT_DRAIN_GRACE_MS;
+    this.emitNotificationCreated = options.emitNotificationCreated;
   }
 
   arm(): Disposer {
@@ -121,28 +119,7 @@ export class NotificationsDispatcher {
 
     const now = this.now();
     const deliveryId = newId("dlv");
-    const payload: WebhookNotificationPayload = {
-      event: "agent.message.created",
-      delivery: deliveryId,
-      title: "AgentX",
-      organizationId: channel.orgId,
-      conversationType: "channel",
-      conversationId: "notification-test",
-      message: {
-        id: newId("msg"),
-        orgId: channel.orgId,
-        conversationType: "channel",
-        conversationId: "notification-test",
-        senderType: "agent",
-        senderId: "agentx",
-        kind: "text",
-        body: "AgentX notification test",
-        replyToId: null,
-        createdAt: now,
-      },
-      test: true,
-      createdAt: now,
-    };
+    const payload = buildTestWebhookPayload(channel.orgId, deliveryId, now);
 
     const effectiveSignal = signal
       ? AbortSignal.any([this.shutdownAbort.signal, signal])
@@ -182,24 +159,28 @@ export class NotificationsDispatcher {
     const projectId = this.resolveProjectId(message.conversationType, message.conversationId);
     const createdAt = message.createdAt || this.now();
     const dedupeKey = `message:${message.id}`;
+    const body = normalizeSnippet(message.body, INBOX_BODY_LIMIT, "New message from an agent");
+    const runId = readString(asRecord(message.metadata), "runId") || null;
+
+    const recordInput = {
+      orgId: message.orgId,
+      dedupeKey,
+      eventType: "agent.message.created" as const,
+      title: agentName,
+      body,
+      conversationType: message.conversationType,
+      conversationId: message.conversationId,
+      projectId,
+      agentId: message.senderId,
+      messageId: message.id,
+      runId,
+      questionId: null,
+      createdAt,
+    };
 
     let claimed: ReturnType<NotificationsStore["recordNotificationAndClaimDeliveries"]>;
     try {
-      claimed = this.store.recordNotificationAndClaimDeliveries({
-        orgId: message.orgId,
-        dedupeKey,
-        eventType: "agent.message.created",
-        title: agentName,
-        body: normalizeSnippet(message.body, INBOX_BODY_LIMIT, "New message from an agent"),
-        conversationType: message.conversationType,
-        conversationId: message.conversationId,
-        projectId,
-        agentId: message.senderId,
-        messageId: message.id,
-        runId: readString(asRecord(message.metadata), "runId") || null,
-        questionId: null,
-        createdAt,
-      });
+      claimed = this.store.recordNotificationAndClaimDeliveries(recordInput);
     } catch (err) {
       this.logger.warn("notifications: failed to record agent message notification", {
         messageId: message.id,
@@ -208,29 +189,13 @@ export class NotificationsDispatcher {
       return;
     }
 
-    if (!claimed.created || claimed.claimedDeliveries.length === 0) return;
+    if (!claimed.created) return;
+    if (claimed.notificationId) {
+      this.emitAdmittedNotification({ id: claimed.notificationId, ...recordInput });
+    }
+    if (claimed.claimedDeliveries.length === 0) return;
 
-    const basePayload: Omit<WebhookNotificationPayload, "delivery"> = {
-      event: "agent.message.created",
-      title: agentName,
-      organizationId: message.orgId,
-      conversationType: message.conversationType,
-      conversationId: message.conversationId,
-      message: {
-        id: message.id,
-        orgId: message.orgId,
-        conversationType: message.conversationType,
-        conversationId: message.conversationId,
-        senderType: message.senderType,
-        senderId: message.senderId,
-        kind: message.kind,
-        body: message.body,
-        metadata: message.metadata,
-        replyToId: message.replyToId,
-        createdAt,
-      },
-      createdAt,
-    };
+    const basePayload = buildMessageWebhookBasePayload(message, agentName, createdAt);
 
     for (const item of claimed.claimedDeliveries) {
       this.spawnDelivery(item, { ...basePayload, delivery: item.deliveryId });
@@ -258,28 +223,31 @@ export class NotificationsDispatcher {
         : null;
     const createdAt = this.now();
     const dedupeKey = `input_request:${questionId}`;
+    const body = normalizeSnippet(
+      question,
+      INBOX_BODY_LIMIT,
+      "The agent is waiting for your response",
+    );
+
+    const recordInput = {
+      orgId,
+      dedupeKey,
+      eventType: "agent.input.request" as const,
+      title,
+      body,
+      conversationType,
+      conversationId,
+      projectId,
+      agentId,
+      messageId: null,
+      runId,
+      questionId,
+      createdAt,
+    };
 
     let claimed: ReturnType<NotificationsStore["recordNotificationAndClaimDeliveries"]>;
     try {
-      claimed = this.store.recordNotificationAndClaimDeliveries({
-        orgId,
-        dedupeKey,
-        eventType: "agent.input.request",
-        title,
-        body: normalizeSnippet(
-          question,
-          INBOX_BODY_LIMIT,
-          "The agent is waiting for your response",
-        ),
-        conversationType,
-        conversationId,
-        projectId,
-        agentId,
-        messageId: null,
-        runId,
-        questionId,
-        createdAt,
-      });
+      claimed = this.store.recordNotificationAndClaimDeliveries(recordInput);
     } catch (err) {
       this.logger.warn("notifications: failed to record input_request notification", {
         questionId,
@@ -288,26 +256,39 @@ export class NotificationsDispatcher {
       return;
     }
 
-    if (!claimed.created || claimed.claimedDeliveries.length === 0) return;
+    if (!claimed.created) return;
+    if (claimed.notificationId) {
+      this.emitAdmittedNotification({ id: claimed.notificationId, ...recordInput });
+    }
+    if (claimed.claimedDeliveries.length === 0) return;
 
-    const basePayload: Omit<WebhookNotificationPayload, "delivery"> = {
-      event: "agent.input.request",
+    const basePayload = buildInputRequestWebhookBasePayload({
+      orgId,
       title,
-      organizationId: orgId,
-      ...(conversationType ? { conversationType } : {}),
-      ...(conversationId ? { conversationId } : {}),
-      inputRequest: {
-        runId,
-        agentId,
-        questionId,
-        question,
-        options,
-      },
+      conversationType,
+      conversationId,
+      runId,
+      agentId,
+      questionId,
+      question,
+      options,
       createdAt,
-    };
+    });
 
     for (const item of claimed.claimedDeliveries) {
       this.spawnDelivery(item, { ...basePayload, delivery: item.deliveryId });
+    }
+  }
+
+  private emitAdmittedNotification(event: NotificationCreatedEventData): void {
+    if (this.disposed || !this.accepting || !this.emitNotificationCreated) return;
+    try {
+      this.emitNotificationCreated(event);
+    } catch (err) {
+      this.logger.warn("notifications: failed to emit admitted notification event", {
+        notificationId: event.id,
+        error: err instanceof Error ? err.message : String(err),
+      });
     }
   }
 

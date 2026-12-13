@@ -5,6 +5,7 @@ const NonEmptyIdSchema = z.string().min(1);
 const TimestampMsSchema = z.number().int().nonnegative();
 
 export const NOTIFICATIONS_PLUGIN_ID = "notifications";
+export const NOTIFICATION_CREATED_CUSTOM_EVENT = "notification.created";
 
 export const NOTIFICATION_EVENT_TYPES = ["agent.message.created", "agent.input.request"] as const;
 export const NotificationEventTypeSchema = z.enum(NOTIFICATION_EVENT_TYPES);
@@ -117,6 +118,24 @@ export const TestNotificationChannelResponseSchema = z.object({
   statusCode: z.number().int(),
 });
 export type TestNotificationChannelResponse = z.infer<typeof TestNotificationChannelResponseSchema>;
+
+export const NotificationCreatedEventDataSchema = z.object({
+  id: NonEmptyIdSchema,
+  orgId: NonEmptyIdSchema,
+  dedupeKey: z.string().min(1),
+  eventType: NotificationEventTypeSchema,
+  title: z.string(),
+  body: z.string(),
+  conversationType: ConversationTypeSchema.nullable(),
+  conversationId: z.string().nullable(),
+  projectId: z.string().nullable(),
+  agentId: z.string().nullable(),
+  messageId: z.string().nullable(),
+  runId: z.string().nullable(),
+  questionId: z.string().nullable(),
+  createdAt: TimestampMsSchema,
+});
+export type NotificationCreatedEventData = z.infer<typeof NotificationCreatedEventDataSchema>;
 
 export function isNotificationSuppressed(metadata: Record<string, unknown> | undefined): boolean {
   if (!metadata) return false;

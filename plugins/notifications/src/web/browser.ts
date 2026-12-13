@@ -1,5 +1,10 @@
 import type { InputRequestPayload, Message } from "@agentx/protocol";
-import { isNotificationSuppressed, isTeamDiscussionMetadata } from "../schema.ts";
+import {
+  isNotificationSuppressed,
+  isTeamDiscussionMetadata,
+  NOTIFICATION_CREATED_CUSTOM_EVENT,
+  NOTIFICATIONS_PLUGIN_ID,
+} from "../schema.ts";
 
 export type BrowserNotificationPermission = NotificationPermission | "unsupported";
 
@@ -148,64 +153,70 @@ export function createBrowserNotificationController(
   runtime: BrowserNotificationRuntime = {},
 ): BrowserNotificationController {
   const seenTags = new Set<string>();
-  const suppressedTriggerIds = new Set<string>();
 
   return {
     handleEvent(event) {
-      if (event.type === "message.created") {
-        const payloadRec = asRecord(event.payload);
-        const msgRec = asRecord(payloadRec?.message);
-        if (!msgRec) return false;
-        const id = typeof msgRec.id === "string" ? msgRec.id : "";
-        const senderType = typeof msgRec.senderType === "string" ? msgRec.senderType : "";
-        const body = typeof msgRec.body === "string" ? msgRec.body : "";
-        const replyToId = typeof msgRec.replyToId === "string" ? msgRec.replyToId : null;
-        const metadata = asRecord(msgRec.metadata) ?? {};
-        if (!id) return false;
-
-        if (senderType === "user") {
-          if (isNotificationSuppressed(metadata)) {
-            trackBoundedSet(suppressedTriggerIds, id, MAX_SEEN_BROWSER_TAGS);
-          }
-          return false;
-        }
-        if (senderType !== "agent") return false;
-        if (replyToId && suppressedTriggerIds.has(replyToId)) return false;
-
-        const tag = `agentx:${id}`;
-        if (seenTags.has(tag)) return false;
-        trackBoundedSet(seenTags, tag, MAX_SEEN_BROWSER_TAGS);
-
-        return showAgentMessageBrowserNotification(
-          { id, senderType: "agent", body, metadata },
-          undefined,
-          runtime,
-        );
+      // Only act on authoritative server-admitted notification events (already filtered for
+      // silent triggers, Team discussion turns, org membership, and SQLite dedupe).
+      if (event.type !== "plugin.custom") return false;
+      const payloadRec = asRecord(event.payload);
+      if (
+        payloadRec?.pluginId !== NOTIFICATIONS_PLUGIN_ID ||
+        payloadRec?.name !== NOTIFICATION_CREATED_CUSTOM_EVENT
+      ) {
+        return false;
       }
 
-      if (event.type === "run.input_request") {
-        const rec = asRecord(event.payload);
-        const questionId = typeof rec?.questionId === "string" ? rec.questionId : "";
-        const question = typeof rec?.question === "string" ? rec.question : "";
-        if (!questionId) return false;
-
-        const tag = `agentx:input:${questionId}`;
-        if (seenTags.has(tag)) return false;
-        trackBoundedSet(seenTags, tag, MAX_SEEN_BROWSER_TAGS);
-
-        return showAgentInputRequestBrowserNotification(
-          { questionId, question },
-          undefined,
-          runtime,
-        );
+      const data = asRecord(payloadRec.data);
+      if (!data) return false;
+      const eventType = typeof data.eventType === "string" ? data.eventType : "";
+      if (eventType !== "agent.message.created" && eventType !== "agent.input.request") {
+        return false;
       }
 
-      return false;
+      const id = typeof data.id === "string" ? data.id.trim() : "";
+      const messageId = typeof data.messageId === "string" ? data.messageId.trim() : "";
+      const questionId = typeof data.questionId === "string" ? data.questionId.trim() : "";
+      const rawTitle = typeof data.title === "string" ? data.title.trim() : "";
+      const rawBody = typeof data.body === "string" ? data.body : "";
+
+      const tag =
+        eventType === "agent.input.request"
+          ? questionId || id
+            ? `agentx:input:${questionId || id}`
+            : ""
+          : messageId || id
+            ? `agentx:${messageId || id}`
+            : "";
+      if (!tag || seenTags.has(tag)) return false;
+
+      const api = getNotificationApi(runtime);
+      if (
+        !api ||
+        browserNotificationPermission(runtime) !== "granted" ||
+        !isPageInactive(runtime)
+      ) {
+        return false;
+      }
+
+      trackBoundedSet(seenTags, tag, MAX_SEEN_BROWSER_TAGS);
+      const title =
+        rawTitle || (eventType === "agent.input.request" ? "Agent needs input" : "Agent reply");
+      const body = formatBrowserBody(
+        rawBody,
+        eventType === "agent.input.request"
+          ? "The agent is waiting for your response"
+          : "New message from an agent",
+      );
+      const notification = new api(title, { body, tag });
+      notification.onclick = () => {
+        getWindow(runtime)?.focus();
+      };
+      return true;
     },
 
     reset() {
       seenTags.clear();
-      suppressedTriggerIds.clear();
     },
   };
 }

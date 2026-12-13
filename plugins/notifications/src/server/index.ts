@@ -1,5 +1,5 @@
 import { definePlugin } from "@agentx/plugin-sdk";
-import { NOTIFICATIONS_PLUGIN_ID } from "../schema.ts";
+import { NOTIFICATION_CREATED_CUSTOM_EVENT, NOTIFICATIONS_PLUGIN_ID } from "../schema.ts";
 import { NotificationsDispatcher } from "./dispatcher.ts";
 import { NOTIFICATIONS_MIGRATIONS } from "./migrations.ts";
 import { createNotificationsRouter } from "./routes.ts";
@@ -72,7 +72,14 @@ export function createNotificationsPlugin(options: NotificationsPluginOptions = 
       description:
         "Org-scoped webhook channels, deduplicated notification inbox, per-user read state, and extensible notifier providers",
       inject: { required: ["httpRouterRegistry", "chat", "auth", "db"], optional: [] },
-      permissions: ["http:routes", "chat:read", "agents:read", "db:tables", "events:subscribe"],
+      permissions: [
+        "http:routes",
+        "chat:read",
+        "agents:read",
+        "db:tables",
+        "events:subscribe",
+        "events:emit",
+      ],
       contributes: {
         uiSlots: ["nav.projectViews"],
       },
@@ -106,6 +113,23 @@ export function createNotificationsPlugin(options: NotificationsPluginOptions = 
         now,
         webhookTimeoutMs: options.webhookTimeoutMs ?? DEFAULT_WEBHOOK_TIMEOUT_MS,
         drainGraceMs: options.drainGraceMs,
+        emitNotificationCreated: (event) => {
+          void Promise.resolve(
+            ctx.events.emit("plugin.custom", {
+              pluginId: ctx.pluginId,
+              name: NOTIFICATION_CREATED_CUSTOM_EVENT,
+              orgId: event.orgId,
+              ...(event.conversationType ? { conversationType: event.conversationType } : {}),
+              ...(event.conversationId ? { conversationId: event.conversationId } : {}),
+              data: event,
+            }),
+          ).catch((err) => {
+            ctx.logger.warn("notifications: failed to emit notification.created custom event", {
+              notificationId: event.id,
+              error: err instanceof Error ? err.message : String(err),
+            });
+          });
+        },
       });
 
       ctx.onQuiesce(() => {

@@ -10,7 +10,10 @@ import {
   type NotificationDelivery,
   type NotificationInboxResponse,
 } from "@agentx/plugin-notifications/schema";
-import { createNotificationsClient } from "@agentx/plugin-notifications/web";
+import {
+  createBrowserNotificationController,
+  createNotificationsClient,
+} from "@agentx/plugin-notifications/web";
 import fakeRuntimePlugin from "@agentx/plugin-runtime-fake";
 import { createScheduledTasksPlugin } from "@agentx/plugin-scheduled-tasks";
 import {
@@ -822,6 +825,184 @@ describe("@agentx/plugin-notifications full Kernel + SQLite + HTTP webhook integ
       server?.stop(true);
       await kernel.shutdown();
       webhookServer.stop(true);
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("P1 #1 (R2): browser notifications over real WS suppress silent triggers across client reconnect/reload, work with zero webhooks, and stay org-isolated", async () => {
+    const dir = createTempDir("agentx-notif-ws-");
+    const dbPath = join(dir, "agentx.db");
+    const workspaceDir = join(dir, "ws");
+
+    const kernel = createKernel({ dbPath, setupToken: "setup-ws" });
+    kernel.engine.register(fakeRuntimePlugin as PluginDefinition<unknown>);
+    kernel.engine.register(createNotificationsPlugin() as PluginDefinition<unknown>);
+
+    let server: ReturnType<ReturnType<typeof createKernel>["listen"]> | null = null;
+    let wsA: WebSocket | null = null;
+    let wsB: WebSocket | null = null;
+
+    const openWs = (baseUrl: string, token: string) =>
+      new Promise<{
+        ws: WebSocket;
+        frames: Array<{ type: string; orgId?: string; payload: unknown }>;
+      }>((resolve, reject) => {
+        const frames: Array<{ type: string; orgId?: string; payload: unknown }> = [];
+        const ws = new WebSocket(`${baseUrl.replace("http", "ws")}/api/ws?token=${token}`);
+        ws.addEventListener("open", () => resolve({ ws, frames }));
+        ws.addEventListener("error", () => reject(new Error("WS failed to open")));
+        ws.addEventListener("message", (ev) => {
+          frames.push(
+            JSON.parse(String(ev.data)) as { type: string; orgId?: string; payload: unknown },
+          );
+        });
+      });
+
+    try {
+      const startRes = await kernel.start();
+      expect(startRes.failed).toHaveLength(0);
+      server = kernel.listen(0);
+      const baseUrl = `http://127.0.0.1:${server.port}`;
+
+      const alice = await kernel.auth.setupAdmin({
+        setupToken: "setup-ws",
+        username: "alice",
+        displayName: "Alice",
+        password: "password123",
+        orgName: "Org A",
+      });
+      const orgBId = newId(IdPrefix.org);
+      const now = Date.now();
+      kernel.db.sqlite
+        .query("INSERT INTO organizations (id, name, created_at, updated_at) VALUES (?, ?, ?, ?)")
+        .run(orgBId, "Org B", now, now);
+      const charlie = await addOrgUser(kernel, {
+        username: "charlie",
+        password: "password123",
+        orgId: orgBId,
+        role: "owner",
+      });
+
+      const wsRec = kernel.chat.createWorkspace({
+        orgId: alice.org.id,
+        type: "local",
+        name: "WS",
+        path: workspaceDir,
+        createdBy: alice.user.id,
+      });
+      const project = kernel.chat.createProject({
+        orgId: alice.org.id,
+        name: "Alpha",
+        workspaceId: wsRec.id,
+        createdBy: alice.user.id,
+      });
+      const channel = kernel.chat.createChannel({
+        orgId: alice.org.id,
+        projectId: project.id,
+        type: "text",
+        name: "general",
+      });
+      const bot = kernel.chat.createAgent({
+        orgId: alice.org.id,
+        kind: "fake",
+        name: "Fake Bot",
+        handle: "bot",
+        configWorkspaceId: wsRec.id,
+      });
+      kernel.chat.setConversationMembers("channel", channel.id, [{ agentId: bot.id }]);
+
+      // Hold the silent reply until after a fresh WS connects (simulates browser page reload!)
+      let releaseSilentReply = false;
+      const offHold = kernel.engine.hooks.register(
+        "run.beforeStart",
+        "__hold_reload__",
+        async (ctx) => {
+          while (!releaseSilentReply) await Bun.sleep(10);
+          return ctx;
+        },
+      );
+
+      await kernel.orchestrator.sendMessage({
+        orgId: alice.org.id,
+        conversationType: "channel",
+        conversationId: channel.id,
+        senderId: alice.user.id,
+        body: "private-before-reload",
+        metadata: { suppressNotifications: true },
+      });
+      await kernel.orchestrator.sendMessage({
+        orgId: alice.org.id,
+        conversationType: "channel",
+        conversationId: channel.id,
+        senderId: alice.user.id,
+        body: "private-v1-before-reload",
+        metadata: { suppress_notifications: true },
+      });
+
+      // Fresh browser WS connects AFTER both silent triggers were already sent (0 webhook channels!)
+      const connA = await openWs(baseUrl, alice.token);
+      const connB = await openWs(baseUrl, charlie.token);
+      wsA = connA.ws;
+      wsB = connB.ws;
+
+      const shownA: Array<{ title: string; body: string; tag: string }> = [];
+      class FakeBrowserNotification {
+        static permission: NotificationPermission = "granted";
+        static async requestPermission(): Promise<NotificationPermission> {
+          return "granted";
+        }
+        onclick: (() => void) | null = null;
+        constructor(title: string, options?: NotificationOptions) {
+          shownA.push({ title, body: options?.body ?? "", tag: options?.tag ?? "" });
+        }
+      }
+      const controllerA = createBrowserNotificationController({
+        Notification: FakeBrowserNotification as unknown as typeof Notification,
+        document: { hidden: true, hasFocus: () => false },
+      });
+
+      releaseSilentReply = true;
+      offHold();
+      await kernel.orchestrator.waitForIdle(4_000);
+
+      // Send a normal public prompt (and an input_request prompt) after reload
+      await kernel.orchestrator.sendMessage({
+        orgId: alice.org.id,
+        conversationType: "channel",
+        conversationId: channel.id,
+        senderId: alice.user.id,
+        body: "public-after-reload",
+      });
+      await kernel.orchestrator.waitForIdle(4_000);
+
+      await waitFor(() =>
+        connA.frames.some(
+          (f) =>
+            f.type === "plugin.custom" &&
+            (f.payload as { name?: string })?.name === "notification.created",
+        ),
+      );
+      await Bun.sleep(150);
+
+      // Feed every real WS frame from Org A into the browser notification controller
+      for (const frame of connA.frames) {
+        controllerA.handleEvent(frame);
+      }
+
+      // Only the public reply fired a browser alert; BOTH silent replies were suppressed!
+      expect(shownA).toHaveLength(1);
+      expect(shownA[0]?.title).toBe("Fake Bot");
+      expect(shownA[0]?.body).toBe("Fake reply: public-after-reload");
+      expect(shownA[0]?.tag.startsWith("agentx:msg_")).toBe(true);
+
+      // Org B WS client received ZERO plugin.custom frames from Org A
+      const orgBNotifFrames = connB.frames.filter((f) => f.type === "plugin.custom");
+      expect(orgBNotifFrames).toHaveLength(0);
+    } finally {
+      wsA?.close();
+      wsB?.close();
+      server?.stop(true);
+      await kernel.shutdown();
       rmSync(dir, { recursive: true, force: true });
     }
   });
