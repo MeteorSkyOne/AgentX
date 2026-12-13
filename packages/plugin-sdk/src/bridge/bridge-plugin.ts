@@ -145,15 +145,18 @@ export function createOutOfProcessPlugin(
         },
       });
 
+      const shutdownDeadlineOpts = {
+        getDeadlineAt: () => ctx.getShutdownDeadlineAt?.(),
+        onDeadlineChange: (cb: () => void) => ctx.onShutdownDeadlineChange?.(cb) ?? (() => {}),
+      };
+
       // Register child process teardown FIRST via ctx.effect so LIFO unwinds all
       // capability registrations before shutting down the child (and reaps child on setup failure).
       await ctx.effect(() => {
         transport.start();
         return async () => {
           accepting = false;
-          await transport.shutdown("Plugin stopped", {
-            deadlineAt: ctx.getShutdownDeadlineAt?.(),
-          });
+          await transport.shutdown("Plugin stopped", shutdownDeadlineOpts);
         };
       });
 
@@ -166,9 +169,7 @@ export function createOutOfProcessPlugin(
         accepting = false;
         if (force || signal.aborted) {
           transport.cancelAllPending("Force drain");
-          await transport.shutdown("Force drain", {
-            deadlineAt: ctx.getShutdownDeadlineAt?.(),
-          });
+          await transport.shutdown("Force drain", shutdownDeadlineOpts);
           return;
         }
         if (transport.isAlive) {

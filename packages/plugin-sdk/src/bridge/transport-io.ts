@@ -8,16 +8,15 @@ import {
   MAX_BRIDGE_STDERR_BYTES,
 } from "./protocol.ts";
 
-const SIGKILL_RESERVE_MS = 350;
+export const SIGKILL_RESERVE_MS = 350;
 
 export function computeBridgeGracefulDeadline(
   gracefulKillTimeoutMs: number,
   deadlineAt?: number,
+  startedAt = Date.now(),
 ): number {
-  const now = Date.now();
-  return deadlineAt !== undefined
-    ? Math.min(now + gracefulKillTimeoutMs, deadlineAt - SIGKILL_RESERVE_MS)
-    : now + gracefulKillTimeoutMs;
+  const base = startedAt + gracefulKillTimeoutMs;
+  return deadlineAt !== undefined ? Math.min(base, deadlineAt - SIGKILL_RESERVE_MS) : base;
 }
 
 /**
@@ -57,26 +56,54 @@ export class BridgeProcessTracker {
   }
 }
 
+function sleepInterruptible(ms: number, wakeSignal?: AbortSignal): Promise<void> {
+  if (ms <= 0 || wakeSignal?.aborted) return Promise.resolve();
+  return new Promise<void>((resolve) => {
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      wakeSignal?.removeEventListener("abort", finish);
+      resolve();
+    };
+    const timer = setTimeout(finish, ms);
+    wakeSignal?.addEventListener("abort", finish, { once: true });
+  });
+}
+
 /**
  * Reaps the detached child process group (including stubborn grandchildren) via SIGTERM -> SIGKILL
- * within a single unified deadline, reserving time for SIGKILL before `deadlineAt` expires.
+ * within a single unified (and reactively tightenable) deadline, reserving time for SIGKILL before
+ * `deadlineAt` expires.
  */
 export async function reapBridgeProcessGroup(
   pid: number,
   gracefulKillTimeoutMs: number,
-  deadlineAt?: number,
+  deadlineOrGetter?: number | (() => number | undefined),
+  onDeadlineChange?: (cb: () => void) => () => void,
 ): Promise<void> {
   if (!isProcessGroupAlive(pid)) return;
-  const now = Date.now();
-  const maxTermDeadline =
-    deadlineAt !== undefined
-      ? Math.min(now + gracefulKillTimeoutMs, deadlineAt - SIGKILL_RESERVE_MS)
-      : now + gracefulKillTimeoutMs;
+  const startedAt = Date.now();
+  const resolveTermDeadline = (): number => {
+    const ext = typeof deadlineOrGetter === "function" ? deadlineOrGetter() : deadlineOrGetter;
+    return computeBridgeGracefulDeadline(gracefulKillTimeoutMs, ext, startedAt);
+  };
 
-  if (maxTermDeadline > now) {
+  if (resolveTermDeadline() > Date.now()) {
     killProcessGroup(pid, "SIGTERM");
-    while (Date.now() < maxTermDeadline && isProcessGroupAlive(pid)) {
-      await Bun.sleep(20);
+    const wakeAc = new AbortController();
+    const unsub = onDeadlineChange?.(() => {
+      if (resolveTermDeadline() <= Date.now()) wakeAc.abort();
+    });
+    try {
+      while (isProcessGroupAlive(pid)) {
+        const rem = resolveTermDeadline() - Date.now();
+        if (rem <= 0) break;
+        await sleepInterruptible(Math.min(20, rem), wakeAc.signal);
+      }
+    } finally {
+      unsub?.();
     }
   }
   if (isProcessGroupAlive(pid)) {
@@ -91,17 +118,26 @@ export async function reapBridgeProcessGroup(
 export async function waitForProcessExit(
   proc: Subprocess<"pipe", "pipe", "pipe">,
   timeoutMs: number,
+  wakeSignal?: AbortSignal,
 ): Promise<void> {
+  if (timeoutMs <= 0 || wakeSignal?.aborted) return;
   let timer: ReturnType<typeof setTimeout> | undefined;
+  const onAbort = () => {
+    abortResolve?.();
+  };
+  let abortResolve: (() => void) | undefined;
   try {
     await Promise.race([
       proc.exited.then(() => undefined),
       new Promise<void>((resolve) => {
+        abortResolve = resolve;
         timer = setTimeout(resolve, timeoutMs);
+        wakeSignal?.addEventListener("abort", onAbort, { once: true });
       }),
     ]);
   } finally {
     if (timer !== undefined) clearTimeout(timer);
+    wakeSignal?.removeEventListener("abort", onAbort);
   }
 }
 

@@ -57,6 +57,7 @@ export class DeadlineTracker {
 export class PluginScope {
   readonly pluginId: string;
   readonly shutdownDeadline = new DeadlineTracker();
+  private activeDisposerDeadlineAt?: number;
   private state: PluginLifecycleState = "registered";
   private lastError?: string;
   private closed = false;
@@ -85,6 +86,14 @@ export class PluginScope {
 
   getLastError(): string | undefined {
     return this.lastError;
+  }
+
+  getEffectiveShutdownDeadlineAt(): number | undefined {
+    return minDefined(this.shutdownDeadline.current, this.activeDisposerDeadlineAt);
+  }
+
+  onShutdownDeadlineChange(listener: () => void): () => void {
+    return this.shutdownDeadline.subscribe(listener);
   }
 
   setState(next: PluginLifecycleState, error?: string): void {
@@ -244,6 +253,7 @@ export class PluginScope {
       const disposer = this.disposers.pop();
       if (!disposer) continue;
       try {
+        this.activeDisposerDeadlineAt = baseTimeout > 0 ? Date.now() + baseTimeout : undefined;
         await runBounded(disposer, baseTimeout, this.shutdownDeadline, "Effect disposer");
         disposedCount++;
       } catch (error) {
@@ -253,6 +263,8 @@ export class PluginScope {
           effectIndex: index,
           error: error instanceof Error ? error.message : String(error),
         });
+      } finally {
+        this.activeDisposerDeadlineAt = undefined;
       }
     }
 

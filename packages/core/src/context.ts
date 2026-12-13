@@ -141,7 +141,8 @@ export function createPluginContext(deps: ContextFactoryDeps): PluginContext<unk
     },
     assertPermission,
     getConfig: (configScope?: PluginConfigScope) => configReader.get(pluginId, configScope),
-    getShutdownDeadlineAt: () => scope.shutdownDeadline.current,
+    getShutdownDeadlineAt: () => scope.getEffectiveShutdownDeadlineAt(),
+    onShutdownDeadlineChange: (listener) => scope.onShutdownDeadlineChange(listener),
     reportFault,
   };
 }

@@ -795,4 +795,138 @@ for line in sys.stdin:
       rmSync(dir, { recursive: true, force: true });
     }
   }, 15_000);
+
+  test("R3 P1 #4: reloadPlugin reaps stubborn long-graceful Python process before starting replacement, and stopPlugin -> kernel.shutdown tightens in-flight teardown", async () => {
+    const py = `import json, os, pathlib, signal, sys, time
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+with open("pid", "a") as f:
+    f.write(f"{os.getpid()}\\n")
+def send(**m):
+    print(json.dumps({"jsonrpc": "2.0", **m}), flush=True)
+for line in sys.stdin:
+    m = json.loads(line)
+    name = m.get("method")
+    if name == "plugin/initialize":
+        send(id=m["id"], result={"protocolVersion": "2.0"})
+    elif name == "plugin/drain":
+        send(id=m["id"], result={})
+    elif name == "plugin/shutdown":
+        pathlib.Path("closing").touch()
+while True:
+    time.sleep(0.1)
+`;
+    const isNonZombieAlive = (pid: number): boolean => {
+      try {
+        return !readFileSync(`/proc/${pid}/stat`, "utf8").includes(") Z ");
+      } catch {
+        return false;
+      }
+    };
+
+    // 1. Direct reloadPlugin with gracefulKillTimeoutMs (6500ms) > default dispose timeout (5000ms)
+    const reloadDir = mkdtempSync(join(tmpdir(), "agentx-r3-reload-"));
+    const kReload = createKernel({
+      dbPath: join(reloadDir, "store.db"),
+      shutdownPluginTimeoutMs: 400,
+    });
+    kReload.engine.register(
+      createOutOfProcessPlugin(
+        {
+          id: "probe",
+          name: "Probe",
+          version: "1.0.0",
+          engineVersion: "^2.0.0",
+          mode: "out-of-process",
+          inject: { required: [], optional: [] },
+          provides: [],
+          permissions: [],
+          process: {
+            command: "python3",
+            args: ["-u", "-c", py],
+            requestTimeoutMs: 300,
+            gracefulKillTimeoutMs: 6_500,
+          },
+        },
+        { pluginDir: reloadDir },
+      ),
+    );
+    const readPids = (d: string) =>
+      existsSync(join(d, "pid"))
+        ? readFileSync(join(d, "pid"), "utf8").trim().split("\n").filter(Boolean).map(Number)
+        : [];
+    try {
+      expect((await kReload.start()).failed).toEqual([]);
+      await kReload.engine.reloadPlugin("probe");
+      const pids = readPids(reloadDir);
+      expect(pids.length).toBe(2);
+      const newPid = pids[1];
+      expect(newPid).toBeGreaterThan(0);
+      const alive = pids.filter(isNonZombieAlive);
+      // Old PID must be fully dead BEFORE reload returns; only new replacement PID is alive.
+      expect(alive).toEqual(newPid !== undefined ? [newPid] : []);
+      expect(kReload.engine.getSnapshot("probe").state).toBe("active");
+    } finally {
+      await kReload.shutdown();
+      for (const pid of readPids(reloadDir)) {
+        if (isNonZombieAlive(pid)) {
+          try {
+            process.kill(-pid, "SIGKILL");
+          } catch {}
+        }
+      }
+      rmSync(reloadDir, { recursive: true, force: true });
+    }
+
+    // 2. stopPlugin() already inside shutdown followed by kernel.shutdown() with tighter 400ms budget
+    const stopDir = mkdtempSync(join(tmpdir(), "agentx-r3-stop-tighten-"));
+    const kStop = createKernel({
+      dbPath: join(stopDir, "store.db"),
+      shutdownPluginTimeoutMs: 400,
+    });
+    kStop.engine.register(
+      createOutOfProcessPlugin(
+        {
+          id: "probe",
+          name: "Probe",
+          version: "1.0.0",
+          engineVersion: "^2.0.0",
+          mode: "out-of-process",
+          inject: { required: [], optional: [] },
+          provides: [],
+          permissions: [],
+          process: {
+            command: "python3",
+            args: ["-u", "-c", py],
+            requestTimeoutMs: 300,
+            gracefulKillTimeoutMs: 2_200,
+          },
+        },
+        { pluginDir: stopDir },
+      ),
+    );
+    try {
+      expect((await kStop.start()).failed).toEqual([]);
+      const stopJob = kStop.engine.stopPlugin("probe");
+      for (let i = 0; i < 200 && !existsSync(join(stopDir, "closing")); i++) await Bun.sleep(5);
+      expect(existsSync(join(stopDir, "closing"))).toBe(true);
+
+      const t0 = Date.now();
+      await kStop.shutdown();
+      await stopJob;
+      expect(Date.now() - t0).toBeLessThan(800);
+      await Bun.sleep(100);
+      expect(readPids(stopDir).filter(isNonZombieAlive)).toEqual([]);
+      expect(kStop.engine.getSnapshot("probe").state).toBe("stopped");
+    } finally {
+      await kStop.shutdown();
+      for (const pid of readPids(stopDir)) {
+        if (isNonZombieAlive(pid)) {
+          try {
+            process.kill(-pid, "SIGKILL");
+          } catch {}
+        }
+      }
+      rmSync(stopDir, { recursive: true, force: true });
+    }
+  }, 20_000);
 });

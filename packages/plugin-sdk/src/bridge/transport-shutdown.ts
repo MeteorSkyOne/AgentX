@@ -26,11 +26,18 @@ export interface PendingHostRequest {
   cleanupAbort?: () => void;
 }
 
+export interface TransportShutdownOptions {
+  deadlineAt?: number;
+  getDeadlineAt?: () => number | undefined;
+  onDeadlineChange?: (cb: () => void) => () => void;
+}
+
 export interface TransportShutdownContext {
   proc: Subprocess<"pipe", "pipe", "pipe">;
   reason: string;
   gracefulKillTimeoutMs: number;
-  deadlineAt?: number;
+  getDeadlineAt: () => number | undefined;
+  onDeadlineChange?: (cb: () => void) => () => void;
   crashCleanupPromise?: Promise<void>;
   processTracker?: BridgeProcessTrackerLike;
   outbound: BridgeOutboundQueue;
@@ -47,16 +54,18 @@ export interface TransportShutdownContext {
 
 /**
  * Cooperatively flushes pending/deferred cancellations before sending `plugin/shutdown`,
- * then closes stdin and reaps the detached process group within a single unified deadline.
+ * then closes stdin and reaps the detached process group within a reactively tightenable deadline.
  */
 export async function executeTransportShutdown(ctx: TransportShutdownContext): Promise<void> {
   const pid = ctx.proc.pid;
+  const startedAt = Date.now();
+  const getGracefulDeadline = () =>
+    computeBridgeGracefulDeadline(ctx.gracefulKillTimeoutMs, ctx.getDeadlineAt(), startedAt);
 
   ctx.cancelAllPending(ctx.reason);
   ctx.outbound.dropAllEvents();
   ctx.flushDeferredCancels();
 
-  const gracefulDeadline = computeBridgeGracefulDeadline(ctx.gracefulKillTimeoutMs, ctx.deadlineAt);
   if (!ctx.isExited() && !ctx.isBroken()) {
     while (
       !ctx.isExited() &&
@@ -64,13 +73,13 @@ export async function executeTransportShutdown(ctx: TransportShutdownContext): P
       (ctx.hasDeferredCancels() || ctx.outbound.count > 0 || ctx.writer.isSending)
     ) {
       ctx.flushDeferredCancels();
-      const rem = gracefulDeadline - Date.now();
+      const rem = getGracefulDeadline() - Date.now();
       if (rem <= 15) break;
       if (ctx.outbound.count > 0) ctx.writer.schedule();
       await ctx.writer.waitForIdleBounded(Math.min(120, rem - 10));
     }
 
-    const rem = gracefulDeadline - Date.now();
+    const rem = getGracefulDeadline() - Date.now();
     if (!ctx.hasDeferredCancels() && !ctx.isBroken() && !ctx.writer.isSending && rem > 15) {
       ctx.enqueueShutdownControl(ctx.reason);
       await ctx.writer.waitForIdleBounded(Math.min(120, Math.floor(rem * 0.4)));
@@ -79,16 +88,27 @@ export async function executeTransportShutdown(ctx: TransportShutdownContext): P
     ctx.writer.endStdinSafely(ctx.proc);
     const coopWaitMs = Math.max(
       0,
-      Math.min(200, Math.floor((gracefulDeadline - Date.now()) * 0.25)),
+      Math.min(200, Math.floor((getGracefulDeadline() - Date.now()) * 0.25)),
     );
-    if (coopWaitMs > 0) await waitForProcessExit(ctx.proc, coopWaitMs);
+    if (coopWaitMs > 0) {
+      const wakeAc = new AbortController();
+      const unsub = ctx.onDeadlineChange?.(() => {
+        if (getGracefulDeadline() <= Date.now()) wakeAc.abort();
+      });
+      try {
+        await waitForProcessExit(ctx.proc, coopWaitMs, wakeAc.signal);
+      } finally {
+        unsub?.();
+      }
+    }
   }
 
   ctx.clearDeferredCancels();
   ctx.outbound.clear();
   ctx.clearChildRpc();
+  const remainingGracefulMs = Math.max(0, startedAt + ctx.gracefulKillTimeoutMs - Date.now());
   await (ctx.crashCleanupPromise ??
-    reapBridgeProcessGroup(pid, Math.max(0, gracefulDeadline - Date.now()), ctx.deadlineAt));
+    reapBridgeProcessGroup(pid, remainingGracefulMs, ctx.getDeadlineAt, ctx.onDeadlineChange));
   ctx.processTracker?.unregister(pid);
 }
 

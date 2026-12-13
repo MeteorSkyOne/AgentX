@@ -114,8 +114,11 @@ export interface PluginContext<TConfig = Record<string, unknown>> {
   /** Read merged configuration for this plugin at an optional org/project/channel scope. */
   getConfig(scope?: PluginConfigScope): TConfig;
 
-  /** Reports the active absolute shutdown deadline (epoch ms) when stopping/draining, if bounded. */
+  /** Reports the active absolute shutdown deadline (epoch ms) when stopping/draining/disposing, if bounded. */
   getShutdownDeadlineAt?(): number | undefined;
+
+  /** Subscribes to dynamic tightening of the active shutdown deadline; returns an unsubscribe function. */
+  onShutdownDeadlineChange?(listener: () => void): () => void;
 
   /**
    * Reports an unrecoverable runtime fault after setup (e.g., an out-of-process child

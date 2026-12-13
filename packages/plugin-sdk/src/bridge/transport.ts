@@ -25,6 +25,7 @@ import {
   dispatchBridgeIncomingLine,
   executeTransportShutdown,
   type PendingHostRequest,
+  type TransportShutdownOptions,
   waitForSignalOrCondition,
 } from "./transport-shutdown.ts";
 
@@ -290,11 +291,11 @@ export class OutOfProcessTransport {
     return waitForSignalOrCondition(this.inFlightWaiters, () => !this.hasActiveInFlight(), signal);
   }
 
-  shutdown(reason = "Plugin stopped", options?: { deadlineAt?: number }): Promise<void> {
+  shutdown(reason = "Plugin stopped", options?: TransportShutdownOptions): Promise<void> {
     if (this.shutdownPromise) return this.shutdownPromise;
     this.closing = true;
     this.childRpc.notifyCapacity();
-    this.shutdownPromise = this.performShutdown(reason, options?.deadlineAt);
+    this.shutdownPromise = this.performShutdown(reason, options);
     return this.shutdownPromise;
   }
 
@@ -339,13 +340,21 @@ export class OutOfProcessTransport {
     for (const check of Array.from(this.inFlightWaiters)) check();
   }
 
-  private async performShutdown(reason: string, deadlineAt?: number): Promise<void> {
+  private async performShutdown(reason: string, options?: TransportShutdownOptions): Promise<void> {
     if (!this.proc) return;
+    const getDeadlineAt = () => {
+      const live = options?.getDeadlineAt?.();
+      const fixed = options?.deadlineAt;
+      if (live === undefined) return fixed;
+      if (fixed === undefined) return live;
+      return Math.min(live, fixed);
+    };
     await executeTransportShutdown({
       proc: this.proc,
       reason,
       gracefulKillTimeoutMs: this.gracefulKillTimeoutMs,
-      deadlineAt,
+      getDeadlineAt,
+      onDeadlineChange: options?.onDeadlineChange,
       crashCleanupPromise: this.crashCleanupPromise,
       processTracker: this.options.processTracker,
       outbound: this.outbound,
