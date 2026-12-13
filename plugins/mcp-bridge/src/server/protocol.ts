@@ -47,12 +47,20 @@ export interface McpCallScope extends McpToolExecutionContext {
   sessionId?: string;
 }
 
+export interface ResolvedLivePolicy {
+  projectPolicy?: McpPolicy | null;
+  agentPolicy?: McpPolicy | null;
+  deniedReason?: string;
+}
+
 export interface McpProtocolServerOptions {
   mcp: McpRegistryContract;
   /** Optional provider for org/project-scoped tools (e.g. project-bound downstream MCP servers). */
   resolveScopedTools?: (
     scope: McpCallScope,
   ) => McpToolRegistration[] | Promise<McpToolRegistration[]>;
+  /** Optional live policy reader invoked AFTER async tool lookup and right BEFORE execution. */
+  resolveLivePolicy?: (scope: McpCallScope) => ResolvedLivePolicy;
   serverVersion?: string;
   defaultTimeoutMs?: number;
   maxConcurrentCalls?: number;
@@ -63,6 +71,7 @@ export class McpProtocolServer {
   private readonly resolveScopedTools?: (
     scope: McpCallScope,
   ) => McpToolRegistration[] | Promise<McpToolRegistration[]>;
+  private readonly resolveLivePolicy?: (scope: McpCallScope) => ResolvedLivePolicy;
   private readonly serverVersion: string;
   private readonly defaultTimeoutMs: number;
   private readonly maxConcurrentCalls: number;
@@ -74,6 +83,7 @@ export class McpProtocolServer {
   constructor(options: McpProtocolServerOptions) {
     this.mcp = options.mcp;
     this.resolveScopedTools = options.resolveScopedTools;
+    this.resolveLivePolicy = options.resolveLivePolicy;
     this.serverVersion = options.serverVersion ?? "2.0.0";
     this.defaultTimeoutMs = options.defaultTimeoutMs ?? DEFAULT_TOOL_CALL_TIMEOUT_MS;
     this.maxConcurrentCalls = options.maxConcurrentCalls ?? 32;
@@ -253,15 +263,29 @@ export class McpProtocolServer {
     return scopedTools.find((t) => t.name === name);
   }
 
+  private resolveEffectivePolicy(scope: McpCallScope): ResolvedLivePolicy {
+    if (this.resolveLivePolicy) {
+      return this.resolveLivePolicy(scope);
+    }
+    return {
+      projectPolicy: scope.projectPolicy,
+      agentPolicy: scope.agentPolicy,
+    };
+  }
+
   private async handleToolsList(
     scope: McpCallScope,
   ): Promise<{ tools: Record<string, unknown>[] }> {
     const all = await this.listScopedDescriptors(scope);
+    const livePolicy = this.resolveEffectivePolicy(scope);
+    if (livePolicy.deniedReason) {
+      return { tools: [] };
+    }
     const allowed = all.filter(
       (tool) =>
         evaluateToolAccess(tool, {
-          projectPolicy: scope.projectPolicy,
-          agentPolicy: scope.agentPolicy,
+          projectPolicy: livePolicy.projectPolicy,
+          agentPolicy: livePolicy.agentPolicy,
           userRole: scope.userRole,
         }).allowed,
     );
@@ -356,9 +380,19 @@ export class McpProtocolServer {
       if (!tool) {
         return rpcError(id, JSONRPC_INVALID_PARAMS, `Unknown tool: ${toolName}`);
       }
+      // Re-read authoritative project & agent policies AFTER async tool lookup / handshake
+      // and right BEFORE tool.execute(), so mid-handshake revocations take effect immediately.
+      const livePolicy = this.resolveEffectivePolicy(scope);
+      if (livePolicy.deniedReason) {
+        return rpcError(
+          id,
+          JSONRPC_INVALID_PARAMS,
+          `Tool "${toolName}" is not permitted (${livePolicy.deniedReason})`,
+        );
+      }
       const decision = evaluateToolAccess(tool, {
-        projectPolicy: scope.projectPolicy,
-        agentPolicy: scope.agentPolicy,
+        projectPolicy: livePolicy.projectPolicy,
+        agentPolicy: livePolicy.agentPolicy,
         userRole: scope.userRole,
       });
       if (!decision.allowed) {

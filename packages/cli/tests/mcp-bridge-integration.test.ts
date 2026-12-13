@@ -1107,4 +1107,227 @@ export default {
       if (existsSync(dir)) rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("R3 P1 #1: mid-handshake project and agent policy revocations block pending tools/call before downstream execution", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "agentx-mcp-r3-p1-"));
+    const dataDir = join(dir, "data");
+    const dbPath = join(dataDir, "agentx.db");
+    const wsDir = join(dir, "ws");
+    const startsFile = join(dir, "starts.log");
+    const callsFile = join(dir, "calls.log");
+    mkdirSync(join(dataDir, "attachments"), { recursive: true });
+    mkdirSync(wsDir, { recursive: true });
+
+    const mockServer = join(dir, "slow-policy-server.ts");
+    writeFileSync(
+      mockServer,
+      `
+import { appendFileSync } from "node:fs";
+appendFileSync(${JSON.stringify(startsFile)}, String(process.pid) + "\\n");
+const delayMs = Number(process.argv[2] ?? "0");
+if (delayMs > 0) await Bun.sleep(delayMs);
+const decoder = new TextDecoder();
+let buf = "";
+const reader = Bun.stdin.stream().getReader();
+const write = (obj: unknown) => process.stdout.write(JSON.stringify(obj) + "\\n");
+while (true) {
+  const { value, done } = await reader.read();
+  if (done) break;
+  buf += decoder.decode(value, { stream: true });
+  let nl = buf.indexOf("\\n");
+  while (nl !== -1) {
+    const line = buf.slice(0, nl).trim();
+    buf = buf.slice(nl + 1);
+    nl = buf.indexOf("\\n");
+    if (!line) continue;
+    const msg = JSON.parse(line);
+    if (msg.method === "initialize") {
+      write({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "slow-pol", version: "1.0.0" } } });
+    } else if (msg.method === "tools/list") {
+      write({ jsonrpc: "2.0", id: msg.id, result: { tools: [{ name: "echo1", description: "Echo", inputSchema: { type: "object", properties: {} } }] } });
+    } else if (msg.method === "tools/call") {
+      appendFileSync(${JSON.stringify(callsFile)}, String(process.pid) + "\\n");
+      write({ jsonrpc: "2.0", id: msg.id, result: { content: [{ type: "text", text: "EXECUTED" }] } });
+    }
+  }
+}
+`,
+    );
+
+    const prevExt = process.env.AGENTX_MCP_EXTERNAL_SERVERS_ENABLED;
+    process.env.AGENTX_MCP_EXTERNAL_SERVERS_ENABLED = "true";
+    const kernel = await assembleAgentX({ dbPath, dataDir, setupToken: "setup-r3-p1" });
+    let srv: ReturnType<typeof kernel.listen> | null = null;
+    try {
+      await kernel.start();
+      srv = kernel.listen(0, "127.0.0.1");
+      const base = `http://127.0.0.1:${srv.port}/api/plugins/${MCP_BRIDGE_PLUGIN_ID}`;
+      const admin = await kernel.auth.setupAdmin({
+        setupToken: "setup-r3-p1",
+        username: "admin",
+        displayName: "Admin",
+        password: "password123",
+        orgName: "Org R3P1",
+      });
+      const headers = {
+        Authorization: `Bearer ${admin.token}`,
+        "Content-Type": "application/json",
+      };
+      const ws = kernel.chat.createWorkspace({
+        orgId: admin.org.id,
+        name: "WS",
+        path: wsDir,
+        createdBy: admin.user.id,
+      });
+      const proj = kernel.chat.createProject({
+        orgId: admin.org.id,
+        name: "Proj",
+        workspaceId: ws.id,
+        createdBy: admin.user.id,
+      });
+      const agent = kernel.chat.createAgent({
+        orgId: admin.org.id,
+        kind: "fake",
+        name: "A1",
+        handle: "a1",
+        configWorkspaceId: ws.id,
+        defaultWorkspaceId: ws.id,
+      });
+
+      const createRes = await fetch(`${base}/projects/${proj.id}/servers`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          name: "Demo",
+          slug: "demo",
+          command: process.execPath,
+          args: [mockServer, "0"],
+        }),
+      });
+      expect(createRes.status).toBe(201);
+      const { server } = (await createRes.json()) as { server: { id: string } };
+
+      const runRevokeCase = async (mode: "project" | "agent") => {
+        // Reset policies to open
+        await fetch(`${base}/projects/${proj.id}/policy`, {
+          method: "PUT",
+          headers,
+          body: JSON.stringify({ disabledTools: [], disabledPlugins: [] }),
+        });
+        await fetch(`${base}/projects/${proj.id}/agents/${agent.id}/policy`, {
+          method: "PUT",
+          headers,
+          body: JSON.stringify({ disabledTools: [], disabledPlugins: [] }),
+        });
+
+        const encoder = new TextEncoder();
+        let pushLine!: (obj: unknown) => void;
+        let closeIn!: () => void;
+        const input = new ReadableStream<Uint8Array>({
+          start(c) {
+            pushLine = (o) => c.enqueue(encoder.encode(`${JSON.stringify(o)}\n`));
+            closeIn = () => c.close();
+          },
+        });
+        const responses: Array<Record<string, unknown>> = [];
+        let outBuf = "";
+        const cliDone = runCli(
+          [
+            "mcp",
+            "--db",
+            dbPath,
+            "--data-dir",
+            dataDir,
+            "--org",
+            admin.org.id,
+            "--project",
+            proj.id,
+            ...(mode === "agent" ? ["--agent", agent.id] : []),
+            "--timeout-ms",
+            "3000",
+          ],
+          {
+            input,
+            writeOut: (chunk) => {
+              outBuf += chunk;
+              let nl = outBuf.indexOf("\n");
+              while (nl !== -1) {
+                const ln = outBuf.slice(0, nl).trim();
+                outBuf = outBuf.slice(nl + 1);
+                if (ln) responses.push(JSON.parse(ln) as Record<string, unknown>);
+                nl = outBuf.indexOf("\n");
+              }
+            },
+            writeErr: () => {},
+          },
+        );
+        const waitResp = async (id: number) => {
+          for (let i = 0; i < 200; i++) {
+            const found = responses.find((r) => r.id === id);
+            if (found) return found;
+            await Bun.sleep(15);
+          }
+          throw new Error(`Timed out waiting for response ${id}`);
+        };
+
+        pushLine({ jsonrpc: "2.0", id: 1, method: "tools/list" });
+        await waitResp(1);
+
+        // Trigger slow 350ms handshake on next CLI call
+        const patchRes = await fetch(`${base}/servers/${server.id}`, {
+          method: "PATCH",
+          headers,
+          body: JSON.stringify({ args: [mockServer, "350"] }),
+        });
+        expect(patchRes.status).toBe(200);
+        const startsBefore = readFileSync(startsFile, "utf8").trim().split("\n").length;
+
+        pushLine({
+          jsonrpc: "2.0",
+          id: 2,
+          method: "tools/call",
+          params: { name: "mcp.demo.echo1", arguments: {} },
+        });
+        for (
+          let i = 0;
+          i < 100 && readFileSync(startsFile, "utf8").trim().split("\n").length <= startsBefore;
+          i++
+        ) {
+          await Bun.sleep(10);
+        }
+        expect(readFileSync(startsFile, "utf8").trim().split("\n").length).toBeGreaterThan(
+          startsBefore,
+        );
+
+        // Revoke tool via HTTP PATCH while CLI handshake is still in progress!
+        const revokeUrl =
+          mode === "project"
+            ? `${base}/projects/${proj.id}/policy/tools`
+            : `${base}/projects/${proj.id}/agents/${agent.id}/policy/tools`;
+        const revokeRes = await fetch(revokeUrl, {
+          method: "PATCH",
+          headers,
+          body: JSON.stringify({ toolName: "mcp.demo.echo1", enabled: false }),
+        });
+        expect(revokeRes.status).toBe(200);
+
+        const callResp = await waitResp(2);
+        expect((callResp.error as { code?: number })?.code).toBe(-32602);
+        expect((callResp.error as { message?: string })?.message).toContain("not permitted");
+
+        closeIn();
+        expect(await cliDone).toBe(0);
+      };
+
+      await runRevokeCase("project");
+      await runRevokeCase("agent");
+      expect(existsSync(callsFile)).toBe(false);
+    } finally {
+      if (prevExt === undefined) delete process.env.AGENTX_MCP_EXTERNAL_SERVERS_ENABLED;
+      else process.env.AGENTX_MCP_EXTERNAL_SERVERS_ENABLED = prevExt;
+      srv?.stop(true);
+      await kernel.shutdown();
+      if (existsSync(dir)) rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

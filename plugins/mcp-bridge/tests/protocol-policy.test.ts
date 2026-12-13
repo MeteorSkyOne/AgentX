@@ -510,4 +510,71 @@ describe("serveMcpStdio concurrent NDJSON transport", () => {
       }
     }
   });
+
+  test("R3 P1 #1: re-evaluates live project and agent policies AFTER async tool lookup and blocks execution on mid-handshake revocation", async () => {
+    let executed = 0;
+    const tool: McpToolRegistration = {
+      name: "mcp.demo.echo1",
+      pluginId: "mcp-bridge:demo",
+      description: "Downstream echo",
+      inputJsonSchema: { type: "object" },
+      execute: async () => {
+        executed++;
+        return "should-not-run";
+      },
+    };
+    let liveProjectDisabled: string[] = [];
+    let liveAgentDisabled: string[] = [];
+    let releaseLookup!: () => void;
+
+    const server = new McpProtocolServer({
+      mcp: createFakeMcpRegistry([]),
+      resolveScopedTools: async () => {
+        await new Promise<void>((r) => {
+          releaseLookup = r;
+        });
+        return [tool];
+      },
+      resolveLivePolicy: () => ({
+        projectPolicy: { disabledTools: [...liveProjectDisabled], disabledPlugins: [] },
+        agentPolicy: { disabledTools: [...liveAgentDisabled], disabledPlugins: [] },
+      }),
+    });
+
+    // 1. Revoked by project policy mid-lookup
+    const p1 = server.handleMessage(
+      { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "mcp.demo.echo1" } },
+      {
+        orgId: "org_1",
+        projectId: "prj_1",
+        projectPolicy: { disabledTools: [], disabledPlugins: [] },
+      },
+    );
+    await Bun.sleep(10);
+    liveProjectDisabled = ["mcp.demo.echo1"];
+    releaseLookup();
+    const r1 = await p1;
+    expect(r1?.error?.code).toBe(JSONRPC_INVALID_PARAMS);
+    expect(r1?.error?.message).toContain("disabled_by_project_policy");
+    expect(executed).toBe(0);
+
+    // 2. Revoked by agent policy mid-lookup
+    liveProjectDisabled = [];
+    const p2 = server.handleMessage(
+      { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "mcp.demo.echo1" } },
+      {
+        orgId: "org_1",
+        projectId: "prj_1",
+        agentId: "agt_1",
+        agentPolicy: { disabledTools: [], disabledPlugins: [] },
+      },
+    );
+    await Bun.sleep(10);
+    liveAgentDisabled = ["mcp.demo.echo1"];
+    releaseLookup();
+    const r2 = await p2;
+    expect(r2?.error?.code).toBe(JSONRPC_INVALID_PARAMS);
+    expect(r2?.error?.message).toContain("disabled_by_agent_policy");
+    expect(executed).toBe(0);
+  });
 });

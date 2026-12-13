@@ -118,6 +118,20 @@ export function createMcpBridgePlugin(options: McpBridgePluginOptions = {}) {
       const protocol = new McpProtocolServer({
         mcp,
         resolveScopedTools: (scope) => downstream.resolveToolsForScopeAsync(scope),
+        resolveLivePolicy: (scope) => {
+          const projectPolicy =
+            scope.orgId && scope.projectId
+              ? store.getProjectPolicy(scope.orgId, scope.projectId)
+              : scope.projectPolicy;
+          if (!scope.agentId) {
+            return { projectPolicy, agentPolicy: scope.agentPolicy };
+          }
+          const agent = chat.getAgent?.(scope.agentId) ?? null;
+          if (!agent || (scope.orgId && agent.orgId !== scope.orgId)) {
+            return { projectPolicy, agentPolicy: null, deniedReason: "agent_not_found" };
+          }
+          return { projectPolicy, agentPolicy: agent.mcpConfig };
+        },
         defaultTimeoutMs: options.defaultCallTimeoutMs,
         maxConcurrentCalls: options.maxConcurrentCalls,
       });
