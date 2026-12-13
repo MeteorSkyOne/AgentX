@@ -132,22 +132,20 @@ export function bindInFlightUnwindingScope(
   deadlineAt: number | undefined,
   cascadeGuard?: CascadeStopGuard,
 ): PluginScope | undefined {
-  const canTouchRunningScope =
-    !cascadeGuard ||
-    (record.scope === cascadeGuard.expectedScope &&
-      record.runningOpTail !== undefined &&
-      record.runningOpTail === record.opQueue);
+  const canTouchRunningScope = !cascadeGuard || record.scope === cascadeGuard.expectedScope;
   if (!canTouchRunningScope) return undefined;
 
   let unwindingScope: PluginScope | undefined;
-  if (record.activeFault && record.activeFaultTail === record.opQueue) {
+  if (record.activeFault && (Boolean(cascadeGuard) || record.activeFaultTail === record.opQueue)) {
     record.scope.tightenShutdownDeadline(deadlineAt);
     unwindingScope = record.scope;
   }
-  if (record.scope.getState() === "starting" && !record.stopRequestedDuringStart) {
-    record.stopRequestedDuringStart = true;
+  if (record.scope.getState() === "starting") {
     record.scope.tightenShutdownDeadline(deadlineAt);
-    void record.scope.quiesce({ timeoutMs: options.quiesceTimeoutMs, deadlineAt });
+    if (!record.stopRequestedDuringStart) {
+      record.stopRequestedDuringStart = true;
+      void record.scope.quiesce({ timeoutMs: options.quiesceTimeoutMs, deadlineAt });
+    }
     unwindingScope = record.scope;
   }
   return unwindingScope;

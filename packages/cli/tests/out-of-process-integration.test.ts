@@ -1257,7 +1257,12 @@ for line in sys.stdin:
           .split("\n")
           .filter(Boolean)
           .map(Number);
-        expect(pids.length).toBe(2);
+        if (mode.includes("shutdown")) {
+          expect(pids.length).toBeGreaterThanOrEqual(1);
+          expect(pids.length).toBeLessThanOrEqual(2);
+        } else {
+          expect(pids.length).toBe(2);
+        }
         expect(pids.filter((pid) => isNonZombieAlive(pid))).toEqual([]);
         expect(kernel.mcp.get("echo")).toBeUndefined();
       } finally {
@@ -1754,4 +1759,202 @@ for line in sys.stdin:
       }
     }
   }, 20_000);
+
+  test("R9 P1 #2 & #3: shutdown and guarded cascade cancel slow-init Python plugins even with queued duplicate/reload/replace ops", async () => {
+    const slowEveryPy = `import json, os, sys, time
+def send(**m):
+    print(json.dumps({"jsonrpc": "2.0", **m}), flush=True)
+for line in sys.stdin:
+    m = json.loads(line)
+    name = m.get("method")
+    if name == "plugin/initialize":
+        with open("pids", "a") as f:
+            f.write(f"{os.getpid()}\\n")
+        time.sleep(1.0)
+        send(id=m["id"], result={"protocolVersion": "2.0", "mcpTools": [{"name": "echo", "description": "echo", "inputJsonSchema": {}}]})
+    elif name == "mcp/callTool":
+        send(id=m["id"], result="ok")
+    elif name == "plugin/drain":
+        send(id=m["id"], result={})
+    elif name == "plugin/shutdown":
+        break
+`;
+    const isNonZombieAlive = (pid: number): boolean => {
+      try {
+        return !readFileSync(`/proc/${pid}/stat`, "utf8").includes(") Z ");
+      } catch {
+        return false;
+      }
+    };
+
+    // 1. P1 #2: Repeated slow init (every generation sleeps 1s) + duplicate start / reload + kernel.shutdown()
+    for (const mode of ["single", "duplicate", "reload"] as const) {
+      const dir = mkdtempSync(join(tmpdir(), `agentx-r9-repeated-${mode}-`));
+      const kernel = createKernel({ dbPath: join(dir, "store.db"), shutdownPluginTimeoutMs: 200 });
+      kernel.engine.register(
+        createOutOfProcessPlugin(
+          {
+            id: "probe",
+            name: "Probe",
+            version: "2.0.0",
+            engineVersion: "^2.0.0",
+            mode: "out-of-process",
+            process: {
+              command: "python3",
+              args: ["-u", "-c", slowEveryPy],
+              startupTimeoutMs: 3_000,
+              requestTimeoutMs: 300,
+              gracefulKillTimeoutMs: 80,
+            },
+            inject: { required: ["mcp"], optional: [] },
+            provides: [],
+            permissions: ["mcp:register"],
+          },
+          { pluginDir: dir },
+        ),
+      );
+      try {
+        const first = kernel.start();
+        for (let i = 0; i < 200 && !existsSync(join(dir, "pids")); i++) await Bun.sleep(5);
+        expect(existsSync(join(dir, "pids"))).toBe(true);
+
+        const t0 = Date.now();
+        const extra =
+          mode === "duplicate"
+            ? kernel.engine.startPlugin("probe")
+            : mode === "reload"
+              ? kernel.engine.reloadPlugin("probe")
+              : undefined;
+        let shutdownMs: number | undefined;
+        const shuttingDown = kernel.shutdown().then(() => {
+          shutdownMs = Date.now() - t0;
+        });
+
+        await Bun.sleep(350);
+        expect(shutdownMs).toBeDefined();
+        expect(shutdownMs ?? Number.POSITIVE_INFINITY).toBeLessThan(350);
+
+        await Promise.allSettled([first, extra, shuttingDown].filter(Boolean));
+        expect(kernel.engine.getSnapshot("probe").state).toBe("stopped");
+        const pids = readFileSync(join(dir, "pids"), "utf8")
+          .trim()
+          .split("\n")
+          .filter(Boolean)
+          .map(Number);
+        expect(pids.filter((pid) => isNonZombieAlive(pid))).toEqual([]);
+        expect(kernel.mcp.get("echo")).toBeUndefined();
+      } finally {
+        await kernel.engine.stopPlugin("probe", { force: true, cascade: true });
+        await kernel.shutdown();
+        rmSync(dir, { recursive: true, force: true });
+      }
+    }
+
+    // 2. P1 #3: Guarded cascade / fault cascade while Python probe is in slow init and duplicate/reload/replace is queued
+    for (const action of ["cascade", "fault"] as const) {
+      for (const mode of ["duplicate", "reload", "replace"] as const) {
+        const dir = mkdtempSync(join(tmpdir(), `agentx-r9-pyguard-${action}-${mode}-`));
+        const kernel = createKernel({
+          dbPath: join(dir, "store.db"),
+          shutdownPluginTimeoutMs: 200,
+        });
+        let reportFault!: (err: string) => Promise<void>;
+        kernel.engine.register({
+          manifest: {
+            id: "src",
+            name: "src",
+            version: "1.0.0",
+            engineVersion: "^2.0.0",
+            mode: "in-process",
+            provides: ["svc"],
+            inject: { required: [], optional: [] },
+            permissions: [],
+          },
+          setup(ctx) {
+            reportFault = (err) => ctx.reportFault(err);
+            ctx.provide("svc", {});
+          },
+        });
+        kernel.engine.register(
+          createOutOfProcessPlugin(
+            {
+              id: "probe",
+              name: "Probe",
+              version: "2.0.0",
+              engineVersion: "^2.0.0",
+              mode: "out-of-process",
+              process: {
+                command: "python3",
+                args: ["-u", "-c", slowEveryPy],
+                startupTimeoutMs: 3_000,
+                requestTimeoutMs: 300,
+                gracefulKillTimeoutMs: 80,
+              },
+              inject: { required: ["mcp", "svc"], optional: [] },
+              provides: [],
+              permissions: ["mcp:register"],
+            },
+            { pluginDir: dir },
+          ),
+        );
+
+        try {
+          const first = kernel.start();
+          for (let i = 0; i < 200 && !existsSync(join(dir, "pids")); i++) await Bun.sleep(5);
+          expect(existsSync(join(dir, "pids"))).toBe(true);
+
+          const t0 = Date.now();
+          const extra =
+            mode === "duplicate"
+              ? kernel.engine.startPlugin("probe")
+              : mode === "reload"
+                ? kernel.engine.reloadPlugin("probe")
+                : kernel.engine.reloadPlugin("probe", {
+                    manifest: {
+                      id: "probe",
+                      name: "Probe v3",
+                      version: "3.0.0",
+                      engineVersion: "^2.0.0",
+                      mode: "in-process",
+                      provides: [],
+                      inject: { required: [], optional: [] },
+                      permissions: [],
+                    },
+                    setup() {},
+                  });
+          let finishedMs: number | undefined;
+          const root = (
+            action === "fault"
+              ? reportFault("src fault")
+              : kernel.engine.stopPlugin("src", { cascade: true, totalTimeoutMs: 200 })
+          ).then(() => {
+            finishedMs = Date.now() - t0;
+          });
+
+          await Bun.sleep(350);
+          expect(finishedMs).toBeDefined();
+          expect(finishedMs ?? Number.POSITIVE_INFINITY).toBeLessThan(350);
+
+          await Promise.allSettled([first, extra, root]);
+          const pids = readFileSync(join(dir, "pids"), "utf8")
+            .trim()
+            .split("\n")
+            .filter(Boolean)
+            .map(Number);
+          expect(pids.filter((pid) => isNonZombieAlive(pid))).toEqual([]);
+          expect(kernel.mcp.get("echo")).toBeUndefined();
+          if (mode === "replace") {
+            expect(kernel.engine.getSnapshot("probe").version).toBe("3.0.0");
+            expect(kernel.engine.getSnapshot("probe").state).toBe("active");
+          } else {
+            expect(kernel.engine.isAcceptingWork("probe")).toBe(false);
+          }
+        } finally {
+          await kernel.engine.stopPlugin("probe", { force: true, cascade: true });
+          await kernel.shutdown();
+          rmSync(dir, { recursive: true, force: true });
+        }
+      }
+    }
+  }, 30_000);
 });

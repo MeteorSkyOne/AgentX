@@ -1202,8 +1202,14 @@ describe("PluginEngine lifecycle & topology", () => {
         const settled = await Promise.allSettled([first, extra, restart, last].filter(Boolean));
         expect(settled.every((r) => r.status === "fulfilled")).toBe(true);
         expect(engine.getSnapshot("probe").state).toBe("stopped");
-        expect(gen).toBe(2);
-        expect(trace).toEqual(["setup1", "dispose1", "setup2", "dispose2"]);
+        if (mode.includes("shutdown")) {
+          // shutdownAll() is active when queued restart runs, so doomed gen-2 setup is skipped.
+          expect(gen).toBe(1);
+          expect(trace).toEqual(["setup1", "dispose1"]);
+        } else {
+          expect(gen).toBe(2);
+          expect(trace).toEqual(["setup1", "dispose1", "setup2", "dispose2"]);
+        }
       } finally {
         await engine.shutdownAll();
       }
@@ -1691,5 +1697,133 @@ describe("PluginEngine lifecycle & topology", () => {
     expect(engine.getSnapshot("probe").state).toBe("active");
     await engine.shutdownAll();
     expect(engine.getSnapshot("probe").state).toBe("stopped");
+  });
+
+  test("R9 P1 #2 & #3: shutdownAll() skips queued starts/reloads and guarded cascade cancels in-flight setup while preserving decoupled replacements", async () => {
+    // 1. P1 #2: Every generation waits on ctx.signal; shutdownAll() must complete without hanging
+    //    even across duplicate start, reload, same-tick start+shutdown, reload-first, and twice.
+    for (const mode of [
+      "single",
+      "duplicate",
+      "reload",
+      "same-tick",
+      "reload-first",
+      "twice",
+    ] as const) {
+      const engine = new PluginEngine({ logger: silentLogger });
+      const entered = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      const signals: AbortSignal[] = [];
+
+      engine.register(
+        makePlugin({ id: "p", version: "1.0.0" }, async (ctx) => {
+          signals.push(ctx.signal);
+          entered.resolve();
+          if (!ctx.signal.aborted) {
+            await Promise.race([
+              release.promise,
+              new Promise<void>((resolve) => {
+                ctx.signal.addEventListener("abort", () => resolve(), { once: true });
+              }),
+            ]);
+          }
+        }),
+      );
+
+      const ops: Promise<unknown>[] = [engine.startPlugin("p")];
+      if (mode !== "same-tick") await entered.promise;
+      if (mode === "duplicate" || mode === "twice") ops.push(engine.startPlugin("p"));
+      if (mode === "reload" || mode === "twice") ops.push(engine.reloadPlugin("p"));
+      if (mode === "reload-first") {
+        ops.push(
+          engine.reloadPlugin(
+            "p",
+            makePlugin({ id: "p", version: "2.0.0" }, () => {}),
+          ),
+        );
+      }
+      const shutdown = engine.shutdownAll({ totalTimeoutMs: 100 });
+      const outcome = await Promise.race([
+        shutdown.then(() => "done"),
+        Bun.sleep(400).then(() => "timeout"),
+      ]);
+      release.resolve();
+      await Promise.allSettled([...ops, shutdown]);
+
+      expect(outcome).toBe("done");
+      expect(signals.every((s) => s.aborted)).toBe(true);
+      expect(engine.getSnapshot("p").state).toBe("stopped");
+    }
+
+    // 2. P1 #3: Guarded cascade and fault cascade cancel in-flight setup even when duplicate start,
+    //    same-manifest reload, or decoupled replacement reload is queued behind it.
+    for (const action of ["cascade", "fault"] as const) {
+      for (const mode of ["single", "duplicate", "reload", "replace"] as const) {
+        const engine = new PluginEngine({ logger: silentLogger });
+        const entered = Promise.withResolvers<void>();
+        const release = Promise.withResolvers<void>();
+        let reportFault!: (err: string) => Promise<void>;
+        let v1Signal!: AbortSignal;
+
+        engine.register(
+          makePlugin({ id: "src", provides: ["svc"] }, (ctx) => {
+            reportFault = (err) => ctx.reportFault(err);
+            ctx.provide("svc", {});
+          }),
+        );
+        engine.register(
+          makePlugin(
+            { id: "p", version: "1.0.0", inject: { required: ["svc"], optional: [] } },
+            async (ctx) => {
+              v1Signal = ctx.signal;
+              entered.resolve();
+              await Promise.race([
+                release.promise,
+                new Promise<void>((resolve) => {
+                  ctx.signal.addEventListener("abort", () => resolve(), { once: true });
+                }),
+              ]);
+            },
+          ),
+        );
+
+        await engine.startPlugin("src");
+        const first = engine.startPlugin("p");
+        await entered.promise;
+
+        const extra =
+          mode === "duplicate"
+            ? engine.startPlugin("p")
+            : mode === "reload"
+              ? engine.reloadPlugin("p")
+              : mode === "replace"
+                ? engine.reloadPlugin(
+                    "p",
+                    makePlugin({ id: "p", version: "2.0.0" }, () => {}),
+                  )
+                : undefined;
+        const root =
+          action === "cascade"
+            ? engine.stopPlugin("src", { cascade: true, totalTimeoutMs: 100 })
+            : reportFault("src fault");
+
+        const outcome = await Promise.race([
+          root.then(() => "done"),
+          Bun.sleep(400).then(() => "timeout"),
+        ]);
+        release.resolve();
+        await Promise.allSettled([root, first, extra].filter(Boolean));
+
+        expect(outcome).toBe("done");
+        expect(v1Signal.aborted).toBe(true);
+        if (mode === "replace") {
+          expect(engine.getSnapshot("p").version).toBe("2.0.0");
+          expect(engine.getSnapshot("p").state).toBe("active");
+        } else {
+          expect(engine.isAcceptingWork("p")).toBe(false);
+        }
+        await engine.shutdownAll({ force: true });
+      }
+    }
   });
 });

@@ -304,6 +304,10 @@ export class PluginEngine {
     const pluginId = record.definition.manifest.id;
     const currentState = record.scope.getState();
     if (currentState === "active") return;
+    if (this.activeShutdowns > 0) {
+      if (currentState === "registered") await this.transitionState(record, "stopped");
+      return;
+    }
 
     // Fresh scope per activation so stale async callbacks from older generations cannot pollute.
     const scope = new PluginScope(pluginId, this.logger);
