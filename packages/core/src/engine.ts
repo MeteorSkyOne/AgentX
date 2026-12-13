@@ -8,6 +8,7 @@ import {
   type CascadeStopGuard,
   createStopEntry,
   defaultLogger,
+  enqueuePluginOp,
   isCascadeGuardValid,
   isStopStronger,
   type RegisteredPlugin,
@@ -27,6 +28,7 @@ import {
   finishStopEntry,
   getCoalescableTailStop,
   preparePluginsForShutdown,
+  ScopeRetirementTracker,
   upgradePendingForceCascade,
 } from "./engine-stop.ts";
 import { PluginError } from "./errors.ts";
@@ -57,6 +59,7 @@ export class PluginEngine {
   private readonly logger: Logger;
   private readonly configReader: ConfigReader;
   private readonly plugins = new Map<string, RegisteredPlugin>();
+  private readonly retiredScopes = new ScopeRetirementTracker();
   private activeShutdowns = 0;
   private shutdownGeneration = 0;
   private activeShutdownDeadlineAt: number | undefined;
@@ -296,24 +299,7 @@ export class PluginEngine {
   }
 
   private enqueueOp<T>(record: RegisteredPlugin, fn: () => Promise<T>): Promise<T> {
-    let tail!: Promise<void>;
-    const run = async (): Promise<T> => {
-      record.runningOpTail = tail;
-      try {
-        return await fn();
-      } finally {
-        if (record.runningOpTail === tail) {
-          record.runningOpTail = undefined;
-        }
-      }
-    };
-    const result = record.opQueue.then(run, run);
-    tail = result.then(
-      () => undefined,
-      () => undefined,
-    );
-    record.opQueue = tail;
-    return result;
+    return enqueuePluginOp(record, fn);
   }
 
   private async doStartPlugin(
@@ -334,9 +320,10 @@ export class PluginEngine {
       return;
     }
 
-    // Fresh scope per activation so stale async callbacks from older generations cannot pollute.
+    const previousScope = record.scope;
     const scope = new PluginScope(pluginId, this.logger);
     record.scope = scope;
+    this.retiredScopes.notifyRetired(previousScope);
     record.stopRequestedDuringStart = false;
 
     try {
@@ -411,7 +398,10 @@ export class PluginEngine {
       }
       return { promise: this.stopPlugin(depId, options) };
     }
-    return this.stopPluginInternal(depId, options, guard);
+    const stop = this.stopPluginInternal(depId, options, guard);
+    return stop.entry?.cascadeGuard === guard
+      ? this.retiredScopes.raceWithRetirement(guard.expectedScope, stop)
+      : stop;
   }
 
   private doStopPlugin(record: RegisteredPlugin, entry: ActiveStopEntry): Promise<void> {
@@ -432,9 +422,8 @@ export class PluginEngine {
 
   private requirePlugin(pluginId: string): RegisteredPlugin {
     const record = this.plugins.get(pluginId);
-    if (!record) {
+    if (!record)
       throw new PluginError("PLUGIN_NOT_FOUND", `Plugin "${pluginId}" is not registered`, pluginId);
-    }
     return record;
   }
 

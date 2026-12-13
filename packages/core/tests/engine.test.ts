@@ -2142,4 +2142,75 @@ describe("PluginEngine lifecycle & topology", () => {
       expect(engine.getSnapshot("p").state).toBe("stopped");
     }
   });
+
+  test("R10 P2 #1: guarded cascade and fault cascade release upstream once old scope is retired by decoupled slow-init replacement", async () => {
+    for (const action of ["cascade", "fault"] as const) {
+      const engine = new PluginEngine({ logger: silentLogger });
+      const enteredV1 = Promise.withResolvers<void>();
+      const enteredV2 = Promise.withResolvers<void>();
+      const releaseV2 = Promise.withResolvers<void>();
+      let reportFault!: (err: string) => Promise<void>;
+      let v1Signal!: AbortSignal;
+      let v2Signal: AbortSignal | undefined;
+
+      engine.register(
+        makePlugin({ id: "src", provides: ["svc"] }, (ctx) => {
+          reportFault = (err) => ctx.reportFault(err);
+          ctx.provide("svc", {});
+        }),
+      );
+      engine.register(
+        makePlugin(
+          { id: "p", version: "1.0.0", inject: { required: ["svc"], optional: [] } },
+          async (ctx) => {
+            v1Signal = ctx.signal;
+            enteredV1.resolve();
+            await new Promise<void>((resolve) => {
+              ctx.signal.addEventListener("abort", () => resolve(), { once: true });
+            });
+          },
+        ),
+      );
+
+      await engine.startPlugin("src");
+      const first = engine.startPlugin("p");
+      await enteredV1.promise;
+
+      const replace = engine.reloadPlugin(
+        "p",
+        makePlugin({ id: "p", version: "2.0.0" }, async (ctx) => {
+          v2Signal = ctx.signal;
+          enteredV2.resolve();
+          await releaseV2.promise;
+        }),
+      );
+
+      const t0 = Date.now();
+      const root =
+        action === "cascade"
+          ? engine.stopPlugin("src", { cascade: true, totalTimeoutMs: 100 })
+          : reportFault("src fault");
+
+      const outcome = await Promise.race([
+        root.then(() => "done"),
+        Bun.sleep(350).then(() => "timeout"),
+      ]);
+      const upstreamMs = Date.now() - t0;
+
+      expect(outcome).toBe("done");
+      expect(upstreamMs).toBeLessThan(250);
+      expect(v1Signal.aborted).toBe(true);
+      await enteredV2.promise;
+      expect(v2Signal?.aborted).toBe(false);
+      expect(engine.isAcceptingWork("src")).toBe(false);
+      expect(engine.getSnapshot("src").state).toBe(action === "cascade" ? "stopped" : "failed");
+
+      releaseV2.resolve();
+      const settled = await Promise.allSettled([first, replace, root]);
+      expect(settled.every((r) => r.status === "fulfilled")).toBe(true);
+      expect(engine.getSnapshot("p").version).toBe("2.0.0");
+      expect(engine.getSnapshot("p").state).toBe("active");
+      await engine.shutdownAll({ force: true });
+    }
+  });
 });

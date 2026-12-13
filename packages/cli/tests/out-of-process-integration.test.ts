@@ -2214,4 +2214,147 @@ for line in sys.stdin:
       }
     }
   }, 30_000);
+
+  test("R10 P2 #1: upstream cascade/fault finishes promptly when slow-init Python v1 is replaced by decoupled slow-init Python v2", async () => {
+    const isNonZombieAlive = (pid: number): boolean => {
+      try {
+        return !readFileSync(`/proc/${pid}/stat`, "utf8").includes(") Z ");
+      } catch {
+        return false;
+      }
+    };
+    const alwaysSlowPy = `import json, os, sys, time
+def send(**m):
+    print(json.dumps({"jsonrpc": "2.0", **m}), flush=True)
+for line in sys.stdin:
+    msg = json.loads(line)
+    method = msg.get("method")
+    if method == "plugin/initialize":
+        with open("pids", "a") as f:
+            f.write(str(os.getpid()) + "\\n")
+        time.sleep(0.8)
+        send(id=msg["id"], result={"protocolVersion": "2.0", "mcpTools": [{"name": "echo", "description": "echo", "inputJsonSchema": {}}]})
+    elif method == "mcp/callTool":
+        send(id=msg["id"], result="ok")
+    elif method == "plugin/drain":
+        send(id=msg["id"], result={})
+    elif method == "plugin/shutdown":
+        break
+`;
+
+    for (const action of ["cascade", "fault"] as const) {
+      const dir = mkdtempSync(join(tmpdir(), "agentx-r10-replace-py-"));
+      const kernel = createKernel({
+        dbPath: join(dir, "store.db"),
+        shutdownPluginTimeoutMs: 200,
+      });
+      let reportFault!: (err: string) => Promise<void>;
+      kernel.engine.register({
+        manifest: {
+          id: "src",
+          name: "Source",
+          version: "1.0.0",
+          engineVersion: "^2.0.0",
+          mode: "in-process",
+          provides: ["svc"],
+          inject: { required: [], optional: [] },
+          permissions: [],
+        },
+        setup(ctx) {
+          reportFault = (err) => ctx.reportFault(err);
+          ctx.provide("svc", {});
+        },
+      });
+      kernel.engine.register(
+        createOutOfProcessPlugin(
+          {
+            id: "probe",
+            name: "Probe",
+            version: "1.0.0",
+            engineVersion: "^2.0.0",
+            mode: "out-of-process",
+            process: {
+              command: "python3",
+              args: ["-u", "-c", alwaysSlowPy],
+              startupTimeoutMs: 3_000,
+              requestTimeoutMs: 300,
+              gracefulKillTimeoutMs: 80,
+            },
+            provides: [],
+            inject: { required: ["mcp", "svc"], optional: [] },
+            permissions: ["mcp:register"],
+          },
+          { pluginDir: dir },
+        ),
+      );
+
+      try {
+        const first = kernel.start();
+        for (let i = 0; i < 200 && !existsSync(join(dir, "pids")); i++) {
+          await Bun.sleep(5);
+        }
+        const v1Pid = Number(readFileSync(join(dir, "pids"), "utf8").trim());
+        expect(v1Pid).toBeGreaterThan(0);
+
+        const t0 = Date.now();
+        const replace = kernel.engine.reloadPlugin(
+          "probe",
+          createOutOfProcessPlugin(
+            {
+              id: "probe",
+              name: "Probe",
+              version: "2.0.0",
+              engineVersion: "^2.0.0",
+              mode: "out-of-process",
+              process: {
+                command: "python3",
+                args: ["-u", "-c", alwaysSlowPy],
+                startupTimeoutMs: 3_000,
+                requestTimeoutMs: 300,
+                gracefulKillTimeoutMs: 80,
+              },
+              provides: [],
+              inject: { required: ["mcp"], optional: [] },
+              permissions: ["mcp:register"],
+            },
+            { pluginDir: dir },
+          ),
+        );
+        let upstreamMs: number | undefined;
+        const root = (
+          action === "cascade"
+            ? kernel.engine.stopPlugin("src", { cascade: true, totalTimeoutMs: 200 })
+            : reportFault("src fault")
+        ).then(() => {
+          upstreamMs = Date.now() - t0;
+        });
+
+        await Bun.sleep(350);
+        expect(upstreamMs).toBeDefined();
+        expect(upstreamMs ?? Number.POSITIVE_INFINITY).toBeLessThan(350);
+        expect(isNonZombieAlive(v1Pid)).toBe(false);
+
+        const settled = await Promise.allSettled([first, replace, root]);
+        expect(settled.every((r) => r.status === "fulfilled")).toBe(true);
+        const pids = readFileSync(join(dir, "pids"), "utf8")
+          .trim()
+          .split("\n")
+          .filter(Boolean)
+          .map(Number);
+        expect(pids.length).toBe(2);
+        const alive = pids.filter(isNonZombieAlive);
+        expect(alive.length).toBe(1);
+        expect(alive[0]).not.toBe(v1Pid);
+        expect(kernel.engine.getSnapshot("probe").version).toBe("2.0.0");
+        expect(kernel.engine.getSnapshot("probe").state).toBe("active");
+        const tool = kernel.mcp.get("echo");
+        expect(tool).toBeDefined();
+        expect(await tool?.execute({})).toBe("ok");
+      } finally {
+        await kernel.engine.stopPlugin("probe", { force: true, cascade: true });
+        await kernel.shutdown();
+        rmSync(dir, { recursive: true, force: true });
+      }
+    }
+  }, 20_000);
 });

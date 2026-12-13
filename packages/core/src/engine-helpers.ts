@@ -350,6 +350,25 @@ export function findCancelingQueuedStop(
   return undefined;
 }
 
+export function enqueuePluginOp<T>(record: RegisteredPlugin, fn: () => Promise<T>): Promise<T> {
+  let tail!: Promise<void>;
+  const run = async (): Promise<T> => {
+    record.runningOpTail = tail;
+    try {
+      return await fn();
+    } finally {
+      if (record.runningOpTail === tail) record.runningOpTail = undefined;
+    }
+  };
+  const result = record.opQueue.then(run, run);
+  tail = result.then(
+    () => undefined,
+    () => undefined,
+  );
+  record.opQueue = tail;
+  return result;
+}
+
 export function resolveStopEntryDeadline(entry: ActiveStopEntry): number | undefined {
   return resolveMinDeadline(resolveDeadlineAt(entry.options), entry.pendingDeadlineAt);
 }

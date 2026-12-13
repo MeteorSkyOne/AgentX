@@ -16,6 +16,37 @@ import type { PluginScope } from "./scope.ts";
 import type { ServiceRegistry } from "./services.ts";
 import type { Logger, StopPluginOptions } from "./types.ts";
 
+export class ScopeRetirementTracker {
+  private readonly waiters = new WeakMap<PluginScope, Set<() => void>>();
+
+  notifyRetired(scope: PluginScope): void {
+    const listeners = this.waiters.get(scope);
+    if (!listeners) return;
+    this.waiters.delete(scope);
+    for (const resolve of listeners) resolve();
+  }
+
+  raceWithRetirement(
+    scope: PluginScope,
+    stop: { promise: Promise<void>; entry?: ActiveStopEntry },
+  ): { promise: Promise<void>; entry?: ActiveStopEntry } {
+    const retired = Promise.withResolvers<void>();
+    let listeners = this.waiters.get(scope);
+    if (!listeners) {
+      listeners = new Set();
+      this.waiters.set(scope, listeners);
+    }
+    listeners.add(retired.resolve);
+    stop.promise.catch(() => undefined);
+    return {
+      ...stop,
+      promise: Promise.race([stop.promise, retired.promise]).finally(() => {
+        this.waiters.get(scope)?.delete(retired.resolve);
+      }),
+    };
+  }
+}
+
 export function getCoalescableTailStop(record: RegisteredPlugin): ActiveStopEntry | undefined {
   if (
     record.tailStop &&
