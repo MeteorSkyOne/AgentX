@@ -889,6 +889,83 @@ describe("@agentx/plugin-mcp-bridge (sandboxed built-in tools, isolation, RBAC &
         body: JSON.stringify({ jsonrpc: "2.0", id: 3, method: "ping" }),
       });
       expect(badVerRes.status).toBe(400);
+
+      // R1 P1 #3: Atomic single-tool PATCH preserves allowlist & disabledPlugins for BOTH project and agent policies
+      await h.app.request(`/api/plugins/mcp-bridge/projects/${h.projA.id}/policy`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          allowlist: ["get_post", "search_post", "get_attachment"],
+          disabledPlugins: ["other-plugin"],
+          disabledTools: [],
+        }),
+      });
+      const [p1, p2] = await Promise.all([
+        h.app.request(`/api/plugins/mcp-bridge/projects/${h.projA.id}/policy/tools`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ toolName: "search_post", enabled: false }),
+        }),
+        h.app.request(`/api/plugins/mcp-bridge/projects/${h.projA.id}/policy/tools`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ toolName: "get_post", enabled: false }),
+        }),
+      ]);
+      expect(p1.status).toBe(200);
+      expect(p2.status).toBe(200);
+
+      const ovAfter = (await (
+        await h.app.request(`/api/plugins/mcp-bridge/projects/${h.projA.id}/overview`)
+      ).json()) as McpBridgeOverviewResponse;
+      expect(ovAfter.projectPolicy.disabledTools).toEqual(["get_post", "search_post"]);
+      expect(ovAfter.projectPolicy.disabledPlugins).toEqual(["other-plugin"]);
+      expect(ovAfter.projectPolicy.allowlist).toEqual([
+        "get_attachment",
+        "get_post",
+        "search_post",
+      ]);
+
+      // Agent atomic PATCH also preserves allowlist & disabledPlugins across concurrent toggles
+      await h.app.request(
+        `/api/plugins/mcp-bridge/projects/${h.projA.id}/agents/${h.agentA.id}/policy`,
+        {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            allowlist: ["get_attachment", "get_post"],
+            disabledPlugins: ["noisy-plugin"],
+            disabledTools: [],
+          }),
+        },
+      );
+      const [a1, a2] = await Promise.all([
+        h.app.request(
+          `/api/plugins/mcp-bridge/projects/${h.projA.id}/agents/${h.agentA.id}/policy/tools`,
+          {
+            method: "PATCH",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ toolName: "get_attachment", enabled: false }),
+          },
+        ),
+        h.app.request(
+          `/api/plugins/mcp-bridge/projects/${h.projA.id}/agents/${h.agentA.id}/policy/tools`,
+          {
+            method: "PATCH",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ toolName: "get_post", enabled: false }),
+          },
+        ),
+      ]);
+      expect(a1.status).toBe(200);
+      expect(a2.status).toBe(200);
+      const ovAgent = (await (
+        await h.app.request(`/api/plugins/mcp-bridge/projects/${h.projA.id}/overview`)
+      ).json()) as McpBridgeOverviewResponse;
+      const agentSummary = ovAgent.agents.find((a) => a.id === h.agentA.id);
+      expect(agentSummary?.mcpConfig?.disabledTools).toEqual(["get_attachment", "get_post"]);
+      expect(agentSummary?.mcpConfig?.disabledPlugins).toEqual(["noisy-plugin"]);
+      expect(agentSummary?.mcpConfig?.allowlist).toEqual(["get_attachment", "get_post"]);
     } finally {
       disposeWait();
       await h.host.close();

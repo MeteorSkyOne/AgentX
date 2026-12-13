@@ -3821,6 +3821,86 @@ def main() -> None:
                 timeout=5000,
             )
 
+            # R1 P1 #3: Cross-mount consecutive policy toggle race -> BOTH search_post and get_post stay disabled!
+            page.evaluate(
+                """
+                () => {
+                  const origFetch = window.fetch.bind(window);
+                  window.__mcpHoldFirstPatch = true;
+                  window.__mcpReleasePatch = null;
+                  window.__mcpPatchDoneCount = 0;
+                  window.__restoreMcpFetch = () => { window.fetch = origFetch; };
+                  window.fetch = async (input, init) => {
+                    const url = typeof input === 'string' ? input : input.url;
+                    const method = (init?.method || (typeof input !== 'string' ? input.method : 'GET') || 'GET').toUpperCase();
+                    if (method === 'PATCH' && url.includes('/policy/tools')) {
+                      if (window.__mcpHoldFirstPatch) {
+                        window.__mcpHoldFirstPatch = false;
+                        await new Promise((resolve) => { window.__mcpReleasePatch = resolve; });
+                      }
+                      const resp = await origFetch(input, init);
+                      window.__mcpPatchDoneCount += 1;
+                      return resp;
+                    }
+                    return origFetch(input, init);
+                  };
+                }
+                """
+            )
+            page.get_by_test_id("mcp-tool-toggle-search_post").click()
+            page.wait_for_function("() => window.__mcpReleasePatch !== null", timeout=5000)
+            # Unmount MCP view while first PATCH is in flight, then remount
+            page.get_by_role("button", name="# alice-secret").click()
+            page.get_by_test_id("mcp-bridge-view").wait_for(state="detached", timeout=5000)
+            page.get_by_role("button", name="MCP", exact=True).click()
+            page.get_by_test_id("mcp-bridge-view").wait_for(timeout=5000)
+            page.get_by_test_id("mcp-tool-toggle-get_post").wait_for(timeout=5000)
+            # Release first PATCH -> remounted view MUST sync search_post to Disabled automatically!
+            page.evaluate("() => window.__mcpReleasePatch()")
+            page.wait_for_function("() => window.__mcpPatchDoneCount === 1", timeout=5000)
+            page.wait_for_function(
+                "() => document.querySelector('[data-testid=\"mcp-tool-status-search_post\"]')?.textContent?.trim() === 'Disabled'",
+                timeout=5000,
+            )
+            # Now disable get_post -> BOTH search_post and get_post MUST be disabled!
+            page.get_by_test_id("mcp-tool-toggle-get_post").click()
+            page.wait_for_function("() => window.__mcpPatchDoneCount === 2", timeout=5000)
+            page.wait_for_function(
+                "() => document.querySelector('[data-testid=\"mcp-tool-status-get_post\"]')?.textContent?.trim() === 'Disabled'",
+                timeout=5000,
+            )
+            page.evaluate("() => window.__restoreMcpFetch()")
+            both_disabled_ov = api_req(
+                base_url,
+                f"/api/plugins/mcp-bridge/projects/{project_id}/overview",
+                alice_token,
+            )
+            assert set(both_disabled_ov["projectPolicy"]["disabledTools"]) == {"get_post", "search_post"}, (
+                f"Cross-mount toggle clobbered policy: {both_disabled_ov['projectPolicy']}"
+            )
+            rpc_both = api_req(
+                base_url,
+                f"/api/plugins/mcp-bridge/projects/{project_id}/rpc",
+                alice_token,
+                method="POST",
+                body={"jsonrpc": "2.0", "id": 32, "method": "tools/list"},
+            )
+            rpc_both_names = [t["name"] for t in rpc_both["result"]["tools"]]
+            assert "search_post" not in rpc_both_names and "get_post" not in rpc_both_names, (
+                f"Cross-mount disabled tools leaked back into tools/list: {rpc_both_names}"
+            )
+            # Restore both tools for subsequent CLI check
+            page.get_by_test_id("mcp-tool-toggle-search_post").click()
+            page.wait_for_function(
+                "() => document.querySelector('[data-testid=\"mcp-tool-status-search_post\"]')?.textContent?.trim() === 'Enabled'",
+                timeout=5000,
+            )
+            page.get_by_test_id("mcp-tool-toggle-get_post").click()
+            page.wait_for_function(
+                "() => document.querySelector('[data-testid=\"mcp-tool-status-get_post\"]')?.textContent?.trim() === 'Enabled'",
+                timeout=5000,
+            )
+
             # Cross-org isolation: Bob gets 404 on Alice's MCP overview & RPC
             for foreign_mcp_path, method in [
                 (f"/api/plugins/mcp-bridge/projects/{project_id}/overview", "GET"),

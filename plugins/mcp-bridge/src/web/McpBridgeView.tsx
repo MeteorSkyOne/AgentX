@@ -3,7 +3,6 @@ import type {
   CreateDownstreamServerInput,
   DownstreamServerPublicView,
   McpBridgeOverviewResponse,
-  McpPolicy,
 } from "../schema.ts";
 import { createMcpBridgeClient } from "./client.ts";
 import { McpPolicyPanel } from "./McpPolicyPanel.tsx";
@@ -16,6 +15,40 @@ export interface McpBridgeViewProps {
 }
 
 const mutationQueues = new Map<string, Promise<unknown>>();
+const mutationGenByScope = new Map<string, number>();
+const mutationListenersByScope = new Map<string, Set<() => void>>();
+
+function getMutationGen(scopeKey: string): number {
+  return mutationGenByScope.get(scopeKey) ?? 0;
+}
+
+function bumpMutationGenAndNotify(scopeKey: string): void {
+  mutationGenByScope.set(scopeKey, getMutationGen(scopeKey) + 1);
+  const listeners = mutationListenersByScope.get(scopeKey);
+  if (!listeners) return;
+  for (const listener of Array.from(listeners)) {
+    try {
+      listener();
+    } catch {
+      // isolate subscriber errors
+    }
+  }
+}
+
+function subscribeMcpMutations(scopeKey: string, listener: () => void): () => void {
+  let bucket = mutationListenersByScope.get(scopeKey);
+  if (!bucket) {
+    bucket = new Set();
+    mutationListenersByScope.set(scopeKey, bucket);
+  }
+  bucket.add(listener);
+  return () => {
+    const current = mutationListenersByScope.get(scopeKey);
+    if (!current) return;
+    current.delete(listener);
+    if (current.size === 0) mutationListenersByScope.delete(scopeKey);
+  };
+}
 
 function enqueueMcpMutation<T>(scopeKey: string, task: () => Promise<T>): Promise<T> {
   const prev = mutationQueues.get(scopeKey) ?? Promise.resolve();
@@ -40,6 +73,14 @@ export function McpBridgeView({ projectId, token = null }: McpBridgeViewProps) {
   const ownerKeyRef = useRef(ownerKey);
   ownerKeyRef.current = ownerKey;
 
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
   const fetchSeqRef = useRef(0);
   const [overview, setOverview] = useState<McpBridgeOverviewResponse | null>(null);
   const [loading, setLoading] = useState(false);
@@ -56,18 +97,41 @@ export function McpBridgeView({ projectId, token = null }: McpBridgeViewProps) {
         return;
       }
       const seq = ++fetchSeqRef.current;
+      const startGen = getMutationGen(expectedOwner);
       setLoading(true);
       try {
         const data = await client.getOverview(projectId, signal);
-        if (seq !== fetchSeqRef.current || ownerKeyRef.current !== expectedOwner) return;
+        if (
+          !mountedRef.current ||
+          seq !== fetchSeqRef.current ||
+          ownerKeyRef.current !== expectedOwner
+        ) {
+          return;
+        }
+        // If a cross-mount or concurrent mutation settled while this GET was in flight,
+        // discard the stale snapshot and re-fetch authoritative state immediately.
+        if (getMutationGen(expectedOwner) !== startGen) {
+          void loadOverview(signal);
+          return;
+        }
         setOverview(data);
         setLoadError(null);
       } catch (err) {
         if (signal?.aborted) return;
-        if (seq !== fetchSeqRef.current || ownerKeyRef.current !== expectedOwner) return;
+        if (
+          !mountedRef.current ||
+          seq !== fetchSeqRef.current ||
+          ownerKeyRef.current !== expectedOwner
+        ) {
+          return;
+        }
         setLoadError(err instanceof Error ? err.message : "Failed to load MCP overview");
       } finally {
-        if (seq === fetchSeqRef.current && ownerKeyRef.current === expectedOwner) {
+        if (
+          mountedRef.current &&
+          seq === fetchSeqRef.current &&
+          ownerKeyRef.current === expectedOwner
+        ) {
           setLoading(false);
         }
       }
@@ -81,8 +145,16 @@ export function McpBridgeView({ projectId, token = null }: McpBridgeViewProps) {
     setActionError(null);
     setLoadError(null);
     void loadOverview(controller.signal);
-    return () => controller.abort();
-  }, [loadOverview]);
+    const unsubscribe = subscribeMcpMutations(ownerKey, () => {
+      if (mountedRef.current && ownerKeyRef.current === ownerKey) {
+        void loadOverview(controller.signal);
+      }
+    });
+    return () => {
+      unsubscribe();
+      controller.abort();
+    };
+  }, [loadOverview, ownerKey]);
 
   const runMutation = useCallback(
     async (fn: () => Promise<void>): Promise<boolean> => {
@@ -91,47 +163,37 @@ export function McpBridgeView({ projectId, token = null }: McpBridgeViewProps) {
       setBusy(true);
       setActionError(null);
       try {
-        await enqueueMcpMutation(expectedOwner, fn);
-        if (ownerKeyRef.current === expectedOwner) {
-          await loadOverview();
-        }
+        await enqueueMcpMutation(expectedOwner, async () => {
+          await fn();
+          // Notify BOTH current and any newly remounted instance for this scope
+          bumpMutationGenAndNotify(expectedOwner);
+        });
         return true;
       } catch (err) {
-        if (ownerKeyRef.current === expectedOwner) {
+        if (mountedRef.current && ownerKeyRef.current === expectedOwner) {
           setActionError(err instanceof Error ? err.message : "Operation failed");
         }
         return false;
       } finally {
-        if (ownerKeyRef.current === expectedOwner) {
+        if (mountedRef.current && ownerKeyRef.current === expectedOwner) {
           setBusy(false);
         }
       }
     },
-    [loadOverview, projectId],
+    [projectId],
   );
 
   const handleToggleProjectTool = (toolName: string, currentlyDisabled: boolean) => {
-    if (!projectId || !overview) return;
-    const current = overview.projectPolicy;
-    const nextDisabled = new Set(current.disabledTools ?? []);
-    if (currentlyDisabled) {
-      nextDisabled.delete(toolName);
-    } else {
-      nextDisabled.add(toolName);
-    }
-    const nextPolicy: McpPolicy = {
-      ...current,
-      disabledTools: Array.from(nextDisabled).sort(),
-    };
+    if (!projectId) return;
     void runMutation(async () => {
-      await client.updateProjectPolicy(projectId, nextPolicy);
+      await client.toggleProjectTool(projectId, { toolName, enabled: currentlyDisabled });
     });
   };
 
-  const handleSaveAgentPolicy = (agentId: string, policy: McpPolicy) => {
+  const handleToggleAgentTool = (agentId: string, toolName: string, currentlyBlocked: boolean) => {
     if (!projectId) return;
     void runMutation(async () => {
-      await client.updateAgentPolicy(projectId, agentId, policy);
+      await client.toggleAgentTool(projectId, agentId, { toolName, enabled: currentlyBlocked });
     });
   };
 
@@ -215,7 +277,7 @@ export function McpBridgeView({ projectId, token = null }: McpBridgeViewProps) {
             canManage={overview.canManage}
             busy={busy}
             onToggleProjectTool={handleToggleProjectTool}
-            onSaveAgentPolicy={handleSaveAgentPolicy}
+            onToggleAgentTool={handleToggleAgentTool}
           />
           <McpServersPanel
             servers={overview.servers}

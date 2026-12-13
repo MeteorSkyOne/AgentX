@@ -1,10 +1,10 @@
-import { existsSync, realpathSync, statSync } from "node:fs";
+import { existsSync, realpathSync } from "node:fs";
 import type {
   AuthServiceContract,
   ChatServiceContract,
   McpRegistryContract,
 } from "@agentx/plugin-sdk";
-import type { Organization, Project, User } from "@agentx/protocol";
+import type { User } from "@agentx/protocol";
 import { Hono } from "hono";
 import {
   CreateDownstreamServerSchema,
@@ -12,14 +12,27 @@ import {
   type McpAgentPolicySummary,
   type McpBridgeOverviewResponse,
   McpPolicySchema,
-  type McpSetupCommands,
   type McpToolOverviewItem,
+  ToggleToolPolicySchema,
   UpdateDownstreamServerSchema,
 } from "../schema.ts";
 import type { DownstreamMcpManager } from "./downstream.ts";
 import { evaluateToolAccess, isOrgAdminRole } from "./policy.ts";
 import type { McpCallScope, McpProtocolServer } from "./protocol.ts";
-import { type McpBridgeStore, McpServerLimitError, McpServerSlugConflictError } from "./store.ts";
+import {
+  buildSetupCommands,
+  createKeyedLock,
+  readHostUser,
+  resolveOptionalWorkspacePath,
+  resolveProjectAccess as resolveProjectAccessBase,
+  resolveServerAccess as resolveServerAccessBase,
+} from "./route-helpers.ts";
+import {
+  applyToolToggleToPolicy,
+  type McpBridgeStore,
+  McpServerLimitError,
+  McpServerSlugConflictError,
+} from "./store.ts";
 
 export interface McpBridgeRoutesDeps {
   auth: AuthServiceContract;
@@ -32,99 +45,13 @@ export interface McpBridgeRoutesDeps {
   dataDir?: string;
 }
 
-const SAFE_SHELL_TOKEN_RE = /^[A-Za-z0-9_./:@+-]+$/;
-
-function shellQuoteArg(value: string): string {
-  if (SAFE_SHELL_TOKEN_RE.test(value)) return value;
-  return `'${value.replace(/'/g, "'\\''")}'`;
-}
-
-function readHostUser(env: unknown): User | undefined {
-  const envObj = env as { hostVars?: { user?: User } } | undefined;
-  return envObj?.hostVars?.user;
-}
-
-function buildSetupCommands(
-  projectId: string,
-  orgId: string,
-  dbPath?: string,
-  dataDir?: string,
-): McpSetupCommands {
-  const parts = ["agentx", "mcp"];
-  if (dbPath && dbPath !== ":memory:") {
-    parts.push("--db", shellQuoteArg(dbPath));
-  }
-  if (dataDir?.trim()) {
-    parts.push("--data-dir", shellQuoteArg(dataDir.trim()));
-  }
-  parts.push("--org", shellQuoteArg(orgId), "--project", shellQuoteArg(projectId));
-  const baseCmd = parts.join(" ");
-  return {
-    command: baseCmd,
-    claudeCommand: `claude mcp add agentx -- ${baseCmd}`,
-    codexCommand: `codex mcp add agentx -- ${baseCmd}`,
-    piCommand: `pi mcp add agentx -- ${baseCmd}`,
-    agyCommand: `agy mcp add agentx -- ${baseCmd}`,
-  };
-}
-
-function resolveOptionalWorkspacePath(
-  chat: ChatServiceContract,
-  orgId: string,
-  workspaceId: string | null | undefined,
-): { workspaceId?: string; workspacePath?: string; error?: string } {
-  if (!workspaceId) return {};
-  const ws = chat.getWorkspace(workspaceId);
-  if (!ws || ws.orgId !== orgId) {
-    return { error: "Workspace not found in organization" };
-  }
-  if (!existsSync(ws.path)) {
-    return { error: `Workspace path does not exist: ${ws.path}` };
-  }
-  const realPath = realpathSync(ws.path);
-  if (!statSync(realPath).isDirectory()) {
-    return { error: `Workspace path is not a directory: ${realPath}` };
-  }
-  return { workspaceId: ws.id, workspacePath: realPath };
-}
-
 export function createMcpBridgeRoutes(deps: McpBridgeRoutesDeps) {
   const { auth, chat, mcp, store, downstream, protocol } = deps;
-
-  const resolveProjectAccess = (
-    user: User | undefined,
-    projectId: string,
-  ):
-    | { ok: true; user: User; project: Project; org: Organization }
-    | { ok: false; status: 401 | 404; error: string } => {
-    if (!user) return { ok: false, status: 401, error: "unauthorized" };
-    const project = chat.getProject(projectId);
-    if (!project) return { ok: false, status: 404, error: "project_not_found" };
-    const orgs = auth.listOrganizationsForUser(user.id);
-    const org = orgs.find((o) => o.id === project.orgId);
-    if (!org) return { ok: false, status: 404, error: "project_not_found" };
-    return { ok: true, user, project, org };
-  };
-
-  const resolveServerAccess = (
-    user: User | undefined,
-    serverId: string,
-  ):
-    | {
-        ok: true;
-        user: User;
-        org: Organization;
-        server: NonNullable<ReturnType<McpBridgeStore["getServerById"]>>;
-      }
-    | { ok: false; status: 401 | 404; error: string } => {
-    if (!user) return { ok: false, status: 401, error: "unauthorized" };
-    const server = store.getServerById(serverId);
-    if (!server) return { ok: false, status: 404, error: "server_not_found" };
-    const orgs = auth.listOrganizationsForUser(user.id);
-    const org = orgs.find((o) => o.id === server.orgId);
-    if (!org) return { ok: false, status: 404, error: "server_not_found" };
-    return { ok: true, user, org, server };
-  };
+  const withAgentLock = createKeyedLock();
+  const resolveProjectAccess = (user: User | undefined, projectId: string) =>
+    resolveProjectAccessBase(auth, chat, user, projectId);
+  const resolveServerAccess = (user: User | undefined, serverId: string) =>
+    resolveServerAccessBase(auth, store, user, serverId);
 
   return new Hono()
     .get("/projects/:projectId/overview", async (c) => {
@@ -202,6 +129,30 @@ export function createMcpBridgeRoutes(deps: McpBridgeRoutesDeps) {
       const policy = store.setProjectPolicy(access.project.orgId, access.project.id, parsed.data);
       return c.json({ policy }, 200);
     })
+    .patch("/projects/:projectId/policy/tools", async (c) => {
+      const access = resolveProjectAccess(readHostUser(c.env), c.req.param("projectId"));
+      if (!access.ok) return c.json({ error: access.error }, access.status);
+      if (!isOrgAdminRole(access.org.role)) {
+        return c.json({ error: "admin_role_required" }, 403);
+      }
+      let raw: unknown;
+      try {
+        raw = await c.req.json();
+      } catch {
+        return c.json({ error: "invalid_json" }, 400);
+      }
+      const parsed = ToggleToolPolicySchema.safeParse(raw);
+      if (!parsed.success) {
+        return c.json({ error: "validation_failed", details: parsed.error.flatten() }, 400);
+      }
+      const policy = store.toggleProjectTool(
+        access.project.orgId,
+        access.project.id,
+        parsed.data.toolName,
+        parsed.data.enabled,
+      );
+      return c.json({ policy }, 200);
+    })
     .put("/projects/:projectId/agents/:agentId/policy", async (c) => {
       const access = resolveProjectAccess(readHostUser(c.env), c.req.param("projectId"));
       if (!access.ok) return c.json({ error: access.error }, access.status);
@@ -228,6 +179,40 @@ export function createMcpBridgeRoutes(deps: McpBridgeRoutesDeps) {
       }
       const updated = chat.updateAgentMcpConfig(agent.id, parsed.data);
       return c.json({ agentId: updated.id, mcpConfig: updated.mcpConfig }, 200);
+    })
+    .patch("/projects/:projectId/agents/:agentId/policy/tools", async (c) => {
+      const access = resolveProjectAccess(readHostUser(c.env), c.req.param("projectId"));
+      if (!access.ok) return c.json({ error: access.error }, access.status);
+      if (!isOrgAdminRole(access.org.role)) {
+        return c.json({ error: "admin_role_required" }, 403);
+      }
+      const agentId = c.req.param("agentId");
+      if (!chat.updateAgentMcpConfig) {
+        return c.json({ error: "agent_policy_update_unsupported" }, 501);
+      }
+      const updateAgent = chat.updateAgentMcpConfig;
+      let raw: unknown;
+      try {
+        raw = await c.req.json();
+      } catch {
+        return c.json({ error: "invalid_json" }, 400);
+      }
+      const parsed = ToggleToolPolicySchema.safeParse(raw);
+      if (!parsed.success) {
+        return c.json({ error: "validation_failed", details: parsed.error.flatten() }, 400);
+      }
+      const result = await withAgentLock(agentId, () => {
+        const latest = chat.getAgent?.(agentId) ?? null;
+        if (!latest || latest.orgId !== access.project.orgId) return null;
+        const nextPolicy = applyToolToggleToPolicy(
+          latest.mcpConfig,
+          parsed.data.toolName,
+          parsed.data.enabled,
+        );
+        return updateAgent(latest.id, nextPolicy);
+      });
+      if (!result) return c.json({ error: "agent_not_found" }, 404);
+      return c.json({ agentId: result.id, mcpConfig: result.mcpConfig }, 200);
     })
     .post("/projects/:projectId/servers", async (c) => {
       const access = resolveProjectAccess(readHostUser(c.env), c.req.param("projectId"));

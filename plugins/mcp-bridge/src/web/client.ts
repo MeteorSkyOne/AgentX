@@ -4,6 +4,7 @@ import type {
   DownstreamServerPublicView,
   McpBridgeOverviewResponse,
   McpPolicy,
+  ToggleToolPolicyInput,
   UpdateDownstreamServerInput,
 } from "../schema.ts";
 import type { McpBridgeRoutes } from "../server/routes.ts";
@@ -78,6 +79,20 @@ export function createMcpBridgeClient(
       return data.policy;
     },
 
+    async toggleProjectTool(projectId: string, input: ToggleToolPolicyInput): Promise<McpPolicy> {
+      const res = await rpc.projects[":projectId"].policy.tools.$patch(
+        { param: { projectId } },
+        {
+          init: {
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(input),
+          },
+        },
+      );
+      const data = await parseJsonOrThrow<{ policy: McpPolicy }>(res);
+      return data.policy;
+    },
+
     async updateAgentPolicy(
       projectId: string,
       agentId: string,
@@ -89,6 +104,23 @@ export function createMcpBridgeClient(
           init: {
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify(policy),
+          },
+        },
+      );
+      return parseJsonOrThrow<{ agentId: string; mcpConfig: McpPolicy | null }>(res);
+    },
+
+    async toggleAgentTool(
+      projectId: string,
+      agentId: string,
+      input: ToggleToolPolicyInput,
+    ): Promise<{ agentId: string; mcpConfig: McpPolicy | null }> {
+      const res = await rpc.projects[":projectId"].agents[":agentId"].policy.tools.$patch(
+        { param: { projectId, agentId } },
+        {
+          init: {
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(input),
           },
         },
       );

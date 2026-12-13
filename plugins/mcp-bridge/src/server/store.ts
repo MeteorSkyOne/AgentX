@@ -88,6 +88,25 @@ function mapServerRow(row: ServerRow): DownstreamServerRecord {
   };
 }
 
+export function applyToolToggleToPolicy(
+  current: McpPolicy | null | undefined,
+  toolName: string,
+  enabled: boolean,
+): McpPolicy {
+  const base = normalizePolicy(McpPolicySchema.parse(current ?? {}));
+  const nextDisabled = new Set(base.disabledTools);
+  if (enabled) {
+    nextDisabled.delete(toolName);
+  } else {
+    nextDisabled.add(toolName);
+  }
+  return normalizePolicy({
+    disabledTools: Array.from(nextDisabled),
+    disabledPlugins: [...base.disabledPlugins],
+    ...(base.allowlist !== undefined ? { allowlist: [...base.allowlist] } : {}),
+  });
+}
+
 export class McpBridgeStore {
   constructor(private readonly db: PluginSqlHandle) {}
 
@@ -117,6 +136,43 @@ export class McpBridgeStore {
       now,
     );
     return normalized;
+  }
+
+  /**
+   * Atomically toggles a single tool inside a SQLite transaction against the latest
+   * persisted policy, preserving unrelated disabledTools, disabledPlugins, and allowlist.
+   */
+  toggleProjectTool(
+    orgId: string,
+    projectId: string,
+    toolName: string,
+    enabled: boolean,
+  ): McpPolicy {
+    return this.db.transaction((tx) => {
+      const row = tx.get<PolicyRow>(
+        "SELECT project_id, org_id, policy_json, updated_at FROM p_mcp_bridge_project_policies WHERE project_id = ? AND org_id = ?",
+        projectId,
+        orgId,
+      );
+      const current = row
+        ? normalizePolicy(McpPolicySchema.parse(parseJsonSafe(row.policy_json, {})))
+        : McpPolicySchema.parse({});
+      const next = applyToolToggleToPolicy(current, toolName, enabled);
+      const now = Date.now();
+      tx.run(
+        `INSERT INTO p_mcp_bridge_project_policies (project_id, org_id, policy_json, updated_at)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(project_id) DO UPDATE SET
+           org_id = excluded.org_id,
+           policy_json = excluded.policy_json,
+           updated_at = excluded.updated_at`,
+        projectId,
+        orgId,
+        JSON.stringify(next),
+        now,
+      );
+      return next;
+    });
   }
 
   listAllServers(): DownstreamServerRecord[] {

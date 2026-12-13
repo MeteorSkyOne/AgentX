@@ -26,6 +26,12 @@ export const McpPolicySchema = z.object({
 });
 export type McpPolicy = z.infer<typeof McpPolicySchema>;
 
+export const ToggleToolPolicySchema = z.object({
+  toolName: SAFE_TOOL_OR_PLUGIN_NAME,
+  enabled: z.boolean(),
+});
+export type ToggleToolPolicyInput = z.infer<typeof ToggleToolPolicySchema>;
+
 const NO_NUL_STRING = (maxLen: number) =>
   z
     .string()

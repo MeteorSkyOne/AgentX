@@ -14,7 +14,7 @@ export interface McpPolicyPanelProps {
   canManage: boolean;
   busy: boolean;
   onToggleProjectTool: (toolName: string, currentlyDisabled: boolean) => void;
-  onSaveAgentPolicy: (agentId: string, policy: McpPolicy) => void;
+  onToggleAgentTool: (agentId: string, toolName: string, currentlyBlocked: boolean) => void;
 }
 
 export function McpPolicyPanel({
@@ -25,7 +25,7 @@ export function McpPolicyPanel({
   canManage,
   busy,
   onToggleProjectTool,
-  onSaveAgentPolicy,
+  onToggleAgentTool,
 }: McpPolicyPanelProps) {
   const [selectedAgentId, setSelectedAgentId] = useState<string>("");
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
@@ -44,17 +44,7 @@ export function McpPolicyPanel({
 
   const handleToggleAgentTool = (toolName: string) => {
     if (!selectedAgent || !canManage) return;
-    const current = selectedAgent.mcpConfig ?? {};
-    const nextDisabled = new Set(current.disabledTools ?? []);
-    if (nextDisabled.has(toolName)) {
-      nextDisabled.delete(toolName);
-    } else {
-      nextDisabled.add(toolName);
-    }
-    onSaveAgentPolicy(selectedAgent.id, {
-      ...current,
-      disabledTools: Array.from(nextDisabled).sort(),
-    });
+    onToggleAgentTool(selectedAgent.id, toolName, agentDisabledSet.has(toolName));
   };
 
   return (
@@ -183,6 +173,7 @@ export function McpPolicyPanel({
                     key={tool.name}
                     type="button"
                     disabled={busy}
+                    data-testid={`mcp-agent-tool-toggle-${tool.name}`}
                     onClick={() => handleToggleAgentTool(tool.name)}
                     className={`rounded border px-2 py-1 text-xs ${
                       blocked
