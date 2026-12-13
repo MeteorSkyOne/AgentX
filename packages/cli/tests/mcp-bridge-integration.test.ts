@@ -1063,6 +1063,14 @@ if (process.env.AGENTX_TEST_NAMED_CONSOLE === "1") {
   namedLog("NAMED_CONSOLE_LOG");
   namedDir({ namedDiag: 2 });
   namedTable([{ namedPlugin: "good" }]);
+  process.once("beforeExit", () => {
+    console.log("BEFORE_EXIT_CONSOLE");
+    namedLog("BEFORE_EXIT_NAMED");
+  });
+  process.once("exit", () => {
+    console.log("EXIT_CONSOLE");
+    namedLog("EXIT_NAMED");
+  });
 }
 export default {
   manifest: {
@@ -1105,12 +1113,17 @@ export default {
       });
       const outChunks: string[] = [];
       const errChunks: string[] = [];
+      const origConsoleLog = console.log;
+      const origConsoleDir = console.dir;
       const code = await runCli(["mcp", "--db", dbPath, "--data-dir", dataDir], {
         input,
         writeOut: (s) => outChunks.push(s),
         writeErr: (s) => errChunks.push(s),
       });
       expect(code).toBe(0);
+      // Embedded runCli() MUST restore host console cleanly
+      expect(console.log).toBe(origConsoleLog);
+      expect(console.dir).toBe(origConsoleDir);
       // Unrelated plugin was NEVER imported!
       expect(existsSync(sentinelFile)).toBe(false);
       // stdout is 100% pure JSON-RPC 2.0 (only the 2 responses, zero console.log pollution)
@@ -1173,6 +1186,10 @@ export default {
       expect(subErr).toContain("diagnostic");
       expect(subErr).toContain("NAMED_CONSOLE_LOG");
       expect(subErr).toContain("namedDiag");
+      expect(subErr).toContain("BEFORE_EXIT_CONSOLE");
+      expect(subErr).toContain("BEFORE_EXIT_NAMED");
+      expect(subErr).toContain("EXIT_CONSOLE");
+      expect(subErr).toContain("EXIT_NAMED");
     } finally {
       if (existsSync(dir)) rmSync(dir, { recursive: true, force: true });
     }

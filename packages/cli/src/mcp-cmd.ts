@@ -17,6 +17,11 @@ export interface McpCommandIO {
   writeOut?: (text: string, signal?: AbortSignal) => void | Promise<void>;
   writeErr?: (text: string) => void;
   signal?: AbortSignal;
+  /**
+   * When true (standalone CLI entrypoint), keep fd 1 -> stderr and console -> stderr redirection
+   * active after `runMcpCommand()` returns so `beforeExit` / `exit` hooks cannot pollute stdout.
+   */
+  keepStdoutIsolated?: boolean;
 }
 
 const VALID_ROLES = new Set<OrgRole>(["owner", "admin", "member"]);
@@ -241,7 +246,11 @@ export async function runMcpCommand(args: string[], io: McpCommandIO = {}): Prom
       }
     }
   } finally {
-    restoreConsole();
-    isolatedStdout?.restore();
+    if (io.keepStdoutIsolated) {
+      isolatedStdout?.close();
+    } else {
+      restoreConsole();
+      isolatedStdout?.restore();
+    }
   }
 }
