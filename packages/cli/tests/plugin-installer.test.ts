@@ -883,4 +883,175 @@ export default {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("R1 P1 #4 & P2 #2: enforces manifest identity, isolates disabled broken/missing-dep plugins at startup, and preserves SQLite metadata across agentx mcp", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "agentx-cli-identity-"));
+    const dataDir = join(dir, "data");
+    const dbPath = join(dataDir, "agentx.db");
+    const pluginsDir = join(dataDir, "plugins");
+    mkdirSync(pluginsDir, { recursive: true });
+
+    try {
+      // 1. P2 #2: install Python plugin then run `agentx mcp` tools/list -> DB source/mode/manifest preserved
+      const instPy = await execCli([
+        "plugin",
+        "install",
+        EXAMPLE_PY_DIR,
+        "--data-dir",
+        dataDir,
+        "--json",
+      ]);
+      expect(instPy.code).toBe(0);
+      const readPyRow = () => {
+        const db = new Database(dbPath);
+        try {
+          return db
+            .query(
+              "SELECT source, mode, enabled, length(manifest_json) AS mlen FROM plugins WHERE id = 'example-python-hello'",
+            )
+            .get() as { source: string; mode: string; enabled: number; mlen: number } | null;
+        } finally {
+          db.close();
+        }
+      };
+      const beforeMcp = readPyRow();
+      expect(beforeMcp?.source).toBe("local");
+      expect(beforeMcp?.mode).toBe("out-of-process");
+
+      let mcpOut = "";
+      const mcpInput = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(
+            new TextEncoder().encode('{"jsonrpc":"2.0","id":1,"method":"tools/list"}\n'),
+          );
+          controller.close();
+        },
+      });
+      const mcpCode = await runCli(["mcp", "--data-dir", dataDir], {
+        input: mcpInput,
+        writeOut: (s) => {
+          mcpOut += s;
+        },
+        writeErr: () => {},
+      });
+      expect(mcpCode).toBe(0);
+      expect(mcpOut).toContain("py_echo");
+      expect(readPyRow()).toEqual(beforeMcp);
+
+      // 2. P1 #4a: install rejects plugin.json ID !== index.js manifest.id
+      const mismatchSrc = join(dir, "src-mismatch");
+      mkdirSync(mismatchSrc, { recursive: true });
+      const oldManifest = {
+        id: "old-name",
+        name: "Mismatch",
+        version: "1.0.0",
+        engineVersion: "^2.0.0",
+        mode: "in-process",
+        provides: [],
+        inject: { required: [], optional: [] },
+        permissions: [],
+      };
+      const newManifest = { ...oldManifest, id: "new-name" };
+      const sideEffectFile = join(dir, "side-effect-ran");
+      writeFileSync(join(mismatchSrc, "plugin.json"), JSON.stringify(oldManifest));
+      writeFileSync(
+        join(mismatchSrc, "index.js"),
+        `import { writeFileSync } from "node:fs";
+export default {
+  manifest: ${JSON.stringify(newManifest)},
+  setup() { writeFileSync(${JSON.stringify(sideEffectFile)}, "ran"); }
+};\n`,
+      );
+      const mismatchInstall = await execCli([
+        "plugin",
+        "install",
+        mismatchSrc,
+        "--data-dir",
+        dataDir,
+      ]);
+      expect(mismatchInstall.code).toBe(1);
+      expect(mismatchInstall.stderr).toMatch(/mismatch/i);
+
+      // Even if manually placed in pluginsDir, mismatched plugin NEVER executes setup() and never registers new-name
+      const manualMismatch = join(pluginsDir, "manual-mismatch");
+      mkdirSync(manualMismatch, { recursive: true });
+      writeFileSync(join(manualMismatch, "plugin.json"), JSON.stringify(oldManifest));
+      writeFileSync(
+        join(manualMismatch, "index.js"),
+        `import { writeFileSync } from "node:fs";
+export default {
+  manifest: ${JSON.stringify(newManifest)},
+  setup() { writeFileSync(${JSON.stringify(sideEffectFile)}, "ran"); }
+};\n`,
+      );
+
+      // 3. P1 #4b: disabled plugin throwing at top-level (offline recovery) does NOT crash startup
+      const crashySrc = join(dir, "src-crashy");
+      mkdirSync(crashySrc, { recursive: true });
+      const crashyManifest = {
+        id: "crashy-plugin",
+        name: "Crashy",
+        version: "1.0.0",
+        engineVersion: "^2.0.0",
+        mode: "in-process",
+        provides: [],
+        inject: { required: [], optional: [] },
+        permissions: [],
+      };
+      writeFileSync(join(crashySrc, "plugin.json"), JSON.stringify(crashyManifest));
+      writeFileSync(
+        join(crashySrc, "index.js"),
+        `export default { manifest: ${JSON.stringify(crashyManifest)}, setup() {} };\n`,
+      );
+      expect((await execCli(["plugin", "install", crashySrc, "--data-dir", dataDir])).code).toBe(0);
+      writeFileSync(
+        join(pluginsDir, "crashy-plugin/index.js"),
+        `throw new Error("module top-level crash");\nexport default { manifest: ${JSON.stringify(crashyManifest)}, setup() {} };\n`,
+      );
+      expect(
+        (await execCli(["plugin", "disable", "crashy-plugin", "--data-dir", dataDir])).code,
+      ).toBe(0);
+
+      // 4. P1 #4c: disabled plugin with missing required service does NOT block startup
+      const missingDepSrc = join(dir, "src-missing-dep");
+      mkdirSync(missingDepSrc, { recursive: true });
+      const missingDepManifest = {
+        id: "needs-missing-svc",
+        name: "Needs Missing Svc",
+        version: "1.0.0",
+        engineVersion: "^2.0.0",
+        mode: "in-process",
+        provides: [],
+        inject: { required: ["nonexistent-service"], optional: [] },
+        permissions: [],
+      };
+      writeFileSync(join(missingDepSrc, "plugin.json"), JSON.stringify(missingDepManifest));
+      writeFileSync(
+        join(missingDepSrc, "index.js"),
+        `export default { manifest: ${JSON.stringify(missingDepManifest)}, setup() {} };\n`,
+      );
+      expect(
+        (await execCli(["plugin", "install", missingDepSrc, "--data-dir", dataDir])).code,
+      ).toBe(0);
+      expect(
+        (await execCli(["plugin", "disable", "needs-missing-svc", "--data-dir", dataDir])).code,
+      ).toBe(0);
+
+      // Start host: succeeds without crashing, mismatched setup never ran, disabled plugins stay registered
+      const kernel = await assembleAgentX({ dbPath, dataDir, pluginsDir });
+      try {
+        const res = await kernel.start();
+        expect(existsSync(sideEffectFile)).toBe(false);
+        expect(kernel.pluginManager.getPlugin("new-name")).toBeNull();
+        expect(kernel.engine.getSnapshot("crashy-plugin").state).toBe("registered");
+        expect(kernel.engine.getSnapshot("needs-missing-svc").state).toBe("registered");
+        expect(kernel.engine.getSnapshot("roadmap").state).toBe("active");
+        expect(res.failed.some((f) => f.id === "old-name")).toBe(true);
+      } finally {
+        await kernel.shutdown();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 20_000);
 });

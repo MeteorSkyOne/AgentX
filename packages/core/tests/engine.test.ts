@@ -2946,4 +2946,44 @@ describe("R15 global shutdown of queued stops", () => {
       }
     });
   }
+
+  test("M3 Batch 8 R1 P1 #4: startAll({ skipIds }) ignores missing deps of skipped plugins while still blocking enabled consumers of skipped providers", async () => {
+    const engine = new PluginEngine({ logger: silentLogger });
+    let consumerActivated = false;
+
+    engine.register(makePlugin({ id: "healthy" }, async () => {}));
+    engine.register(
+      makePlugin(
+        { id: "disabled-broken", inject: { required: ["nonexistent-svc"], optional: [] } },
+        async () => {},
+      ),
+    );
+    engine.register(
+      makePlugin({ id: "disabled-provider", provides: ["svc.disabled"] }, async (ctx) => {
+        ctx.provide("svc.disabled", { ok: true });
+      }),
+    );
+    engine.register(
+      makePlugin(
+        { id: "enabled-consumer", inject: { required: ["svc.disabled"], optional: [] } },
+        async () => {
+          consumerActivated = true;
+        },
+      ),
+    );
+
+    const res = await engine.startAll({
+      skipIds: new Set(["disabled-broken", "disabled-provider"]),
+    });
+
+    expect(res.started).toEqual(["healthy"]);
+    expect(res.failed.map((f) => f.id)).toEqual(["enabled-consumer"]);
+    expect(consumerActivated).toBe(false);
+    expect(engine.getSnapshot("healthy").state).toBe("active");
+    expect(engine.getSnapshot("disabled-broken").state).toBe("registered");
+    expect(engine.getSnapshot("disabled-provider").state).toBe("registered");
+    expect(engine.getSnapshot("enabled-consumer").state).toBe("failed");
+
+    await engine.shutdownAll();
+  });
 });

@@ -8,7 +8,7 @@ import {
   serveMcpStdio,
 } from "@agentx/plugin-mcp-bridge";
 import { BridgeProcessTracker } from "@agentx/plugin-sdk";
-import { getMcpCliBuiltinPlugins, loadMcpToolLocalPlugins } from "./mcp-plugins.ts";
+import { getMcpCliBuiltinPlugins, loadMcpToolLocalPluginEntries } from "./mcp-plugins.ts";
 import { acquireIsolatedProtocolStdout, installConsoleStderrGuard } from "./mcp-stdio-guard.ts";
 
 type OrgRole = "owner" | "admin" | "member";
@@ -196,15 +196,22 @@ export async function runMcpCommand(args: string[], io: McpCommandIO = {}): Prom
         scopeFilter: { orgId, projectId },
         startupSignal: controller.signal,
       })) {
-        kernel.engine.register(plugin);
+        kernel.pluginManager.registerPlugin(plugin, { source: "builtin" });
       }
-      const localMcpPlugins = await loadMcpToolLocalPlugins(pluginsDir, {
+      const disabledIds = kernel.pluginManager.getDisabledPluginIds();
+      const localMcpPlugins = await loadMcpToolLocalPluginEntries(pluginsDir, {
         startupSignal: controller.signal,
         processTracker,
+        disabledIds,
       });
       if (controller.signal.aborted) return 0;
-      for (const plugin of localMcpPlugins) {
-        kernel.engine.register(plugin);
+      for (const item of localMcpPlugins) {
+        kernel.pluginManager.registerPlugin(item.definition, {
+          source: item.source,
+          origin: item.origin,
+          pluginDir: item.pluginDir,
+          webEntryPath: item.webEntryPath,
+        });
       }
 
       const startRes = await kernel.start();

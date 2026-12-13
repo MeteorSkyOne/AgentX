@@ -213,7 +213,24 @@ export async function discoverAndValidateManifest(stageDir: string): Promise<Plu
       if (!serverRel) {
         throw new Error('In-process plugin is missing entry file ("entry.server" or index.ts/js)');
       }
-      assertConfinedFile(stageDir, serverRel, "entry.server");
+      const entryAbs = assertConfinedFile(stageDir, serverRel, "entry.server");
+      const mod = (await import(`${pathToFileURL(entryAbs).href}?install=${Date.now()}`)) as {
+        default?: Partial<PluginDefinition<unknown>>;
+      };
+      if (!mod.default?.manifest || typeof mod.default.setup !== "function") {
+        throw new Error(`Plugin entrypoint "${serverRel}" must default-export { manifest, setup }`);
+      }
+      const moduleManifest = PluginManifestSchema.parse(mod.default.manifest);
+      if (moduleManifest.id !== manifest.id) {
+        throw new Error(
+          `Plugin manifest ID mismatch: plugin.json declares "${manifest.id}" but "${serverRel}" exports "${moduleManifest.id}"`,
+        );
+      }
+      if (moduleManifest.mode !== manifest.mode) {
+        throw new Error(
+          `Plugin manifest mode mismatch: plugin.json declares "${manifest.mode}" but "${serverRel}" exports "${moduleManifest.mode}"`,
+        );
+      }
     }
   } else {
     const entryFile = ["index.ts", "index.mjs", "index.js"].find((f) =>

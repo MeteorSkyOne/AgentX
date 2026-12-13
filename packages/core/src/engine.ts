@@ -110,42 +110,36 @@ export class PluginEngine {
     });
   }
 
-  /**
-   * Starts all registered plugins in deterministic topological order.
-   * Non-fatal plugin failures are isolated and rolled back without crashing unrelated plugins.
-   */
+  /** Starts registered plugins in topological order, isolating per-plugin failures. */
   async startAll(options?: {
     skipIds?: ReadonlySet<string>;
   }): Promise<{ started: string[]; failed: Array<{ id: string; error: string }> }> {
     const startShutdownGen = this.shutdownGeneration;
-    if (this.activeShutdowns > 0) {
-      return { started: [], failed: [] };
+    if (this.activeShutdowns > 0) return { started: [], failed: [] };
+    const skipIds = options?.skipIds;
+    const pending: Array<PluginDefinition["manifest"]> = [];
+    const knownServices = new Set(this.services.list());
+    for (const p of this.plugins.values()) {
+      const state = p.scope.getState();
+      if (state !== "registered" && state !== "stopped") continue;
+      if (skipIds?.has(p.definition.manifest.id)) {
+        for (const svc of p.definition.manifest.provides) knownServices.add(svc);
+      } else {
+        pending.push(p.definition.manifest);
+      }
     }
-
-    const pending = Array.from(this.plugins.values())
-      .filter((p) => p.scope.getState() === "registered" || p.scope.getState() === "stopped")
-      .map((p) => p.definition.manifest);
-
-    const ordered = resolveStartOrder(pending, new Set(this.services.list()));
+    const ordered = resolveStartOrder(pending, knownServices);
     const started: string[] = [];
     const failed: Array<{ id: string; error: string }> = [];
-
     for (const manifest of ordered) {
-      if (options?.skipIds?.has(manifest.id)) continue;
-      if (this.activeShutdowns > 0 || this.shutdownGeneration !== startShutdownGen) {
-        break;
-      }
+      if (this.activeShutdowns > 0 || this.shutdownGeneration !== startShutdownGen) break;
       try {
         await this.startPlugin(manifest.id);
-        if (this.plugins.get(manifest.id)?.scope.getState() === "active") {
-          started.push(manifest.id);
-        }
+        if (this.plugins.get(manifest.id)?.scope.getState() === "active") started.push(manifest.id);
       } catch (err) {
-        const message = err instanceof Error ? err.message : String(err);
-        failed.push({ id: manifest.id, error: message });
+        failed.push({ id: manifest.id, error: err instanceof Error ? err.message : String(err) });
       }
     }
-
     return { started, failed };
   }
 

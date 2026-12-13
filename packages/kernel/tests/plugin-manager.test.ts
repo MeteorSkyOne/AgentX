@@ -541,4 +541,141 @@ describe("PluginManagerService & /api/core/plugins management API (M3 Batch 8 TD
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("R1 P1 #5 & P2 #2: disable cancels in-flight enable/reload setup immediately without deadlock, and syncWithDatabase preserves persisted source/mode/manifest", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "agentx-pm-r1-"));
+    const dbPath = join(dir, "agentx.db");
+
+    try {
+      // 1. P1 #5: HTTP enable -> disable and reload -> disable cancel ctx.signal promptly
+      for (const mode of ["enable", "reload"] as const) {
+        const kernel = createKernel({ dbPath: ":memory:" });
+        let waitInSetup = false;
+        const signalBox: { current: AbortSignal | null } = { current: null };
+        let entered = Promise.withResolvers<void>();
+        let release = Promise.withResolvers<void>();
+
+        kernel.pluginManager.registerPlugin({
+          manifest: {
+            id: "probe",
+            name: "Probe",
+            version: "1.0.0",
+            engineVersion: "^2.0.0",
+            mode: "in-process",
+            provides: [],
+            inject: { required: [], optional: [] },
+            permissions: [],
+          },
+          async setup(ctx) {
+            if (!waitInSetup) return;
+            signalBox.current = ctx.signal;
+            entered.resolve();
+            await Promise.race([
+              release.promise,
+              new Promise<void>((r) =>
+                ctx.signal.addEventListener("abort", () => r(), { once: true }),
+              ),
+            ]);
+          },
+        });
+
+        try {
+          await kernel.start();
+          const { ownerToken } = await seedUsersAndOrgs(kernel);
+          const post = (action: string) =>
+            kernel.httpApp.request(`/api/core/plugins/probe/${action}`, {
+              method: "POST",
+              headers: { authorization: `Bearer ${ownerToken}` },
+            });
+
+          if (mode === "enable") {
+            expect((await post("disable")).status).toBe(200);
+          }
+          waitInSetup = true;
+          entered = Promise.withResolvers<void>();
+          release = Promise.withResolvers<void>();
+
+          const startReq = post(mode);
+          await entered.promise;
+
+          const stopReq = post("disable");
+          let settledBeforeRelease = false;
+          const both = Promise.all([startReq, stopReq]).then((responses) => {
+            settledBeforeRelease = true;
+            return responses.map((r) => r.status);
+          });
+
+          await Bun.sleep(250);
+          expect(settledBeforeRelease).toBe(true);
+          expect(signalBox.current?.aborted).toBe(true);
+          expect(kernel.engine.getSnapshot("probe").state).toBe("stopped");
+          expect(kernel.pluginManager.getPlugin("probe")?.enabled).toBe(false);
+
+          release.resolve();
+          const statuses = await both;
+          expect(statuses[1]).toBe(200);
+          expect(kernel.engine.getSnapshot("probe").state).toBe("stopped");
+          expect(kernel.pluginManager.getPlugin("probe")?.enabled).toBe(false);
+        } finally {
+          release.resolve();
+          await kernel.shutdown();
+        }
+      }
+
+      // 2. P2 #2: syncWithDatabase() without registration meta preserves existing SQLite source/mode/manifestJson
+      const k1 = createKernel({ dbPath });
+      try {
+        k1.pluginManager.registerPlugin(
+          {
+            manifest: {
+              id: "ext-oop",
+              name: "External OOP",
+              version: "1.2.3",
+              description: "Preserved external manifest",
+              engineVersion: "^2.0.0",
+              mode: "out-of-process",
+              process: { command: "python3", args: ["main.py"] },
+              provides: [],
+              inject: { required: [], optional: [] },
+              permissions: ["mcp:register"],
+            },
+            setup() {},
+          },
+          { source: "local" },
+        );
+        await k1.start();
+      } finally {
+        await k1.shutdown();
+      }
+
+      const k2 = createKernel({ dbPath });
+      try {
+        // Bare engine.register() without meta (like legacy ephemeral callers)
+        k2.engine.register({
+          manifest: {
+            id: "ext-oop",
+            name: "External OOP",
+            version: "1.2.3",
+            engineVersion: "^2.0.0",
+            mode: "in-process",
+            provides: [],
+            inject: { required: [], optional: [] },
+            permissions: [],
+          },
+          setup() {},
+        });
+        k2.pluginManager.syncWithDatabase();
+        const row = k2.db.sqlite
+          .query("SELECT source, mode, manifest_json FROM plugins WHERE id = 'ext-oop'")
+          .get() as { source: string; mode: string; manifest_json: string } | null;
+        expect(row?.source).toBe("local");
+        expect(row?.mode).toBe("out-of-process");
+        expect(row?.manifest_json).toContain("Preserved external manifest");
+      } finally {
+        await k2.shutdown();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

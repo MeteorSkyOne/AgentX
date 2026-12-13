@@ -18,6 +18,7 @@ import {
   type BridgeProcessTracker,
   createOutOfProcessPlugin,
   type PluginDefinition,
+  type PluginManifest,
   PluginManifestSchema,
   type PluginSource,
 } from "@agentx/plugin-sdk";
@@ -27,6 +28,7 @@ import { readInstallMeta } from "./plugin-installer.ts";
 
 export {
   getMcpCliBuiltinPlugins,
+  loadMcpToolLocalPluginEntries,
   loadMcpToolLocalPlugins,
   type McpCliBuiltinPluginsOptions,
 } from "./mcp-plugins.ts";
@@ -75,6 +77,7 @@ export function getBuiltinPluginIds(): ReadonlySet<string> {
 export interface LocalPluginsLoadOptions {
   startupSignal?: AbortSignal;
   processTracker?: BridgeProcessTracker;
+  disabledIds?: ReadonlySet<string>;
 }
 
 export interface LoadedLocalPlugin {
@@ -83,6 +86,42 @@ export interface LoadedLocalPlugin {
   origin?: string;
   pluginDir?: string;
   webEntryPath?: string;
+}
+
+function createFailingPluginStub(manifest: PluginManifest, errorMessage: string): PluginDefinition {
+  return {
+    manifest,
+    setup() {
+      throw new Error(errorMessage);
+    },
+  };
+}
+
+function createLazyLocalPlugin(
+  declaredManifest: PluginManifest,
+  targetPath: string,
+): PluginDefinition {
+  const expectedId = declaredManifest.id;
+  return {
+    manifest: declaredManifest,
+    async setup(ctx) {
+      const mod = (await import(`${pathToFileURL(targetPath).href}?load=${Date.now()}`)) as {
+        default?: PluginDefinition<unknown>;
+      };
+      if (!mod.default?.manifest || typeof mod.default.setup !== "function") {
+        throw new Error(
+          `Plugin entrypoint "${targetPath}" must default-export { manifest, setup }`,
+        );
+      }
+      const parsed = PluginManifestSchema.parse(mod.default.manifest);
+      if (parsed.id !== expectedId) {
+        throw new Error(
+          `Plugin manifest ID mismatch: metadata declares "${expectedId}" but entrypoint exports "${parsed.id}"`,
+        );
+      }
+      return mod.default.setup(ctx);
+    },
+  };
 }
 
 function resolveConfinedServerEntry(pluginDir: string, declared: string): string | undefined {
@@ -112,31 +151,13 @@ export async function loadLocalDirectoryPluginEntries(
       const source: Exclude<PluginSource, "builtin"> = installMeta?.source ?? "local";
       const origin = installMeta?.origin;
       const manifestPath = join(dir, "plugin.json");
-      let declaredServerEntry: string | undefined;
-      let declaredWebEntry: string | undefined;
+      let fileManifest: PluginManifest | undefined;
 
       if (existsSync(manifestPath)) {
         try {
           const raw = JSON.parse(readFileSync(manifestPath, "utf8")) as Record<string, unknown>;
-          if (raw && typeof raw === "object" && raw.mode === "out-of-process") {
-            const manifest = PluginManifestSchema.parse(raw);
-            loaded.push({
-              definition: createOutOfProcessPlugin(manifest, {
-                pluginDir: dir,
-                startupSignal: options.startupSignal,
-                processTracker: options.processTracker,
-              }) as PluginDefinition<unknown>,
-              source,
-              origin,
-              pluginDir: dir,
-              webEntryPath: resolveSafeWebEntryPath(dir, manifest.entry?.web),
-            });
-            continue;
-          }
           if (raw && typeof raw === "object") {
-            const manifest = PluginManifestSchema.parse(raw);
-            declaredServerEntry = manifest.entry?.server;
-            declaredWebEntry = manifest.entry?.web;
+            fileManifest = PluginManifestSchema.parse(raw);
           }
         } catch (err) {
           throw new Error(
@@ -145,15 +166,92 @@ export async function loadLocalDirectoryPluginEntries(
         }
       }
 
+      if (installMeta && fileManifest && installMeta.id !== fileManifest.id) {
+        loaded.push({
+          definition: createFailingPluginStub(
+            installMeta.manifest,
+            `Plugin manifest ID mismatch: install metadata declares "${installMeta.id}" but plugin.json declares "${fileManifest.id}"`,
+          ),
+          source,
+          origin,
+          pluginDir: dir,
+        });
+        continue;
+      }
+
+      const declaredManifest = fileManifest ?? installMeta?.manifest;
+      const declaredId = declaredManifest?.id;
+
+      if (fileManifest?.mode === "out-of-process") {
+        loaded.push({
+          definition: createOutOfProcessPlugin(fileManifest, {
+            pluginDir: dir,
+            startupSignal: options.startupSignal,
+            processTracker: options.processTracker,
+          }) as PluginDefinition<unknown>,
+          source,
+          origin,
+          pluginDir: dir,
+          webEntryPath: resolveSafeWebEntryPath(dir, fileManifest.entry?.web),
+        });
+        continue;
+      }
+
+      const declaredServerEntry = declaredManifest?.entry?.server;
+      const declaredWebEntry = declaredManifest?.entry?.web;
       const target = declaredServerEntry
         ? resolveConfinedServerEntry(dir, declaredServerEntry)
         : ["index.ts", "index.mjs", "index.js"].map((f) => join(dir, f)).find((p) => existsSync(p));
       if (!target) continue;
-      const mod = (await import(pathToFileURL(target).href)) as {
-        default?: PluginDefinition<unknown>;
-      };
+
+      if (declaredManifest && declaredId && options.disabledIds?.has(declaredId)) {
+        loaded.push({
+          definition: createLazyLocalPlugin(declaredManifest, target),
+          source,
+          origin,
+          pluginDir: dir,
+          webEntryPath: resolveSafeWebEntryPath(dir, declaredWebEntry),
+        });
+        continue;
+      }
+
+      let mod: { default?: PluginDefinition<unknown> };
+      try {
+        mod = (await import(pathToFileURL(target).href)) as {
+          default?: PluginDefinition<unknown>;
+        };
+      } catch (err) {
+        if (declaredManifest) {
+          loaded.push({
+            definition: createFailingPluginStub(
+              declaredManifest,
+              `Failed to load plugin module "${target}": ${err instanceof Error ? err.message : String(err)}`,
+            ),
+            source,
+            origin,
+            pluginDir: dir,
+            webEntryPath: resolveSafeWebEntryPath(dir, declaredWebEntry),
+          });
+          continue;
+        }
+        throw err;
+      }
+
       if (mod.default?.manifest && typeof mod.default.setup === "function") {
-        const webRel = mod.default.manifest.entry?.web ?? declaredWebEntry;
+        const parsedMod = PluginManifestSchema.parse(mod.default.manifest);
+        if (declaredManifest && declaredId && parsedMod.id !== declaredId) {
+          loaded.push({
+            definition: createFailingPluginStub(
+              declaredManifest,
+              `Plugin manifest ID mismatch: metadata declares "${declaredId}" but entrypoint exports "${parsedMod.id}"`,
+            ),
+            source,
+            origin,
+            pluginDir: dir,
+          });
+          continue;
+        }
+        const webRel = parsedMod.entry?.web ?? declaredWebEntry;
         loaded.push({
           definition: mod.default,
           source,

@@ -37,9 +37,11 @@ export async function assembleAgentX(options: AssembleOptions): Promise<AgentXKe
     kernel.pluginManager.registerPlugin(plugin, { source: "builtin" });
   }
   if (options.pluginsDir) {
+    const disabledIds = kernel.pluginManager.getDisabledPluginIds();
     const locals = await loadLocalDirectoryPluginEntries(options.pluginsDir, {
       startupSignal: options.startupSignal,
       processTracker: options.processTracker,
+      disabledIds,
     });
     for (const item of locals) {
       kernel.pluginManager.registerPlugin(item.definition, {
