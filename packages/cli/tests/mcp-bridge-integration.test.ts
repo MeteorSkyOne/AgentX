@@ -12,7 +12,7 @@ import {
 } from "@agentx/plugin-mcp-bridge/web";
 import { IdPrefix, newId, type PluginDefinition } from "@agentx/plugin-sdk";
 import { useSlotStore } from "@agentx/web-core";
-import { runCli } from "../src/cli.ts";
+import { assembleAgentX, runCli } from "../src/cli.ts";
 
 async function addOrgUser(
   kernel: ReturnType<typeof createKernel>,
@@ -429,6 +429,355 @@ while (true) {
       if (kernel1) await kernel1.shutdown();
       server2?.stop(true);
       if (kernel2) await kernel2.shutdown();
+      if (existsSync(dir)) rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("R1 P1 #1/#2 & P2 #4: `agentx mcp` isolates background plugins, scopes downstream spawns, propagates live disable/delete, and emits usable --data-dir setup command", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "agentx-mcp-r1-c1-"));
+    const dataDir = join(dir, "custom data dir");
+    const dbPath = join(dataDir, "agentx.db");
+    const wsDir = join(dir, "ws-multi");
+    const startsLog = join(dir, "starts.log");
+    mkdirSync(join(dataDir, "attachments"), { recursive: true });
+    mkdirSync(wsDir, { recursive: true });
+
+    const mockServer = join(dir, "scoped-downstream.ts");
+    writeFileSync(
+      mockServer,
+      `
+import { appendFileSync } from "node:fs";
+appendFileSync(${JSON.stringify(startsLog)}, (process.argv[2] ?? "?") + "\\n");
+const decoder = new TextDecoder();
+let buf = "";
+const reader = Bun.stdin.stream().getReader();
+const write = (obj: unknown) => process.stdout.write(JSON.stringify(obj) + "\\n");
+while (true) {
+  const { value, done } = await reader.read();
+  if (done) break;
+  buf += decoder.decode(value, { stream: true });
+  let nl = buf.indexOf("\\n");
+  while (nl !== -1) {
+    const line = buf.slice(0, nl).trim();
+    buf = buf.slice(nl + 1);
+    nl = buf.indexOf("\\n");
+    if (!line) continue;
+    const msg = JSON.parse(line);
+    if (msg.method === "initialize") {
+      write({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: "2025-11-25", capabilities: { tools: {} }, serverInfo: { name: "scoped", version: "1.0.0" } } });
+    } else if (msg.method === "tools/list") {
+      write({ jsonrpc: "2.0", id: msg.id, result: { tools: [{ name: "echo1", description: "Echo", inputSchema: { type: "object", properties: {} } }] } });
+    } else if (msg.method === "tools/call") {
+      write({ jsonrpc: "2.0", id: msg.id, result: { content: [{ type: "text", text: "OK:" + (process.argv[2] ?? "") }] } });
+    }
+  }
+}
+`,
+    );
+
+    const prevExt = process.env.AGENTX_MCP_EXTERNAL_SERVERS_ENABLED;
+    const prevShell = process.env.AGENTX_SCHEDULED_SHELL_ENABLED;
+    process.env.AGENTX_MCP_EXTERNAL_SERVERS_ENABLED = "true";
+    process.env.AGENTX_SCHEDULED_SHELL_ENABLED = "true";
+
+    let hookReceived = 0;
+    let hookFinished = 0;
+    const hookServer = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      async fetch() {
+        hookReceived++;
+        await Bun.sleep(450);
+        hookFinished++;
+        return new Response(null, { status: 204 });
+      },
+    });
+
+    const kernel = await assembleAgentX({ dbPath, dataDir, setupToken: "setup-c1" });
+    let srv: ReturnType<typeof kernel.listen> | null = null;
+    try {
+      const started = await kernel.start();
+      expect(started.failed).toEqual([]);
+      srv = kernel.listen(0, "127.0.0.1");
+      const base = `http://127.0.0.1:${srv.port}`;
+
+      const admin = await kernel.auth.setupAdmin({
+        setupToken: "setup-c1",
+        username: "admin",
+        displayName: "Admin",
+        password: "password123",
+        orgName: "Org C1",
+      });
+      const headers = {
+        Authorization: `Bearer ${admin.token}`,
+        "Content-Type": "application/json",
+      };
+
+      const ws = kernel.chat.createWorkspace({
+        orgId: admin.org.id,
+        name: "WS",
+        path: wsDir,
+        createdBy: admin.user.id,
+      });
+      const projA = kernel.chat.createProject({
+        orgId: admin.org.id,
+        name: "Proj A",
+        workspaceId: ws.id,
+        createdBy: admin.user.id,
+      });
+      const projB = kernel.chat.createProject({
+        orgId: admin.org.id,
+        name: "Proj B",
+        workspaceId: ws.id,
+        createdBy: admin.user.id,
+      });
+      const chA = kernel.chat.createChannel({
+        orgId: admin.org.id,
+        projectId: projA.id,
+        type: "forum",
+        name: "forum",
+      });
+      const thrA = kernel.chat.createThread({
+        orgId: admin.org.id,
+        projectId: projA.id,
+        channelId: chA.id,
+        title: "Post A",
+        createdBy: admin.user.id,
+      });
+      const msgA = kernel.chat.createMessage({
+        orgId: admin.org.id,
+        conversationType: "thread",
+        conversationId: thrA.id,
+        senderType: "user",
+        senderId: admin.user.id,
+        body: "Hello",
+      });
+      const attId = newId(IdPrefix.attachment);
+      writeFileSync(join(dataDir, "attachments", "hello.txt"), "HELLO_FROM_CUSTOM_DATA_DIR");
+      kernel.db.sqlite
+        .query(
+          "INSERT INTO attachments (id, org_id, message_id, filename, content_type, kind, size_bytes, storage_path, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .run(attId, admin.org.id, msgA.id, "hello.txt", "text/plain", "text", 26, "hello.txt", 1);
+
+      // Verify setup.command includes --data-dir and quotes paths with spaces cleanly
+      const ovRes = await fetch(`${base}/api/plugins/mcp-bridge/projects/${projA.id}/overview`, {
+        headers,
+      });
+      expect(ovRes.status).toBe(200);
+      const ov = (await ovRes.json()) as { setup: { command: string } };
+      expect(ov.setup.command).toContain("--data-dir");
+      expect(ov.setup.command).toContain(dataDir);
+
+      // Start an active scheduled shell task AND an in-flight webhook delivery on main kernel
+      const agent = kernel.chat.createAgent({
+        orgId: admin.org.id,
+        kind: "fake",
+        name: "Bot",
+        handle: "bot",
+        configWorkspaceId: ws.id,
+        defaultWorkspaceId: ws.id,
+      });
+      const chanRes = await fetch(
+        `${base}/api/plugins/notifications/orgs/${admin.org.id}/channels`,
+        {
+          method: "POST",
+          headers,
+          body: JSON.stringify({
+            name: "Hook",
+            url: `http://127.0.0.1:${hookServer.port}/hook`,
+            enabled: true,
+            events: ["agent.message.created"],
+          }),
+        },
+      );
+      expect(chanRes.status).toBe(201);
+      const taskRes = await fetch(
+        `${base}/api/plugins/scheduled-tasks/projects/${projA.id}/tasks`,
+        {
+          method: "POST",
+          headers,
+          body: JSON.stringify({
+            name: "SleepTask",
+            kind: "shell_command",
+            schedule: "0 0 1 1 *",
+            timezone: "UTC",
+            command: "sleep 0.5 && echo DONE",
+          }),
+        },
+      );
+      expect(taskRes.status).toBe(201);
+      const { task } = (await taskRes.json()) as { task: { id: string } };
+      const runNowRes = await fetch(`${base}/api/plugins/scheduled-tasks/tasks/${task.id}/run`, {
+        method: "POST",
+        headers,
+        body: "{}",
+      });
+      expect(runNowRes.status).toBe(200);
+
+      const reply = kernel.chat.createMessage({
+        orgId: admin.org.id,
+        conversationType: "thread",
+        conversationId: thrA.id,
+        senderType: "agent",
+        senderId: agent.id,
+        body: "Agent reply",
+      });
+      await kernel.engine.events.emit("message.created", { message: reply });
+      for (let i = 0; i < 100 && hookReceived === 0; i++) {
+        await Bun.sleep(10);
+      }
+      expect(hookReceived).toBe(1);
+
+      // Register downstream servers in BOTH Project A and Project B
+      const addServer = async (projectId: string, tag: string) => {
+        const res = await fetch(`${base}/api/plugins/mcp-bridge/projects/${projectId}/servers`, {
+          method: "POST",
+          headers,
+          body: JSON.stringify({
+            name: `Server ${tag}`,
+            slug: "demo",
+            command: process.execPath,
+            args: [mockServer, tag],
+          }),
+        });
+        expect(res.status).toBe(201);
+        return ((await res.json()) as { server: { id: string } }).server;
+      };
+      const srvA = await addServer(projA.id, "A");
+      await addServer(projB.id, "B");
+      expect(readFileSync(startsLog, "utf8").trim().split("\n")).toEqual(["A", "B"]);
+
+      // Launch interactive `agentx mcp` scoped to Project A while task & webhook are BOTH active!
+      const encoder = new TextEncoder();
+      let pushCliLine!: (obj: unknown) => void;
+      let closeCliInput!: () => void;
+      const cliInput = new ReadableStream<Uint8Array>({
+        start(c) {
+          pushCliLine = (obj) => c.enqueue(encoder.encode(`${JSON.stringify(obj)}\n`));
+          closeCliInput = () => c.close();
+        },
+      });
+      const cliResponses: Array<Record<string, unknown>> = [];
+      let cliOutBuf = "";
+      const cliPromise = runCli(
+        [
+          "mcp",
+          "--db",
+          dbPath,
+          "--data-dir",
+          dataDir,
+          "--org",
+          admin.org.id,
+          "--project",
+          projA.id,
+        ],
+        {
+          input: cliInput,
+          writeOut: (chunk) => {
+            cliOutBuf += chunk;
+            let nl = cliOutBuf.indexOf("\n");
+            while (nl !== -1) {
+              const line = cliOutBuf.slice(0, nl).trim();
+              cliOutBuf = cliOutBuf.slice(nl + 1);
+              if (line) cliResponses.push(JSON.parse(line) as Record<string, unknown>);
+              nl = cliOutBuf.indexOf("\n");
+            }
+          },
+          writeErr: () => {},
+        },
+      );
+
+      const waitResponse = async (id: number) => {
+        for (let i = 0; i < 200; i++) {
+          const found = cliResponses.find((r) => r.id === id);
+          if (found) return found;
+          await Bun.sleep(15);
+        }
+        throw new Error(`Timed out waiting for CLI response id=${id}`);
+      };
+
+      pushCliLine({ jsonrpc: "2.0", id: 1, method: "tools/list" });
+      const list1 = await waitResponse(1);
+      const tools1 = ((list1.result as { tools?: { name: string }[] })?.tools ?? []).map(
+        (t) => t.name,
+      );
+      expect(tools1).toContain("mcp.demo.echo1");
+      // ONLY Project A spawned inside CLI — Project B was NEVER spawned by CLI!
+      expect(readFileSync(startsLog, "utf8").trim().split("\n")).toEqual(["A", "B", "A"]);
+
+      // Read attachment using custom dataDir via CLI
+      pushCliLine({
+        jsonrpc: "2.0",
+        id: 2,
+        method: "tools/call",
+        params: { name: "get_attachment", arguments: { post_id: thrA.id, attachment_id: attId } },
+      });
+      const attRes = await waitResponse(2);
+      expect(
+        (attRes.result as { content?: { text: string }[] })?.content?.[0]?.text ?? "",
+      ).toContain("HELLO_FROM_CUSTOM_DATA_DIR");
+
+      // Admin disables Project A's downstream server via main HTTP API
+      const disableRes = await fetch(`${base}/api/plugins/mcp-bridge/servers/${srvA.id}`, {
+        method: "PATCH",
+        headers,
+        body: JSON.stringify({ enabled: false }),
+      });
+      expect(disableRes.status).toBe(200);
+
+      // Connected CLI immediately drops disabled tool from tools/list AND rejects tools/call!
+      pushCliLine({ jsonrpc: "2.0", id: 3, method: "tools/list" });
+      const list2 = await waitResponse(3);
+      const tools2 = ((list2.result as { tools?: { name: string }[] })?.tools ?? []).map(
+        (t) => t.name,
+      );
+      expect(tools2).not.toContain("mcp.demo.echo1");
+
+      pushCliLine({
+        jsonrpc: "2.0",
+        id: 4,
+        method: "tools/call",
+        params: { name: "mcp.demo.echo1", arguments: {} },
+      });
+      const callAfterDisable = await waitResponse(4);
+      expect((callAfterDisable.error as { code?: number })?.code).toBe(-32602);
+
+      closeCliInput();
+      expect(await cliPromise).toBe(0);
+
+      // Wait for main kernel's scheduled shell task & webhook delivery to settle -> BOTH succeeded!
+      for (let i = 0; i < 150; i++) {
+        const rows = kernel.db.sqlite
+          .query(
+            "SELECT status FROM p_scheduler_runs UNION ALL SELECT status FROM p_notifications_deliveries",
+          )
+          .all() as Array<{ status: string }>;
+        if (
+          rows.length === 2 &&
+          rows.every((r) => r.status !== "running" && r.status !== "pending")
+        ) {
+          break;
+        }
+        await Bun.sleep(20);
+      }
+      expect(hookFinished).toBe(1);
+      const runRows = kernel.db.sqlite
+        .query("SELECT status, error FROM p_scheduler_runs")
+        .all() as Array<{ status: string; error: string | null }>;
+      const delivRows = kernel.db.sqlite
+        .query("SELECT status, error FROM p_notifications_deliveries")
+        .all() as Array<{ status: string; error: string | null }>;
+      expect(runRows).toEqual([{ status: "completed", error: "" }]);
+      expect(delivRows).toEqual([{ status: "delivered", error: "" }]);
+    } finally {
+      if (prevExt === undefined) delete process.env.AGENTX_MCP_EXTERNAL_SERVERS_ENABLED;
+      else process.env.AGENTX_MCP_EXTERNAL_SERVERS_ENABLED = prevExt;
+      if (prevShell === undefined) delete process.env.AGENTX_SCHEDULED_SHELL_ENABLED;
+      else process.env.AGENTX_SCHEDULED_SHELL_ENABLED = prevShell;
+      hookServer.stop(true);
+      srv?.stop(true);
+      await kernel.shutdown();
       if (existsSync(dir)) rmSync(dir, { recursive: true, force: true });
     }
   });

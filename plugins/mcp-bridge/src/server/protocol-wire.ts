@@ -25,6 +25,18 @@ export interface JsonRpcResponse {
   error?: JsonRpcError;
 }
 
+export function rpcResult(id: string | number | null, result: unknown): JsonRpcResponse {
+  return { jsonrpc: "2.0", id, result };
+}
+
+export function rpcError(
+  id: string | number | null,
+  code: number,
+  message: string,
+): JsonRpcResponse {
+  return { jsonrpc: "2.0", id, error: { code, message } };
+}
+
 export const MCP_SERVER_INSTRUCTIONS =
   "AgentX v2 MCP Bridge aggregating built-in read-only forum post tools (get_post, search_post, get_attachment) and plugin-registered tools. " +
   "All tool calls are subject to organization, project, workspace, and agent policy enforcement.";

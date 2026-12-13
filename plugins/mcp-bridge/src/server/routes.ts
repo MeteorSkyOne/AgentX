@@ -28,6 +28,14 @@ export interface McpBridgeRoutesDeps {
   downstream: DownstreamMcpManager;
   protocol: McpProtocolServer;
   dbPath?: string;
+  dataDir?: string;
+}
+
+const SAFE_SHELL_TOKEN_RE = /^[A-Za-z0-9_./:@+-]+$/;
+
+function shellQuoteArg(value: string): string {
+  if (SAFE_SHELL_TOKEN_RE.test(value)) return value;
+  return `'${value.replace(/'/g, "'\\''")}'`;
 }
 
 function readHostUser(env: unknown): User | undefined {
@@ -35,9 +43,21 @@ function readHostUser(env: unknown): User | undefined {
   return envObj?.hostVars?.user;
 }
 
-function buildSetupCommands(projectId: string, orgId: string, dbPath?: string): McpSetupCommands {
-  const dbFlag = dbPath && dbPath !== ":memory:" ? ` --db ${JSON.stringify(dbPath)}` : "";
-  const baseCmd = `agentx mcp${dbFlag} --org ${orgId} --project ${projectId}`;
+function buildSetupCommands(
+  projectId: string,
+  orgId: string,
+  dbPath?: string,
+  dataDir?: string,
+): McpSetupCommands {
+  const parts = ["agentx", "mcp"];
+  if (dbPath && dbPath !== ":memory:") {
+    parts.push("--db", shellQuoteArg(dbPath));
+  }
+  if (dataDir?.trim()) {
+    parts.push("--data-dir", shellQuoteArg(dataDir.trim()));
+  }
+  parts.push("--org", shellQuoteArg(orgId), "--project", shellQuoteArg(projectId));
+  const baseCmd = parts.join(" ");
   return {
     command: baseCmd,
     claudeCommand: `claude mcp add agentx -- ${baseCmd}`,
@@ -106,7 +126,7 @@ export function createMcpBridgeRoutes(deps: McpBridgeRoutesDeps) {
   };
 
   return new Hono()
-    .get("/projects/:projectId/overview", (c) => {
+    .get("/projects/:projectId/overview", async (c) => {
       const access = resolveProjectAccess(readHostUser(c.env), c.req.param("projectId"));
       if (!access.ok) return c.json({ error: access.error }, access.status);
 
@@ -120,7 +140,7 @@ export function createMcpBridgeRoutes(deps: McpBridgeRoutesDeps) {
         userRole: org.role,
       };
       const globalTools = mcp.list ? mcp.list() : [];
-      const downstreamTools = downstream.resolveToolsForScope(scope);
+      const downstreamTools = await downstream.resolveToolsForScopeAsync(scope);
       const mergedTools = new Map<string, McpToolOverviewItem>();
 
       for (const t of [...globalTools, ...downstreamTools]) {
@@ -158,7 +178,7 @@ export function createMcpBridgeRoutes(deps: McpBridgeRoutesDeps) {
         servers,
         externalServersEnabled: downstream.externalServersEnabled,
         canManage,
-        setup: buildSetupCommands(project.id, project.orgId, deps.dbPath),
+        setup: buildSetupCommands(project.id, project.orgId, deps.dbPath, deps.dataDir),
       };
       return c.json(body, 200);
     })

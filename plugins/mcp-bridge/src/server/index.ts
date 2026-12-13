@@ -1,7 +1,7 @@
 import { definePlugin } from "@agentx/plugin-sdk";
 import { MCP_BRIDGE_PLUGIN_ID } from "../schema.ts";
 import { createBuiltinMcpTools } from "./builtin-tools.ts";
-import { DownstreamMcpManager } from "./downstream.ts";
+import { DownstreamMcpManager, type DownstreamScopeFilter } from "./downstream.ts";
 import { MCP_BRIDGE_MIGRATIONS, MCP_BRIDGE_TABLE_PREFIX } from "./migrations.ts";
 import { McpProtocolServer } from "./protocol.ts";
 import { createMcpBridgeRoutes, type McpBridgeRoutes } from "./routes.ts";
@@ -27,10 +27,15 @@ export {
 export type { McpBridgeRoutes };
 
 export interface McpBridgePluginOptions {
-  /** Override default data directory for attachment lookup. */
+  /** Override default data directory for attachment lookup & CLI setup commands. */
   dataDir?: string;
   /** Override DB path displayed in CLI setup commands. */
   dbPath?: string;
+  /**
+   * Restricts downstream server startup & reconciliation to a specific org/project scope
+   * (used by `agentx mcp` CLI so unrelated projects' downstream servers are never spawned).
+   */
+  scopeFilter?: DownstreamScopeFilter;
   /**
    * Controls whether external downstream stdio MCP servers may be created/spawned.
    * Defaults to `false` unless `AGENTX_MCP_EXTERNAL_SERVERS_ENABLED=1|true|yes`.
@@ -98,17 +103,21 @@ export function createMcpBridgePlugin(options: McpBridgePluginOptions = {}) {
       const externalServersEnabled =
         options.externalServersEnabled ?? resolveDefaultExternalServersEnabled();
 
+      const resolvedDataDir = options.dataDir ?? process.env.AGENTX_DATA_DIR;
+      const resolvedDbPath = options.dbPath ?? process.env.AGENTX_DB_PATH;
+
       const downstream = new DownstreamMcpManager({
         store,
         chat,
         enabled: externalServersEnabled,
+        scopeFilter: options.scopeFilter,
         initTimeoutMs: options.downstreamInitTimeoutMs,
         killGraceMs: options.downstreamKillGraceMs,
       });
 
       const protocol = new McpProtocolServer({
         mcp,
-        resolveScopedTools: (scope) => downstream.resolveToolsForScope(scope),
+        resolveScopedTools: (scope) => downstream.resolveToolsForScopeAsync(scope),
         defaultTimeoutMs: options.defaultCallTimeoutMs,
         maxConcurrentCalls: options.maxConcurrentCalls,
       });
@@ -117,7 +126,7 @@ export function createMcpBridgePlugin(options: McpBridgePluginOptions = {}) {
       const builtinTools = createBuiltinMcpTools({
         chat,
         auth,
-        dataDir: options.dataDir ?? process.env.AGENTX_DATA_DIR,
+        dataDir: resolvedDataDir,
       });
       for (const tool of builtinTools) {
         await ctx.effect(() => mcp.register(tool));
@@ -131,7 +140,8 @@ export function createMcpBridgePlugin(options: McpBridgePluginOptions = {}) {
         store,
         downstream,
         protocol,
-        dbPath: options.dbPath ?? process.env.AGENTX_DB_PATH,
+        dbPath: resolvedDbPath,
+        dataDir: resolvedDataDir,
       });
       await ctx.effect(() => routers.register(ctx.pluginId, routes));
 

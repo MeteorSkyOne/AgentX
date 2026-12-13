@@ -116,11 +116,11 @@ async function runStart(
   writeOut: (s: string) => void,
   writeErr: (s: string) => void,
 ): Promise<number> {
-  const dataDir = process.env.AGENTX_DATA_DIR ?? join(homedir(), ".agentx-v2");
+  let dataDir = process.env.AGENTX_DATA_DIR ?? join(homedir(), ".agentx-v2");
   let port = Number(process.env.AGENTX_PORT ?? 3000);
   let host = process.env.AGENTX_HOST ?? "127.0.0.1";
-  let dbPath = process.env.AGENTX_DB_PATH ?? join(dataDir, "agentx.db");
-  let pluginsDir = join(dataDir, "plugins");
+  let dbPath = process.env.AGENTX_DB_PATH ?? "";
+  let pluginsDir = "";
 
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
@@ -128,12 +128,17 @@ async function runStart(
       port = Number(args[++i]);
     } else if (a === "--host" && args[i + 1]) {
       host = args[++i] ?? host;
+    } else if (a === "--data-dir" && args[i + 1]) {
+      dataDir = args[++i] ?? dataDir;
     } else if (a === "--db" && args[i + 1]) {
       dbPath = args[++i] ?? dbPath;
     } else if (a === "--plugins-dir" && args[i + 1]) {
       pluginsDir = args[++i] ?? pluginsDir;
     }
   }
+
+  if (!dbPath) dbPath = join(dataDir, "agentx.db");
+  if (!pluginsDir) pluginsDir = join(dataDir, "plugins");
 
   const kernel = await assembleAgentX({ dbPath, dataDir, pluginsDir });
   const startRes = await kernel.start();

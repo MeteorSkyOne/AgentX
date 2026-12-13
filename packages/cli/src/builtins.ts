@@ -22,6 +22,13 @@ export interface BuiltinPluginsOptions {
   dataDir?: string;
 }
 
+export interface McpCliBuiltinPluginsOptions extends BuiltinPluginsOptions {
+  scopeFilter?: {
+    orgId?: string;
+    projectId?: string;
+  };
+}
+
 export function getBuiltinPlugins(
   options: BuiltinPluginsOptions = {},
 ): PluginDefinition<unknown>[] {
@@ -43,6 +50,24 @@ export function getBuiltinPlugins(
     }) as PluginDefinition<unknown>,
     workspaceFilesPlugin as PluginDefinition<unknown>,
     terminalPlugin as PluginDefinition<unknown>,
+  ];
+}
+
+/**
+ * Minimal built-in plugin assembly for `agentx mcp` CLI mode.
+ * Deliberately excludes background schedulers, notification delivery workers,
+ * metrics collectors, and agent runtimes so launching `agentx mcp` against a live
+ * SQLite database never interferes with or fails active work owned by `agentx start`.
+ */
+export function getMcpCliBuiltinPlugins(
+  options: McpCliBuiltinPluginsOptions = {},
+): PluginDefinition<unknown>[] {
+  return [
+    createMcpBridgePlugin({
+      dbPath: options.dbPath,
+      dataDir: options.dataDir,
+      scopeFilter: options.scopeFilter,
+    }) as PluginDefinition<unknown>,
   ];
 }
 
@@ -72,4 +97,20 @@ export async function loadLocalDirectoryPlugins(
     }
   }
   return loaded;
+}
+
+/**
+ * Loads only third-party local plugins that explicitly declare MCP tools in
+ * `manifest.contributes.mcpTools`, keeping `agentx mcp` free of unrelated
+ * background services while still discovering external MCP tool plugins.
+ */
+export async function loadMcpToolLocalPlugins(
+  pluginsDir: string,
+): Promise<PluginDefinition<unknown>[]> {
+  const all = await loadLocalDirectoryPlugins(pluginsDir);
+  return all.filter(
+    (plugin) =>
+      Array.isArray(plugin.manifest.contributes?.mcpTools) &&
+      plugin.manifest.contributes.mcpTools.length > 0,
+  );
 }

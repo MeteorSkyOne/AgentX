@@ -22,6 +22,8 @@ import {
   type JsonRpcResponse,
   MCP_SERVER_INSTRUCTIONS,
   normalizeToolResult,
+  rpcError,
+  rpcResult,
   toMcpWireTool,
 } from "./protocol-wire.ts";
 
@@ -46,7 +48,9 @@ export interface McpCallScope extends McpToolExecutionContext {
 export interface McpProtocolServerOptions {
   mcp: McpRegistryContract;
   /** Optional provider for org/project-scoped tools (e.g. project-bound downstream MCP servers). */
-  resolveScopedTools?: (scope: McpCallScope) => McpToolRegistration[];
+  resolveScopedTools?: (
+    scope: McpCallScope,
+  ) => McpToolRegistration[] | Promise<McpToolRegistration[]>;
   serverVersion?: string;
   defaultTimeoutMs?: number;
   maxConcurrentCalls?: number;
@@ -54,7 +58,9 @@ export interface McpProtocolServerOptions {
 
 export class McpProtocolServer {
   private readonly mcp: McpRegistryContract;
-  private readonly resolveScopedTools?: (scope: McpCallScope) => McpToolRegistration[];
+  private readonly resolveScopedTools?: (
+    scope: McpCallScope,
+  ) => McpToolRegistration[] | Promise<McpToolRegistration[]>;
   private readonly serverVersion: string;
   private readonly defaultTimeoutMs: number;
   private readonly maxConcurrentCalls: number;
@@ -125,22 +131,14 @@ export class McpProtocolServer {
     try {
       parsed = JSON.parse(raw);
     } catch {
-      return {
-        jsonrpc: "2.0",
-        id: null,
-        error: { code: JSONRPC_PARSE_ERROR, message: "Parse error" },
-      };
+      return rpcError(null, JSONRPC_PARSE_ERROR, "Parse error");
     }
     return this.handleMessage(parsed, scope);
   }
 
   async handleMessage(msg: unknown, scope: McpCallScope = {}): Promise<JsonRpcResponse | null> {
     if (!isPlainRecord(msg)) {
-      return {
-        jsonrpc: "2.0",
-        id: null,
-        error: { code: JSONRPC_INVALID_REQUEST, message: "Invalid Request" },
-      };
+      return rpcError(null, JSONRPC_INVALID_REQUEST, "Invalid Request");
     }
 
     const hasId = Object.hasOwn(msg, "id") && msg.id !== undefined;
@@ -160,31 +158,14 @@ export class McpProtocolServer {
 
     const id = validId ? (rawId as string | number | null) : null;
     if (!validId || msg.jsonrpc !== "2.0" || typeof msg.method !== "string" || !msg.method) {
-      return {
-        jsonrpc: "2.0",
-        id,
-        error: { code: JSONRPC_INVALID_REQUEST, message: "Invalid Request" },
-      };
+      return rpcError(id, JSONRPC_INVALID_REQUEST, "Invalid Request");
     }
 
-    if (msg.method === "initialize") {
-      return { jsonrpc: "2.0", id, result: this.handleInitialize(msg.params) };
-    }
-    if (msg.method === "ping") {
-      return { jsonrpc: "2.0", id, result: {} };
-    }
-    if (msg.method === "tools/list") {
-      return { jsonrpc: "2.0", id, result: this.handleToolsList(scope) };
-    }
-    if (msg.method === "tools/call") {
-      return this.handleToolsCall(id, msg.params, scope);
-    }
-
-    return {
-      jsonrpc: "2.0",
-      id,
-      error: { code: JSONRPC_METHOD_NOT_FOUND, message: `Method not found: ${msg.method}` },
-    };
+    if (msg.method === "initialize") return rpcResult(id, this.handleInitialize(msg.params));
+    if (msg.method === "ping") return rpcResult(id, {});
+    if (msg.method === "tools/list") return rpcResult(id, await this.handleToolsList(scope));
+    if (msg.method === "tools/call") return this.handleToolsCall(id, msg.params, scope);
+    return rpcError(id, JSONRPC_METHOD_NOT_FOUND, `Method not found: ${msg.method}`);
   }
 
   private handleCancelledNotification(params: unknown, sessionId: string): void {
@@ -220,12 +201,13 @@ export class McpProtocolServer {
     };
   }
 
-  private listScopedDescriptors(scope: McpCallScope): McpToolDescriptor[] {
+  private async listScopedDescriptors(scope: McpCallScope): Promise<McpToolDescriptor[]> {
     const byName = new Map<string, McpToolDescriptor>();
     for (const tool of this.mcp.list ? this.mcp.list() : []) {
       byName.set(tool.name, tool);
     }
-    for (const scoped of this.resolveScopedTools?.(scope) ?? []) {
+    const scopedTools = (await this.resolveScopedTools?.(scope)) ?? [];
+    for (const scoped of scopedTools) {
       if (!byName.has(scoped.name)) {
         const { execute: _, ...descriptor } = scoped;
         byName.set(scoped.name, descriptor);
@@ -234,14 +216,20 @@ export class McpProtocolServer {
     return Array.from(byName.values()).sort((a, b) => a.name.localeCompare(b.name));
   }
 
-  private findTool(name: string, scope: McpCallScope): McpToolRegistration | undefined {
+  private async findTool(
+    name: string,
+    scope: McpCallScope,
+  ): Promise<McpToolRegistration | undefined> {
     const globalTool = this.mcp.get(name);
     if (globalTool) return globalTool;
-    return this.resolveScopedTools?.(scope).find((t) => t.name === name);
+    const scopedTools = (await this.resolveScopedTools?.(scope)) ?? [];
+    return scopedTools.find((t) => t.name === name);
   }
 
-  private handleToolsList(scope: McpCallScope): { tools: Record<string, unknown>[] } {
-    const all = this.listScopedDescriptors(scope);
+  private async handleToolsList(
+    scope: McpCallScope,
+  ): Promise<{ tools: Record<string, unknown>[] }> {
+    const all = await this.listScopedDescriptors(scope);
     const allowed = all.filter(
       (tool) =>
         evaluateToolAccess(tool, {
@@ -259,62 +247,35 @@ export class McpProtocolServer {
     scope: McpCallScope,
   ): Promise<JsonRpcResponse> {
     if (!this.accepting) {
-      return {
-        jsonrpc: "2.0",
-        id,
-        error: { code: JSONRPC_SERVER_ERROR, message: "MCP bridge is shutting down" },
-      };
+      return rpcError(id, JSONRPC_SERVER_ERROR, "MCP bridge is shutting down");
     }
-
     if (!isPlainRecord(params) || typeof params.name !== "string" || !params.name.trim()) {
-      return {
-        jsonrpc: "2.0",
-        id,
-        error: { code: JSONRPC_INVALID_PARAMS, message: "Tool name is required" },
-      };
+      return rpcError(id, JSONRPC_INVALID_PARAMS, "Tool name is required");
     }
-
     const rawArgs = params.arguments;
     if (rawArgs !== undefined && !isPlainRecord(rawArgs)) {
-      return {
-        jsonrpc: "2.0",
-        id,
-        error: { code: JSONRPC_INVALID_PARAMS, message: "Tool arguments must be an object" },
-      };
+      return rpcError(id, JSONRPC_INVALID_PARAMS, "Tool arguments must be an object");
     }
     const toolArgs = (rawArgs ?? {}) as Record<string, unknown>;
     const toolName = params.name.trim();
-    const tool = this.findTool(toolName, scope);
+    const tool = await this.findTool(toolName, scope);
     if (!tool) {
-      return {
-        jsonrpc: "2.0",
-        id,
-        error: { code: JSONRPC_INVALID_PARAMS, message: `Unknown tool: ${toolName}` },
-      };
+      return rpcError(id, JSONRPC_INVALID_PARAMS, `Unknown tool: ${toolName}`);
     }
-
     const decision = evaluateToolAccess(tool, {
       projectPolicy: scope.projectPolicy,
       agentPolicy: scope.agentPolicy,
       userRole: scope.userRole,
     });
     if (!decision.allowed) {
-      return {
-        jsonrpc: "2.0",
+      return rpcError(
         id,
-        error: {
-          code: JSONRPC_INVALID_PARAMS,
-          message: `Tool "${toolName}" is not permitted (${decision.reason ?? "denied"})`,
-        },
-      };
+        JSONRPC_INVALID_PARAMS,
+        `Tool "${toolName}" is not permitted (${decision.reason ?? "denied"})`,
+      );
     }
-
     if (this.inFlightPromises.size >= this.maxConcurrentCalls) {
-      return {
-        jsonrpc: "2.0",
-        id,
-        error: { code: JSONRPC_SERVER_ERROR, message: "Too many concurrent MCP tool calls" },
-      };
+      return rpcError(id, JSONRPC_SERVER_ERROR, "Too many concurrent MCP tool calls");
     }
 
     const timeoutMs = clampTimeout(scope.timeoutMs, this.defaultTimeoutMs);

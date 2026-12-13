@@ -17,10 +17,17 @@ interface RuntimeServerState {
   tools: McpToolRegistration[];
 }
 
+export interface DownstreamScopeFilter {
+  orgId?: string;
+  projectId?: string;
+}
+
 export interface DownstreamMcpManagerOptions {
   store: McpBridgeStore;
   chat: ChatServiceContract;
   enabled: boolean;
+  /** Restricts startup & live reconciliation to a specific org/project scope (e.g. `agentx mcp`). */
+  scopeFilter?: DownstreamScopeFilter;
   initTimeoutMs?: number;
   killGraceMs?: number;
 }
@@ -70,10 +77,94 @@ export class DownstreamMcpManager {
     return this.options.enabled;
   }
 
+  private matchesScopeFilter(orgId: string, projectId: string): boolean {
+    const filter = this.options.scopeFilter;
+    if (!filter) return true;
+    if (!filter.projectId) return false;
+    if (projectId !== filter.projectId) return false;
+    if (filter.orgId && orgId !== filter.orgId) return false;
+    return true;
+  }
+
   async startAll(): Promise<void> {
     if (!this.options.enabled || this.stopped) return;
-    const records = this.options.store.listAllServers();
-    await Promise.allSettled(records.filter((r) => r.enabled).map((r) => this.syncServer(r)));
+    const filter = this.options.scopeFilter;
+    if (filter && !filter.projectId) return;
+    if (typeof this.options.store?.listAllServers !== "function") return;
+    const records =
+      filter?.orgId &&
+      filter.projectId &&
+      typeof this.options.store.listServersByProject === "function"
+        ? this.options.store.listServersByProject(filter.orgId, filter.projectId)
+        : this.options.store.listAllServers();
+    await Promise.allSettled(
+      records
+        .filter((r) => r.enabled && this.matchesScopeFilter(r.orgId, r.projectId))
+        .map((r) => this.syncServer(r)),
+    );
+  }
+
+  /**
+   * Reconciles live SQLite server state for `(orgId, projectId)` against in-memory clients so
+   * cross-process disables, deletions, and edits (e.g. HTTP server -> connected `agentx mcp` CLI)
+   * take effect immediately and stale child processes are terminated.
+   */
+  async reconcileScope(orgId: string, projectId: string): Promise<void> {
+    if (!this.options.enabled || this.stopped) return;
+    if (!this.matchesScopeFilter(orgId, projectId)) return;
+    if (typeof this.options.store?.listServersByProject !== "function") return;
+
+    const latestRecords = this.options.store.listServersByProject(orgId, projectId);
+    const byId = new Map(latestRecords.map((r) => [r.id, r]));
+
+    const toRemove: string[] = [];
+    for (const [id, state] of this.states.entries()) {
+      if (state.record.orgId === orgId && state.record.projectId === projectId && !byId.has(id)) {
+        toRemove.push(id);
+      }
+    }
+    if (toRemove.length > 0) {
+      await Promise.allSettled(toRemove.map((id) => this.removeServer(id)));
+    }
+
+    const toSync: DownstreamServerRecord[] = [];
+    for (const rec of latestRecords) {
+      const state = this.states.get(rec.id);
+      if (!rec.enabled) {
+        if (
+          state &&
+          (state.client || state.status === "connected" || state.status === "starting")
+        ) {
+          toSync.push(rec);
+        } else if (state && state.record.updatedAt !== rec.updatedAt) {
+          state.record = rec;
+          state.status = "disabled";
+          state.tools = [];
+        }
+        continue;
+      }
+      if (!state || state.record.updatedAt !== rec.updatedAt) {
+        toSync.push(rec);
+        continue;
+      }
+      if (!state.client && state.status !== "error" && state.status !== "starting") {
+        toSync.push(rec);
+      }
+    }
+    if (toSync.length > 0) {
+      await Promise.allSettled(toSync.map((rec) => this.syncServer(rec)));
+    }
+  }
+
+  async resolveToolsForScopeAsync(scope: McpCallScope): Promise<McpToolRegistration[]> {
+    if (!this.options.enabled || this.stopped || !scope.orgId || !scope.projectId) {
+      return [];
+    }
+    if (!this.matchesScopeFilter(scope.orgId, scope.projectId)) {
+      return [];
+    }
+    await this.reconcileScope(scope.orgId, scope.projectId);
+    return this.resolveToolsForScope(scope);
   }
 
   async syncServer(record: DownstreamServerRecord): Promise<DownstreamServerPublicView> {
@@ -265,6 +356,18 @@ export class DownstreamMcpManager {
           }
           if (context?.projectId && context.projectId !== record.projectId) {
             throw new Error("Cross-project tool access denied");
+          }
+          if (typeof this.options.store?.getServerById === "function") {
+            const latest = this.options.store.getServerById(record.id);
+            if (
+              !latest?.enabled ||
+              latest.orgId !== record.orgId ||
+              latest.projectId !== record.projectId ||
+              latest.updatedAt !== record.updatedAt
+            ) {
+              await this.reconcileScope(record.orgId, record.projectId);
+              throw new Error(`Downstream MCP server "${record.slug}" is disabled or outdated`);
+            }
           }
           return client.callTool(item.rawName, args, record.timeoutMs, context?.signal);
         },

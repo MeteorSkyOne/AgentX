@@ -1,12 +1,13 @@
-import { existsSync, realpathSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { createKernel } from "@agentx/kernel";
 import {
   type McpBridgeRuntimeService,
   type McpCallScope,
   serveMcpStdio,
 } from "@agentx/plugin-mcp-bridge";
-import { assembleAgentX } from "./cli.ts";
+import { getMcpCliBuiltinPlugins, loadMcpToolLocalPlugins } from "./builtins.ts";
 
 type OrgRole = "owner" | "admin" | "member";
 
@@ -122,14 +123,15 @@ export async function runMcpCommand(args: string[], io: McpCommandIO = {}): Prom
   if (!dbPath) dbPath = join(dataDir, "agentx.db");
   if (!pluginsDir) pluginsDir = join(dataDir, "plugins");
 
-  const kernel = await assembleAgentX({ dbPath, dataDir, pluginsDir });
-  const startRes = await kernel.start();
-  if (startRes.failed.length > 0) {
-    writeErr(`Some plugins failed to start: ${JSON.stringify(startRes.failed)}\n`);
+  if (dbPath !== ":memory:") {
+    mkdirSync(dirname(dbPath), { recursive: true });
   }
 
+  // Open bare Kernel WITHOUT background workers (scheduled-tasks, notifications, metrics, runtimes).
+  const kernel = createKernel({ dbPath });
+
   try {
-    // Validate requested scope flags before accepting RPC traffic
+    // Validate requested scope flags BEFORE registering/starting MCP bridge & downstream processes
     if (projectId) {
       const project = kernel.chat.getProject(projectId);
       if (!project) {
@@ -177,6 +179,24 @@ export async function runMcpCommand(args: string[], io: McpCommandIO = {}): Prom
           workspacePath = real;
         }
       }
+    }
+
+    // Register ONLY mcp-bridge (scoped to validated org/project) + local MCP tool plugins
+    for (const plugin of getMcpCliBuiltinPlugins({
+      dbPath,
+      dataDir,
+      scopeFilter: { orgId, projectId },
+    })) {
+      kernel.engine.register(plugin);
+    }
+    const localMcpPlugins = await loadMcpToolLocalPlugins(pluginsDir);
+    for (const plugin of localMcpPlugins) {
+      kernel.engine.register(plugin);
+    }
+
+    const startRes = await kernel.start();
+    if (startRes.failed.length > 0) {
+      writeErr(`Some MCP plugins failed to start: ${JSON.stringify(startRes.failed)}\n`);
     }
 
     const bridge = kernel.engine.getService("mcpBridge") as McpBridgeRuntimeService | undefined;
