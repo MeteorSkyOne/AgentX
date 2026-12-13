@@ -7,12 +7,24 @@ import {
 } from "./protocol.ts";
 import { encodeBridgeLine, formatChildRpcErrorPayload } from "./transport-io.ts";
 
+const MAX_QUEUED_HOST_CALLS = 256;
+const MAX_QUEUED_HOST_CALL_BYTES = 2 * 1024 * 1024;
+
+interface QueuedHostCall {
+  id: string | number | null;
+  method: string;
+  params: unknown;
+  byteLength: number;
+}
+
 export interface ChildRpcGateDeps {
   outbound: BridgeOutboundQueue;
   maxConcurrent: number;
   responseTimeoutMs: number;
   isAliveForResponse: () => boolean;
   isClosing: () => boolean;
+  isBroken: () => boolean;
+  hasPendingHostRequests: () => boolean;
   scheduleWrite: () => void;
   onInFlightChanged: () => void;
   onResponseSaturation: (reason: string) => void;
@@ -21,54 +33,174 @@ export interface ChildRpcGateDeps {
 
 /**
  * Coordinates admission and reliable response delivery for child-initiated `host/*` RPCs.
- * Keeps `inFlightCount` active until the response is written to stdin (or settled on exit),
- * pauses stdout reading when concurrency or outbound response headroom is exhausted, and
- * terminates the transport rather than silently dropping an already-executed RPC response.
+ * Buffers incoming host calls in a bounded FIFO queue (256 / 2 MiB) so stdout parsing never
+ * deadlocks duplex host->child RPC responses while keeping active concurrency & response
+ * delivery strictly coupled to stdin write completion (`onSettled`).
  */
 export class BridgeChildRpcGate {
   private readonly deps: ChildRpcGateDeps;
   private readonly capacityWaiters = new Set<() => void>();
+  private readonly pendingQueue: Array<QueuedHostCall | undefined> = [];
+  private pendingHead = 0;
+  private pendingBytes = 0;
   private inFlight = 0;
 
   constructor(deps: ChildRpcGateDeps) {
     this.deps = deps;
   }
 
+  get pendingCount(): number {
+    return this.pendingQueue.length - this.pendingHead;
+  }
+
   get inFlightCount(): number {
-    return this.inFlight;
+    return this.inFlight + this.pendingCount;
+  }
+
+  clearPendingAndNotify(): void {
+    this.pendingQueue.length = 0;
+    this.pendingHead = 0;
+    this.pendingBytes = 0;
+    this.deps.onInFlightChanged();
+    this.wakeWaiters();
   }
 
   notifyCapacity(): void {
-    if (this.capacityWaiters.size === 0) return;
-    for (const wake of Array.from(this.capacityWaiters)) wake();
+    if (this.deps.isBroken()) {
+      this.clearPendingAndNotify();
+      return;
+    }
+    this.pumpPendingCalls();
+    this.wakeWaiters();
   }
 
   sendBestEffortError(id: string | number | null, code: number, message: string): void {
-    if (!this.deps.isAliveForResponse()) return;
+    if (!this.deps.isAliveForResponse() || this.deps.isBroken()) return;
     const entry = this.deps.outbound.enqueueResponse(
       encodeBridgeLine({ jsonrpc: "2.0", id, error: { code, message } }),
     );
     if (entry) this.deps.scheduleWrite();
   }
 
-  admit(id: string | number | null, method: string, params: unknown): void | Promise<void> {
+  admit(
+    id: string | number | null,
+    method: string,
+    params: unknown,
+    byteLength = 256,
+  ): void | Promise<void> {
+    if (this.deps.isBroken()) return;
     if (this.deps.isClosing() && method !== "host/log") {
       this.sendBestEffortError(id, BRIDGE_SERVER_ERROR, "Plugin is shutting down");
       return;
     }
-    const hasSlot = () =>
-      this.inFlight < this.deps.maxConcurrent && this.deps.outbound.hasResponseHeadroom();
-    if (hasSlot()) {
+    if (this.pendingCount === 0 && this.canDispatchNow()) {
       void this.executeAndReply(id, method, params);
       return;
     }
-    return this.waitForCapacity(hasSlot).then((ok) => {
-      if (ok) {
-        void this.executeAndReply(id, method, params);
-      } else if (this.deps.isClosing() && this.deps.isAliveForResponse()) {
+    if (this.canQueue(byteLength)) {
+      this.enqueuePending({ id, method, params, byteLength });
+      return;
+    }
+    if (this.deps.hasPendingHostRequests()) {
+      this.rejectOverloaded(id);
+      return;
+    }
+
+    // No pending host->child requests depend on stdout responses: apply safe stdout backpressure
+    // until queue space frees, or wake immediately if a host->child request arrives / transport stops.
+    return this.waitForCapacity(
+      () =>
+        this.canQueue(byteLength) ||
+        (this.pendingCount === 0 && this.canDispatchNow()) ||
+        this.deps.hasPendingHostRequests(),
+    ).then((ok) => {
+      if (this.deps.isBroken()) return;
+      if (!ok) {
+        if (this.deps.isClosing() && this.deps.isAliveForResponse() && method !== "host/log") {
+          this.sendBestEffortError(id, BRIDGE_SERVER_ERROR, "Plugin is shutting down");
+        }
+        return;
+      }
+      if (this.deps.isClosing() && method !== "host/log") {
         this.sendBestEffortError(id, BRIDGE_SERVER_ERROR, "Plugin is shutting down");
+        return;
+      }
+      if (this.pendingCount === 0 && this.canDispatchNow()) {
+        void this.executeAndReply(id, method, params);
+      } else if (this.canQueue(byteLength)) {
+        this.enqueuePending({ id, method, params, byteLength });
+      } else {
+        this.rejectOverloaded(id);
       }
     });
+  }
+
+  private canDispatchNow(): boolean {
+    return (
+      !this.deps.isBroken() &&
+      this.inFlight < this.deps.maxConcurrent &&
+      this.deps.outbound.hasResponseHeadroom()
+    );
+  }
+
+  private canQueue(byteLength: number): boolean {
+    return (
+      this.pendingCount < MAX_QUEUED_HOST_CALLS &&
+      (this.pendingCount === 0 || this.pendingBytes + byteLength <= MAX_QUEUED_HOST_CALL_BYTES)
+    );
+  }
+
+  private enqueuePending(item: QueuedHostCall): void {
+    this.pendingQueue.push(item);
+    this.pendingBytes += item.byteLength;
+    this.deps.onInFlightChanged();
+  }
+
+  private shiftPending(): QueuedHostCall | undefined {
+    while (this.pendingHead < this.pendingQueue.length) {
+      const item = this.pendingQueue[this.pendingHead];
+      this.pendingQueue[this.pendingHead] = undefined;
+      this.pendingHead++;
+      if (!item) continue;
+      this.pendingBytes = Math.max(0, this.pendingBytes - item.byteLength);
+      if (this.pendingHead >= this.pendingQueue.length) {
+        this.pendingQueue.length = 0;
+        this.pendingHead = 0;
+      } else if (this.pendingHead >= 64 && this.pendingHead * 2 >= this.pendingQueue.length) {
+        this.pendingQueue.splice(0, this.pendingHead);
+        this.pendingHead = 0;
+      }
+      return item;
+    }
+    this.pendingQueue.length = 0;
+    this.pendingHead = 0;
+    return undefined;
+  }
+
+  private pumpPendingCalls(): void {
+    while (this.pendingCount > 0 && this.canDispatchNow()) {
+      const next = this.shiftPending();
+      if (!next) break;
+      if (this.deps.isClosing() && next.method !== "host/log") {
+        this.sendBestEffortError(next.id, BRIDGE_SERVER_ERROR, "Plugin is shutting down");
+        this.deps.onInFlightChanged();
+        continue;
+      }
+      void this.executeAndReply(next.id, next.method, next.params);
+    }
+  }
+
+  private rejectOverloaded(id: string | number | null): void {
+    if (this.deps.outbound.hasResponseHeadroom()) {
+      this.sendBestEffortError(id, BRIDGE_SERVER_ERROR, "Too many concurrent host calls");
+    } else if (this.deps.isAliveForResponse() && !this.deps.isClosing() && !this.deps.isBroken()) {
+      this.deps.onResponseSaturation("Inbound host RPC queue saturated");
+    }
+  }
+
+  private wakeWaiters(): void {
+    if (this.capacityWaiters.size === 0) return;
+    for (const wake of Array.from(this.capacityWaiters)) wake();
   }
 
   private waitForCapacity(predicate: () => boolean, timeoutMs?: number): Promise<boolean> {
@@ -84,8 +216,11 @@ export class BridgeChildRpcGate {
         resolve(ok);
       };
       const check = () => {
-        if (predicate()) finish(true);
-        else if (!this.deps.isAliveForResponse() || this.deps.isClosing()) finish(false);
+        if (this.deps.isBroken() || !this.deps.isAliveForResponse() || this.deps.isClosing()) {
+          finish(false);
+        } else if (predicate()) {
+          finish(true);
+        }
       };
       if (timeoutMs !== undefined) {
         timer = setTimeout(() => finish(false), Math.max(25, timeoutMs));
@@ -100,8 +235,10 @@ export class BridgeChildRpcGate {
     method: string,
     params: unknown,
   ): Promise<void> {
+    if (this.deps.isBroken()) return;
     if (this.deps.isClosing() && method !== "host/log") {
       this.sendBestEffortError(id, BRIDGE_SERVER_ERROR, "Plugin is shutting down");
+      this.deps.onInFlightChanged();
       return;
     }
     this.inFlight++;
@@ -122,6 +259,11 @@ export class BridgeChildRpcGate {
       payload = formatChildRpcErrorPayload(id, err);
     }
 
+    if (this.deps.isBroken()) {
+      releaseSlot();
+      return;
+    }
+
     let serialized = encodeBridgeLine(payload);
     if (Buffer.byteLength(serialized, "utf8") > MAX_BRIDGE_LINE_BYTES) {
       serialized = encodeBridgeLine({
@@ -135,7 +277,7 @@ export class BridgeChildRpcGate {
     }
 
     const neededBytes = Buffer.byteLength(serialized, "utf8");
-    while (this.deps.isAliveForResponse()) {
+    while (this.deps.isAliveForResponse() && !this.deps.isBroken()) {
       const entry = this.deps.outbound.enqueueResponse(serialized, releaseSlot);
       if (entry) {
         this.deps.scheduleWrite();
@@ -149,7 +291,7 @@ export class BridgeChildRpcGate {
     }
 
     releaseSlot();
-    if (this.deps.isAliveForResponse() && !this.deps.isClosing()) {
+    if (this.deps.isAliveForResponse() && !this.deps.isClosing() && !this.deps.isBroken()) {
       this.deps.onResponseSaturation("Outbound host RPC response queue saturated");
     }
   }

@@ -1432,4 +1432,254 @@ for line in sys.stdin:
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("R3 P1 #1, #2 & #3: flushes deferred cancels on queue release & shutdown, faults on broken stdin pipe, and resolves duplex >32 host calls without deadlock", async () => {
+    // 1. P1 #1A: cancelling a queued ~4MiB request frees byte budget and flushes deferred cancel for sent request
+    const cancelDir = mkdtempSync(join(tmpdir(), "agentx-oop-r3-cancel-"));
+    try {
+      const cancelPy = `import sys, json, pathlib, threading
+live = set()
+def finish():
+    ids = sorted(live)
+    if ids:
+        pathlib.Path("committed").write_text(json.dumps(ids))
+    pathlib.Path("finished").touch()
+for s in sys.stdin:
+    m = json.loads(s)
+    name = m.get("method")
+    if name == "plugin/shutdown":
+        break
+    if name == "work":
+        live.add(m["id"])
+        if len(live) == m["params"]["n"]:
+            pathlib.Path("all").touch()
+            threading.Timer(0.25, finish).start()
+    elif name == "notifications/cancelled":
+        live.discard(m["params"]["requestId"])
+`;
+      for (const gap of [128, 64, 16]) {
+        const subDir = mkdtempSync(join(cancelDir, `gap-${gap}-`));
+        const t = new OutOfProcessTransport({
+          pluginId: "cancel-gap",
+          cmd: ["python3", "-u", "-c", cancelPy],
+          cwd: subDir,
+          env: buildBridgeChildEnv(),
+          gracefulKillTimeoutMs: 100,
+          onIncomingRequest: async () => null,
+        });
+        t.start();
+        try {
+          const ac = new AbortController();
+          const sentJob = t
+            .request("work", { n: 1 }, { signal: ac.signal })
+            .catch((e) => e.message);
+          for (let i = 0; i < 200 && !existsSync(join(subDir, "all")); i++) await Bun.sleep(5);
+          expect(existsSync(join(subDir, "all"))).toBe(true);
+          const overhead = Buffer.byteLength(
+            `${JSON.stringify({ jsonrpc: "2.0", id: 2, method: "queued", params: { body: "" } })}\n`,
+            "utf8",
+          );
+          const queuedJob = t
+            .request(
+              "queued",
+              { body: "x".repeat(4 * 1024 * 1024 - gap - overhead) },
+              { signal: ac.signal },
+            )
+            .catch((e) => e.message);
+          ac.abort();
+          expect(await sentJob).toBe("Request cancelled");
+          expect(await queuedJob).toBe("Request cancelled");
+          for (let i = 0; i < 200 && !existsSync(join(subDir, "finished")); i++) await Bun.sleep(5);
+          expect(existsSync(join(subDir, "finished"))).toBe(true);
+          const committed = existsSync(join(subDir, "committed"))
+            ? (JSON.parse(readFileSync(join(subDir, "committed"), "utf8")) as number[])
+            : [];
+          expect(committed).toEqual([]);
+        } finally {
+          await t.shutdown();
+        }
+      }
+
+      // 2. P1 #1B: shutdown() flushes all >64 deferred cancel notifications before plugin/shutdown
+      const stopPy = `import sys, json, pathlib
+live = set()
+for s in sys.stdin:
+    m = json.loads(s)
+    name = m.get("method")
+    if name == "plugin/shutdown":
+        break
+    if name == "work":
+        live.add(m["id"])
+        if len(live) == m["params"]["n"]:
+            pathlib.Path("all").touch()
+    elif name == "notifications/cancelled":
+        live.discard(m["params"]["requestId"])
+if live:
+    pathlib.Path("committed").write_text(json.dumps(sorted(live)))
+pathlib.Path("finished").touch()
+`;
+      for (const n of [65, 128]) {
+        const subDir = mkdtempSync(join(cancelDir, `stop-${n}-`));
+        const t = new OutOfProcessTransport({
+          pluginId: "stop-cancel",
+          cmd: ["python3", "-u", "-c", stopPy],
+          cwd: subDir,
+          env: buildBridgeChildEnv(),
+          gracefulKillTimeoutMs: 150,
+          onIncomingRequest: async () => null,
+        });
+        t.start();
+        try {
+          const jobs = Array.from({ length: n }, () =>
+            t.request("work", { n }).catch((e) => e.message),
+          );
+          for (let i = 0; i < 200 && !existsSync(join(subDir, "all")); i++) await Bun.sleep(5);
+          expect(existsSync(join(subDir, "all"))).toBe(true);
+          await t.shutdown();
+          const results = await Promise.all(jobs);
+          expect(results.every((m) => m === "Plugin stopped")).toBe(true);
+          for (let i = 0; i < 200 && !existsSync(join(subDir, "finished")); i++) await Bun.sleep(5);
+          const committed = existsSync(join(subDir, "committed"))
+            ? (JSON.parse(readFileSync(join(subDir, "committed"), "utf8")) as number[])
+            : [];
+          expect(committed).toEqual([]);
+        } finally {
+          await t.shutdown();
+        }
+      }
+    } finally {
+      rmSync(cancelDir, { recursive: true, force: true });
+    }
+
+    // 3. P1 #2: child closing stdin (EPIPE) faults plugin immediately and blocks subsequent KV writes
+    const pipeDir = mkdtempSync(join(tmpdir(), "agentx-oop-r3-epipe-"));
+    try {
+      const epipePy = `import json, os, sys, time
+def send(**m):
+    print(json.dumps({"jsonrpc": "2.0", **m}), flush=True)
+for line in sys.stdin:
+    m = json.loads(line)
+    name = m.get("method")
+    if name == "plugin/initialize":
+        send(id=m["id"], result={"protocolVersion": "2.0", "events": ["go"]})
+    elif name == "event/notify":
+        os.close(0)
+        for i in range(3):
+            send(id=i, method="host/storage.kv.increment", params={"key": "count"})
+            time.sleep(0.12)
+        time.sleep(2)
+        break
+    elif name == "plugin/drain":
+        send(id=m["id"], result={})
+    elif name == "plugin/shutdown":
+        break
+`;
+      const host = createMemoryHostEngine();
+      host.engine.register(
+        createOutOfProcessPlugin(
+          {
+            id: "epipe-probe",
+            name: "Epipe Probe",
+            version: "1.0.0",
+            engineVersion: "^2.0.0",
+            mode: "out-of-process",
+            process: {
+              command: "python3",
+              args: ["-u", "-c", epipePy],
+              requestTimeoutMs: 300,
+              gracefulKillTimeoutMs: 100,
+            },
+            inject: { required: ["storage"], optional: [] },
+            provides: [],
+            permissions: ["events:subscribe", "storage:kv"],
+          },
+          { pluginDir: pipeDir },
+        ),
+      );
+      expect((await host.engine.startAll()).failed).toEqual([]);
+      try {
+        await host.engine.events.emit("custom:go", {});
+        await Bun.sleep(600);
+        expect(host.engine.getSnapshot("epipe-probe").state).toBe("failed");
+        expect(
+          Number(host.storage.getKv("epipe-probe", "global", "count") ?? 0),
+        ).toBeLessThanOrEqual(1);
+      } finally {
+        await host.engine.shutdownAll({ force: true });
+      }
+    } finally {
+      rmSync(pipeDir, { recursive: true, force: true });
+    }
+
+    // 4. P1 #3: duplex 33 & 64 host/events.emit calling back into plugin MCP tool completes with zero timeouts
+    const duplexDir = mkdtempSync(join(tmpdir(), "agentx-oop-r3-duplex-"));
+    try {
+      for (const n of [33, 64]) {
+        const subDir = mkdtempSync(join(duplexDir, `n-${n}-`));
+        const duplexPy = `import json, sys
+def send(**m):
+    print(json.dumps({"jsonrpc": "2.0", **m}), flush=True)
+for line in sys.stdin:
+    m = json.loads(line)
+    name = m.get("method")
+    if name == "plugin/initialize":
+        send(id=m["id"], result={"protocolVersion": "2.0", "events": ["go"], "mcpTools": [{"name": "echo", "description": "echo", "inputJsonSchema": {}}]})
+    elif name == "event/notify":
+        for i in range(${n}):
+            send(id=f"call{i}", method="host/events.emit", params={"name": "work", "payload": i})
+    elif name == "mcp/callTool":
+        send(id=m["id"], result="ok")
+    elif name == "plugin/drain":
+        send(id=m["id"], result={})
+    elif name == "plugin/shutdown":
+        break
+`;
+        const host = createMemoryHostEngine();
+        host.engine.register(
+          createOutOfProcessPlugin(
+            {
+              id: "duplex-probe",
+              name: "Duplex Probe",
+              version: "1.0.0",
+              engineVersion: "^2.0.0",
+              mode: "out-of-process",
+              process: {
+                command: "python3",
+                args: ["-u", "-c", duplexPy],
+                requestTimeoutMs: 500,
+                gracefulKillTimeoutMs: 100,
+              },
+              inject: { required: ["mcp"], optional: [] },
+              provides: [],
+              permissions: ["events:emit", "events:subscribe", "mcp:register"],
+            },
+            { pluginDir: subDir },
+          ),
+        );
+        let ok = 0;
+        let timeouts = 0;
+        const off = host.engine.events.subscribe("custom:work", "obs", async (payload) => {
+          try {
+            const res = await host.mcp.get("echo")?.execute({ i: payload });
+            if (res === "ok") ok++;
+          } catch (err) {
+            if (err instanceof Error && err.message.includes("timed out")) timeouts++;
+            else throw err;
+          }
+        });
+        expect((await host.engine.startAll()).failed).toEqual([]);
+        try {
+          await host.engine.events.emit("custom:go", {});
+          for (let i = 0; i < 200 && ok + timeouts < n; i++) await Bun.sleep(5);
+          expect(timeouts).toBe(0);
+          expect(ok).toBe(n);
+        } finally {
+          off();
+          await host.engine.shutdownAll({ force: true });
+        }
+      }
+    } finally {
+      rmSync(duplexDir, { recursive: true, force: true });
+    }
+  }, 25_000);
 });

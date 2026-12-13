@@ -6,6 +6,7 @@ export interface OutboundWriterCallbacks {
   isExited: () => boolean;
   beforeSendEntry: (entry: OutboundEntry) => boolean;
   afterSendEntry: (entry: OutboundEntry) => void;
+  onWriteError?: (err: unknown) => void;
 }
 
 /**
@@ -99,8 +100,9 @@ export class BridgeOutboundWriter {
             await flushed;
           }
           wrote = true;
-        } catch {
-          // Broken pipe / child exit is handled by proc.exited.
+        } catch (err) {
+          // Notify transport immediately on EPIPE / broken pipe so dead stdin cannot keep running host calls.
+          this.callbacks.onWriteError?.(err);
           break;
         } finally {
           this.sendingEntry = null;
