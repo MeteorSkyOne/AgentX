@@ -1,5 +1,5 @@
 import type { KernelApiRoutes } from "@agentx/kernel";
-import type { ConversationType } from "@agentx/protocol";
+import type { ConversationType, PluginConfigScopeType } from "@agentx/protocol";
 import { hc } from "hono/client";
 
 async function unwrapJson<T>(res: {
@@ -212,5 +212,31 @@ export function createApiClient(
       ),
     runtimes: async () => unwrapJson(await core.runtimes.$get()),
     commands: async () => unwrapJson(await core.commands.$get()),
+    plugins: async () => unwrapJson(await core.plugins.$get()),
+    enablePlugin: async (id: string) =>
+      unwrapJson(await core.plugins[":id"].enable.$post({ param: { id } })),
+    disablePlugin: async (id: string) =>
+      unwrapJson(await core.plugins[":id"].disable.$post({ param: { id } })),
+    reloadPlugin: async (id: string) =>
+      unwrapJson(await core.plugins[":id"].reload.$post({ param: { id } })),
+    pluginConfig: async (id: string, scopeType: PluginConfigScopeType, scopeId = "") =>
+      unwrapJson(
+        await core.plugins[":id"].config.$get({
+          param: { id },
+          query: { scopeType, scopeId },
+        }),
+      ),
+    savePluginConfig: async (
+      id: string,
+      scopeType: PluginConfigScopeType,
+      scopeId: string,
+      config: Record<string, unknown>,
+    ) =>
+      unwrapJson(
+        await core.plugins[":id"].config.$put({
+          param: { id },
+          json: { scopeType, scopeId, config },
+        }),
+      ),
   };
 }

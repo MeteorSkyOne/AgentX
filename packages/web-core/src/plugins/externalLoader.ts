@@ -1,0 +1,296 @@
+import type { Disposer } from "@agentx/plugin-sdk";
+import type { PluginLifecycleState } from "@agentx/protocol";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import * as React from "react";
+import { useEffect } from "react";
+import type { WebPluginHost, WebPluginRegistrar } from "../components/RootApp.tsx";
+import { useSlotStore } from "../stores/slotStore.ts";
+import { subscribeWebKernelEvent, subscribeWebSessionReset } from "../stores/webEventHub.ts";
+
+export interface ExternalWebPluginDescriptor {
+  id: string;
+  version: string;
+  state: PluginLifecycleState;
+  enabled: boolean;
+  hasWebEntry: boolean;
+  webEntryUrl?: string;
+}
+
+export interface AgentXSharedRuntime {
+  React: typeof React;
+  useQuery: typeof useQuery;
+  useMutation: typeof useMutation;
+  useQueryClient: typeof useQueryClient;
+  useSlotStore: typeof useSlotStore;
+}
+
+declare global {
+  interface Window {
+    __AGENTX_SHARED__?: AgentXSharedRuntime;
+  }
+}
+
+export function ensureAgentXSharedRuntime(): void {
+  if (typeof window === "undefined") return;
+  if (!window.__AGENTX_SHARED__) {
+    window.__AGENTX_SHARED__ = {
+      React,
+      useQuery,
+      useMutation,
+      useQueryClient,
+      useSlotStore,
+    };
+  }
+}
+
+export type ExternalModuleImporter = (
+  code: string,
+  sourceUrl: string,
+) => Promise<{ setupWeb?: WebPluginRegistrar; default?: WebPluginRegistrar }>;
+
+async function defaultBlobImporter(
+  code: string,
+  sourceUrl: string,
+): Promise<{ setupWeb?: WebPluginRegistrar; default?: WebPluginRegistrar }> {
+  const blob = new Blob([`${code}\n//# sourceURL=${sourceUrl}\n`], {
+    type: "text/javascript",
+  });
+  const blobUrl = URL.createObjectURL(blob);
+  try {
+    return (await import(/* @vite-ignore */ blobUrl)) as {
+      setupWeb?: WebPluginRegistrar;
+      default?: WebPluginRegistrar;
+    };
+  } finally {
+    URL.revokeObjectURL(blobUrl);
+  }
+}
+
+export type ExternalFetcher = (
+  input: string | URL | Request,
+  init?: RequestInit,
+) => Promise<Response>;
+
+export interface ExternalPluginLoaderDeps {
+  fetcher?: ExternalFetcher;
+  importer?: ExternalModuleImporter;
+  createHost?: (pluginId: string) => { host: WebPluginHost; cleanup: () => void };
+}
+
+function defaultCreateScopedHost(pluginId: string): { host: WebPluginHost; cleanup: () => void } {
+  const ownedDisposers: Disposer[] = [];
+  const host: WebPluginHost = {
+    registerSlot: (slotId, entry) => {
+      const dispose = useSlotStore.getState().register(slotId, { ...entry, pluginId });
+      ownedDisposers.push(dispose);
+      return dispose;
+    },
+    onEvent: (listener) => {
+      const dispose = subscribeWebKernelEvent(listener);
+      ownedDisposers.push(dispose);
+      return dispose;
+    },
+    onSessionReset: (listener) => {
+      const dispose = subscribeWebSessionReset(listener);
+      ownedDisposers.push(dispose);
+      return dispose;
+    },
+  };
+  return {
+    host,
+    cleanup: () => {
+      while (ownedDisposers.length > 0) {
+        const d = ownedDisposers.pop();
+        try {
+          void d?.();
+        } catch {
+          // isolate disposer errors
+        }
+      }
+      useSlotStore.getState().unregisterPlugin(pluginId);
+    },
+  };
+}
+
+/**
+ * Loads active external plugin ESM frontend bundles from `/api/plugins/:id/web/entry.js`,
+ * mounts their UI slots through a scoped WebPluginHost, and unwinds them cleanly on
+ * plugin disable, failure, reload, or user sign-out.
+ */
+export class ExternalPluginWebLoader {
+  private readonly fetcher: ExternalFetcher;
+  private readonly importer: ExternalModuleImporter;
+  private readonly createHost: (pluginId: string) => { host: WebPluginHost; cleanup: () => void };
+  private readonly loaded = new Map<string, { signature: string; dispose: () => void }>();
+  private readonly loading = new Map<string, { signature: string; seq: number }>();
+  private readonly desired = new Map<string, { signature: string; url: string }>();
+  private readonly seqByPlugin = new Map<string, number>();
+  private generation = 0;
+
+  constructor(deps: ExternalPluginLoaderDeps = {}) {
+    this.fetcher = deps.fetcher ?? ((input, init) => fetch(input, init));
+    this.importer = deps.importer ?? defaultBlobImporter;
+    this.createHost = deps.createHost ?? defaultCreateScopedHost;
+  }
+
+  async sync(
+    plugins: readonly ExternalWebPluginDescriptor[] | undefined,
+    token: string | null,
+  ): Promise<void> {
+    if (!token) {
+      this.reset();
+      return;
+    }
+    ensureAgentXSharedRuntime();
+
+    const nextDesired = new Map<string, { signature: string; url: string }>();
+    for (const p of plugins ?? []) {
+      if (p.hasWebEntry && p.webEntryUrl && p.state === "active" && p.enabled) {
+        nextDesired.set(p.id, {
+          signature: `${p.version}:${p.webEntryUrl}`,
+          url: p.webEntryUrl,
+        });
+      }
+    }
+
+    this.desired.clear();
+    for (const [id, info] of nextDesired) {
+      this.desired.set(id, info);
+    }
+
+    // Dispose unloaded or changed plugins immediately
+    for (const [id, current] of Array.from(this.loaded.entries())) {
+      const wanted = nextDesired.get(id);
+      if (!wanted || wanted.signature !== current.signature) {
+        this.disposePlugin(id);
+      }
+    }
+
+    // Invalidate in-flight loads that are no longer desired or changed signature
+    for (const [id, inFlight] of Array.from(this.loading.entries())) {
+      const wanted = nextDesired.get(id);
+      if (!wanted || wanted.signature !== inFlight.signature) {
+        this.bumpSeq(id);
+        this.loading.delete(id);
+      }
+    }
+
+    const tasks: Promise<void>[] = [];
+    for (const [id, wanted] of nextDesired) {
+      if (this.loaded.get(id)?.signature === wanted.signature) continue;
+      if (this.loading.get(id)?.signature === wanted.signature) continue;
+      tasks.push(this.loadOne(id, wanted.signature, wanted.url, token));
+    }
+    await Promise.allSettled(tasks);
+  }
+
+  reset(): void {
+    this.generation++;
+    this.desired.clear();
+    this.loading.clear();
+    for (const id of Array.from(this.loaded.keys()).reverse()) {
+      this.disposePlugin(id);
+    }
+  }
+
+  getLoadedIds(): string[] {
+    return Array.from(this.loaded.keys());
+  }
+
+  private bumpSeq(id: string): number {
+    const next = (this.seqByPlugin.get(id) ?? 0) + 1;
+    this.seqByPlugin.set(id, next);
+    return next;
+  }
+
+  private disposePlugin(id: string): void {
+    const entry = this.loaded.get(id);
+    if (!entry) return;
+    this.loaded.delete(id);
+    try {
+      entry.dispose();
+    } catch {
+      // isolate external plugin cleanup errors
+    }
+  }
+
+  private async loadOne(id: string, signature: string, url: string, token: string): Promise<void> {
+    const gen = this.generation;
+    const seq = this.bumpSeq(id);
+    this.loading.set(id, { signature, seq });
+
+    try {
+      const res = await this.fetcher(url, {
+        headers: { authorization: `Bearer ${token}` },
+      });
+      if (!res.ok) return;
+      const code = await res.text();
+      if (!this.isCurrent(id, signature, gen, seq)) return;
+
+      const mod = await this.importer(code, url);
+      if (!this.isCurrent(id, signature, gen, seq)) return;
+
+      const registrar = mod.setupWeb ?? mod.default;
+      if (typeof registrar !== "function") return;
+
+      const { host, cleanup } = this.createHost(id);
+      let userDisposer: Disposer | undefined;
+      try {
+        userDisposer = registrar(host);
+      } catch {
+        cleanup();
+        return;
+      }
+
+      if (!this.isCurrent(id, signature, gen, seq)) {
+        try {
+          void userDisposer?.();
+        } catch {
+          // ignore
+        }
+        cleanup();
+        return;
+      }
+
+      this.loaded.set(id, {
+        signature,
+        dispose: () => {
+          try {
+            void userDisposer?.();
+          } finally {
+            cleanup();
+          }
+        },
+      });
+    } catch {
+      // Isolate network/import failures from breaking host UI
+    } finally {
+      if (this.loading.get(id)?.seq === seq) {
+        this.loading.delete(id);
+      }
+    }
+  }
+
+  private isCurrent(id: string, signature: string, gen: number, seq: number): boolean {
+    return (
+      this.generation === gen &&
+      this.seqByPlugin.get(id) === seq &&
+      this.desired.get(id)?.signature === signature
+    );
+  }
+}
+
+const singletonLoader = new ExternalPluginWebLoader();
+
+export function resetExternalWebPlugins(): void {
+  singletonLoader.reset();
+}
+
+export function useExternalWebPlugins(
+  plugins: readonly ExternalWebPluginDescriptor[] | undefined,
+  token: string | null,
+): void {
+  useEffect(() => {
+    void singletonLoader.sync(plugins, token);
+  }, [plugins, token]);
+}

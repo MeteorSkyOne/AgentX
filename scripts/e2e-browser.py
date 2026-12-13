@@ -54,10 +54,78 @@ def main() -> None:
     os.makedirs(ws_e2e_dir, exist_ok=True)
     db_path = os.path.join(tmp_dir, "agentx.db")
 
+    # Install a real external plugin with configJsonSchema + web/entry.js via compiled `agentx plugin install`
+    src_ext_dir = os.path.join(tmp_dir, "src-ext-widget")
+    os.makedirs(os.path.join(src_ext_dir, "web"), exist_ok=True)
+    with open(os.path.join(src_ext_dir, "index.js"), "w", encoding="utf-8") as f:
+        f.write(
+            """export default {
+  manifest: {
+    id: "e2e-ext-widget",
+    name: "E2E External Widget",
+    version: "1.0.0",
+    description: "External plugin installed via CLI for Chromium E2E",
+    engineVersion: "^2.0.0",
+    mode: "in-process",
+    provides: [],
+    inject: { required: [], optional: [] },
+    permissions: [],
+    entry: { web: "web/entry.js" },
+    configJsonSchema: {
+      type: "object",
+      additionalProperties: false,
+      required: ["greeting"],
+      properties: {
+        greeting: { type: "string", title: "Greeting", minLength: 1 },
+        retries: { type: "integer", title: "Retries", minimum: 0, maximum: 5 },
+        enableFeature: { type: "boolean", title: "Enable Feature" }
+      }
+    }
+  },
+  setup() {}
+};
+"""
+        )
+    with open(os.path.join(src_ext_dir, "web", "entry.js"), "w", encoding="utf-8") as f:
+        f.write(
+            """export function setupWeb(host) {
+  const React = window.__AGENTX_SHARED__.React;
+  const Page = () => React.createElement("div", { "data-testid": "ext-widget-page" }, "External Widget Loaded");
+  const Section = () => React.createElement("div", { "data-testid": "ext-widget-settings-body" }, "External Settings Active");
+  const d1 = host.registerSlot("nav.projectViews", {
+    id: "e2e-ext-widget-view",
+    pluginId: "e2e-ext-widget",
+    label: "Ext Widget",
+    order: 90,
+    component: Page,
+  });
+  const d2 = host.registerSlot("settings.sections", {
+    id: "ext-widget-section",
+    pluginId: "e2e-ext-widget",
+    label: "Ext Widget Settings",
+    order: 50,
+    component: Section,
+  });
+  return () => { d1(); d2(); };
+}
+"""
+        )
+
+    install_res = subprocess.run(
+        [BINARY, "plugin", "install", src_ext_dir, "--data-dir", tmp_dir, "--json"],
+        cwd="/tmp",
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert install_res.returncode == 0, f"agentx plugin install failed: {install_res.stderr}"
+    installed_meta = json.loads(install_res.stdout)
+    assert installed_meta["id"] == "e2e-ext-widget" and installed_meta["source"] == "local"
+
     e2e_env = os.environ.copy()
     e2e_env["AGENTX_SCHEDULED_SHELL_ENABLED"] = "true"
     proc = subprocess.Popen(
-        [BINARY, "start", "--port", str(port), "--host", "127.0.0.1", "--db", db_path],
+        [BINARY, "start", "--port", str(port), "--host", "127.0.0.1", "--data-dir", tmp_dir, "--db", db_path],
         cwd="/tmp",
         env=e2e_env,
         stdout=subprocess.PIPE,
@@ -3989,6 +4057,78 @@ def main() -> None:
                 f"Missing built-in MCP tools in compiled binary stdio output: {cli_tool_names}"
             )
             print("[e2e] M3 Batch 6 PASSED: MCP Bridge UI slot, tool catalog, CLI setup commands, policy toggle + HTTP RPC enforcement, remount persistence, org isolation, and compiled single-binary `agentx mcp` stdio JSON-RPC 2.0")
+
+            # M3 Batch 8: Plugin Installer CLI + Kernel Plugin Management/Config API + Web Plugins Panel + External Web Module Loader
+            # 1. Dynamically loaded external plugin UI slot (`nav.projectViews`) via `/api/plugins/e2e-ext-widget/web/entry.js`
+            page.get_by_role("button", name="Ext Widget", exact=True).wait_for(timeout=8000)
+            page.get_by_role("button", name="Ext Widget", exact=True).click()
+            page.get_by_test_id("ext-widget-page").wait_for(timeout=5000)
+            assert "External Widget Loaded" in page.get_by_test_id("ext-widget-page").inner_text()
+
+            # 2. Open `# Settings` -> Plugins Management Panel + external `settings.sections` UI slot
+            page.get_by_role("button", name="# Settings", exact=True).click()
+            page.get_by_test_id("plugins-settings-view").wait_for(timeout=5000)
+            ext_card = page.get_by_test_id("plugin-card-e2e-ext-widget")
+            ext_card.wait_for(timeout=5000)
+            assert "local" in ext_card.inner_text() and "active" in ext_card.inner_text()
+            page.get_by_test_id("settings-section-ext-widget-section").wait_for(timeout=5000)
+            assert "External Settings Active" in page.get_by_test_id("ext-widget-settings-body").inner_text()
+
+            # 3. Auto-generated configJsonSchema form -> save org-scoped config -> persists across reload
+            ext_card.get_by_role("button", name="Configure", exact=True).click()
+            cfg_form = page.get_by_test_id("plugin-config-form-e2e-ext-widget")
+            cfg_form.wait_for(timeout=5000)
+            cfg_form.get_by_label("Greeting").fill("Hello Batch 8")
+            cfg_form.get_by_label("Retries").fill("3")
+            cfg_form.get_by_label("Enable Feature").check()
+            cfg_form.get_by_role("button", name="Save Config", exact=True).click()
+            cfg_form.get_by_text("Configuration saved").wait_for(timeout=5000)
+            assert "Hello Batch 8" in cfg_form.inner_text()
+
+            page.reload(wait_until="networkidle")
+            page.get_by_role("button", name="# Settings", exact=True).click()
+            page.get_by_test_id("plugin-card-e2e-ext-widget").wait_for(timeout=5000)
+            page.get_by_test_id("plugin-card-e2e-ext-widget").get_by_role("button", name="Configure", exact=True).click()
+            cfg_form_reloaded = page.get_by_test_id("plugin-config-form-e2e-ext-widget")
+            cfg_form_reloaded.wait_for(timeout=5000)
+            page.wait_for_function(
+                "() => document.querySelector('[data-testid=\"plugin-config-form-e2e-ext-widget\"] input[aria-label=\"Greeting\"]')?.value === 'Hello Batch 8'",
+                timeout=5000,
+            )
+
+            # 4. Disable plugin live -> state flips to stopped AND external web UI slots vanish immediately without reload
+            ext_card_live = page.get_by_test_id("plugin-card-e2e-ext-widget")
+            ext_card_live.get_by_role("button", name="Disable", exact=True).click()
+            page.wait_for_function(
+                "() => (document.querySelector('[data-testid=\"plugin-card-e2e-ext-widget\"]')?.textContent || '').includes('stopped')",
+                timeout=5000,
+            )
+            page.get_by_role("button", name="Ext Widget", exact=True).wait_for(state="detached", timeout=5000)
+            page.get_by_test_id("settings-section-ext-widget-section").wait_for(state="detached", timeout=5000)
+
+            # 5. Re-enable plugin live -> state flips to active AND external web UI slots remount cleanly
+            ext_card_live.get_by_role("button", name="Enable", exact=True).click()
+            page.wait_for_function(
+                "() => (document.querySelector('[data-testid=\"plugin-card-e2e-ext-widget\"]')?.textContent || '').includes('active')",
+                timeout=5000,
+            )
+            page.get_by_role("button", name="Ext Widget", exact=True).wait_for(timeout=8000)
+            page.get_by_test_id("settings-section-ext-widget-section").wait_for(timeout=8000)
+
+            # 6. Secondary-org owner Bob receives 403 on instance-wide plugin disable
+            bob_disable_req = urllib.request.Request(
+                f"{base_url}/api/core/plugins/e2e-ext-widget/disable",
+                data=b"",
+                headers={"authorization": f"Bearer {bob_token_dgm}"},
+                method="POST",
+            )
+            try:
+                urllib.request.urlopen(bob_disable_req)
+                raise AssertionError("Expected 403 for secondary-org owner Bob disabling global plugin")
+            except urllib.error.HTTPError as http_err:
+                assert http_err.code == 403, f"Expected 403 for Bob plugin disable, got {http_err.code}"
+
+            print("[e2e] M3 Batch 8 PASSED: CLI `agentx plugin install`, external ESM web/entry.js dynamic slot loading & live disable/enable teardown, auto configJsonSchema persistence across reload, and primary-org RBAC")
 
             browser.close()
 

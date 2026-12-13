@@ -2,6 +2,7 @@ import type { ConversationType } from "@agentx/protocol";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useMemo } from "react";
 import { createApiClient } from "../api/client.ts";
+import { useExternalWebPlugins } from "../plugins/externalLoader.ts";
 import { useAuthStore } from "../stores/authStore.ts";
 import { useNavStore } from "../stores/navStore.ts";
 import { destroyClientSession } from "../stores/sessionLifecycle.ts";
@@ -9,6 +10,7 @@ import { useSlotStore } from "../stores/slotStore.ts";
 import { useStreamStore } from "../stores/streamStore.ts";
 import { emitWebKernelEvent, emitWebSessionReset } from "../stores/webEventHub.ts";
 import { ChatView } from "./ChatView.tsx";
+import { PluginsSettingsView } from "./PluginsSettingsView.tsx";
 import { SidebarPanels } from "./SidebarPanels.tsx";
 
 interface WsEnvelope {
@@ -50,6 +52,13 @@ export function AppShell() {
     enabled: Boolean(token && userId && orgId),
     queryFn: () => (orgId ? api.projects(orgId) : Promise.resolve([])),
   });
+
+  const pluginsQuery = useQuery({
+    queryKey: ["plugins", userId],
+    enabled: Boolean(token && userId),
+    queryFn: () => api.plugins(),
+  });
+  useExternalWebPlugins(pluginsQuery.data, token);
 
   useEffect(() => {
     const firstProject = projectsQuery.data?.[0]?.id;
@@ -115,6 +124,9 @@ export function AppShell() {
           ) {
             void queryClient.invalidateQueries({ queryKey: ["pending-input-requests"] });
             void queryClient.invalidateQueries({ queryKey: ["active-runs"] });
+          }
+          if (env.type === "plugin.state_changed") {
+            void queryClient.invalidateQueries({ queryKey: ["plugins"] });
           }
         } catch {
           // ignore malformed frames
@@ -187,13 +199,22 @@ export function AppShell() {
               {view.label}
             </button>
           ))}
+          <button
+            type="button"
+            onClick={() => setActiveView("settings")}
+            style={{ fontWeight: activeViewId === "settings" ? 700 : 400, textAlign: "left" }}
+          >
+            # Settings
+          </button>
         </div>
 
         <SidebarPanels />
       </aside>
 
       <main style={{ flex: 1, minWidth: 0 }}>
-        {ActivePluginComponent ? (
+        {activeViewId === "settings" ? (
+          <PluginsSettingsView />
+        ) : ActivePluginComponent ? (
           <ActivePluginComponent token={token} orgId={orgId} projectId={projectId} />
         ) : (
           <ChatView />
