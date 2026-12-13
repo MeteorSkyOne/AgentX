@@ -79,6 +79,85 @@ export function planScopeReconciliation(
   return { toRemove, toAwait, toSync };
 }
 
+export function planStaleReapActions(
+  orgId: string,
+  projectId: string,
+  latestRecords: DownstreamServerRecord[],
+  states: Map<string, RuntimeServerState>,
+  activeSyncs: Map<string, ActiveSyncEntry>,
+): {
+  abortClients: StdioMcpClient[];
+  removeIds: string[];
+  disableRecords: DownstreamServerRecord[];
+  stopStale: Array<{ id: string; latestSig: string }>;
+} {
+  const byId = new Map(latestRecords.map((r) => [r.id, r]));
+  const abortClients: StdioMcpClient[] = [];
+  const removeIds: string[] = [];
+  const disableRecords: DownstreamServerRecord[] = [];
+  const stopStale: Array<{ id: string; latestSig: string }> = [];
+
+  for (const [id, state] of states.entries()) {
+    if (state.record.orgId !== orgId || state.record.projectId !== projectId) continue;
+    const latest = byId.get(id);
+    if (!latest) {
+      if (state.status === "starting" && state.client) abortClients.push(state.client);
+      removeIds.push(id);
+      continue;
+    }
+    if (!latest.enabled) {
+      if (state.status === "starting" && state.client) abortClients.push(state.client);
+      if (state.client || state.status === "connected" || state.status === "starting") {
+        disableRecords.push(latest);
+      }
+      continue;
+    }
+    const latestSig = computeServerConfigSignature(latest);
+    if (latestSig !== state.configSignature && state.client && !activeSyncs.has(id)) {
+      stopStale.push({ id, latestSig });
+    }
+  }
+  return { abortClients, removeIds, disableRecords, stopStale };
+}
+
+export function finalizeInactiveServerState(params: {
+  states: Map<string, RuntimeServerState>;
+  starting: RuntimeServerState;
+  fallbackRecord: DownstreamServerRecord;
+  latest: DownstreamServerRecord | null;
+  stopped: boolean;
+  errorText?: string | null;
+}): DownstreamServerPublicView {
+  const { states, starting, fallbackRecord, latest, stopped, errorText = null } = params;
+  if (!latest) {
+    states.delete(fallbackRecord.id);
+    return formatDownstreamPublicView({
+      record: fallbackRecord,
+      status: "stopped",
+      lastError: null,
+      toolCount: 0,
+    });
+  }
+  starting.record = latest;
+  starting.configSignature = computeServerConfigSignature(latest);
+  starting.client = null;
+  starting.tools = [];
+  starting.status = stopped
+    ? "stopped"
+    : !latest.enabled
+      ? "disabled"
+      : errorText
+        ? "error"
+        : "stopped";
+  starting.lastError = stopped || !latest.enabled ? null : errorText;
+  return formatDownstreamPublicView({
+    record: starting.record,
+    status: starting.status,
+    lastError: starting.lastError,
+    toolCount: 0,
+  });
+}
+
 export function computeServerConfigSignature(record: DownstreamServerRecord): string {
   return JSON.stringify({
     updatedAt: record.updatedAt,

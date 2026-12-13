@@ -953,4 +953,116 @@ while (true) {
       await h.host.close();
     }
   });
+
+  test("R3 P1 #2: queued stale config sync never spawns after server is disabled or deleted mid-handshake", async () => {
+    const scriptDir = makeTempDir("agentx-mcp-r3-p2-");
+    const startsLog = join(scriptDir, "tagged-starts.log");
+    const taggedScript = join(scriptDir, "tagged-server.ts");
+    writeFileSync(
+      taggedScript,
+      `
+import { appendFileSync } from "node:fs";
+const tag = process.argv[2] ?? "v1";
+const delayMs = Number(process.argv[3] ?? "0");
+appendFileSync(${JSON.stringify(startsLog)}, tag + "\\n");
+if (delayMs > 0) await Bun.sleep(delayMs);
+const decoder = new TextDecoder();
+let buf = "";
+const reader = Bun.stdin.stream().getReader();
+const write = (obj: unknown) => process.stdout.write(JSON.stringify(obj) + "\\n");
+while (true) {
+  const { value, done } = await reader.read();
+  if (done) break;
+  buf += decoder.decode(value, { stream: true });
+  let nl = buf.indexOf("\\n");
+  while (nl !== -1) {
+    const line = buf.slice(0, nl).trim();
+    buf = buf.slice(nl + 1);
+    nl = buf.indexOf("\\n");
+    if (!line) continue;
+    const msg = JSON.parse(line);
+    if (msg.method === "initialize") {
+      write({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "tagged", version: "1.0.0" } } });
+    } else if (msg.method === "tools/list") {
+      write({ jsonrpc: "2.0", id: msg.id, result: { tools: [{ name: "echo1", description: "Echo", inputSchema: { type: "object", properties: {} } }] } });
+    }
+  }
+}
+`,
+    );
+
+    const h = createDownstreamHarness(true);
+    await h.host.start();
+    try {
+      const bridge = h.host.engine.getService("mcpBridge") as McpBridgeRuntimeService;
+
+      const runCase = async (finalAction: "disable" | "delete", slug: string) => {
+        writeFileSync(startsLog, "");
+        const createRes = await h.app.request("/api/plugins/mcp-bridge/projects/prj_a1/servers", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            name: `Queued ${finalAction}`,
+            slug,
+            command: process.execPath,
+            args: [taggedScript, "v1", "0"],
+            timeoutMs: 2_000,
+          }),
+        });
+        expect(createRes.status).toBe(201);
+        const { server } = (await createRes.json()) as { server: DownstreamServerPublicView };
+
+        // Update DB to slow v2 and start reconciling
+        bridge.store.updateServer("org_a", server.id, { args: [taggedScript, "v2", "350"] });
+        const listV2 = h.app.request("/api/plugins/mcp-bridge/projects/prj_a1/rpc", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 10, method: "tools/list" }),
+        });
+
+        // Wait until v2 child actually spawned
+        for (let i = 0; i < 100 && !readFileSync(startsLog, "utf8").includes("v2"); i++) {
+          await Bun.sleep(10);
+        }
+        expect(readFileSync(startsLog, "utf8")).toContain("v2");
+
+        // Update DB to v3 and queue another tools/list behind v2's lock
+        bridge.store.updateServer("org_a", server.id, { args: [taggedScript, "v3", "0"] });
+        const listV3 = h.app.request("/api/plugins/mcp-bridge/projects/prj_a1/rpc", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 11, method: "tools/list" }),
+        });
+        await Bun.sleep(25);
+
+        // Now disable or delete the server in SQLite BEFORE v2 finishes!
+        if (finalAction === "disable") {
+          bridge.store.updateServer("org_a", server.id, { enabled: false });
+        } else {
+          bridge.store.deleteServer("org_a", server.id);
+        }
+
+        const [resV2, resV3] = await Promise.all([listV2, listV3]);
+        const toolsV2 = (
+          ((await resV2.json()) as { result: { tools: Array<{ name: string }> } }).result.tools ??
+          []
+        ).map((t) => t.name);
+        const toolsV3 = (
+          ((await resV3.json()) as { result: { tools: Array<{ name: string }> } }).result.tools ??
+          []
+        ).map((t) => t.name);
+        expect(toolsV2).not.toContain(`mcp.${slug}.echo1`);
+        expect(toolsV3).not.toContain(`mcp.${slug}.echo1`);
+
+        // Stale queued v3 MUST NEVER have been spawned!
+        const startedTags = readFileSync(startsLog, "utf8").trim().split("\n").filter(Boolean);
+        expect(startedTags).not.toContain("v3");
+      };
+
+      await runCase("disable", "qdis");
+      await runCase("delete", "qdel");
+    } finally {
+      await h.host.close();
+    }
+  });
 });
