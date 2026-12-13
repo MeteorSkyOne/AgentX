@@ -13,6 +13,8 @@ import {
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
+import { createKernel } from "@agentx/kernel";
+import { createOutOfProcessPlugin, PluginManifestSchema } from "@agentx/plugin-sdk";
 import { assembleAgentX, runCli } from "../src/cli.ts";
 import { classifyPluginSource, pluginIdToDirName } from "../src/plugin-installer.ts";
 
@@ -1052,6 +1054,69 @@ export default {
       }
     } finally {
       rmSync(dir, { recursive: true, force: true });
+    }
+  }, 20_000);
+
+  test("R2 P1 #1 & P2 #1: disabled missing-dep or duplicate-provider plugin never breaks Kernel shutdown of real Python plugin or consumer/provider start order", async () => {
+    const pyManifest = PluginManifestSchema.parse(
+      JSON.parse(readFileSync(join(EXAMPLE_PY_DIR, "plugin.json"), "utf8")),
+    );
+
+    for (const mode of ["missing", "duplicate"] as const) {
+      const kernel = createKernel({ dbPath: ":memory:" });
+      const pm = kernel.pluginManager;
+      const reg = (id: string, required: string[] = [], provides: string[] = []) =>
+        pm.registerPlugin({
+          manifest: {
+            id,
+            name: id,
+            version: "1.0.0",
+            engineVersion: "^2.0.0",
+            mode: "in-process",
+            provides,
+            inject: { required, optional: [] },
+            permissions: [],
+          },
+          setup(ctx) {
+            for (const svc of provides) ctx.provide(svc, { ok: true });
+          },
+        });
+
+      pm.registerPlugin(createOutOfProcessPlugin(pyManifest, { pluginDir: EXAMPLE_PY_DIR }), {
+        source: "local",
+      });
+      reg("consumer", ["svc"]);
+      reg("provider", [], ["svc"]);
+      reg(
+        "disabled-probe",
+        mode === "missing" ? ["absent-svc"] : [],
+        mode === "duplicate" ? ["svc"] : [],
+      );
+      pm.syncWithDatabase();
+      await pm.disablePlugin("disabled-probe");
+
+      try {
+        const startRes = await kernel.start();
+        expect(startRes.failed).toEqual([]);
+        expect(startRes.started).toContain("consumer");
+        expect(startRes.started).toContain("provider");
+        expect(startRes.started).toContain("example-python-hello");
+
+        const health = (await (
+          await kernel.httpApp.request("/api/plugins/example-python-hello/health")
+        ).json()) as { pid: number };
+        expect(health.pid).toBeGreaterThan(0);
+
+        await kernel.shutdown();
+
+        expect(kernel.engine.getSnapshot("provider").state).toBe("stopped");
+        expect(kernel.engine.getSnapshot("consumer").state).toBe("stopped");
+        expect(kernel.engine.getSnapshot("example-python-hello").state).toBe("stopped");
+        expect(existsSync(`/proc/${health.pid}`)).toBe(false);
+        expect(kernel.mcp.get("py_echo")).toBeUndefined();
+      } finally {
+        await kernel.shutdown();
+      }
     }
   }, 20_000);
 });

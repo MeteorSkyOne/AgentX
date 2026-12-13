@@ -2,7 +2,7 @@ import { type Permission, type PluginLifecycleState, PluginManifestSchema } from
 import { PluginDependencyError, PluginLifecycleError } from "./errors.ts";
 import type { EventBus } from "./events.ts";
 import { DeadlineTracker, type PluginScope, runBounded } from "./scope.ts";
-import { resolveStartOrder, type ServiceRegistry } from "./services.ts";
+import type { ServiceRegistry } from "./services.ts";
 import type { Logger, PluginDefinition, PluginSnapshot, StopPluginOptions } from "./types.ts";
 
 export interface CascadeTarget {
@@ -310,18 +310,60 @@ export function resolveShutdownOrder(
   plugins: ReadonlyMap<string, RegisteredPlugin>,
   services: ServiceRegistry,
 ): string[] {
-  const allManifests = Array.from(plugins.values()).map((r) => r.definition.manifest);
-  const hostServices = new Set(
-    services.list().filter((name) => services.ownerOf(name) === "__host__"),
-  );
-  try {
-    return resolveStartOrder(allManifests, hostServices)
-      .map((m) => m.id)
-      .reverse();
-  } catch {
-    // Fallback if registry contains unresolved graphs during partial failure.
-    return Array.from(plugins.keys()).reverse();
+  const providerByService = new Map<string, string>();
+  const isLiveState = (state: PluginLifecycleState) =>
+    state === "active" || state === "starting" || state === "draining";
+
+  // 1. Prefer actual live service owners from ServiceRegistry.
+  for (const svcName of services.list()) {
+    const owner = services.ownerOf(svcName);
+    if (owner && plugins.has(owner)) {
+      providerByService.set(svcName, owner);
+    }
   }
+  // 2. Fill remaining services from live/active manifests, then any manifest.
+  for (const r of plugins.values()) {
+    if (!isLiveState(r.scope.getState())) continue;
+    for (const svc of r.definition.manifest.provides) {
+      if (!providerByService.has(svc)) providerByService.set(svc, r.definition.manifest.id);
+    }
+  }
+  for (const r of plugins.values()) {
+    for (const svc of r.definition.manifest.provides) {
+      if (!providerByService.has(svc)) providerByService.set(svc, r.definition.manifest.id);
+    }
+  }
+
+  // Build provider -> dependents map; ignore missing/unowned dependencies so broken disabled
+  // plugins never disrupt shutdown ordering of live providers & consumers.
+  const dependents = new Map<string, string[]>();
+  for (const id of plugins.keys()) dependents.set(id, []);
+  for (const r of plugins.values()) {
+    const consumerId = r.definition.manifest.id;
+    for (const req of r.definition.manifest.inject.required) {
+      const providerId = providerByService.get(req);
+      if (providerId && providerId !== consumerId) {
+        dependents.get(providerId)?.push(consumerId);
+      }
+    }
+  }
+
+  const ordered: string[] = [];
+  const state = new Map<string, "visiting" | "done">();
+  const visit = (id: string): void => {
+    if (state.has(id)) return;
+    state.set(id, "visiting");
+    for (const depId of dependents.get(id) ?? []) {
+      visit(depId);
+    }
+    state.set(id, "done");
+    ordered.push(id);
+  };
+
+  for (const id of Array.from(plugins.keys()).reverse()) {
+    visit(id);
+  }
+  return ordered;
 }
 
 export function resolveDeadlineAt(options: StopPluginOptions): number | undefined {

@@ -2986,4 +2986,73 @@ describe("R15 global shutdown of queued stops", () => {
 
     await engine.shutdownAll();
   });
+
+  test("M3 Batch 8 R2 P1 #1 & P2 #1: disabled missing-dep plugin never breaks shutdownAll order, and disabled duplicate provider never reorders enabled provider ahead of consumer", async () => {
+    // 1. P2 #1: consumer -> provider -> disabled (all declaring/using svc)
+    const engine1 = new PluginEngine({ logger: silentLogger });
+    const startSeq: string[] = [];
+    engine1.register(
+      makePlugin({ id: "consumer", inject: { required: ["svc"], optional: [] } }, async () => {
+        startSeq.push("consumer");
+      }),
+    );
+    engine1.register(
+      makePlugin({ id: "provider", provides: ["svc"] }, async (ctx) => {
+        startSeq.push("provider");
+        ctx.provide("svc", { from: "provider" });
+      }),
+    );
+    engine1.register(
+      makePlugin({ id: "disabled-dup", provides: ["svc"] }, async (ctx) => {
+        startSeq.push("disabled-dup");
+        ctx.provide("svc", { from: "disabled" });
+      }),
+    );
+
+    const startRes = await engine1.startAll({ skipIds: new Set(["disabled-dup"]) });
+    expect(startRes.failed).toEqual([]);
+    expect(startSeq).toEqual(["provider", "consumer"]);
+    expect(engine1.getSnapshot("consumer").state).toBe("active");
+    await engine1.shutdownAll();
+
+    // 2. P1 #1: independent -> consumer (requires svc) -> provider (provides svc) -> disabled (requires absent)
+    const engine2 = new PluginEngine({ logger: silentLogger });
+    const stopSeq: string[] = [];
+    engine2.register(
+      makePlugin({ id: "independent" }, async (ctx) => {
+        await ctx.effect(() => () => {
+          stopSeq.push("independent");
+        });
+      }),
+    );
+    engine2.register(
+      makePlugin({ id: "consumer", inject: { required: ["svc"], optional: [] } }, async (ctx) => {
+        await ctx.effect(() => () => {
+          stopSeq.push("consumer");
+        });
+      }),
+    );
+    engine2.register(
+      makePlugin({ id: "provider", provides: ["svc"] }, async (ctx) => {
+        ctx.provide("svc", { ok: true });
+        await ctx.effect(() => () => {
+          stopSeq.push("provider");
+        });
+      }),
+    );
+    engine2.register(
+      makePlugin(
+        { id: "disabled-missing", inject: { required: ["absent"], optional: [] } },
+        async () => {},
+      ),
+    );
+
+    expect((await engine2.startAll({ skipIds: new Set(["disabled-missing"]) })).failed).toEqual([]);
+    await engine2.shutdownAll();
+    expect(stopSeq.indexOf("consumer")).toBeLessThan(stopSeq.indexOf("provider"));
+    expect(stopSeq).toContain("independent");
+    expect(engine2.getSnapshot("provider").state).toBe("stopped");
+    expect(engine2.getSnapshot("consumer").state).toBe("stopped");
+    expect(engine2.getSnapshot("independent").state).toBe("stopped");
+  });
 });

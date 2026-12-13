@@ -1,4 +1,4 @@
-import type { PluginLifecycleState } from "@agentx/protocol";
+import type { PluginLifecycleState, PluginManifest } from "@agentx/protocol";
 import {
   type ActiveStopEntry,
   type CascadeStopGuard,
@@ -8,7 +8,36 @@ import {
   resolveMinDeadline,
 } from "./engine-helpers.ts";
 import type { PluginScope } from "./scope.ts";
+import { resolveStartOrder, type ServiceRegistry } from "./services.ts";
 import type { StopPluginOptions } from "./types.ts";
+
+export function resolveStartAllOrder(
+  plugins: ReadonlyMap<string, RegisteredPlugin>,
+  services: ServiceRegistry,
+  skipIds?: ReadonlySet<string>,
+): PluginManifest[] {
+  const pending: PluginManifest[] = [];
+  const skipped: PluginManifest[] = [];
+  const enabledProvided = new Set<string>();
+  const knownServices = new Set(services.list());
+  for (const p of plugins.values()) {
+    const state = p.scope.getState();
+    if (state !== "registered" && state !== "stopped") continue;
+    const manifest = p.definition.manifest;
+    if (skipIds?.has(manifest.id)) {
+      skipped.push(manifest);
+    } else {
+      pending.push(manifest);
+      for (const svc of manifest.provides) enabledProvided.add(svc);
+    }
+  }
+  for (const manifest of skipped) {
+    for (const svc of manifest.provides) {
+      if (!enabledProvided.has(svc)) knownServices.add(svc);
+    }
+  }
+  return resolveStartOrder(pending, knownServices);
+}
 
 export function resolveReloadStopOptions(
   stopOptions: StopPluginOptions | undefined,

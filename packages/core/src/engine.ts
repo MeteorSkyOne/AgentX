@@ -22,6 +22,7 @@ import {
   enqueuePluginOp,
   enqueueStopOperation,
   resolveReloadStopOptions,
+  resolveStartAllOrder,
   trySkipQueuedStart,
 } from "./engine-queue.ts";
 import {
@@ -39,7 +40,7 @@ import { PluginError } from "./errors.ts";
 import { EventBus } from "./events.ts";
 import { HookPipeline } from "./hooks.ts";
 import { PluginScope } from "./scope.ts";
-import { resolveStartOrder, ServiceRegistry } from "./services.ts";
+import { ServiceRegistry } from "./services.ts";
 import type {
   ConfigReader,
   Disposer,
@@ -116,19 +117,7 @@ export class PluginEngine {
   }): Promise<{ started: string[]; failed: Array<{ id: string; error: string }> }> {
     const startShutdownGen = this.shutdownGeneration;
     if (this.activeShutdowns > 0) return { started: [], failed: [] };
-    const skipIds = options?.skipIds;
-    const pending: Array<PluginDefinition["manifest"]> = [];
-    const knownServices = new Set(this.services.list());
-    for (const p of this.plugins.values()) {
-      const state = p.scope.getState();
-      if (state !== "registered" && state !== "stopped") continue;
-      if (skipIds?.has(p.definition.manifest.id)) {
-        for (const svc of p.definition.manifest.provides) knownServices.add(svc);
-      } else {
-        pending.push(p.definition.manifest);
-      }
-    }
-    const ordered = resolveStartOrder(pending, knownServices);
+    const ordered = resolveStartAllOrder(this.plugins, this.services, options?.skipIds);
     const started: string[] = [];
     const failed: Array<{ id: string; error: string }> = [];
     for (const manifest of ordered) {
@@ -275,14 +264,20 @@ export class PluginEngine {
       const orderedIds = resolveShutdownOrder(this.plugins, this.services);
       preparePluginsForShutdown(this.plugins, options, deadlineAt);
 
+      let firstErr: unknown;
       for (const id of orderedIds) {
-        await this.stopPlugin(id, {
-          ...options,
-          force: options.force ?? false,
-          cascade: false,
-          deadlineAt,
-        });
+        try {
+          await this.stopPlugin(id, {
+            ...options,
+            force: options.force ?? false,
+            cascade: false,
+            deadlineAt,
+          });
+        } catch (err) {
+          firstErr ??= err;
+        }
       }
+      if (firstErr !== undefined) throw firstErr;
     } finally {
       this.activeShutdowns--;
       if (this.activeShutdowns === 0) this.activeShutdownDeadlineAt = undefined;
