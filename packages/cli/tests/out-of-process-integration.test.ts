@@ -1155,4 +1155,116 @@ for line in sys.stdin:
       }
     }
   }, 20_000);
+
+  test("R7 P1: stops and kernel.shutdown() after concurrent restart/reload terminate Python process and revoke MCP tools", async () => {
+    const py = `import json, os, sys
+def send(**m):
+    print(json.dumps({"jsonrpc": "2.0", **m}), flush=True)
+for line in sys.stdin:
+    m = json.loads(line)
+    name = m.get("method")
+    if name == "plugin/initialize":
+        with open("pids", "a") as f:
+            f.write(f"{os.getpid()}\\n")
+        send(id=m["id"], result={"protocolVersion": "2.0", "mcpTools": [{"name": "echo", "description": "echo", "inputJsonSchema": {}}]})
+    elif name == "mcp/callTool":
+        send(id=m["id"], result="ok")
+    elif name == "plugin/drain":
+        send(id=m["id"], result={})
+    elif name == "plugin/shutdown":
+        break
+`;
+    const isNonZombieAlive = (pid: number): boolean => {
+      try {
+        return !readFileSync(`/proc/${pid}/stat`, "utf8").includes(") Z ");
+      } catch {
+        return false;
+      }
+    };
+
+    for (const mode of [
+      "same",
+      "upgrade-force",
+      "reload-upgrade-force",
+      "shutdown",
+      "up-shutdown",
+      "reload-shutdown",
+      "reload-up-shutdown",
+    ] as const) {
+      const dir = mkdtempSync(join(tmpdir(), `agentx-r7-lifecycle-${mode}-`));
+      const kernel = createKernel({ dbPath: join(dir, "store.db") });
+      kernel.engine.register({
+        manifest: {
+          id: "aaa",
+          name: "Slow Sibling",
+          version: "1.0.0",
+          engineVersion: "^2.0.0",
+          mode: "in-process",
+          provides: [],
+          inject: { required: [], optional: [] },
+          permissions: [],
+        },
+        async setup(ctx) {
+          await ctx.effect(() => async () => {
+            await Bun.sleep(150);
+          });
+        },
+      });
+      const probe = createOutOfProcessPlugin(
+        {
+          id: "probe",
+          name: "Probe",
+          version: "2.0.0",
+          engineVersion: "^2.0.0",
+          mode: "out-of-process",
+          process: {
+            command: "python3",
+            args: ["-u", "-c", py],
+            requestTimeoutMs: 500,
+            gracefulKillTimeoutMs: 100,
+          },
+          inject: { required: ["mcp"], optional: [] },
+          provides: [],
+          permissions: ["mcp:register"],
+        },
+        { pluginDir: dir },
+      );
+      kernel.engine.register(probe);
+
+      try {
+        expect((await kernel.start()).failed).toEqual([]);
+        const first = kernel.engine.stopPlugin("probe");
+        const extra = mode.includes("up")
+          ? kernel.engine.stopPlugin("probe", { force: true })
+          : undefined;
+        const restart = mode.includes("reload")
+          ? kernel.engine.reloadPlugin("probe", probe)
+          : kernel.engine.startPlugin("probe");
+        const last = mode.includes("shutdown")
+          ? kernel.shutdown()
+          : kernel.engine.stopPlugin("probe", mode.endsWith("-force") ? { force: true } : {});
+
+        expect(last).not.toBe(first);
+        if (extra) expect(last).not.toBe(extra);
+
+        const settled = await Promise.allSettled([first, extra, restart, last].filter(Boolean));
+        expect(settled.every((r) => r.status === "fulfilled")).toBe(true);
+        await Bun.sleep(50);
+
+        expect(kernel.engine.getSnapshot("probe").state).toBe("stopped");
+        const pids = readFileSync(join(dir, "pids"), "utf8")
+          .trim()
+          .split("\n")
+          .filter(Boolean)
+          .map(Number);
+        expect(pids.length).toBe(2);
+        expect(pids.filter((pid) => isNonZombieAlive(pid))).toEqual([]);
+        expect(kernel.mcp.get("echo")).toBeUndefined();
+      } finally {
+        await kernel.engine.stopPlugin("probe", { force: true, cascade: true });
+        await kernel.shutdown();
+        rmSync(dir, { recursive: true, force: true });
+      }
+    }
+  }, 25_000);
 });

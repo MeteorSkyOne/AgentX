@@ -5,28 +5,43 @@ import { type PluginScope, runBounded } from "./scope.ts";
 import { resolveStartOrder, type ServiceRegistry } from "./services.ts";
 import type { Logger, PluginDefinition, PluginSnapshot, StopPluginOptions } from "./types.ts";
 
+export interface ActiveStopEntry {
+  /** Shared promise of this stop operation in opQueue. */
+  promise: Promise<void>;
+  /** The opQueue tail immediately after this stop was enqueued. */
+  queueTail: Promise<void>;
+  /** Effective strength of this contiguous stop group. */
+  strength: { cascade: boolean; force: boolean };
+  /** Mutable options passed into this stop's doStopPlugin execution. */
+  readonly options: StopPluginOptions;
+  /** Lifecycle phase of this specific stop operation. */
+  phase: "queued" | "checking" | "cascading" | "accepted" | "done";
+  /** The PluginScope being torn down once phase === "accepted". */
+  acceptedScope?: PluginScope;
+  /** Tighter deadline queued for this stop entry before it commits to teardown. */
+  pendingDeadlineAt?: number;
+  /** Propagates tighter deadlines to the dependent currently being cascaded by this stop entry. */
+  onCascadeDeadlineTighten?: (deadlineAt: number) => void;
+  /** Preceding stop in the same contiguous stop group (never crosses start/reload). */
+  predecessor?: ActiveStopEntry;
+}
+
 export interface RegisteredPlugin {
   definition: PluginDefinition<unknown>;
   scope: PluginScope;
   permissions: ReadonlySet<Permission>;
   /** Serializes start / stop / reload / fault operations for this plugin to eliminate races. */
   opQueue: Promise<void>;
-  /** Shared in-flight stop promise so concurrent stopPlugin() calls coalesce cleanly. */
-  activeStop?: Promise<void>;
-  /** Semantic strength of activeStop so stronger cascade/force stops are not silently downgraded. */
-  activeStopOptions?: { cascade: boolean; force: boolean };
-  /** Mutable options of the currently queued stop so a concurrent cascade can upgrade an unstarted force stop. */
-  activeStopMutableOptions?: StopPluginOptions;
+  /** The opQueue tail of the operation currently executing, if any. */
+  runningOpTail?: Promise<void>;
+  /** Most recently enqueued stop entry (coalescable only while queueTail === opQueue). */
+  tailStop?: ActiveStopEntry;
+  /** Stop entry currently executing inside doStopPlugin (including reloadPlugin's internal stop). */
+  currentStop?: ActiveStopEntry;
   /** Shared in-flight fault promise so concurrent faults coalesce and stop/shutdown can tighten its deadline. */
   activeFault?: Promise<void>;
-  /** True once an active stop request has passed dependency checks (and cascade) and entered teardown. */
-  stopAccepted: boolean;
-  /** True while cascading dependent stops so new dependents cannot activate before scope deadline commits. */
-  stopCascading: boolean;
-  /** Earlier deadline queued while activeStop is awaiting dependency checks or dependent cascade. */
-  pendingStopDeadlineAt?: number;
-  /** Propagates tighter stop deadlines to the currently cascading dependent without mutating own scope. */
-  onCascadeDeadlineTighten?: (deadlineAt: number) => void;
+  /** The opQueue tail immediately after activeFault was enqueued. */
+  activeFaultTail?: Promise<void>;
   /** Set when stopPlugin() is requested while setup() is still running. */
   stopRequestedDuringStart: boolean;
 }
@@ -39,14 +54,6 @@ export const defaultLogger: Logger = {
 };
 
 export const DEFAULT_STATE_EVENT_TIMEOUT_MS = 1_000;
-
-export function resolveDeadlineAt(options: StopPluginOptions): number | undefined {
-  if (options.deadlineAt !== undefined) return options.deadlineAt;
-  if (options.totalTimeoutMs !== undefined && options.totalTimeoutMs > 0) {
-    return Date.now() + options.totalTimeoutMs;
-  }
-  return undefined;
-}
 
 export function buildPluginSnapshot(record: RegisteredPlugin): PluginSnapshot {
   const m = record.definition.manifest;
@@ -112,137 +119,6 @@ export function findCascadeDependents(
   return dependents;
 }
 
-export function isStopStronger(
-  incoming: StopPluginOptions,
-  existing?: { cascade: boolean; force: boolean },
-): boolean {
-  if (!existing) return false;
-  return (
-    (Boolean(incoming.cascade) && !existing.cascade) || (Boolean(incoming.force) && !existing.force)
-  );
-}
-
-export function resolveMinDeadline(a?: number, b?: number): number | undefined {
-  if (a === undefined) return b;
-  if (b === undefined) return a;
-  return Math.min(a, b);
-}
-
-export function resetStopState(record: RegisteredPlugin): void {
-  record.stopAccepted = false;
-  record.stopCascading = false;
-  record.pendingStopDeadlineAt = undefined;
-  record.onCascadeDeadlineTighten = undefined;
-}
-
-export function acceptStopAndTighten(
-  record: RegisteredPlugin,
-  deadlineAt?: number,
-): number | undefined {
-  record.stopCascading = false;
-  record.onCascadeDeadlineTighten = undefined;
-  record.stopAccepted = true;
-  record.scope.tightenShutdownDeadline(deadlineAt);
-  record.scope.tightenShutdownDeadline(record.pendingStopDeadlineAt);
-  return record.scope.shutdownDeadline.current ?? deadlineAt;
-}
-
-export function applyOrQueueStopDeadline(record: RegisteredPlugin, deadlineAt?: number): void {
-  if (record.stopAccepted || record.activeFault) {
-    record.scope.tightenShutdownDeadline(deadlineAt);
-  } else if (
-    deadlineAt !== undefined &&
-    (record.pendingStopDeadlineAt === undefined || deadlineAt < record.pendingStopDeadlineAt)
-  ) {
-    record.pendingStopDeadlineAt = deadlineAt;
-    record.onCascadeDeadlineTighten?.(deadlineAt);
-  }
-}
-
-export async function cascadeStopDependents(
-  record: RegisteredPlugin,
-  activeDependents: readonly string[],
-  options: StopPluginOptions,
-  requestedDeadlineAt: number | undefined,
-  plugins: ReadonlyMap<string, RegisteredPlugin>,
-  stopPlugin: (depId: string, options: StopPluginOptions) => Promise<void>,
-): Promise<void> {
-  record.stopCascading = true;
-  try {
-    for (const depId of activeDependents) {
-      record.onCascadeDeadlineTighten = (tighterDeadlineAt) => {
-        const depRec = plugins.get(depId);
-        if (depRec) applyOrQueueStopDeadline(depRec, tighterDeadlineAt);
-      };
-      await stopPlugin(depId, {
-        ...options,
-        deadlineAt: resolveMinDeadline(requestedDeadlineAt, record.pendingStopDeadlineAt),
-      });
-    }
-  } catch (err) {
-    record.pendingStopDeadlineAt = undefined;
-    throw err;
-  } finally {
-    record.stopCascading = false;
-    record.onCascadeDeadlineTighten = undefined;
-  }
-}
-
-export async function cascadeFaultDependents(
-  pluginId: string,
-  scope: PluginScope,
-  plugins: ReadonlyMap<string, RegisteredPlugin>,
-  services: ServiceRegistry,
-  logger: Logger,
-  stopPlugin: (depId: string, options: StopPluginOptions) => Promise<void>,
-): Promise<void> {
-  const provided = new Set(services.list().filter((name) => services.ownerOf(name) === pluginId));
-  const activeDependents: string[] = [];
-  if (provided.size > 0) {
-    for (const [otherId, other] of plugins.entries()) {
-      if (otherId === pluginId) continue;
-      if (!other.definition.manifest.inject.required.some((req) => provided.has(req))) continue;
-      const otherState = other.scope.getState();
-      if (
-        otherState === "active" ||
-        otherState === "starting" ||
-        otherState === "draining" ||
-        findCascadeDependents(otherId, plugins, services).length > 0
-      ) {
-        activeDependents.push(otherId);
-      }
-    }
-  }
-  for (const depId of activeDependents) {
-    const unsub = scope.shutdownDeadline.subscribe(() => {
-      const depRec = plugins.get(depId);
-      if (depRec?.stopAccepted || depRec?.activeFault) {
-        depRec.scope.tightenShutdownDeadline(scope.shutdownDeadline.current);
-      } else if (depRec?.stopCascading) {
-        applyOrQueueStopDeadline(depRec, scope.shutdownDeadline.current);
-      }
-    });
-    try {
-      const depDeadlineAt = scope.shutdownDeadline.current ?? Date.now() + 2_000;
-      await stopPlugin(depId, {
-        cascade: true,
-        force: true,
-        drainTimeoutMs: 250,
-        disposeTimeoutMs: 2_000,
-        deadlineAt: depDeadlineAt,
-      });
-    } catch (depErr) {
-      logger.warn(`Failed to cascade-stop dependent "${depId}" after "${pluginId}" fault`, {
-        pluginId,
-        dependentId: depId,
-        error: depErr instanceof Error ? depErr.message : String(depErr),
-      });
-    } finally {
-      unsub();
-    }
-  }
-}
-
 export function isRequiredServiceAvailable(
   serviceName: string,
   plugins: ReadonlyMap<string, RegisteredPlugin>,
@@ -258,8 +134,8 @@ export function isRequiredServiceAvailable(
   if (
     owner.scope.getState() !== "active" ||
     owner.activeFault ||
-    owner.stopAccepted ||
-    owner.stopCascading
+    owner.currentStop?.phase === "accepted" ||
+    owner.currentStop?.phase === "cascading"
   ) {
     return false;
   }
@@ -283,21 +159,6 @@ export function assertRequiredServicesAvailable(
     if (!isRequiredServiceAvailable(req, plugins, services)) {
       throw new PluginDependencyError(pluginId, req);
     }
-  }
-}
-
-export function upgradePendingForceCascade(
-  record: RegisteredPlugin,
-  options: StopPluginOptions,
-): void {
-  if (
-    options.cascade &&
-    record.activeStopOptions?.force &&
-    !record.stopAccepted &&
-    record.activeStopMutableOptions
-  ) {
-    record.activeStopMutableOptions.cascade = true;
-    record.activeStopOptions.cascade = true;
   }
 }
 

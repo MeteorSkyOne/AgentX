@@ -1,23 +1,26 @@
 import { type PluginLifecycleState, PluginManifestSchema } from "@agentx/protocol";
 import { createPluginContext } from "./context.ts";
 import {
-  acceptStopAndTighten,
-  applyOrQueueStopDeadline,
+  type ActiveStopEntry,
   assertRequiredServicesAvailable,
   buildPluginSnapshot,
-  cascadeFaultDependents,
-  cascadeStopDependents,
   defaultLogger,
-  findActiveDependents,
-  findCascadeDependents,
-  isStopStronger,
   type RegisteredPlugin,
-  resetStopState,
-  resolveDeadlineAt,
   resolveShutdownOrder,
   transitionPluginState,
-  upgradePendingForceCascade,
 } from "./engine-helpers.ts";
+import {
+  applyDeadlineToStopEntry,
+  applyOrQueueStopDeadline,
+  cascadeFaultDependents,
+  createStopEntry,
+  executePluginStop,
+  finishStopEntry,
+  getCoalescableTailStop,
+  isStopStronger,
+  resolveDeadlineAt,
+  upgradePendingForceCascade,
+} from "./engine-stop.ts";
 import { PluginError, PluginLifecycleError } from "./errors.ts";
 import { EventBus } from "./events.ts";
 import { HookPipeline } from "./hooks.ts";
@@ -82,8 +85,6 @@ export class PluginEngine {
       scope: new PluginScope(manifest.id, this.logger),
       permissions: new Set(manifest.permissions),
       opQueue: Promise.resolve(),
-      stopAccepted: false,
-      stopCascading: false,
       stopRequestedDuringStart: false,
     });
   }
@@ -125,27 +126,37 @@ export class PluginEngine {
     const stopOptions: StopPluginOptions =
       deadlineAt !== undefined ? { ...options, deadlineAt } : { ...options };
 
-    if (record.activeStop) {
-      applyOrQueueStopDeadline(record, deadlineAt);
-      if (!isStopStronger(options, record.activeStopOptions)) {
-        return record.activeStop;
+    const tailStop = getCoalescableTailStop(record);
+
+    if (tailStop) {
+      applyDeadlineToStopEntry(tailStop, deadlineAt);
+      if (!isStopStronger(options, tailStop.strength)) {
+        return tailStop.promise;
       }
-      upgradePendingForceCascade(record, options);
-      return this.enqueueStopOp(record, stopOptions, {
-        cascade: Boolean(record.activeStopOptions?.cascade || options.cascade),
-        force: Boolean(record.activeStopOptions?.force || options.force),
-      });
+      upgradePendingForceCascade(tailStop, options);
+      return this.enqueueStopOp(
+        record,
+        stopOptions,
+        {
+          cascade: Boolean(tailStop.strength.cascade || options.cascade),
+          force: Boolean(tailStop.strength.force || options.force),
+        },
+        tailStop,
+      );
     }
 
-    // Tighten an in-flight fault unwind immediately so shutdown/stop is never blocked by slow fault hooks.
-    if (record.activeFault) {
+    // Tighten an in-flight fault or cooperatively cancel setup() only when no newer lifecycle op
+    // is already queued ahead of this stop.
+    if (record.activeFault && record.activeFaultTail === record.opQueue) {
       record.scope.tightenShutdownDeadline(deadlineAt);
     }
 
-    // Signal cooperative cancellation if setup() is currently in flight.
-    if (record.scope.getState() === "starting") {
+    if (
+      record.scope.getState() === "starting" &&
+      record.runningOpTail !== undefined &&
+      record.runningOpTail === record.opQueue
+    ) {
       record.stopRequestedDuringStart = true;
-      record.stopAccepted = true;
       record.scope.tightenShutdownDeadline(deadlineAt);
       void record.scope.quiesce({ timeoutMs: options.quiesceTimeoutMs, deadlineAt });
     }
@@ -160,20 +171,17 @@ export class PluginEngine {
     record: RegisteredPlugin,
     stopOptions: StopPluginOptions,
     strength: { cascade: boolean; force: boolean },
+    predecessor?: ActiveStopEntry,
   ): Promise<void> {
-    const stopPromise = this.enqueueOp(record, () =>
-      this.doStopPlugin(record, stopOptions),
-    ).finally(() => {
-      if (record.activeStop === stopPromise) {
-        record.activeStop = undefined;
-        record.activeStopOptions = undefined;
-        record.activeStopMutableOptions = undefined;
-        resetStopState(record);
-      }
-    });
-    record.activeStop = stopPromise;
-    record.activeStopOptions = strength;
-    record.activeStopMutableOptions = stopOptions;
+    const entry = createStopEntry(stopOptions, strength, predecessor);
+    const stopPromise = this.enqueueOp(record, () => this.doStopPlugin(record, entry)).finally(
+      () => {
+        finishStopEntry(record, entry);
+      },
+    );
+    entry.promise = stopPromise;
+    entry.queueTail = record.opQueue;
+    record.tailStop = entry;
     return stopPromise;
   }
 
@@ -184,11 +192,20 @@ export class PluginEngine {
   ): Promise<void> {
     const record = this.requirePlugin(pluginId);
     const stopDeadlineAt = stopOptions ? resolveDeadlineAt(stopOptions) : undefined;
-    if (record.activeFault && stopDeadlineAt !== undefined) {
+    if (
+      record.activeFault &&
+      record.activeFaultTail === record.opQueue &&
+      stopDeadlineAt !== undefined
+    ) {
       record.scope.tightenShutdownDeadline(stopDeadlineAt);
     }
     return this.enqueueOp(record, async () => {
-      await this.doStopPlugin(record, stopOptions ?? {});
+      const reloadStopOpts: StopPluginOptions = stopOptions ? { ...stopOptions } : {};
+      const reloadStopEntry = createStopEntry(reloadStopOpts, {
+        cascade: Boolean(reloadStopOpts.cascade),
+        force: Boolean(reloadStopOpts.force),
+      });
+      await this.doStopPlugin(record, reloadStopEntry);
       if (replacement) {
         const manifest = PluginManifestSchema.parse(replacement.manifest);
         if (manifest.id !== pluginId) {
@@ -215,8 +232,13 @@ export class PluginEngine {
     const deadlineAt = resolveDeadlineAt(options);
     if (deadlineAt !== undefined) {
       for (const record of this.plugins.values()) {
-        if (record.activeFault || record.stopAccepted) {
-          record.scope.tightenShutdownDeadline(deadlineAt);
+        if (
+          record.activeFault ||
+          record.stopRequestedDuringStart ||
+          record.currentStop?.phase === "accepted" ||
+          record.currentStop?.phase === "cascading"
+        ) {
+          applyOrQueueStopDeadline(record, deadlineAt);
         }
       }
     }
@@ -247,11 +269,23 @@ export class PluginEngine {
   }
 
   private enqueueOp<T>(record: RegisteredPlugin, fn: () => Promise<T>): Promise<T> {
-    const result = record.opQueue.then(fn, fn);
-    record.opQueue = result.then(
+    let tail!: Promise<void>;
+    const run = async (): Promise<T> => {
+      record.runningOpTail = tail;
+      try {
+        return await fn();
+      } finally {
+        if (record.runningOpTail === tail) {
+          record.runningOpTail = undefined;
+        }
+      }
+    };
+    const result = record.opQueue.then(run, run);
+    tail = result.then(
       () => undefined,
       () => undefined,
     );
+    record.opQueue = tail;
     return result;
   }
 
@@ -264,7 +298,6 @@ export class PluginEngine {
     const scope = new PluginScope(pluginId, this.logger);
     record.scope = scope;
     record.stopRequestedDuringStart = false;
-    resetStopState(record);
 
     try {
       assertRequiredServicesAvailable(record, this.plugins, this.services);
@@ -346,83 +379,22 @@ export class PluginEngine {
     }).finally(() => {
       if (record.activeFault === faultPromise) {
         record.activeFault = undefined;
+        record.activeFaultTail = undefined;
       }
     });
     record.activeFault = faultPromise;
+    record.activeFaultTail = record.opQueue;
     return faultPromise;
   }
 
-  private async doStopPlugin(record: RegisteredPlugin, options: StopPluginOptions): Promise<void> {
-    const pluginId = record.definition.manifest.id;
-    const state = record.scope.getState();
-    const requestedDeadlineAt = resolveDeadlineAt(options);
-    if (state === "stopped" || state === "registered") {
-      if (options.cascade) {
-        const orphaned = findCascadeDependents(pluginId, this.plugins, this.services);
-        if (orphaned.length > 0) {
-          await cascadeStopDependents(
-            record,
-            orphaned,
-            options,
-            requestedDeadlineAt,
-            this.plugins,
-            (id, opts) => this.stopPlugin(id, opts),
-          );
-        }
-      }
-      return;
-    }
-
-    const activeDependents = findActiveDependents(pluginId, this.plugins, this.services);
-    if (activeDependents.length > 0 && !options.cascade && !options.force) {
-      throw new PluginLifecycleError(
-        pluginId,
-        `Cannot stop plugin "${pluginId}" while active dependents require its services: ${activeDependents.join(", ")}`,
-      );
-    }
-
-    if (activeDependents.length > 0) {
-      if (options.cascade) {
-        await cascadeStopDependents(
-          record,
-          activeDependents,
-          options,
-          requestedDeadlineAt,
-          this.plugins,
-          (id, opts) => this.stopPlugin(id, opts),
-        );
-      } else {
-        this.logger.warn(`Force-stopping plugin "${pluginId}" despite active dependents`, {
-          pluginId,
-          dependents: activeDependents,
-        });
-      }
-    }
-
-    // Stop request and dependent cascade succeeded: now commit deadline onto PluginScope.
-    const deadlineAt = acceptStopAndTighten(record, requestedDeadlineAt);
-
-    // Three-phase shutdown: Quiesce (reject new work) -> Drain (finish in-flight) -> Dispose (LIFO).
-    await this.transitionState(record, "draining");
-    await record.scope.quiesce({ timeoutMs: options.quiesceTimeoutMs, deadlineAt });
-    await record.scope.drain({
-      force: options.force ?? false,
-      timeoutMs: options.drainTimeoutMs,
-      deadlineAt,
+  private doStopPlugin(record: RegisteredPlugin, entry: ActiveStopEntry): Promise<void> {
+    return executePluginStop(record, entry, {
+      plugins: this.plugins,
+      services: this.services,
+      logger: this.logger,
+      stopPlugin: (id, opts) => this.stopPlugin(id, opts),
+      transitionState: (rec, state, error) => this.transitionState(rec, state, error),
     });
-
-    const report = await record.scope.disposeEffects({
-      timeoutMs: options.disposeTimeoutMs,
-      deadlineAt,
-    });
-    if (report.errors.length > 0) {
-      this.logger.warn(
-        `Plugin "${pluginId}" stopped with ${report.errors.length} cleanup error(s)`,
-        { pluginId },
-      );
-    }
-    await this.transitionState(record, "stopped");
-    resetStopState(record);
   }
 
   private requirePlugin(pluginId: string): RegisteredPlugin {

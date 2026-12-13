@@ -1151,4 +1151,97 @@ describe("PluginEngine lifecycle & topology", () => {
       }
     }
   });
+
+  test("R7 P1: stop coalescing respects start/reload opQueue boundaries and binds deadlines per stop generation", async () => {
+    // 1. Stops submitted after startPlugin / reloadPlugin must never coalesce with pre-restart stops.
+    for (const mode of [
+      "same",
+      "upgrade",
+      "reload-upgrade",
+      "upgrade-force",
+      "reload-upgrade-force",
+      "shutdown",
+      "up-shutdown",
+      "reload-shutdown",
+      "reload-up-shutdown",
+    ] as const) {
+      const engine = new PluginEngine({ logger: silentLogger });
+      let gen = 0;
+      const trace: string[] = [];
+      engine.register(
+        makePlugin({ id: "aaa" }, async (ctx) => {
+          await ctx.effect(() => async () => {
+            await Bun.sleep(40);
+          });
+        }),
+      );
+      engine.register(
+        makePlugin({ id: "probe" }, async (ctx) => {
+          const i = ++gen;
+          trace.push(`setup${i}`);
+          await ctx.effect(() => async () => {
+            await Bun.sleep(15);
+            trace.push(`dispose${i}`);
+          });
+        }),
+      );
+      await engine.startAll();
+      try {
+        const first = engine.stopPlugin("probe");
+        const extra = mode.includes("up") ? engine.stopPlugin("probe", { force: true }) : undefined;
+        const restart = mode.includes("reload")
+          ? engine.reloadPlugin("probe")
+          : engine.startPlugin("probe");
+        const last = mode.includes("shutdown")
+          ? engine.shutdownAll()
+          : engine.stopPlugin("probe", mode.endsWith("-force") ? { force: true } : {});
+
+        expect(last).not.toBe(first);
+        if (extra) expect(last).not.toBe(extra);
+
+        const settled = await Promise.allSettled([first, extra, restart, last].filter(Boolean));
+        expect(settled.every((r) => r.status === "fulfilled")).toBe(true);
+        expect(engine.getSnapshot("probe").state).toBe("stopped");
+        expect(gen).toBe(2);
+        expect(trace).toEqual(["setup1", "dispose1", "setup2", "dispose2"]);
+      } finally {
+        await engine.shutdownAll();
+      }
+    }
+
+    // 2. Coalesced deadline tightening after start binds strictly to gen-2 stop, not gen-1 stop.
+    {
+      const engine = new PluginEngine({ logger: silentLogger });
+      const observedDeadlines: Array<number | undefined> = [];
+      let gen = 0;
+      engine.register(
+        makePlugin({ id: "probe" }, async (ctx) => {
+          const current = ++gen;
+          await ctx.effect(() => async () => {
+            if (current === 1) await Bun.sleep(40);
+            observedDeadlines.push(ctx.getShutdownDeadlineAt?.());
+          });
+        }),
+      );
+      await engine.startAll();
+      try {
+        const now = Date.now();
+        const gen1Deadline = now + 5_000;
+        const gen2TightDeadline = now + 250;
+        const s1 = engine.stopPlugin("probe", { deadlineAt: gen1Deadline });
+        const start = engine.startPlugin("probe");
+        const s2 = engine.stopPlugin("probe", { deadlineAt: gen1Deadline });
+        const s3 = engine.stopPlugin("probe", { deadlineAt: gen2TightDeadline });
+        expect(s2).not.toBe(s1);
+        expect(s3).toBe(s2);
+
+        const settled = await Promise.allSettled([s1, start, s2, s3]);
+        expect(settled.every((r) => r.status === "fulfilled")).toBe(true);
+        expect(engine.getSnapshot("probe").state).toBe("stopped");
+        expect(observedDeadlines).toEqual([gen1Deadline, gen2TightDeadline]);
+      } finally {
+        await engine.shutdownAll();
+      }
+    }
+  });
 });
