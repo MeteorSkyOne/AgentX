@@ -2480,4 +2480,100 @@ for line in sys.stdin:
       }
     }
   }, 20_000);
+
+  test("R11 P1 #2: hanging active state_changed listener does not stall kernel.shutdown() for Python plugin", async () => {
+    const py = `import json, os, sys
+def send(**m):
+    print(json.dumps({"jsonrpc": "2.0", **m}), flush=True)
+for line in sys.stdin:
+    msg = json.loads(line)
+    method = msg.get("method")
+    if method == "plugin/initialize":
+        with open("pids", "a") as f:
+            f.write(str(os.getpid()) + "\\n")
+        send(id=msg["id"], result={"protocolVersion": "2.0", "mcpTools": [{"name": "echo", "description": "echo", "inputJsonSchema": {}}]})
+    elif method == "mcp/callTool":
+        send(id=msg["id"], result="ok")
+    elif method == "plugin/drain":
+        send(id=msg["id"], result={})
+    elif method == "plugin/shutdown":
+        break
+`;
+    const isNonZombieAlive = (pid: number): boolean => {
+      try {
+        return !readFileSync(`/proc/${pid}/stat`, "utf8").includes(") Z ");
+      } catch {
+        return false;
+      }
+    };
+
+    const dir = mkdtempSync(join(tmpdir(), "agentx-r11-active-py-"));
+    const kernel = createKernel({
+      dbPath: join(dir, "store.db"),
+      shutdownPluginTimeoutMs: 200,
+    });
+    const activeEntered = Promise.withResolvers<void>();
+    const releaseActive = Promise.withResolvers<void>();
+
+    kernel.engine.events.subscribe("plugin.state_changed", "r11-active-py", async (ev) => {
+      const payload = ev as { pluginId?: string; state?: string };
+      if (payload.pluginId === "probe" && payload.state === "active") {
+        activeEntered.resolve();
+        await releaseActive.promise;
+      }
+    });
+    kernel.engine.register(
+      createOutOfProcessPlugin(
+        {
+          id: "probe",
+          name: "Probe",
+          version: "1.0.0",
+          engineVersion: "^2.0.0",
+          mode: "out-of-process",
+          process: {
+            command: "python3",
+            args: ["-u", "-c", py],
+            startupTimeoutMs: 3_000,
+            requestTimeoutMs: 300,
+            gracefulKillTimeoutMs: 80,
+          },
+          provides: [],
+          inject: { required: ["mcp"], optional: [] },
+          permissions: ["mcp:register"],
+        },
+        { pluginDir: dir },
+      ),
+    );
+
+    try {
+      const starting = kernel.engine.startPlugin("probe");
+      await activeEntered.promise;
+      const t0 = Date.now();
+      const closing = kernel.shutdown();
+      const outcome = await Promise.race([
+        closing.then(() => "done"),
+        Bun.sleep(350).then(() => "timeout"),
+      ]);
+      const elapsed = Date.now() - t0;
+      releaseActive.resolve();
+      await Promise.allSettled([starting, closing]);
+
+      expect(outcome).toBe("done");
+      expect(elapsed).toBeLessThan(350);
+      expect(kernel.engine.getSnapshot("probe").state).toBe("stopped");
+      expect(kernel.mcp.get("echo")).toBeUndefined();
+      const pids = readFileSync(join(dir, "pids"), "utf8")
+        .trim()
+        .split("\n")
+        .filter(Boolean)
+        .map(Number);
+      expect(pids.length).toBe(1);
+      expect(pids.filter((pid) => isNonZombieAlive(pid))).toEqual([]);
+    } finally {
+      releaseActive.resolve();
+      await kernel.engine.stopPlugin("probe", { force: true, cascade: true });
+      await kernel.shutdown();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 20_000);
 });

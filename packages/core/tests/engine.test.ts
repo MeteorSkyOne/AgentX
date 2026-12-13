@@ -2330,4 +2330,124 @@ describe("PluginEngine lifecycle & topology", () => {
     expect(t8000).toBeLessThan(400);
     expect(t8000).toBeLessThan(Math.max(t2000 * 8, 120));
   });
+
+  test("R11 P1 #2 & P2 #1: bounds hanging active state_changed during stop/shutdown without polluting scope deadline, and avoids opQueue self-deadlock in draining listeners", async () => {
+    const { existsSync, mkdtempSync, rmSync, unlinkSync, writeFileSync } = await import("node:fs");
+    const { tmpdir } = await import("node:os");
+    const { join } = await import("node:path");
+
+    // 1. P1 #2A: hanging active state_changed listener must not stall shutdownAll() or stopPlugin(),
+    //    and a rejected stopPlugin() during hanging active listener must not pollute scope.shutdownDeadline.
+    for (const mode of ["shutdown", "stop", "rejected-stop"] as const) {
+      const engine = new PluginEngine({ logger: silentLogger });
+      const activeEntered = Promise.withResolvers<void>();
+      const releaseActive = Promise.withResolvers<void>();
+      let cleaned = false;
+
+      engine.register(
+        makePlugin({ id: "p", provides: mode === "rejected-stop" ? ["svc"] : [] }, (ctx) => {
+          if (mode === "rejected-stop") ctx.provide("svc", {});
+          ctx.effect(() => async () => {
+            await Bun.sleep(40);
+            cleaned = true;
+          });
+        }),
+      );
+      if (mode === "rejected-stop") {
+        engine.register(
+          makePlugin({ id: "c", inject: { required: ["svc"], optional: [] } }, () => {}),
+        );
+      }
+
+      engine.events.subscribe("plugin.state_changed", "r11-active-hang", async (ev) => {
+        const payload = ev as { pluginId?: string; state?: string };
+        if (payload.pluginId === "p" && payload.state === "active") {
+          activeEntered.resolve();
+          await releaseActive.promise;
+        }
+      });
+
+      const starting = engine.startPlugin("p");
+      await activeEntered.promise;
+
+      if (mode === "rejected-stop") {
+        // Start dependent c while p is already active (service provided) but active listener is still paused.
+        await engine.startPlugin("c");
+        const t0 = Date.now();
+        await expect(engine.stopPlugin("p", { totalTimeoutMs: 50 })).rejects.toThrow(/dependents/i);
+        expect(Date.now() - t0).toBeLessThan(200);
+        await starting;
+        // Later normal stop after dependent stops must still get full cleanup budget (no polluted 50ms deadline).
+        await engine.stopPlugin("c");
+        await engine.stopPlugin("p");
+        expect(cleaned).toBe(true);
+        expect(engine.getSnapshot("p").state).toBe("stopped");
+      } else {
+        const t0 = Date.now();
+        const stopping =
+          mode === "shutdown"
+            ? engine.shutdownAll({ totalTimeoutMs: 200 })
+            : engine.stopPlugin("p", { totalTimeoutMs: 200 });
+        const outcome = await Promise.race([
+          stopping.then(() => "done"),
+          Bun.sleep(300).then(() => "timeout"),
+        ]);
+        const elapsed = Date.now() - t0;
+        releaseActive.resolve();
+        await Promise.allSettled([starting, stopping]);
+
+        expect(outcome).toBe("done");
+        expect(elapsed).toBeLessThan(250);
+        expect(cleaned).toBe(true);
+        expect(engine.getSnapshot("p").state).toBe("stopped");
+      }
+      releaseActive.resolve();
+      await engine.shutdownAll({ force: true });
+    }
+
+    // 2. P2 #1: awaiting startPlugin()/reloadPlugin() inside a draining state_changed listener
+    //    during shutdownAll() must not self-deadlock on record.opQueue.
+    for (const op of ["start", "reload"] as const) {
+      const dir = mkdtempSync(join(tmpdir(), `agentx-r11-reenter-${op}-`));
+      const lockFile = join(dir, "plugin.lock");
+      const engine = new PluginEngine({ logger: silentLogger });
+      let disposed = false;
+
+      engine.register(
+        makePlugin({ id: "p" }, (ctx) => {
+          writeFileSync(lockFile, "locked", { flag: "wx" });
+          ctx.effect(() => async () => {
+            await Bun.sleep(60);
+            unlinkSync(lockFile);
+            disposed = true;
+          });
+        }),
+      );
+
+      engine.events.subscribe("plugin.state_changed", "r11-reenter", async (ev) => {
+        const payload = ev as { pluginId?: string; state?: string };
+        if (payload.pluginId === "p" && payload.state === "draining") {
+          if (op === "start") {
+            await engine.startPlugin("p");
+          } else {
+            await engine.reloadPlugin("p");
+          }
+        }
+      });
+
+      try {
+        await engine.startPlugin("p");
+        const t0 = Date.now();
+        await engine.shutdownAll({ totalTimeoutMs: 200 });
+        const elapsed = Date.now() - t0;
+
+        expect(elapsed).toBeLessThan(170);
+        expect(disposed).toBe(true);
+        expect(existsSync(lockFile)).toBe(false);
+        expect(engine.getSnapshot("p").state).toBe("stopped");
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    }
+  });
 });

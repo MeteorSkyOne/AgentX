@@ -1,0 +1,93 @@
+import type { PluginLifecycleState } from "@agentx/protocol";
+import {
+  type ActiveStopEntry,
+  type RegisteredPlugin,
+  resolveDeadlineAt,
+  resolveMinDeadline,
+} from "./engine-helpers.ts";
+
+export function registerQueuedStop(record: RegisteredPlugin, entry: ActiveStopEntry): void {
+  const stopSeq = ++record.opSeq;
+  record.queuedStops.push({ opSeq: stopSeq, entry });
+}
+
+export function pruneQueuedStops(record: RegisteredPlugin): void {
+  const queue = record.queuedStops;
+  let head = record.queuedStopsHead;
+  while (head < queue.length && queue[head]?.entry.phase !== "queued") {
+    head++;
+  }
+  if (head === queue.length) {
+    queue.length = 0;
+    record.queuedStopsHead = 0;
+  } else if (head >= 64 && head * 2 >= queue.length) {
+    record.queuedStops = queue.slice(head);
+    record.queuedStopsHead = 0;
+  } else {
+    record.queuedStopsHead = head;
+  }
+}
+
+export function findCancelingQueuedStop(
+  record: RegisteredPlugin,
+  startOpSeq: number,
+): ActiveStopEntry | undefined {
+  pruneQueuedStops(record);
+  for (let i = record.queuedStopsHead; i < record.queuedStops.length; i++) {
+    const item = record.queuedStops[i];
+    if (item && item.opSeq > startOpSeq && item.entry.phase === "queued") {
+      return item.entry;
+    }
+  }
+  return undefined;
+}
+
+export function enqueuePluginOp<T>(record: RegisteredPlugin, fn: () => Promise<T>): Promise<T> {
+  let tail!: Promise<void>;
+  const run = async (): Promise<T> => {
+    record.runningOpTail = tail;
+    try {
+      return await fn();
+    } finally {
+      if (record.runningOpTail === tail) record.runningOpTail = undefined;
+    }
+  };
+  const result = record.opQueue.then(run, run);
+  tail = result.then(
+    () => undefined,
+    () => undefined,
+  );
+  record.opQueue = tail;
+  return result;
+}
+
+export function resolveStopEntryDeadline(entry: ActiveStopEntry): number | undefined {
+  return resolveMinDeadline(resolveDeadlineAt(entry.options), entry.pendingDeadlineAt);
+}
+
+export function trySkipQueuedStart(
+  record: RegisteredPlugin,
+  opts: {
+    skipForShutdown: boolean;
+    activeShutdownDeadlineAt?: number;
+    opSeq: number;
+    transitionState: (
+      rec: RegisteredPlugin,
+      state: PluginLifecycleState,
+      error?: string,
+    ) => Promise<void>;
+  },
+): Promise<void> | undefined {
+  const cancelingStop = findCancelingQueuedStop(record, opts.opSeq);
+  if (!opts.skipForShutdown && !cancelingStop) return undefined;
+  if (record.scope.getState() === "registered") {
+    const skipDeadlineAt = resolveMinDeadline(
+      opts.skipForShutdown ? opts.activeShutdownDeadlineAt : undefined,
+      cancelingStop ? resolveStopEntryDeadline(cancelingStop) : undefined,
+    );
+    record.scope.tightenShutdownDeadline(skipDeadlineAt);
+    if (cancelingStop) cancelingStop.unwindingScope = record.scope;
+    return opts.transitionState(record, "stopped");
+  }
+  return Promise.resolve();
+}

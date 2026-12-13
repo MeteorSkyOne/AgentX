@@ -8,18 +8,16 @@ import {
   type CascadeStopGuard,
   createStopEntry,
   defaultLogger,
-  enqueuePluginOp,
   isCascadeGuardValid,
   isStopStronger,
   type RegisteredPlugin,
-  registerQueuedStop,
   resolveDeadlineAt,
   resolveMinDeadline,
   resolveShutdownOrder,
   settleCanceledOrFailedSetup,
   transitionPluginState,
-  trySkipQueuedStart,
 } from "./engine-helpers.ts";
+import { enqueuePluginOp, registerQueuedStop, trySkipQueuedStart } from "./engine-queue.ts";
 import {
   applyDeadlineToStopEntry,
   bindInFlightUnwindingScope,
@@ -144,7 +142,7 @@ export class PluginEngine {
 
   startPlugin(pluginId: string): Promise<void> {
     const record = this.requirePlugin(pluginId);
-    if (this.activeShutdowns > 0) return record.opQueue;
+    if (this.activeShutdowns > 0) return Promise.resolve();
     const submittedShutdownGen = this.shutdownGeneration;
     const opSeq = ++record.opSeq;
     return this.enqueueOp(record, () =>
@@ -235,7 +233,8 @@ export class PluginEngine {
     stopOptions?: StopPluginOptions,
   ): Promise<void> {
     const record = this.requirePlugin(pluginId);
-    if (this.activeShutdowns > 0) return record.opQueue;
+    if (this.activeShutdowns > 0) return Promise.resolve();
+    record.activeNotificationDeadline?.tighten(Date.now());
     const submittedShutdownGen = this.shutdownGeneration;
     const opSeq = ++record.opSeq;
     const stopDeadlineAt = stopOptions ? resolveDeadlineAt(stopOptions) : undefined;
@@ -353,7 +352,10 @@ export class PluginEngine {
       if (!record.stopRequestedDuringStart && !scope.isClosed) {
         await record.definition.setup(ctx);
       }
-      if (record.stopRequestedDuringStart || scope.isClosed) {
+      if (record.stopRequestedDuringStart || scope.isClosed || this.activeShutdowns > 0) {
+        if (this.activeShutdowns > 0) {
+          scope.tightenShutdownDeadline(this.activeShutdownDeadlineAt);
+        }
         await scope.quiesce();
         await scope.drain({ force: true });
         await scope.disposeEffects();

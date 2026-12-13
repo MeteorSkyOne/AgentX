@@ -6,11 +6,11 @@ import {
   findActiveDependents,
   findCascadeDependents,
   isCascadeGuardValid,
-  pruneQueuedStops,
   type RegisteredPlugin,
   resolveDeadlineAt,
   resolveMinDeadline,
 } from "./engine-helpers.ts";
+import { pruneQueuedStops } from "./engine-queue.ts";
 import { PluginLifecycleError } from "./errors.ts";
 import type { PluginScope } from "./scope.ts";
 import type { ServiceRegistry } from "./services.ts";
@@ -128,6 +128,8 @@ export function bindInFlightUnwindingScope(
   const canTouchRunningScope = !cascadeGuard || record.scope === cascadeGuard.expectedScope;
   if (!canTouchRunningScope) return undefined;
 
+  record.activeNotificationDeadline?.tighten(Date.now());
+
   let unwindingScope: PluginScope | undefined;
   if (record.activeFault && (Boolean(cascadeGuard) || record.activeFaultTail === record.opQueue)) {
     record.scope.tightenShutdownDeadline(deadlineAt);
@@ -160,6 +162,7 @@ export function preparePluginsForShutdown(
   deadlineAt: number | undefined,
 ): void {
   for (const record of plugins.values()) {
+    record.activeNotificationDeadline?.tighten(Date.now());
     const state = record.scope.getState();
     if (state === "registered") {
       record.scope.tightenShutdownDeadline(deadlineAt);
