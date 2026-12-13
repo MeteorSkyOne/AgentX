@@ -1,15 +1,18 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { PluginEngine } from "@agentx/core";
 import type { PluginManifest } from "@agentx/protocol";
 import {
   type AuthServiceContract,
+  BridgeOutboundQueue,
+  buildBridgeChildEnv,
   type CommandRegistryContract,
   createOutOfProcessPlugin,
   type McpRegistryContract,
   type McpToolRegistration,
+  OutOfProcessTransport,
   PluginRouterRegistry,
   type PluginStorageContract,
   type SlashCommandRegistration,
@@ -601,6 +604,191 @@ for line in sys.stdin:
       expect(hostE.commands.get("pyhello")).toBeUndefined();
       expect(hostE.mcp.get("py_echo")).toBeUndefined();
       expect(hostE.routers.has("py-no-webhook-perm")).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("R1 P1 #1 & #4: cancels queued requests before write (zero KV side-effects), bounds outbound backpressure, and shuts down cleanly while paused", async () => {
+    // 1. Official Python py_kv_counter: pre-aborted & same-tick abort must NEVER write KV
+    const host = createMemoryHostEngine();
+    host.engine.register(
+      createOutOfProcessPlugin(EXAMPLE_PY_MANIFEST, { pluginDir: EXAMPLE_PY_DIR }),
+    );
+    expect((await host.engine.startAll()).failed).toEqual([]);
+    try {
+      const counter = host.mcp.get("py_kv_counter");
+      expect(counter).toBeDefined();
+
+      const preCtl = new AbortController();
+      preCtl.abort();
+      await expect(
+        counter?.execute({ scopeKey: "r1p1", key: "already" }, { signal: preCtl.signal }),
+      ).rejects.toThrow();
+
+      const sameTickCtl = new AbortController();
+      const sameTickJob = counter?.execute(
+        { scopeKey: "r1p1", key: "sameTick" },
+        { signal: sameTickCtl.signal },
+      );
+      sameTickCtl.abort();
+      await expect(sameTickJob).rejects.toThrow(/Request cancelled/);
+
+      const normalRes = (await counter?.execute({ scopeKey: "r1p1", key: "normal" })) as {
+        content: Array<{ text: string }>;
+      };
+      expect(JSON.parse(normalRes.content[0]?.text ?? "{}").count).toBe(1);
+
+      await Bun.sleep(150);
+      expect(host.storage.getKv("example-python-hello", "r1p1", "already")).toBeUndefined();
+      expect(host.storage.getKv("example-python-hello", "r1p1", "sameTick")).toBeUndefined();
+      expect(host.storage.getKv("example-python-hello", "r1p1", "normal")).toBe(1);
+    } finally {
+      await host.engine.shutdownAll({ force: true });
+    }
+
+    // 2. Unit test for BridgeOutboundQueue budgets and O(1) removal
+    const q = new BridgeOutboundQueue({
+      maxBytes: 1024,
+      maxMessages: 8,
+      maxEventBytes: 512,
+      maxEventMessages: 3,
+      maxControlMessages: 4,
+    });
+    const ev1 = q.enqueueEvent("e".repeat(200));
+    const ev2 = q.enqueueEvent("e".repeat(200));
+    const ev3 = q.enqueueEvent("e".repeat(200)); // exceeds 512 event byte cap -> dropped
+    expect(ev1).not.toBeNull();
+    expect(ev2).not.toBeNull();
+    expect(ev3).toBeNull();
+    expect(q.droppedEventCount).toBe(1);
+    const req1 = q.enqueueRequest(1, "r".repeat(600));
+    expect(req1).not.toBeNull();
+    if (req1) {
+      expect(q.remove(req1)).toBe(true);
+      expect(req1.serialized).toBe("");
+    }
+    q.clear();
+    expect(q.count).toBe(0);
+    expect(q.bytes).toBe(0);
+
+    // 3. Real Python child paused on stdin: event flood sheds cleanly, queued cancel/timeout
+    // never reaches child, request overflow rejects, resume works, and shutdown while paused finishes fast
+    const dir = mkdtempSync(join(tmpdir(), "agentx-oop-bp-"));
+    try {
+      const childScript = `
+import json, os, pathlib, sys, time
+for line in sys.stdin:
+    m = json.loads(line)
+    meth = m.get("method")
+    if meth == "plugin/shutdown":
+        break
+    if meth == "event/notify":
+        with open("events.log", "a") as f:
+            f.write("x")
+        if not os.path.exists("gate"):
+            pathlib.Path("paused").touch()
+            while not os.path.exists("gate"):
+                time.sleep(0.01)
+    else:
+        with open("rec.log", "a") as f:
+            f.write(f"{meth}\\n")
+        if "id" in m:
+            print(json.dumps({"jsonrpc": "2.0", "id": m["id"], "result": "done"}), flush=True)
+`;
+      const t = new OutOfProcessTransport({
+        pluginId: "bp-probe",
+        cmd: ["python3", "-u", "-c", childScript],
+        cwd: dir,
+        env: buildBridgeChildEnv(undefined, process.env),
+        gracefulKillTimeoutMs: 150,
+        outboundLimits: {
+          maxBytes: 1024 * 1024,
+          maxMessages: 32,
+          maxEventBytes: 512 * 1024,
+          maxEventMessages: 4,
+        },
+        onIncomingRequest: () => null,
+      });
+      t.start();
+      try {
+        expect(await t.request("ready")).toBe("done");
+        t.notify("event/notify", { first: true });
+        for (let i = 0; i < 100 && !existsSync(join(dir, "paused")); i++) {
+          await Bun.sleep(10);
+        }
+        expect(existsSync(join(dir, "paused"))).toBe(true);
+
+        // Flood 40 x 256 KiB events (10 MiB total) while child is paused
+        const blob = "a".repeat(256 * 1024);
+        for (let i = 0; i < 40; i++) {
+          t.notify("event/notify", { i, blob });
+        }
+        expect(t.droppedEventCount).toBeGreaterThan(30);
+        expect(t.outboundQueuedBytes).toBeLessThanOrEqual(512 * 1024);
+
+        // Timed-out & aborted queued requests must be removed before hitting stdin
+        await expect(t.request("expired", {}, { timeoutMs: 80 })).rejects.toThrow(/timed out/);
+        const abortCtl = new AbortController();
+        const abortedJob = t.request("aborted_queued", {}, { signal: abortCtl.signal });
+        abortCtl.abort();
+        await expect(abortedJob).rejects.toThrow(/Request cancelled/);
+
+        // Overflowing request queue while blocked rejects cleanly
+        const overflowPromises: Promise<unknown>[] = [];
+        let sawFull = false;
+        for (let i = 0; i < 10; i++) {
+          const p = t.request("big", { blob }, { timeoutMs: 500 }).catch((err: unknown) => {
+            if (err instanceof Error && err.message.includes("outbound queue is full")) {
+              sawFull = true;
+            }
+          });
+          overflowPromises.push(p);
+        }
+        t.cancelAllPending("clear overflow");
+        await Promise.all(overflowPromises);
+        expect(sawFull).toBe(true);
+
+        // Unblock child and verify ONLY ready + after ran (zero expired / aborted_queued / notifications/cancelled)
+        writeFileSync(join(dir, "gate"), "go");
+        expect(await t.request("after", {}, { timeoutMs: 3_000 })).toBe("done");
+        const rec = readFileSync(join(dir, "rec.log"), "utf8").trim().split("\n");
+        expect(rec).toEqual(["ready", "after"]);
+      } finally {
+        await t.shutdown("done");
+      }
+
+      // 4. Shutdown while child is completely blocked on stdin backpressure must finish promptly & reap child
+      const dir2 = mkdtempSync(join(tmpdir(), "agentx-oop-bp-stop-"));
+      try {
+        const t2 = new OutOfProcessTransport({
+          pluginId: "bp-stop",
+          cmd: ["python3", "-u", "-c", childScript],
+          cwd: dir2,
+          env: buildBridgeChildEnv(undefined, process.env),
+          gracefulKillTimeoutMs: 150,
+          onIncomingRequest: () => null,
+        });
+        t2.start();
+        const pid2 = t2.pid;
+        expect(await t2.request("ready")).toBe("done");
+        t2.notify("event/notify", { first: true });
+        for (let i = 0; i < 100 && !existsSync(join(dir2, "paused")); i++) {
+          await Bun.sleep(10);
+        }
+        const blob = "b".repeat(256 * 1024);
+        for (let i = 0; i < 20; i++) {
+          t2.notify("event/notify", { i, blob });
+        }
+        const t0 = Date.now();
+        await t2.shutdown("blocked shutdown");
+        expect(Date.now() - t0).toBeLessThan(1_500);
+        expect(t2.outboundQueuedCount).toBe(0);
+        expect(pid2).not.toBeNull();
+        if (pid2 !== null) expect(isPidAlive(pid2)).toBe(false);
+      } finally {
+        rmSync(dir2, { recursive: true, force: true });
+      }
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

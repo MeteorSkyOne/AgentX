@@ -1,6 +1,12 @@
 export { createOutOfProcessPlugin, type OutOfProcessPluginOptions } from "./bridge-plugin.ts";
 export { dispatchHostRpcCall } from "./host-api.ts";
 export {
+  BridgeOutboundQueue,
+  type OutboundEntry,
+  type OutboundMessageKind,
+  type OutboundQueueLimits,
+} from "./outbound-queue.ts";
+export {
   BRIDGE_INTERNAL_ERROR,
   BRIDGE_INVALID_PARAMS,
   BRIDGE_INVALID_REQUEST,
