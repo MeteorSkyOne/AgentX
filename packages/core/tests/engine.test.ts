@@ -2450,4 +2450,33 @@ describe("PluginEngine lifecycle & topology", () => {
       }
     }
   });
+
+  test("R11 P2 #2: queued reloadPlugin() internal stop inherits active shutdownAll() deadline without relaxing ordinary stopPlugin() isolation", async () => {
+    for (const mode of ["before", "queued"] as const) {
+      const engine = new PluginEngine({ logger: silentLogger });
+      let starts = 0;
+
+      engine.register(
+        makePlugin({ id: "p" }, (ctx) => {
+          starts++;
+          ctx.effect(() => async () => {
+            await Bun.sleep(2_000);
+          });
+        }),
+      );
+
+      await engine.startPlugin("p");
+      const queuedHead = mode === "queued" ? engine.startPlugin("p") : undefined;
+
+      const reloading = engine.reloadPlugin("p", undefined, { totalTimeoutMs: 2_000 });
+      const t0 = Date.now();
+      const shuttingDown = engine.shutdownAll({ totalTimeoutMs: 100 });
+      await Promise.allSettled([queuedHead, reloading, shuttingDown].filter(Boolean));
+      const elapsed = Date.now() - t0;
+
+      expect(elapsed).toBeLessThan(300);
+      expect(starts).toBe(1);
+      expect(engine.getSnapshot("p").state).toBe("stopped");
+    }
+  });
 });

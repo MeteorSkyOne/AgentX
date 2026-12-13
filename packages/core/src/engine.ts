@@ -247,6 +247,15 @@ export class PluginEngine {
     }
     return this.enqueueOp(record, async () => {
       const reloadStopOpts: StopPluginOptions = stopOptions ? { ...stopOptions } : {};
+      if (this.activeShutdowns > 0) {
+        const effectiveDeadlineAt = resolveMinDeadline(
+          stopDeadlineAt,
+          this.activeShutdownDeadlineAt,
+        );
+        if (effectiveDeadlineAt !== undefined) {
+          reloadStopOpts.deadlineAt = effectiveDeadlineAt;
+        }
+      }
       const reloadStopEntry = createStopEntry(reloadStopOpts, {
         cascade: Boolean(reloadStopOpts.cascade),
         force: Boolean(reloadStopOpts.force),

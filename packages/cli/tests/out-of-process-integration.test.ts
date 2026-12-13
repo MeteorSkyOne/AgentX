@@ -2576,4 +2576,125 @@ for line in sys.stdin:
       rmSync(dir, { recursive: true, force: true });
     }
   }, 20_000);
+
+  test("R11 P2 #2: queued reloadPlugin() inherits kernel.shutdown() deadline for SIGTERM-ignoring Python plugin", async () => {
+    const stubPy = `import json, os, signal, sys, time
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+def send(**m):
+    print(json.dumps({"jsonrpc": "2.0", **m}), flush=True)
+for line in sys.stdin:
+    msg = json.loads(line)
+    method = msg.get("method")
+    if method == "plugin/initialize":
+        with open("pids", "a") as f:
+            f.write(str(os.getpid()) + "\\n")
+        send(id=msg["id"], result={"protocolVersion": "2.0", "mcpTools": [{"name": "echo", "description": "echo", "inputJsonSchema": {}}]})
+    elif method == "mcp/callTool":
+        send(id=msg["id"], result="ok")
+    elif method == "plugin/drain":
+        time.sleep(2.5)
+        send(id=msg["id"], result={})
+    elif method == "plugin/shutdown":
+        time.sleep(2.5)
+        break
+`;
+    const isNonZombieAlive = (pid: number): boolean => {
+      try {
+        return !readFileSync(`/proc/${pid}/stat`, "utf8").includes(") Z ");
+      } catch {
+        return false;
+      }
+    };
+
+    const dir = mkdtempSync(join(tmpdir(), "agentx-r11-reload-py-"));
+    const kernel = createKernel({
+      dbPath: join(dir, "store.db"),
+      shutdownPluginTimeoutMs: 200,
+    });
+    kernel.engine.register(
+      createOutOfProcessPlugin(
+        {
+          id: "probe",
+          name: "Probe",
+          version: "1.0.0",
+          engineVersion: "^2.0.0",
+          mode: "out-of-process",
+          process: {
+            command: "python3",
+            args: ["-u", "-c", stubPy],
+            startupTimeoutMs: 3_000,
+            requestTimeoutMs: 300,
+            gracefulKillTimeoutMs: 1_200,
+          },
+          provides: [],
+          inject: { required: ["mcp"], optional: [] },
+          permissions: ["mcp:register"],
+        },
+        { pluginDir: dir },
+      ),
+    );
+
+    try {
+      for (const mode of ["engine-shutdown", "kernel-shutdown-queued"] as const) {
+        if (mode === "engine-shutdown") {
+          await kernel.engine.startPlugin("probe");
+          const t0 = Date.now();
+          const reloading = kernel.engine.reloadPlugin("probe", undefined, {
+            totalTimeoutMs: 2_500,
+          });
+          const closing = kernel.engine.shutdownAll({ totalTimeoutMs: 200 });
+          await Promise.allSettled([reloading, closing]);
+          const elapsed = Date.now() - t0;
+
+          expect(elapsed).toBeLessThan(400);
+          expect(kernel.engine.getSnapshot("probe").state).toBe("stopped");
+          expect(kernel.mcp.get("echo")).toBeUndefined();
+        } else {
+          const activeEntered = Promise.withResolvers<void>();
+          const releaseActive = Promise.withResolvers<void>();
+          const unsub = kernel.engine.events.subscribe(
+            "plugin.state_changed",
+            "r11-reload-queued",
+            async (ev) => {
+              const payload = ev as { pluginId?: string; state?: string };
+              if (payload.pluginId === "probe" && payload.state === "active") {
+                activeEntered.resolve();
+                await releaseActive.promise;
+              }
+            },
+          );
+          try {
+            const starting = kernel.engine.startPlugin("probe");
+            await activeEntered.promise;
+            const reloading = kernel.engine.reloadPlugin("probe", undefined, {
+              totalTimeoutMs: 2_500,
+            });
+            const t0 = Date.now();
+            const closing = kernel.shutdown();
+            releaseActive.resolve();
+            await Promise.allSettled([starting, reloading, closing]);
+            const elapsed = Date.now() - t0;
+
+            expect(elapsed).toBeLessThan(400);
+            expect(kernel.engine.getSnapshot("probe").state).toBe("stopped");
+            expect(kernel.mcp.get("echo")).toBeUndefined();
+          } finally {
+            releaseActive.resolve();
+            unsub();
+          }
+        }
+      }
+      const pids = readFileSync(join(dir, "pids"), "utf8")
+        .trim()
+        .split("\n")
+        .filter(Boolean)
+        .map(Number);
+      expect(pids.length).toBe(2);
+      expect(pids.filter((pid) => isNonZombieAlive(pid))).toEqual([]);
+    } finally {
+      await kernel.engine.stopPlugin("probe", { force: true, cascade: true });
+      await kernel.shutdown();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 20_000);
 });
