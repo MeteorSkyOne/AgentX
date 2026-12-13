@@ -14,6 +14,7 @@ import fakeRuntimePlugin from "@agentx/plugin-runtime-fake";
 import piRuntimePlugin from "@agentx/plugin-runtime-pi";
 import scheduledTasksPlugin from "@agentx/plugin-scheduled-tasks";
 import {
+  type BridgeProcessTracker,
   createOutOfProcessPlugin,
   type PluginDefinition,
   PluginManifestSchema,
@@ -66,6 +67,7 @@ export function getBuiltinPlugins(
  */
 export interface LocalPluginsLoadOptions {
   startupSignal?: AbortSignal;
+  processTracker?: BridgeProcessTracker;
 }
 
 export async function loadLocalDirectoryPlugins(
@@ -88,6 +90,7 @@ export async function loadLocalDirectoryPlugins(
               createOutOfProcessPlugin(manifest, {
                 pluginDir: dir,
                 startupSignal: options.startupSignal,
+                processTracker: options.processTracker,
               }) as PluginDefinition<unknown>,
             );
             continue;

@@ -39,6 +39,11 @@ export interface OutboundQueueLimits {
   maxControlMessages?: number;
 }
 
+export interface BridgeProcessTrackerLike {
+  register(pid: number): void;
+  unregister(pid: number): void;
+}
+
 export interface OutOfProcessTransportOptions {
   pluginId: string;
   cmd: string[];
@@ -50,6 +55,7 @@ export interface OutOfProcessTransportOptions {
   maxConcurrentHostCalls?: number;
   maxPendingRequests?: number;
   outboundLimits?: OutboundQueueLimits;
+  processTracker?: BridgeProcessTrackerLike;
   onIncomingRequest: BridgeIncomingRequestHandler;
   onIncomingNotification?: BridgeIncomingNotificationHandler;
   onUnexpectedExit?: (code: number | null, stderrTail: string) => void;

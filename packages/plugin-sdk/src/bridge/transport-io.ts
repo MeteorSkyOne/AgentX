@@ -8,22 +8,80 @@ import {
   MAX_BRIDGE_STDERR_BYTES,
 } from "./protocol.ts";
 
+const SIGKILL_RESERVE_MS = 350;
+
+export function computeBridgeGracefulDeadline(
+  gracefulKillTimeoutMs: number,
+  deadlineAt?: number,
+): number {
+  const now = Date.now();
+  return deadlineAt !== undefined
+    ? Math.min(now + gracefulKillTimeoutMs, deadlineAt - SIGKILL_RESERVE_MS)
+    : now + gracefulKillTimeoutMs;
+}
+
 /**
- * Reaps the detached child process group (including stubborn grandchildren) via SIGTERM -> SIGKILL.
+ * Per-invocation tracker for detached out-of-process bridge process groups.
+ * Scoped to a single CLI entrypoint (`runStart` / `runMcpCommand`) so final
+ * safety-net cleanup never interferes with other in-process Kernels.
+ */
+export class BridgeProcessTracker {
+  private readonly pids = new Set<number>();
+
+  register(pid: number): void {
+    if (pid > 0) this.pids.add(pid);
+  }
+
+  unregister(pid: number): void {
+    this.pids.delete(pid);
+  }
+
+  async reapRemaining(): Promise<void> {
+    const remaining = Array.from(this.pids);
+    if (remaining.length === 0) return;
+    for (const pid of remaining) {
+      if (isProcessGroupAlive(pid)) {
+        killProcessGroup(pid, "SIGKILL");
+      } else {
+        this.pids.delete(pid);
+      }
+    }
+    const deadline = Date.now() + SIGKILL_RESERVE_MS;
+    while (Date.now() < deadline && this.pids.size > 0) {
+      for (const pid of Array.from(this.pids)) {
+        if (!isProcessGroupAlive(pid)) this.pids.delete(pid);
+      }
+      if (this.pids.size === 0) break;
+      await Bun.sleep(15);
+    }
+  }
+}
+
+/**
+ * Reaps the detached child process group (including stubborn grandchildren) via SIGTERM -> SIGKILL
+ * within a single unified deadline, reserving time for SIGKILL before `deadlineAt` expires.
  */
 export async function reapBridgeProcessGroup(
   pid: number,
   gracefulKillTimeoutMs: number,
+  deadlineAt?: number,
 ): Promise<void> {
   if (!isProcessGroupAlive(pid)) return;
-  killProcessGroup(pid, "SIGTERM");
-  const deadline = Date.now() + gracefulKillTimeoutMs;
-  while (Date.now() < deadline && isProcessGroupAlive(pid)) {
-    await Bun.sleep(20);
+  const now = Date.now();
+  const maxTermDeadline =
+    deadlineAt !== undefined
+      ? Math.min(now + gracefulKillTimeoutMs, deadlineAt - SIGKILL_RESERVE_MS)
+      : now + gracefulKillTimeoutMs;
+
+  if (maxTermDeadline > now) {
+    killProcessGroup(pid, "SIGTERM");
+    while (Date.now() < maxTermDeadline && isProcessGroupAlive(pid)) {
+      await Bun.sleep(20);
+    }
   }
   if (isProcessGroupAlive(pid)) {
     killProcessGroup(pid, "SIGKILL");
-    const killDeadline = Date.now() + 300;
+    const killDeadline = Date.now() + SIGKILL_RESERVE_MS;
     while (Date.now() < killDeadline && isProcessGroupAlive(pid)) {
       await Bun.sleep(15);
     }

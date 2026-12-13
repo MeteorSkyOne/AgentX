@@ -40,3 +40,4 @@ export {
   OutOfProcessTransport,
   type OutOfProcessTransportOptions,
 } from "./transport.ts";
+export { BridgeProcessTracker } from "./transport-io.ts";

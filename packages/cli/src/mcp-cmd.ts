@@ -7,6 +7,7 @@ import {
   type McpCallScope,
   serveMcpStdio,
 } from "@agentx/plugin-mcp-bridge";
+import { BridgeProcessTracker } from "@agentx/plugin-sdk";
 import { getMcpCliBuiltinPlugins, loadMcpToolLocalPlugins } from "./mcp-plugins.ts";
 import { acquireIsolatedProtocolStdout, installConsoleStderrGuard } from "./mcp-stdio-guard.ts";
 
@@ -133,6 +134,7 @@ export async function runMcpCommand(args: string[], io: McpCommandIO = {}): Prom
     process.on("SIGTERM", onSigTerm);
 
     let kernel: ReturnType<typeof createKernel> | null = null;
+    const processTracker = new BridgeProcessTracker();
 
     try {
       if (controller.signal.aborted) return 0;
@@ -198,6 +200,7 @@ export async function runMcpCommand(args: string[], io: McpCommandIO = {}): Prom
       }
       const localMcpPlugins = await loadMcpToolLocalPlugins(pluginsDir, {
         startupSignal: controller.signal,
+        processTracker,
       });
       if (controller.signal.aborted) return 0;
       for (const plugin of localMcpPlugins) {
@@ -258,6 +261,7 @@ export async function runMcpCommand(args: string[], io: McpCommandIO = {}): Prom
       try {
         if (kernel) await kernel.shutdown();
       } finally {
+        await processTracker.reapRemaining();
         process.off("SIGINT", onSigInt);
         process.off("SIGTERM", onSigTerm);
         io.signal?.removeEventListener("abort", onExternalAbort);

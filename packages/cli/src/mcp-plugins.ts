@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { createMcpBridgePlugin } from "@agentx/plugin-mcp-bridge";
 import {
+  type BridgeProcessTracker,
   createOutOfProcessPlugin,
   type PluginDefinition,
   PluginManifestSchema,
@@ -99,7 +100,7 @@ function resolveLocalPluginEntry(
  */
 export async function loadMcpToolLocalPlugins(
   pluginsDir: string,
-  options: { startupSignal?: AbortSignal } = {},
+  options: { startupSignal?: AbortSignal; processTracker?: BridgeProcessTracker } = {},
 ): Promise<PluginDefinition<unknown>[]> {
   if (!existsSync(pluginsDir)) return [];
   const loaded: PluginDefinition<unknown>[] = [];
@@ -116,6 +117,7 @@ export async function loadMcpToolLocalPlugins(
           createOutOfProcessPlugin(parsed.data, {
             pluginDir: dir,
             startupSignal: options.startupSignal,
+            processTracker: options.processTracker,
           }) as PluginDefinition<unknown>,
         );
         continue;

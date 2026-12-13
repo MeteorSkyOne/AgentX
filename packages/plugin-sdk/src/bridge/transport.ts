@@ -17,6 +17,7 @@ import {
 } from "./protocol.ts";
 import {
   appendBoundedStderr,
+  computeBridgeGracefulDeadline,
   encodeBridgeLine,
   parseBridgeIncomingFrame,
   pumpBridgeStderr,
@@ -153,6 +154,7 @@ export class OutOfProcessTransport {
       detached: true,
     });
     this.proc = proc;
+    this.options.processTracker?.register(proc.pid);
     void pumpBridgeStdout(proc.stdout, (line) => this.handleIncomingLine(line));
     void pumpBridgeStderr(proc.stderr, (chunk) => {
       this.stderrBuf = appendBoundedStderr(this.stderrBuf, chunk);
@@ -298,11 +300,11 @@ export class OutOfProcessTransport {
     });
   }
 
-  shutdown(reason = "Plugin stopped"): Promise<void> {
+  shutdown(reason = "Plugin stopped", options?: { deadlineAt?: number }): Promise<void> {
     if (this.shutdownPromise) return this.shutdownPromise;
     this.closing = true;
     this.childRpc.notifyCapacity();
-    this.shutdownPromise = this.performShutdown(reason);
+    this.shutdownPromise = this.performShutdown(reason, options?.deadlineAt);
     return this.shutdownPromise;
   }
 
@@ -343,7 +345,7 @@ export class OutOfProcessTransport {
     for (const check of Array.from(this.inFlightWaiters)) check();
   }
 
-  private async performShutdown(reason: string): Promise<void> {
+  private async performShutdown(reason: string, deadlineAt?: number): Promise<void> {
     const proc = this.proc;
     if (!proc) return;
     const pid = proc.pid;
@@ -352,23 +354,27 @@ export class OutOfProcessTransport {
     this.deferredCancels.clear();
     this.outbound.dropAllEvents();
 
+    const gracefulDeadline = computeBridgeGracefulDeadline(this.gracefulKillTimeoutMs, deadlineAt);
     if (!this.exited) {
-      if (!this.writer.isSending) {
+      const rem = gracefulDeadline - Date.now();
+      if (!this.writer.isSending && rem > 30) {
         this.enqueueControl("plugin/shutdown", { reason }, true);
-        await this.writer.waitForIdleBounded(Math.min(150, this.gracefulKillTimeoutMs));
+        await this.writer.waitForIdleBounded(Math.min(120, Math.floor(rem * 0.2)));
       }
       this.outbound.clear();
       this.writer.endStdinSafely(proc);
-      await waitForProcessExit(proc, this.gracefulKillTimeoutMs);
+      const coopWaitMs = Math.max(
+        0,
+        Math.min(200, Math.floor((gracefulDeadline - Date.now()) * 0.25)),
+      );
+      if (coopWaitMs > 0) await waitForProcessExit(proc, coopWaitMs);
     }
 
     this.deferredCancels.clear();
     this.outbound.clear();
-    if (this.crashCleanupPromise) {
-      await this.crashCleanupPromise;
-    } else {
-      await reapBridgeProcessGroup(pid, this.gracefulKillTimeoutMs);
-    }
+    await (this.crashCleanupPromise ??
+      reapBridgeProcessGroup(pid, Math.max(0, gracefulDeadline - Date.now()), deadlineAt));
+    this.options.processTracker?.unregister(pid);
   }
 
   private enqueueControl(method: string, params?: unknown, force = false): boolean {

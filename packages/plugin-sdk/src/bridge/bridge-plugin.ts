@@ -14,6 +14,7 @@ import {
   BridgeCommandResultSchema,
   BridgeHookResultSchema,
   BridgeInitializeResultSchema,
+  type BridgeProcessTrackerLike,
   buildBridgeChildEnv,
   DEFAULT_BRIDGE_GRACEFUL_KILL_MS,
   DEFAULT_BRIDGE_REQUEST_TIMEOUT_MS,
@@ -31,6 +32,8 @@ export interface OutOfProcessPluginOptions {
   hostEnv?: NodeJS.ProcessEnv;
   /** Optional CLI/host startup cancellation signal propagated into `plugin/initialize`. */
   startupSignal?: AbortSignal;
+  /** Optional per-invocation detached process group tracker for CLI safety-net cleanup. */
+  processTracker?: BridgeProcessTrackerLike;
 }
 
 function combineAbortSignals(
@@ -123,6 +126,7 @@ export function createOutOfProcessPlugin(
         secretsToRedact,
         defaultRequestTimeoutMs: requestTimeoutMs,
         gracefulKillTimeoutMs,
+        processTracker: options.processTracker,
         onIncomingRequest: (method, params) =>
           dispatchHostRpcCall(ctx, method, params, secretsToRedact),
         onIncomingNotification: (method, params) => {
@@ -147,7 +151,9 @@ export function createOutOfProcessPlugin(
         transport.start();
         return async () => {
           accepting = false;
-          await transport.shutdown("Plugin stopped");
+          await transport.shutdown("Plugin stopped", {
+            deadlineAt: ctx.getShutdownDeadlineAt?.(),
+          });
         };
       });
 
@@ -160,7 +166,9 @@ export function createOutOfProcessPlugin(
         accepting = false;
         if (force || signal.aborted) {
           transport.cancelAllPending("Force drain");
-          await transport.shutdown("Force drain");
+          await transport.shutdown("Force drain", {
+            deadlineAt: ctx.getShutdownDeadlineAt?.(),
+          });
           return;
         }
         if (transport.isAlive) {

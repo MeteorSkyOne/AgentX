@@ -2,6 +2,7 @@ import { mkdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { type AgentXKernel, createKernel, migrateV1DatabaseFile } from "@agentx/kernel";
+import { BridgeProcessTracker } from "@agentx/plugin-sdk";
 import { getBuiltinPlugins, loadLocalDirectoryPlugins } from "./builtins.ts";
 import { runMcpCommand } from "./mcp-cmd.ts";
 import { createStaticWebHandler } from "./web-assets.ts";
@@ -14,6 +15,7 @@ export interface AssembleOptions {
   setupToken?: string;
   pluginsDir?: string;
   startupSignal?: AbortSignal;
+  processTracker?: BridgeProcessTracker;
 }
 
 export async function assembleAgentX(options: AssembleOptions): Promise<AgentXKernel> {
@@ -36,6 +38,7 @@ export async function assembleAgentX(options: AssembleOptions): Promise<AgentXKe
   if (options.pluginsDir) {
     const locals = await loadLocalDirectoryPlugins(options.pluginsDir, {
       startupSignal: options.startupSignal,
+      processTracker: options.processTracker,
     });
     for (const plugin of locals) {
       kernel.engine.register(plugin);
@@ -168,6 +171,7 @@ async function runStart(
   process.on("SIGTERM", onSigTerm);
 
   let kernel: AgentXKernel | null = null;
+  const processTracker = new BridgeProcessTracker();
   try {
     if (controller.signal.aborted) return 0;
     kernel = await assembleAgentX({
@@ -175,6 +179,7 @@ async function runStart(
       dataDir,
       pluginsDir,
       startupSignal: controller.signal,
+      processTracker,
     });
     if (controller.signal.aborted) return 0;
 
@@ -206,6 +211,7 @@ async function runStart(
     try {
       if (kernel) await kernel.shutdown();
     } finally {
+      await processTracker.reapRemaining();
       process.off("SIGINT", onSigInt);
       process.off("SIGTERM", onSigTerm);
       externalSignal?.removeEventListener("abort", onExternalAbort);

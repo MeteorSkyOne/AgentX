@@ -591,4 +591,113 @@ for line in sys.stdin:
       rmSync(bundleDir, { recursive: true, force: true });
     }
   }, 30_000);
+
+  test("R2 P1 #3: listen failure reaps stubborn Python plugins even when gracefulKillTimeoutMs is 3000ms, 10000ms, or shared across multiple plugins", async () => {
+    const bundleDir = mkdtempSync(join(tmpdir(), "agentx-oop-p13-bundle-"));
+    const bundleFile = join(bundleDir, "cli.js");
+    const buildProc = Bun.spawn(
+      [
+        process.execPath,
+        "build",
+        resolve(import.meta.dir, "../src/index.ts"),
+        "--target=bun",
+        `--outfile=${bundleFile}`,
+      ],
+      { stdout: "pipe", stderr: "pipe" },
+    );
+    expect(await buildProc.exited).toBe(0);
+
+    const writeStubborn = (pluginsDir: string, id: string, gracefulKillTimeoutMs: number) => {
+      const pDir = join(pluginsDir, id);
+      mkdirSync(pDir, { recursive: true });
+      writeFileSync(
+        join(pDir, "plugin.json"),
+        JSON.stringify({
+          id,
+          name: id,
+          version: "1.0.0",
+          mode: "out-of-process",
+          process: { command: "python3", args: ["-u", "plugin.py"], gracefulKillTimeoutMs },
+        }),
+      );
+      writeFileSync(
+        join(pDir, "plugin.py"),
+        `import json, os, pathlib, signal, sys, time
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+pathlib.Path("pid").write_text(str(os.getpid()))
+for line in sys.stdin:
+    m = json.loads(line)
+    if m.get("method") == "plugin/initialize":
+        print(json.dumps({"jsonrpc": "2.0", "id": m["id"], "result": {"protocolVersion": "2.0"}}), flush=True)
+    elif m.get("method") == "plugin/drain":
+        print(json.dumps({"jsonrpc": "2.0", "id": m["id"], "result": {}}), flush=True)
+    elif m.get("method") == "plugin/shutdown":
+        break
+time.sleep(30)
+`,
+      );
+      return pDir;
+    };
+
+    const runListenFail = async (specs: Array<{ id: string; ms: number }>) => {
+      const occupied = Bun.serve({
+        port: 0,
+        hostname: "127.0.0.1",
+        fetch: () => new Response("busy"),
+      });
+      const td = mkdtempSync(join(tmpdir(), "agentx-oop-p13-"));
+      const dirs = specs.map((s) => writeStubborn(join(td, "plugins"), s.id, s.ms));
+      const proc = Bun.spawn(
+        [
+          process.execPath,
+          bundleFile,
+          "start",
+          "--data-dir",
+          td,
+          "--host",
+          "127.0.0.1",
+          "--port",
+          String(occupied.port),
+        ],
+        { stdout: "pipe", stderr: "pipe" },
+      );
+      try {
+        const rc = await proc.exited;
+        expect(rc).toBe(1);
+        await Bun.sleep(150);
+        for (const d of dirs) {
+          const pid = Number(readFileSync(join(d, "pid"), "utf8").trim());
+          expect(pid).toBeGreaterThan(0);
+          expect(isPidAlive(pid)).toBe(false);
+        }
+      } finally {
+        try {
+          proc.kill("SIGKILL");
+        } catch {}
+        for (const d of dirs) {
+          if (existsSync(join(d, "pid"))) {
+            const pid = Number(readFileSync(join(d, "pid"), "utf8").trim());
+            if (pid > 0) {
+              try {
+                process.kill(-pid, "SIGKILL");
+              } catch {}
+            }
+          }
+        }
+        occupied.stop(true);
+        rmSync(td, { recursive: true, force: true });
+      }
+    };
+
+    try {
+      await runListenFail([{ id: "stub-3s", ms: 3_000 }]);
+      await runListenFail([{ id: "stub-10s", ms: 10_000 }]);
+      await runListenFail([
+        { id: "stub-a", ms: 3_000 },
+        { id: "stub-b", ms: 3_000 },
+      ]);
+    } finally {
+      rmSync(bundleDir, { recursive: true, force: true });
+    }
+  }, 30_000);
 });
