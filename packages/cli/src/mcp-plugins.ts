@@ -7,10 +7,18 @@ import {
   type BridgeProcessTracker,
   createOutOfProcessPlugin,
   type PluginDefinition,
+  type PluginManifest,
   PluginManifestSchema,
   type PluginSource,
 } from "@agentx/plugin-sdk";
-import { readInstallMeta, resolveConfinedServerEntry } from "./plugin-ownership.ts";
+import {
+  findManifestMismatch,
+  inspectManifestJson,
+  inspectStandaloneSidecarManifest,
+  inspectUnmanagedMcpHint,
+  readInstallMeta,
+  resolveConfinedServerEntry,
+} from "./plugin-ownership.ts";
 
 export interface McpLocalPluginEntry {
   definition: PluginDefinition<unknown>;
@@ -82,45 +90,33 @@ function hasNonEmptyMcpToolsList(obj: Record<string, unknown> | null): boolean {
   return false;
 }
 
-function extractDeclaredServerEntry(
-  pluginJson: Record<string, unknown> | null,
-  installMetaEntry?: string,
-): string | undefined {
-  const entry = pluginJson?.entry;
-  if (entry && typeof entry === "object" && !Array.isArray(entry)) {
-    const server = (entry as Record<string, unknown>).server;
-    if (typeof server === "string" && server.trim()) return server;
-  }
-  return installMetaEntry;
+function resolveDirServerEntry(dir: string, declaredServerEntry?: string): string | null {
+  const entryFile = declaredServerEntry
+    ? resolveConfinedServerEntry(dir, declaredServerEntry)
+    : ["index.ts", "index.mjs", "index.js"].map((f) => join(dir, f)).find((p) => existsSync(p));
+  return entryFile ?? null;
 }
 
-function resolveLocalPluginEntry(
-  pluginsDir: string,
-  entry: { name: string; isDirectory: () => boolean },
-  declaredServerEntry?: string,
-): { target: string; manifestCandidates: string[] } | null {
-  if (entry.isDirectory()) {
-    const dir = join(pluginsDir, entry.name);
-    const entryFile = declaredServerEntry
-      ? resolveConfinedServerEntry(dir, declaredServerEntry)
-      : ["index.ts", "index.mjs", "index.js"].map((f) => join(dir, f)).find((p) => existsSync(p));
-    if (!entryFile) return null;
-    return {
-      target: entryFile,
-      manifestCandidates: [join(dir, "plugin.json"), join(dir, "package.json")],
-    };
-  }
-  if (!/\.(ts|js|mjs)$/.test(entry.name)) return null;
-  const target = join(pluginsDir, entry.name);
-  if (!existsSync(target)) return null;
-  const base = entry.name.replace(/\.(ts|js|mjs)$/, "");
-  return {
-    target,
-    manifestCandidates: [
-      join(pluginsDir, `${entry.name}.plugin.json`),
-      join(pluginsDir, `${base}.plugin.json`),
-    ],
+async function importValidatedMcpPlugin(
+  target: string,
+  expected: { declared?: PluginManifest; expectedId?: string },
+): Promise<PluginDefinition<unknown> | null> {
+  const mod = (await import(pathToFileURL(target).href)) as {
+    default?: PluginDefinition<unknown>;
   };
+  const plugin = mod.default;
+  if (!plugin?.manifest || typeof plugin.setup !== "function") return null;
+  const parsed = PluginManifestSchema.safeParse(plugin.manifest);
+  if (!parsed.success) return null;
+  if (
+    !Array.isArray(parsed.data.contributes?.mcpTools) ||
+    parsed.data.contributes.mcpTools.length === 0
+  ) {
+    return null;
+  }
+  if (expected.declared && findManifestMismatch(expected.declared, parsed.data)) return null;
+  if (expected.expectedId && parsed.data.id !== expected.expectedId) return null;
+  return plugin;
 }
 
 /**
@@ -142,58 +138,86 @@ export async function loadMcpToolLocalPluginEntries(
       const installMeta = readInstallMeta(dir);
       const source: Exclude<PluginSource, "builtin"> = installMeta?.source ?? "local";
       const origin = installMeta?.origin;
-      const pluginJson = readJsonFileSafe(join(dir, "plugin.json"));
-      const declaredId =
-        (typeof pluginJson?.id === "string" ? pluginJson.id : undefined) ?? installMeta?.id;
-      if (declaredId && options.disabledIds?.has(declaredId)) continue;
-      if (installMeta && typeof pluginJson?.id === "string" && pluginJson.id !== installMeta.id) {
-        continue;
-      }
+      const manifestPath = join(dir, "plugin.json");
+      const manifestCheck = inspectManifestJson(manifestPath);
 
-      if (pluginJson?.mode === "out-of-process") {
-        if (!hasNonEmptyMcpToolsList(pluginJson)) continue;
-        const parsed = PluginManifestSchema.safeParse(pluginJson);
-        if (!parsed.success) continue;
-        loaded.push({
-          definition: createOutOfProcessPlugin(parsed.data, {
+      if (manifestCheck.state === "corrupt") {
+        // Managed plugins with a corrupt/invalid/null plugin.json must never fall back to installMeta.
+        if (installMeta) continue;
+        // Unmanaged legacy minimal MCP hints ({ id, contributes: { mcpTools } }) remain supported.
+        const hint = inspectUnmanagedMcpHint(manifestPath);
+        if (!hint) continue;
+        if (options.disabledIds?.has(hint.id)) continue;
+        const target = resolveDirServerEntry(dir, hint.serverEntry);
+        if (!target) continue;
+        const plugin = await importValidatedMcpPlugin(target, { expectedId: hint.id });
+        if (plugin) {
+          loaded.push({
+            definition: plugin,
+            source,
+            origin,
             pluginDir: dir,
-            startupSignal: options.startupSignal,
-            processTracker: options.processTracker,
-          }) as PluginDefinition<unknown>,
-          source,
-          origin,
-          pluginDir: dir,
-          webEntryPath: resolveSafeWebEntryPath(dir, parsed.data.entry?.web),
-        });
+            webEntryPath: resolveSafeWebEntryPath(dir, plugin.manifest.entry?.web),
+          });
+        }
         continue;
       }
 
-      const declaredServerEntry = extractDeclaredServerEntry(
-        pluginJson,
-        installMeta?.manifest.entry?.server,
-      );
-      const resolved = resolveLocalPluginEntry(pluginsDir, entry, declaredServerEntry);
-      if (!resolved) continue;
+      if (manifestCheck.state === "valid") {
+        const fileManifest = manifestCheck.manifest;
+        if (installMeta && installMeta.id !== fileManifest.id) continue;
+        if (options.disabledIds?.has(fileManifest.id)) continue;
+
+        if (fileManifest.mode === "out-of-process") {
+          if (!hasNonEmptyMcpToolsList(fileManifest as unknown as Record<string, unknown>))
+            continue;
+          loaded.push({
+            definition: createOutOfProcessPlugin(fileManifest, {
+              pluginDir: dir,
+              startupSignal: options.startupSignal,
+              processTracker: options.processTracker,
+            }) as PluginDefinition<unknown>,
+            source,
+            origin,
+            pluginDir: dir,
+            webEntryPath: resolveSafeWebEntryPath(dir, fileManifest.entry?.web),
+          });
+          continue;
+        }
+
+        const declaresMcpTools =
+          hasNonEmptyMcpToolsList(fileManifest as unknown as Record<string, unknown>) ||
+          hasNonEmptyMcpToolsList(readJsonFileSafe(join(dir, "package.json")));
+        if (!declaresMcpTools) continue;
+        const target = resolveDirServerEntry(
+          dir,
+          fileManifest.entry?.server ?? installMeta?.manifest.entry?.server,
+        );
+        if (!target) continue;
+        const plugin = await importValidatedMcpPlugin(target, { declared: fileManifest });
+        if (plugin) {
+          loaded.push({
+            definition: plugin,
+            source,
+            origin,
+            pluginDir: dir,
+            webEntryPath: resolveSafeWebEntryPath(dir, plugin.manifest.entry?.web),
+          });
+        }
+        continue;
+      }
+
+      // manifestCheck.state === "missing": check installMeta or package.json#agentx
+      if (installMeta && options.disabledIds?.has(installMeta.id)) continue;
       const declaresMcpTools =
         hasNonEmptyMcpToolsList(
           installMeta ? (installMeta.manifest as unknown as Record<string, unknown>) : null,
-        ) ||
-        resolved.manifestCandidates.some((candidate) =>
-          hasNonEmptyMcpToolsList(readJsonFileSafe(candidate)),
-        );
+        ) || hasNonEmptyMcpToolsList(readJsonFileSafe(join(dir, "package.json")));
       if (!declaresMcpTools) continue;
-
-      const mod = (await import(pathToFileURL(resolved.target).href)) as {
-        default?: PluginDefinition<unknown>;
-      };
-      const plugin = mod.default;
-      if (
-        plugin?.manifest &&
-        typeof plugin.setup === "function" &&
-        Array.isArray(plugin.manifest.contributes?.mcpTools) &&
-        plugin.manifest.contributes.mcpTools.length > 0
-      ) {
-        if (declaredId && plugin.manifest.id !== declaredId) continue;
+      const target = resolveDirServerEntry(dir, installMeta?.manifest.entry?.server);
+      if (!target) continue;
+      const plugin = await importValidatedMcpPlugin(target, { declared: installMeta?.manifest });
+      if (plugin && !options.disabledIds?.has(plugin.manifest.id)) {
         loaded.push({
           definition: plugin,
           source,
@@ -205,26 +229,30 @@ export async function loadMcpToolLocalPluginEntries(
       continue;
     }
 
-    const resolved = resolveLocalPluginEntry(pluginsDir, entry);
-    if (!resolved) continue;
+    if (!/\.(ts|js|mjs)$/.test(entry.name)) continue;
+    const target = join(pluginsDir, entry.name);
+    if (!existsSync(target)) continue;
 
-    const declaresMcpTools = resolved.manifestCandidates.some((candidate) =>
-      hasNonEmptyMcpToolsList(readJsonFileSafe(candidate)),
-    );
-    if (!declaresMcpTools) continue;
-
-    const mod = (await import(pathToFileURL(resolved.target).href)) as {
-      default?: PluginDefinition<unknown>;
-    };
-    const plugin = mod.default;
-    if (
-      plugin?.manifest &&
-      typeof plugin.setup === "function" &&
-      Array.isArray(plugin.manifest.contributes?.mcpTools) &&
-      plugin.manifest.contributes.mcpTools.length > 0
-    ) {
-      if (options.disabledIds?.has(plugin.manifest.id)) continue;
-      loaded.push({ definition: plugin, source: "local" });
+    const sidecar = inspectStandaloneSidecarManifest(pluginsDir, entry.name);
+    if (!sidecar) continue;
+    if (sidecar.inspection.state === "valid") {
+      const declared = sidecar.inspection.manifest;
+      if (options.disabledIds?.has(declared.id)) continue;
+      if (!hasNonEmptyMcpToolsList(declared as unknown as Record<string, unknown>)) continue;
+      const plugin = await importValidatedMcpPlugin(target, { declared });
+      if (plugin) {
+        loaded.push({ definition: plugin, source: "local" });
+      }
+      continue;
+    }
+    if (sidecar.inspection.state === "corrupt") {
+      const hint = inspectUnmanagedMcpHint(sidecar.path);
+      if (!hint) continue;
+      if (options.disabledIds?.has(hint.id)) continue;
+      const plugin = await importValidatedMcpPlugin(target, { expectedId: hint.id });
+      if (plugin) {
+        loaded.push({ definition: plugin, source: "local" });
+      }
     }
   }
   return loaded;

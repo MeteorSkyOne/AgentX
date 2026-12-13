@@ -19,6 +19,7 @@ import {
   PluginManifestSchema,
   type PluginSource,
 } from "@agentx/plugin-sdk";
+import { findManifestMismatch } from "./plugin-ownership.ts";
 
 export const PLUGIN_INSTALL_META_FILE = ".agentx-install.json";
 export const PLUGIN_ID_RE = /^(@[a-z0-9-]+\/)?[a-z0-9-]+$/;
@@ -221,15 +222,9 @@ export async function discoverAndValidateManifest(stageDir: string): Promise<Plu
         throw new Error(`Plugin entrypoint "${serverRel}" must default-export { manifest, setup }`);
       }
       const moduleManifest = PluginManifestSchema.parse(mod.default.manifest);
-      if (moduleManifest.id !== manifest.id) {
-        throw new Error(
-          `Plugin manifest ID mismatch: plugin.json declares "${manifest.id}" but "${serverRel}" exports "${moduleManifest.id}"`,
-        );
-      }
-      if (moduleManifest.mode !== manifest.mode) {
-        throw new Error(
-          `Plugin manifest mode mismatch: plugin.json declares "${manifest.mode}" but "${serverRel}" exports "${moduleManifest.mode}"`,
-        );
+      const mismatch = findManifestMismatch(manifest, moduleManifest, `"${serverRel}"`);
+      if (mismatch) {
+        throw new Error(mismatch);
       }
     }
   } else {

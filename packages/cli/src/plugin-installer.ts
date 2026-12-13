@@ -123,7 +123,7 @@ export async function installPlugin(
     if (relative(pluginsDir, targetDir) !== dirName) {
       throw new Error(`Resolved install directory for "${manifest.id}" escapes plugins directory`);
     }
-    assertNoForeignPluginIdConflict(pluginsDir, manifest.id, targetDir);
+    await assertNoForeignPluginIdConflict(pluginsDir, manifest.id, targetDir);
 
     const now = Date.now();
     const meta: PluginInstallMeta = {

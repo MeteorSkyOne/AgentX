@@ -1376,4 +1376,340 @@ export default {
       rmSync(dir, { recursive: true, force: true });
     }
   }, 30_000);
+
+  test("R3 P1 #3, #4, #5 & P2 #2: blocks all local ID conflicts, enforces manifest consistency across install/start/lazy-enable, isolates disabled standalone plugins, and rejects corrupt/null manifests consistently", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "agentx-cli-r3-"));
+    try {
+      const baseManifest = {
+        id: "probe",
+        name: "Probe",
+        version: "1.0.0",
+        engineVersion: "^2.0.0",
+        mode: "in-process",
+        provides: [] as string[],
+        inject: { required: [] as string[], optional: [] as string[] },
+        permissions: [] as string[],
+        entry: { server: "index.js" },
+        contributes: { mcpTools: ["probe_demo"] },
+      };
+
+      // 1. P1 #3: All local plugin forms block conflicting install before creating destination
+      for (const variant of [
+        "standalone-file",
+        "standalone-sidecar",
+        "manual-index-only",
+        "manual-corrupt-meta",
+      ] as const) {
+        const sub = join(dir, `conflict-${variant}`);
+        const dataDir = join(sub, "data");
+        const dbPath = join(dataDir, "agentx.db");
+        const pluginsDir = join(dataDir, "plugins");
+        const src = join(sub, "src");
+        mkdirSync(pluginsDir, { recursive: true });
+        mkdirSync(src, { recursive: true });
+
+        const sidecarImportMark = join(sub, "sidecar-imported");
+        const existingCode = `import { writeFileSync } from "node:fs";
+${variant === "standalone-sidecar" ? `writeFileSync(${JSON.stringify(sidecarImportMark)}, "imported");` : ""}
+export default { manifest: ${JSON.stringify(baseManifest)}, setup() {} };\n`;
+        writeFileSync(join(src, "plugin.json"), JSON.stringify(baseManifest));
+        writeFileSync(
+          join(src, "index.js"),
+          `export default { manifest: ${JSON.stringify(baseManifest)}, setup() {} };\n`,
+        );
+
+        if (variant === "standalone-file") {
+          writeFileSync(join(pluginsDir, "work.js"), existingCode);
+        } else if (variant === "standalone-sidecar") {
+          writeFileSync(join(pluginsDir, "work.js"), existingCode);
+          writeFileSync(join(pluginsDir, "work.plugin.json"), JSON.stringify(baseManifest));
+        } else if (variant === "manual-index-only") {
+          mkdirSync(join(pluginsDir, "work"), { recursive: true });
+          writeFileSync(join(pluginsDir, "work/index.js"), existingCode);
+        } else {
+          mkdirSync(join(pluginsDir, "work"), { recursive: true });
+          writeFileSync(join(pluginsDir, "work/index.js"), existingCode);
+          writeFileSync(join(pluginsDir, "work/plugin.json"), JSON.stringify(baseManifest));
+          writeFileSync(join(pluginsDir, "work/.agentx-install.json"), "{");
+        }
+
+        const res = await execCli(["plugin", "install", src, "--data-dir", dataDir]);
+        expect(res.code).toBe(1);
+        expect(existsSync(join(pluginsDir, "probe"))).toBe(false);
+        if (variant === "standalone-sidecar") {
+          expect(existsSync(sidecarImportMark)).toBe(false);
+        }
+
+        // Host must still assemble and start cleanly after rejected install
+        const k = await assembleAgentX({ dbPath, dataDir, pluginsDir });
+        try {
+          const started = await k.start();
+          expect(started.failed).toEqual([]);
+          expect(k.engine.getSnapshot("probe").state).toBe("active");
+        } finally {
+          await k.shutdown();
+        }
+      }
+
+      // 2. P1 #4: Bidirectional manifest mismatch rejected at install, normal start, AND disabled -> lazy HTTP enable
+      for (const direction of ["module-has-dep", "file-has-dep", "perm-mismatch"] as const) {
+        const sub = join(dir, `mismatch-${direction}`);
+        const dataDir = join(sub, "data");
+        const dbPath = join(dataDir, "agentx.db");
+        const pluginsDir = join(dataDir, "plugins");
+        const src = join(sub, "src");
+        const setupLog = join(sub, "setup.log");
+        mkdirSync(pluginsDir, { recursive: true });
+        mkdirSync(src, { recursive: true });
+
+        const fileManifest = structuredClone(baseManifest);
+        const modManifest = structuredClone(baseManifest);
+        if (direction === "module-has-dep") {
+          modManifest.inject.required = ["absent"];
+        } else if (direction === "file-has-dep") {
+          fileManifest.inject.required = ["absent"];
+        } else {
+          modManifest.permissions = ["mcp:register"];
+        }
+
+        const modCode = `import { writeFileSync } from "node:fs";
+export default {
+  manifest: ${JSON.stringify(modManifest)},
+  setup() { writeFileSync(${JSON.stringify(setupLog)}, "ran"); }
+};\n`;
+        writeFileSync(join(src, "plugin.json"), JSON.stringify(fileManifest));
+        writeFileSync(join(src, "index.js"), modCode);
+
+        // Install MUST reject mismatched manifests upfront
+        const badInstall = await execCli(["plugin", "install", src, "--data-dir", dataDir]);
+        expect(badInstall.code).toBe(1);
+        expect(existsSync(join(pluginsDir, "probe"))).toBe(false);
+
+        // Even if manually placed or edited after install, neither normal start nor lazy HTTP enable runs setup()
+        const manualDir = join(pluginsDir, "probe");
+        mkdirSync(manualDir, { recursive: true });
+        writeFileSync(join(manualDir, "plugin.json"), JSON.stringify(fileManifest));
+        writeFileSync(join(manualDir, "index.js"), modCode);
+
+        // Normal start rejects plugin without executing setup()
+        const k1 = await assembleAgentX({ dbPath, dataDir, pluginsDir });
+        try {
+          let startRejected = false;
+          try {
+            const s1 = await k1.start();
+            startRejected = s1.failed.some((f) => f.id === "probe");
+          } catch {
+            startRejected = true;
+          }
+          expect(startRejected).toBe(true);
+          expect(existsSync(setupLog)).toBe(false);
+        } finally {
+          await k1.shutdown();
+        }
+
+        // Offline disable -> start succeeds -> HTTP enable returns 422, enabled=false, setup never runs
+        expect((await execCli(["plugin", "disable", "probe", "--data-dir", dataDir])).code).toBe(0);
+        const k2 = await assembleAgentX({ dbPath, dataDir, pluginsDir });
+        try {
+          const s2 = await k2.start();
+          expect(s2.failed).toEqual([]);
+          const { token } = await k2.auth.setupAdmin({
+            setupToken: k2.auth.setupToken,
+            username: "admin",
+            displayName: "Admin",
+            password: "password123",
+            orgName: "Primary",
+          });
+          const enRes = await k2.httpApp.request("/api/core/plugins/probe/enable", {
+            method: "POST",
+            headers: { authorization: `Bearer ${token}` },
+          });
+          expect(enRes.status).toBe(422);
+          const body = (await enRes.json()) as {
+            error?: string;
+            plugin?: { enabled?: boolean; state?: string };
+          };
+          expect(body.plugin?.enabled).toBe(false);
+          expect(body.plugin?.state).not.toBe("active");
+          expect(existsSync(setupLog)).toBe(false);
+          expect(k2.pluginManager.getPlugin("probe")?.enabled).toBe(false);
+        } finally {
+          await k2.shutdown();
+        }
+
+        // Restart still stays disabled (registered) without failing host startup
+        const k3 = await assembleAgentX({ dbPath, dataDir, pluginsDir });
+        try {
+          const s3 = await k3.start();
+          expect(s3.failed).toEqual([]);
+          expect(k3.engine.getSnapshot("probe").state).toBe("registered");
+          expect(existsSync(setupLog)).toBe(false);
+        } finally {
+          await k3.shutdown();
+        }
+      }
+
+      // 3. P1 #5: Disabled standalone file plugins with <base>.plugin.json or <file>.plugin.json never import on start OR mcp
+      for (const sidecarName of ["work.plugin.json", "work.js.plugin.json"] as const) {
+        const sub = join(dir, `standalone-disabled-${sidecarName}`);
+        const dataDir = join(sub, "data");
+        const dbPath = join(dataDir, "agentx.db");
+        const pluginsDir = join(dataDir, "plugins");
+        const throwFlag = join(sub, "throw");
+        const loadedMark = join(sub, "loaded");
+        mkdirSync(pluginsDir, { recursive: true });
+
+        writeFileSync(join(pluginsDir, sidecarName), JSON.stringify(baseManifest));
+        writeFileSync(
+          join(pluginsDir, "work.js"),
+          `import { existsSync, writeFileSync } from "node:fs";
+if (existsSync(${JSON.stringify(throwFlag)})) {
+  writeFileSync(${JSON.stringify(loadedMark)}, "loaded");
+  throw new Error("top-level crash while disabled");
+}
+export default { manifest: ${JSON.stringify(baseManifest)}, setup() {} };\n`,
+        );
+
+        const kInit = await assembleAgentX({ dbPath, dataDir, pluginsDir });
+        try {
+          expect((await kInit.start()).failed).toEqual([]);
+        } finally {
+          await kInit.shutdown();
+        }
+
+        expect((await execCli(["plugin", "disable", "probe", "--data-dir", dataDir])).code).toBe(0);
+        writeFileSync(throwFlag, "1");
+
+        const kDisabled = await assembleAgentX({ dbPath, dataDir, pluginsDir });
+        try {
+          expect((await kDisabled.start()).failed).toEqual([]);
+          expect(kDisabled.engine.getSnapshot("probe").state).toBe("registered");
+          expect(existsSync(loadedMark)).toBe(false);
+        } finally {
+          await kDisabled.shutdown();
+        }
+
+        let mcpOut = "";
+        const mcpCode = await runCli(["mcp", "--data-dir", dataDir], {
+          input: new ReadableStream<Uint8Array>({
+            start(c) {
+              c.enqueue(
+                new TextEncoder().encode('{"jsonrpc":"2.0","id":1,"method":"tools/list"}\n'),
+              );
+              c.close();
+            },
+          }),
+          writeOut: (s) => {
+            mcpOut += s;
+          },
+          writeErr: () => {},
+        });
+        expect(mcpCode).toBe(0);
+        expect(mcpOut).toContain('"result"');
+        expect(existsSync(loadedMark)).toBe(false);
+      }
+
+      // 4. P2 #2: Corrupt/invalid/null plugin.json on managed plugin with entry.server is consistently rejected across start, HTTP enable, and MCP
+      for (const badContent of ["{", "{}", "null"] as const) {
+        const sub = join(dir, `corrupt-managed-${badContent.replace(/[^a-z]/gi, "x")}`);
+        const dataDir = join(sub, "data");
+        const dbPath = join(dataDir, "agentx.db");
+        const pluginsDir = join(dataDir, "plugins");
+        const src = join(sub, "src");
+        const setupLog = join(sub, "setup.log");
+        mkdirSync(pluginsDir, { recursive: true });
+        mkdirSync(src, { recursive: true });
+
+        const m = {
+          id: "probe",
+          name: "Probe",
+          version: "1.0.0",
+          engineVersion: "^2.0.0",
+          mode: "in-process",
+          entry: { server: "main.js" },
+          provides: [],
+          inject: { required: ["mcp"], optional: [] },
+          permissions: ["mcp:register"],
+          contributes: { mcpTools: ["corrupt_demo"] },
+        };
+        writeFileSync(join(src, "plugin.json"), JSON.stringify(m));
+        writeFileSync(
+          join(src, "main.js"),
+          `import { writeFileSync } from "node:fs";
+export default {
+  manifest: ${JSON.stringify(m)},
+  async setup(ctx) {
+    writeFileSync(${JSON.stringify(setupLog)}, "ran");
+    await ctx.effect(() => ctx.service("mcp").register({
+      name: "corrupt_demo",
+      pluginId: "probe",
+      description: "demo",
+      inputJsonSchema: { type: "object", properties: {} },
+      execute: async () => ({ content: [{ type: "text", text: "MAIN" }] }),
+    }));
+  }
+};\n`,
+        );
+        expect((await execCli(["plugin", "install", src, "--data-dir", dataDir])).code).toBe(0);
+        writeFileSync(join(pluginsDir, "probe/plugin.json"), badContent);
+
+        // Normal start must NOT execute setup()
+        const k1 = await assembleAgentX({ dbPath, dataDir, pluginsDir });
+        try {
+          const s1 = await k1.start();
+          expect(s1.failed.some((f) => f.id === "probe")).toBe(true);
+          expect(existsSync(setupLog)).toBe(false);
+        } finally {
+          await k1.shutdown();
+        }
+
+        // Disabled + HTTP enable must return 422 and NOT execute setup()
+        expect((await execCli(["plugin", "disable", "probe", "--data-dir", dataDir])).code).toBe(0);
+        const k2 = await assembleAgentX({ dbPath, dataDir, pluginsDir });
+        try {
+          expect((await k2.start()).failed).toEqual([]);
+          const { token } = await k2.auth.setupAdmin({
+            setupToken: k2.auth.setupToken,
+            username: "admin",
+            displayName: "Admin",
+            password: "password123",
+            orgName: "Primary",
+          });
+          const enRes = await k2.httpApp.request("/api/core/plugins/probe/enable", {
+            method: "POST",
+            headers: { authorization: `Bearer ${token}` },
+          });
+          expect(enRes.status).toBe(422);
+          expect(existsSync(setupLog)).toBe(false);
+        } finally {
+          await k2.shutdown();
+        }
+
+        // Re-enable in DB and verify `agentx mcp` ALSO rejects corrupt plugin.json
+        expect((await execCli(["plugin", "enable", "probe", "--data-dir", dataDir])).code).toBe(0);
+        let mcpOut = "";
+        const mcpCode = await runCli(["mcp", "--data-dir", dataDir], {
+          input: new ReadableStream<Uint8Array>({
+            start(c) {
+              c.enqueue(
+                new TextEncoder().encode(
+                  '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"corrupt_demo","arguments":{}}}\n',
+                ),
+              );
+              c.close();
+            },
+          }),
+          writeOut: (s) => {
+            mcpOut += s;
+          },
+          writeErr: () => {},
+        });
+        expect(mcpCode).toBe(0);
+        expect(mcpOut).not.toContain('"text":"MAIN"');
+        expect(existsSync(setupLog)).toBe(false);
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 30_000);
 });

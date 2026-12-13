@@ -1,4 +1,4 @@
-import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { resolveSafeWebEntryPath } from "@agentx/kernel";
@@ -24,7 +24,13 @@ import {
 } from "@agentx/plugin-sdk";
 import terminalPlugin from "@agentx/plugin-terminal";
 import workspaceFilesPlugin from "@agentx/plugin-workspace-files";
-import { readInstallMeta, resolveConfinedServerEntry } from "./plugin-ownership.ts";
+import {
+  findManifestMismatch,
+  inspectManifestJson,
+  inspectStandaloneSidecarManifest,
+  readInstallMeta,
+  resolveConfinedServerEntry,
+} from "./plugin-ownership.ts";
 
 export {
   getMcpCliBuiltinPlugins,
@@ -101,7 +107,6 @@ function createLazyLocalPlugin(
   declaredManifest: PluginManifest,
   targetPath: string,
 ): PluginDefinition {
-  const expectedId = declaredManifest.id;
   return {
     manifest: declaredManifest,
     async setup(ctx) {
@@ -139,10 +144,9 @@ function createLazyLocalPlugin(
         );
       }
       const parsed = PluginManifestSchema.parse(mod.default.manifest);
-      if (parsed.id !== expectedId) {
-        throw new Error(
-          `Plugin manifest ID mismatch: metadata declares "${expectedId}" but entrypoint exports "${parsed.id}"`,
-        );
+      const mismatch = findManifestMismatch(declaredManifest, parsed);
+      if (mismatch) {
+        throw new Error(mismatch);
       }
       if (ctx.signal.aborted) return;
       return mod.default.setup(ctx);
@@ -165,27 +169,24 @@ export async function loadLocalDirectoryPluginEntries(
       const source: Exclude<PluginSource, "builtin"> = installMeta?.source ?? "local";
       const origin = installMeta?.origin;
       const manifestPath = join(dir, "plugin.json");
+      const manifestCheck = inspectManifestJson(manifestPath);
       let fileManifest: PluginManifest | undefined;
 
-      if (existsSync(manifestPath)) {
-        try {
-          const raw = JSON.parse(readFileSync(manifestPath, "utf8")) as Record<string, unknown>;
-          if (raw && typeof raw === "object") {
-            fileManifest = PluginManifestSchema.parse(raw);
-          }
-        } catch (err) {
-          const msg = `Failed to parse plugin manifest "${manifestPath}": ${err instanceof Error ? err.message : String(err)}`;
-          if (installMeta) {
-            loaded.push({
-              definition: createFailingPluginStub(installMeta.manifest, msg),
-              source,
-              origin,
-              pluginDir: dir,
-            });
-            continue;
-          }
-          throw new Error(msg);
+      if (manifestCheck.state === "corrupt") {
+        const msg = `Failed to parse plugin manifest "${manifestPath}": ${manifestCheck.reason}`;
+        if (installMeta) {
+          loaded.push({
+            definition: createFailingPluginStub(installMeta.manifest, msg),
+            source,
+            origin,
+            pluginDir: dir,
+          });
+          continue;
         }
+        throw new Error(msg);
+      }
+      if (manifestCheck.state === "valid") {
+        fileManifest = manifestCheck.manifest;
       }
 
       if (installMeta && fileManifest && installMeta.id !== fileManifest.id) {
@@ -261,17 +262,17 @@ export async function loadLocalDirectoryPluginEntries(
 
       if (mod.default?.manifest && typeof mod.default.setup === "function") {
         const parsedMod = PluginManifestSchema.parse(mod.default.manifest);
-        if (declaredManifest && declaredId && parsedMod.id !== declaredId) {
-          loaded.push({
-            definition: createFailingPluginStub(
-              declaredManifest,
-              `Plugin manifest ID mismatch: metadata declares "${declaredId}" but entrypoint exports "${parsedMod.id}"`,
-            ),
-            source,
-            origin,
-            pluginDir: dir,
-          });
-          continue;
+        if (declaredManifest) {
+          const mismatch = findManifestMismatch(declaredManifest, parsedMod);
+          if (mismatch) {
+            loaded.push({
+              definition: createFailingPluginStub(declaredManifest, mismatch),
+              source,
+              origin,
+              pluginDir: dir,
+            });
+            continue;
+          }
         }
         const webRel = parsedMod.entry?.web ?? declaredWebEntry;
         loaded.push({
@@ -288,6 +289,53 @@ export async function loadLocalDirectoryPluginEntries(
     if (!/\.(ts|js|mjs)$/.test(entry.name)) continue;
     const target = join(pluginsDir, entry.name);
     if (!existsSync(target)) continue;
+
+    const sidecar = inspectStandaloneSidecarManifest(pluginsDir, entry.name);
+    if (sidecar) {
+      if (sidecar.inspection.state === "corrupt") {
+        throw new Error(
+          `Failed to parse plugin manifest "${sidecar.path}": ${sidecar.inspection.reason}`,
+        );
+      }
+      if (sidecar.inspection.state === "valid") {
+        const declaredManifest = sidecar.inspection.manifest;
+        if (options.disabledIds?.has(declaredManifest.id)) {
+          loaded.push({
+            definition: createLazyLocalPlugin(declaredManifest, target),
+            source: "local",
+          });
+          continue;
+        }
+        let mod: { default?: PluginDefinition<unknown> };
+        try {
+          mod = (await import(pathToFileURL(target).href)) as {
+            default?: PluginDefinition<unknown>;
+          };
+        } catch (err) {
+          loaded.push({
+            definition: createFailingPluginStub(
+              declaredManifest,
+              `Failed to load plugin module "${target}": ${err instanceof Error ? err.message : String(err)}`,
+            ),
+            source: "local",
+          });
+          continue;
+        }
+        if (mod.default?.manifest && typeof mod.default.setup === "function") {
+          const parsedMod = PluginManifestSchema.parse(mod.default.manifest);
+          const mismatch = findManifestMismatch(declaredManifest, parsedMod);
+          if (mismatch) {
+            loaded.push({
+              definition: createFailingPluginStub(declaredManifest, mismatch),
+              source: "local",
+            });
+            continue;
+          }
+          loaded.push({ definition: mod.default, source: "local" });
+        }
+        continue;
+      }
+    }
 
     const mod = (await import(pathToFileURL(target).href)) as {
       default?: PluginDefinition<unknown>;
