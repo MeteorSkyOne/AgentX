@@ -1,0 +1,32 @@
+{
+  "id": "example-python-hello",
+  "name": "Example Python Hello",
+  "version": "1.0.0",
+  "description": "Official out-of-process Python 3 JSON-RPC 2.0 example plugin demonstrating commands, MCP tools, hooks, events, HTTP routes, and host KV callbacks",
+  "engineVersion": "^2.0.0",
+  "mode": "out-of-process",
+  "process": {
+    "command": "python3",
+    "args": ["-u", "plugin.py"],
+    "startupTimeoutMs": 5000,
+    "requestTimeoutMs": 15000,
+    "gracefulKillTimeoutMs": 500
+  },
+  "inject": {
+    "required": ["commands", "mcp", "storage", "httpRouterRegistry"],
+    "optional": ["auth"]
+  },
+  "provides": [],
+  "permissions": [
+    "mcp:register",
+    "http:routes",
+    "http:public_webhook",
+    "storage:kv",
+    "events:subscribe",
+    "orchestrator:intercept"
+  ],
+  "contributes": {
+    "commands": ["pyhello"],
+    "mcpTools": ["py_echo", "py_kv_counter"]
+  }
+}

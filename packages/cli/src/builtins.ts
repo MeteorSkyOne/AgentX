@@ -1,4 +1,4 @@
-import { existsSync, readdirSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import diagramsPlugin from "@agentx/plugin-diagrams";
@@ -13,7 +13,11 @@ import codexRuntimePlugin from "@agentx/plugin-runtime-codex";
 import fakeRuntimePlugin from "@agentx/plugin-runtime-fake";
 import piRuntimePlugin from "@agentx/plugin-runtime-pi";
 import scheduledTasksPlugin from "@agentx/plugin-scheduled-tasks";
-import type { PluginDefinition } from "@agentx/plugin-sdk";
+import {
+  createOutOfProcessPlugin,
+  type PluginDefinition,
+  PluginManifestSchema,
+} from "@agentx/plugin-sdk";
 import terminalPlugin from "@agentx/plugin-terminal";
 import workspaceFilesPlugin from "@agentx/plugin-workspace-files";
 
@@ -53,7 +57,9 @@ export function getBuiltinPlugins(
 }
 
 /**
- * Dynamically imports local TypeScript/ESM plugins placed under `$AGENTX_DATA_DIR/plugins/`.
+ * Dynamically loads local plugins placed under `$AGENTX_DATA_DIR/plugins/`.
+ * Supports both in-process TS/ESM plugins (`index.ts|mjs|js` or `*.ts|mjs|js`) and
+ * out-of-process JSON-RPC 2.0 plugins (`plugin.json` with `"mode": "out-of-process"`).
  * Works both in dev mode and inside `bun build --compile` single binaries.
  */
 export async function loadLocalDirectoryPlugins(
@@ -63,12 +69,41 @@ export async function loadLocalDirectoryPlugins(
   const loaded: PluginDefinition<unknown>[] = [];
 
   for (const entry of readdirSync(pluginsDir, { withFileTypes: true })) {
-    const target = entry.isDirectory()
-      ? join(pluginsDir, entry.name, "index.ts")
-      : /\.(ts|js|mjs)$/.test(entry.name)
-        ? join(pluginsDir, entry.name)
-        : null;
-    if (!target || !existsSync(target)) continue;
+    if (entry.isDirectory()) {
+      const dir = join(pluginsDir, entry.name);
+      const manifestPath = join(dir, "plugin.json");
+      if (existsSync(manifestPath)) {
+        try {
+          const raw = JSON.parse(readFileSync(manifestPath, "utf8")) as Record<string, unknown>;
+          if (raw && typeof raw === "object" && raw.mode === "out-of-process") {
+            const manifest = PluginManifestSchema.parse(raw);
+            loaded.push(
+              createOutOfProcessPlugin(manifest, { pluginDir: dir }) as PluginDefinition<unknown>,
+            );
+            continue;
+          }
+        } catch (err) {
+          throw new Error(
+            `Failed to parse out-of-process plugin manifest "${manifestPath}": ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
+      }
+      const target = ["index.ts", "index.mjs", "index.js"]
+        .map((f) => join(dir, f))
+        .find((p) => existsSync(p));
+      if (!target) continue;
+      const mod = (await import(pathToFileURL(target).href)) as {
+        default?: PluginDefinition<unknown>;
+      };
+      if (mod.default?.manifest && typeof mod.default.setup === "function") {
+        loaded.push(mod.default);
+      }
+      continue;
+    }
+
+    if (!/\.(ts|js|mjs)$/.test(entry.name)) continue;
+    const target = join(pluginsDir, entry.name);
+    if (!existsSync(target)) continue;
 
     const mod = (await import(pathToFileURL(target).href)) as {
       default?: PluginDefinition<unknown>;

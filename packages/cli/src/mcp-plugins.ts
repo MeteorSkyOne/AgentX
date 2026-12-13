@@ -2,7 +2,11 @@ import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { createMcpBridgePlugin } from "@agentx/plugin-mcp-bridge";
-import type { PluginDefinition } from "@agentx/plugin-sdk";
+import {
+  createOutOfProcessPlugin,
+  type PluginDefinition,
+  PluginManifestSchema,
+} from "@agentx/plugin-sdk";
 
 export interface McpCliBuiltinPluginsOptions {
   dbPath?: string;
@@ -100,6 +104,20 @@ export async function loadMcpToolLocalPlugins(
   const loaded: PluginDefinition<unknown>[] = [];
 
   for (const entry of readdirSync(pluginsDir, { withFileTypes: true })) {
+    if (entry.isDirectory()) {
+      const dir = join(pluginsDir, entry.name);
+      const pluginJson = readJsonFileSafe(join(dir, "plugin.json"));
+      if (pluginJson?.mode === "out-of-process") {
+        if (!hasNonEmptyMcpToolsList(pluginJson)) continue;
+        const parsed = PluginManifestSchema.safeParse(pluginJson);
+        if (!parsed.success) continue;
+        loaded.push(
+          createOutOfProcessPlugin(parsed.data, { pluginDir: dir }) as PluginDefinition<unknown>,
+        );
+        continue;
+      }
+    }
+
     const resolved = resolveLocalPluginEntry(pluginsDir, entry);
     if (!resolved) continue;
 
