@@ -13,6 +13,7 @@ import { join, resolve } from "node:path";
 import { createKernel } from "@agentx/kernel";
 import { createMcpBridgePlugin } from "@agentx/plugin-mcp-bridge";
 import fakeRuntimePlugin from "@agentx/plugin-runtime-fake";
+import { createOutOfProcessPlugin } from "@agentx/plugin-sdk";
 import { loadLocalDirectoryPlugins } from "../src/builtins.ts";
 import { assembleAgentX, runCli } from "../src/cli.ts";
 import { loadMcpToolLocalPlugins } from "../src/mcp-plugins.ts";
@@ -700,4 +701,98 @@ time.sleep(30)
       rmSync(bundleDir, { recursive: true, force: true });
     }
   }, 30_000);
+
+  test("R2 P1 #4: hanging plugin.state_changed(failed) listener cannot block kernel.shutdown() or leak sibling Python plugins", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "agentx-r2-fault-shutdown-"));
+    const kernel = createKernel({
+      dbPath: join(dir, "store.db"),
+      shutdownPluginTimeoutMs: 200,
+    });
+    const py = `import sys, json, pathlib, os
+pathlib.Path(sys.argv[1]).write_text(str(os.getpid()))
+for line in sys.stdin:
+    m = json.loads(line)
+    if m.get("method") == "plugin/initialize":
+        print(json.dumps({"jsonrpc": "2.0", "id": m["id"], "result": {"protocolVersion": "2.0"}}))
+    elif m.get("method") == "plugin/drain":
+        print(json.dumps({"jsonrpc": "2.0", "id": m["id"], "result": {}}))
+    elif m.get("method") == "plugin/shutdown":
+        break`;
+
+    for (const id of ["a-sibling", "z-subject"]) {
+      kernel.engine.register(
+        createOutOfProcessPlugin(
+          {
+            id,
+            name: id,
+            version: "1.0.0",
+            engineVersion: "^2.0.0",
+            mode: "out-of-process",
+            inject: { required: [], optional: [] },
+            provides: [],
+            permissions: [],
+            process: {
+              command: "python3",
+              args: ["-u", "-c", py, join(dir, id)],
+              gracefulKillTimeoutMs: 100,
+            },
+          },
+          { pluginDir: dir },
+        ),
+      );
+    }
+
+    let releaseListener!: () => void;
+    const listenerGate = new Promise<void>((resolve) => {
+      releaseListener = resolve;
+    });
+    let enteredFailed = false;
+    const off = kernel.engine.events.subscribe("plugin.state_changed", "observer", async (raw) => {
+      const p = raw as { pluginId?: string; state?: string };
+      if (p.pluginId === "z-subject" && p.state === "failed") {
+        enteredFailed = true;
+        await listenerGate;
+      }
+    });
+
+    const readPid = (id: string) => Number(readFileSync(join(dir, id), "utf8").trim());
+
+    try {
+      const startRes = await kernel.start();
+      expect(startRes.failed).toEqual([]);
+
+      const zPid = readPid("z-subject");
+      const aPid = readPid("a-sibling");
+      expect(isPidAlive(zPid)).toBe(true);
+      expect(isPidAlive(aPid)).toBe(true);
+
+      process.kill(zPid, "SIGTERM");
+      for (let i = 0; i < 200 && !enteredFailed; i++) await Bun.sleep(10);
+      expect(enteredFailed).toBe(true);
+
+      const t0 = Date.now();
+      await kernel.shutdown();
+      const elapsed = Date.now() - t0;
+      expect(elapsed).toBeLessThan(800);
+      await Bun.sleep(80);
+      expect(isPidAlive(aPid)).toBe(false);
+      expect(isPidAlive(zPid)).toBe(false);
+    } finally {
+      releaseListener();
+      off();
+      await kernel.shutdown();
+      for (const id of ["a-sibling", "z-subject"]) {
+        const p = join(dir, id);
+        if (existsSync(p)) {
+          const pid = Number(readFileSync(p, "utf8").trim());
+          if (pid > 0) {
+            try {
+              process.kill(-pid, "SIGKILL");
+            } catch {}
+          }
+        }
+      }
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 15_000);
 });

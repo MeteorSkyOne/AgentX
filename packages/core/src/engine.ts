@@ -1,5 +1,14 @@
-import { type Permission, type PluginLifecycleState, PluginManifestSchema } from "@agentx/protocol";
+import { type PluginLifecycleState, PluginManifestSchema } from "@agentx/protocol";
 import { createPluginContext } from "./context.ts";
+import {
+  buildPluginSnapshot,
+  DEFAULT_STATE_EVENT_TIMEOUT_MS,
+  defaultLogger,
+  findActiveDependents,
+  type RegisteredPlugin,
+  resolveDeadlineAt,
+  resolveShutdownOrder,
+} from "./engine-helpers.ts";
 import { PluginDependencyError, PluginError, PluginLifecycleError } from "./errors.ts";
 import { EventBus } from "./events.ts";
 import { HookPipeline } from "./hooks.ts";
@@ -14,39 +23,6 @@ import type {
   ServiceType,
   StopPluginOptions,
 } from "./types.ts";
-
-interface RegisteredPlugin {
-  definition: PluginDefinition<unknown>;
-  scope: PluginScope;
-  permissions: ReadonlySet<Permission>;
-  /** Serializes start / stop / reload operations for this plugin to eliminate races. */
-  opQueue: Promise<void>;
-  /** Shared in-flight stop promise so concurrent stopPlugin() calls coalesce cleanly. */
-  activeStop?: Promise<void>;
-  /** True once an active stop request has passed dependency checks (or mid-start cancel). */
-  stopAccepted: boolean;
-  /** Earlier deadline queued while activeStop is awaiting dependency checks. */
-  pendingStopDeadlineAt?: number;
-  /** Set when stopPlugin() is requested while setup() is still running. */
-  stopRequestedDuringStart: boolean;
-}
-
-const defaultLogger: Logger = {
-  debug: () => {},
-  info: () => {},
-  warn: (msg, meta) => console.warn(msg, meta ?? ""),
-  error: (msg, meta) => console.error(msg, meta ?? ""),
-};
-
-const DEFAULT_STATE_EVENT_TIMEOUT_MS = 1_000;
-
-function resolveDeadlineAt(options: StopPluginOptions): number | undefined {
-  if (options.deadlineAt !== undefined) return options.deadlineAt;
-  if (options.totalTimeoutMs !== undefined && options.totalTimeoutMs > 0) {
-    return Date.now() + options.totalTimeoutMs;
-  }
-  return undefined;
-}
 
 export interface PluginEngineOptions {
   logger?: Logger;
@@ -138,7 +114,7 @@ export class PluginEngine {
     const deadlineAt = resolveDeadlineAt(options);
 
     if (record.activeStop) {
-      if (record.stopAccepted) {
+      if (record.stopAccepted || record.activeFault) {
         record.scope.tightenShutdownDeadline(deadlineAt);
       } else if (
         deadlineAt !== undefined &&
@@ -147,6 +123,11 @@ export class PluginEngine {
         record.pendingStopDeadlineAt = deadlineAt;
       }
       return record.activeStop;
+    }
+
+    // Tighten an in-flight fault unwind immediately so shutdown/stop is never blocked by slow fault hooks.
+    if (record.activeFault) {
+      record.scope.tightenShutdownDeadline(deadlineAt);
     }
 
     // Signal cooperative cancellation if setup() is currently in flight.
@@ -177,6 +158,10 @@ export class PluginEngine {
     stopOptions?: StopPluginOptions,
   ): Promise<void> {
     const record = this.requirePlugin(pluginId);
+    const stopDeadlineAt = stopOptions ? resolveDeadlineAt(stopOptions) : undefined;
+    if (record.activeFault && stopDeadlineAt !== undefined) {
+      record.scope.tightenShutdownDeadline(stopDeadlineAt);
+    }
     return this.enqueueOp(record, async () => {
       await this.doStopPlugin(record, stopOptions ?? {});
       if (replacement) {
@@ -201,22 +186,15 @@ export class PluginEngine {
    * Shuts down all plugins in reverse dependency topological order (consumers before providers).
    */
   async shutdownAll(options: StopPluginOptions = {}): Promise<void> {
-    const allManifests = Array.from(this.plugins.values()).map((r) => r.definition.manifest);
-    const hostServices = new Set(
-      this.services.list().filter((name) => this.services.ownerOf(name) === "__host__"),
-    );
-
-    let orderedIds: string[];
-    try {
-      orderedIds = resolveStartOrder(allManifests, hostServices)
-        .map((m) => m.id)
-        .reverse();
-    } catch {
-      // Fallback if registry contains unresolved graphs during partial failure.
-      orderedIds = Array.from(this.plugins.keys()).reverse();
-    }
-
+    const orderedIds = resolveShutdownOrder(this.plugins, this.services);
     const deadlineAt = resolveDeadlineAt(options);
+    if (deadlineAt !== undefined) {
+      for (const record of this.plugins.values()) {
+        if (record.activeFault || record.stopAccepted) {
+          record.scope.tightenShutdownDeadline(deadlineAt);
+        }
+      }
+    }
 
     for (const id of orderedIds) {
       await this.stopPlugin(id, {
@@ -236,19 +214,7 @@ export class PluginEngine {
   }
 
   getSnapshot(pluginId: string): PluginSnapshot {
-    const record = this.requirePlugin(pluginId);
-    const m = record.definition.manifest;
-    return {
-      id: m.id,
-      name: m.name,
-      version: m.version,
-      state: record.scope.getState(),
-      provides: [...m.provides],
-      requiredServices: [...m.inject.required],
-      optionalServices: [...m.inject.optional],
-      permissions: [...m.permissions],
-      error: record.scope.getLastError(),
-    };
+    return buildPluginSnapshot(this.requirePlugin(pluginId));
   }
 
   listPlugins(): PluginSnapshot[] {
@@ -325,18 +291,59 @@ export class PluginEngine {
   }
 
   private faultPlugin(record: RegisteredPlugin, scope: PluginScope, error: string): Promise<void> {
-    if (record.scope !== scope || scope.getState() !== "active") return Promise.resolve();
-    return this.enqueueOp(record, async () => {
+    if (record.scope !== scope) return Promise.resolve();
+    if (record.activeFault) return record.activeFault;
+    if (scope.getState() !== "active") return Promise.resolve();
+    const faultPromise = this.enqueueOp(record, async () => {
       if (record.scope !== scope || scope.getState() !== "active") return;
       const pluginId = record.definition.manifest.id;
       this.logger.error(`Plugin "${pluginId}" reported a runtime fault; unwinding capabilities`, {
         pluginId,
         error,
       });
+      scope.setState("draining", error);
       await scope.quiesce({ timeoutMs: 250 });
+
+      const activeDependents = findActiveDependents(pluginId, this.plugins, this.services);
+      for (const depId of activeDependents) {
+        const unsub = scope.shutdownDeadline.subscribe(() => {
+          const depRec = this.plugins.get(depId);
+          if (depRec?.stopAccepted || depRec?.activeFault) {
+            depRec.scope.tightenShutdownDeadline(scope.shutdownDeadline.current);
+          }
+        });
+        try {
+          const depDeadlineAt = scope.shutdownDeadline.current ?? Date.now() + 2_000;
+          await this.stopPlugin(depId, {
+            cascade: true,
+            force: true,
+            drainTimeoutMs: 250,
+            disposeTimeoutMs: 2_000,
+            deadlineAt: depDeadlineAt,
+          });
+        } catch (depErr) {
+          this.logger.warn(
+            `Failed to cascade-stop dependent "${depId}" after "${pluginId}" fault`,
+            {
+              pluginId,
+              dependentId: depId,
+              error: depErr instanceof Error ? depErr.message : String(depErr),
+            },
+          );
+        } finally {
+          unsub();
+        }
+      }
+
       await scope.disposeEffects({ timeoutMs: 2_000 });
       await this.transitionState(record, "failed", error);
+    }).finally(() => {
+      if (record.activeFault === faultPromise) {
+        record.activeFault = undefined;
+      }
     });
+    record.activeFault = faultPromise;
+    return faultPromise;
   }
 
   private async doStopPlugin(record: RegisteredPlugin, options: StopPluginOptions): Promise<void> {
@@ -346,7 +353,7 @@ export class PluginEngine {
 
     const deadlineAt = resolveDeadlineAt(options);
 
-    const activeDependents = this.findActiveDependents(pluginId);
+    const activeDependents = findActiveDependents(pluginId, this.plugins, this.services);
     if (activeDependents.length > 0) {
       if (options.cascade) {
         for (const depId of activeDependents) {
@@ -392,22 +399,6 @@ export class PluginEngine {
     await this.transitionState(record, "stopped");
   }
 
-  private findActiveDependents(pluginId: string): string[] {
-    const provided = new Set(
-      this.services.list().filter((name) => this.services.ownerOf(name) === pluginId),
-    );
-    if (provided.size === 0) return [];
-
-    const dependents: string[] = [];
-    for (const [otherId, other] of this.plugins.entries()) {
-      if (otherId === pluginId || other.scope.getState() !== "active") continue;
-      if (other.definition.manifest.inject.required.some((req) => provided.has(req))) {
-        dependents.push(otherId);
-      }
-    }
-    return dependents;
-  }
-
   private requirePlugin(pluginId: string): RegisteredPlugin {
     const record = this.plugins.get(pluginId);
     if (!record) {
@@ -423,7 +414,9 @@ export class PluginEngine {
   ): Promise<void> {
     record.scope.setState(state, error);
     const baseTimeoutMs =
-      state === "draining" || state === "stopped" ? DEFAULT_STATE_EVENT_TIMEOUT_MS : 0;
+      state === "draining" || state === "stopped" || state === "failed"
+        ? DEFAULT_STATE_EVENT_TIMEOUT_MS
+        : 0;
     try {
       await runBounded(
         () =>

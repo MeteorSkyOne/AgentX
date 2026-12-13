@@ -565,4 +565,143 @@ describe("PluginEngine lifecycle & topology", () => {
     expect(engine.getSnapshot("faultable").state).toBe("active");
     await engine.shutdownAll();
   });
+
+  test("R2 P1 #4: reportFault bounds hanging failed state_changed listeners and honors shutdownAll/reloadPlugin deadline tightening", async () => {
+    const warnings: string[] = [];
+    const engine = new PluginEngine({
+      logger: {
+        debug: () => {},
+        info: () => {},
+        warn: (msg) => warnings.push(msg),
+        error: () => {},
+      },
+    });
+    let reportFault!: (err: string) => Promise<void>;
+
+    engine.register(
+      makePlugin({ id: "probe" }, async (ctx) => {
+        reportFault = (err) => ctx.reportFault(err);
+      }),
+    );
+    await engine.startAll();
+
+    let releaseListener!: () => void;
+    const listenerGate = new Promise<void>((resolve) => {
+      releaseListener = resolve;
+    });
+    let listenerEntered = false;
+    engine.events.subscribe("plugin.state_changed", "observer", async (raw) => {
+      const payload = raw as { pluginId?: string; state?: string };
+      if (payload.pluginId === "probe" && payload.state === "failed") {
+        listenerEntered = true;
+        await listenerGate;
+      }
+    });
+
+    const faultJob = reportFault("child crashed");
+    for (let i = 0; i < 40 && !listenerEntered; i++) await Bun.sleep(5);
+    expect(listenerEntered).toBe(true);
+
+    // Tightening via shutdownAll({ totalTimeoutMs: 100 }) must interrupt the in-flight failed listener
+    // well below the 1000ms default bound instead of hanging forever.
+    const t0 = Date.now();
+    await engine.shutdownAll({ totalTimeoutMs: 100 });
+    const elapsed = Date.now() - t0;
+    expect(elapsed).toBeLessThan(400);
+    expect(warnings.some((m) => m.includes("state_changed (failed)"))).toBe(true);
+
+    releaseListener();
+    await faultJob;
+
+    // Also verify reloadPlugin(..., { totalTimeoutMs: 100 }) tightens an in-flight fault listener.
+    await engine.startPlugin("probe");
+    let releaseReloadListener!: () => void;
+    const reloadGate = new Promise<void>((resolve) => {
+      releaseReloadListener = resolve;
+    });
+    let reloadEntered = false;
+    const offReload = engine.events.subscribe("plugin.state_changed", "observer2", async (raw) => {
+      const p = raw as { pluginId?: string; state?: string };
+      if (p.pluginId === "probe" && p.state === "failed") {
+        reloadEntered = true;
+        await reloadGate;
+      }
+    });
+    const faultJob2 = reportFault("second crash");
+    for (let i = 0; i < 40 && !reloadEntered; i++) await Bun.sleep(5);
+    expect(reloadEntered).toBe(true);
+    const t1 = Date.now();
+    await engine.reloadPlugin("probe", undefined, { totalTimeoutMs: 100 });
+    expect(Date.now() - t1).toBeLessThan(400);
+    expect(engine.getSnapshot("probe").state).toBe("active");
+    releaseReloadListener();
+    offReload();
+    await faultJob2;
+    await engine.shutdownAll();
+  });
+
+  test("R2 P2 #2: reportFault cascades required dependents (including transitive chain) to stopped before revoking services", async () => {
+    const engine = new PluginEngine({ logger: silentLogger });
+    let reportFault!: (err: string) => Promise<void>;
+    const disposeTrace: string[] = [];
+    let consumeSvc!: () => number;
+
+    engine.register(
+      makePlugin({ id: "src", provides: ["svc"] }, async (ctx) => {
+        ctx.provide("svc", { v: 1 });
+        reportFault = (err) => ctx.reportFault(err);
+        await ctx.effect(() => () => {
+          disposeTrace.push("src");
+        });
+      }),
+    );
+    engine.register(
+      makePlugin(
+        { id: "dep", provides: ["svc2"], inject: { required: ["svc"], optional: [] } },
+        async (ctx) => {
+          ctx.provide("svc2", { v: 2 });
+          consumeSvc = () => (ctx.service("svc") as { v: number }).v;
+          await ctx.effect(() => () => {
+            // Provider service must still be present while dependent cleans up.
+            expect(engine.services.has("svc")).toBe(true);
+            disposeTrace.push("dep");
+          });
+        },
+      ),
+    );
+    engine.register(
+      makePlugin({ id: "dep2", inject: { required: ["svc2"], optional: [] } }, async (ctx) => {
+        await ctx.effect(() => () => {
+          expect(engine.services.has("svc2")).toBe(true);
+          disposeTrace.push("dep2");
+        });
+      }),
+    );
+
+    await engine.startAll();
+    expect(consumeSvc()).toBe(1);
+
+    // Normal non-cascade stop of provider is still rejected while dependents are active.
+    await expect(engine.stopPlugin("src")).rejects.toThrow(/active dependents/);
+
+    // Faulting provider must cascade-stop dep2 -> dep -> unwind src -> transition src to failed.
+    await reportFault("provider crashed");
+    expect(engine.getSnapshot("src").state).toBe("failed");
+    expect(engine.getSnapshot("dep").state).toBe("stopped");
+    expect(engine.getSnapshot("dep2").state).toBe("stopped");
+    expect(engine.isAcceptingWork("src")).toBe(false);
+    expect(engine.isAcceptingWork("dep")).toBe(false);
+    expect(engine.isAcceptingWork("dep2")).toBe(false);
+    expect(disposeTrace).toEqual(["dep2", "dep", "src"]);
+    expect(() => consumeSvc()).toThrow(/Service "svc" is not available/);
+
+    // Reloading provider restores service; startAll cleanly brings stopped dependents back online.
+    await engine.reloadPlugin("src");
+    expect(consumeSvc()).toBe(1);
+    const restarted = await engine.startAll();
+    expect(restarted.failed).toEqual([]);
+    expect(engine.getSnapshot("dep").state).toBe("active");
+    expect(engine.getSnapshot("dep2").state).toBe("active");
+    await engine.shutdownAll();
+  });
 });

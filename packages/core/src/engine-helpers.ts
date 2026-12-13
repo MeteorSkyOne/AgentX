@@ -1,0 +1,91 @@
+import type { Permission } from "@agentx/protocol";
+import type { PluginScope } from "./scope.ts";
+import { resolveStartOrder, type ServiceRegistry } from "./services.ts";
+import type { Logger, PluginDefinition, PluginSnapshot, StopPluginOptions } from "./types.ts";
+
+export interface RegisteredPlugin {
+  definition: PluginDefinition<unknown>;
+  scope: PluginScope;
+  permissions: ReadonlySet<Permission>;
+  /** Serializes start / stop / reload / fault operations for this plugin to eliminate races. */
+  opQueue: Promise<void>;
+  /** Shared in-flight stop promise so concurrent stopPlugin() calls coalesce cleanly. */
+  activeStop?: Promise<void>;
+  /** Shared in-flight fault promise so concurrent faults coalesce and stop/shutdown can tighten its deadline. */
+  activeFault?: Promise<void>;
+  /** True once an active stop request has passed dependency checks (or mid-start cancel). */
+  stopAccepted: boolean;
+  /** Earlier deadline queued while activeStop is awaiting dependency checks. */
+  pendingStopDeadlineAt?: number;
+  /** Set when stopPlugin() is requested while setup() is still running. */
+  stopRequestedDuringStart: boolean;
+}
+
+export const defaultLogger: Logger = {
+  debug: () => {},
+  info: () => {},
+  warn: (msg, meta) => console.warn(msg, meta ?? ""),
+  error: (msg, meta) => console.error(msg, meta ?? ""),
+};
+
+export const DEFAULT_STATE_EVENT_TIMEOUT_MS = 1_000;
+
+export function resolveDeadlineAt(options: StopPluginOptions): number | undefined {
+  if (options.deadlineAt !== undefined) return options.deadlineAt;
+  if (options.totalTimeoutMs !== undefined && options.totalTimeoutMs > 0) {
+    return Date.now() + options.totalTimeoutMs;
+  }
+  return undefined;
+}
+
+export function buildPluginSnapshot(record: RegisteredPlugin): PluginSnapshot {
+  const m = record.definition.manifest;
+  return {
+    id: m.id,
+    name: m.name,
+    version: m.version,
+    state: record.scope.getState(),
+    provides: [...m.provides],
+    requiredServices: [...m.inject.required],
+    optionalServices: [...m.inject.optional],
+    permissions: [...m.permissions],
+    error: record.scope.getLastError(),
+  };
+}
+
+export function findActiveDependents(
+  pluginId: string,
+  plugins: ReadonlyMap<string, RegisteredPlugin>,
+  services: ServiceRegistry,
+): string[] {
+  const provided = new Set(services.list().filter((name) => services.ownerOf(name) === pluginId));
+  if (provided.size === 0) return [];
+
+  const dependents: string[] = [];
+  for (const [otherId, other] of plugins.entries()) {
+    const otherState = other.scope.getState();
+    if (otherId === pluginId || (otherState !== "active" && otherState !== "starting")) continue;
+    if (other.definition.manifest.inject.required.some((req) => provided.has(req))) {
+      dependents.push(otherId);
+    }
+  }
+  return dependents;
+}
+
+export function resolveShutdownOrder(
+  plugins: ReadonlyMap<string, RegisteredPlugin>,
+  services: ServiceRegistry,
+): string[] {
+  const allManifests = Array.from(plugins.values()).map((r) => r.definition.manifest);
+  const hostServices = new Set(
+    services.list().filter((name) => services.ownerOf(name) === "__host__"),
+  );
+  try {
+    return resolveStartOrder(allManifests, hostServices)
+      .map((m) => m.id)
+      .reverse();
+  } catch {
+    // Fallback if registry contains unresolved graphs during partial failure.
+    return Array.from(plugins.keys()).reverse();
+  }
+}
