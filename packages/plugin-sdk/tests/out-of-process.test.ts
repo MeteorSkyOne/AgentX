@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { type Logger, PluginEngine } from "@agentx/core";
 import { KernelEventMapSchema, type PluginManifest } from "@agentx/protocol";
+import { handleHostLogNotification } from "../src/bridge/host-api.ts";
 import { appendBoundedStderr, pumpBridgeStdout } from "../src/bridge/transport-io.ts";
 import {
   type AuthServiceContract,
@@ -11,6 +12,7 @@ import {
   buildBridgeChildEnv,
   type CommandRegistryContract,
   createOutOfProcessPlugin,
+  dispatchHostRpcCall,
   MAX_BRIDGE_LINE_BYTES,
   MAX_BRIDGE_STDERR_BYTES,
   type McpRegistryContract,
@@ -1409,7 +1411,10 @@ for line in sys.stdin:
           expect(serialized).not.toContain("topsecret123");
           expect(serialized).not.toContain("raw-auth-header");
           expect(serialized).not.toContain("my-password");
-          expect(Buffer.byteLength(serialized, "utf8")).toBeLessThanOrEqual(20_480);
+          const { pluginId: _ignoredPluginId, ...metaWithoutHostEnvelope } = entry?.meta ?? {};
+          expect(
+            Buffer.byteLength(JSON.stringify(metaWithoutHostEnvelope), "utf8"),
+          ).toBeLessThanOrEqual(16_384);
 
           const meta = entry?.meta as {
             config?: { value?: string };
@@ -1430,6 +1435,50 @@ for line in sys.stdin:
       }
     } finally {
       rmSync(dir, { recursive: true, force: true });
+    }
+
+    // R3 P2 #2: exact serialized 16 KiB meta & 2 KiB string UTF-8 budgets across plain, escaped (\n), and 50x50x50 null arrays
+    const nulls = Array.from({ length: 50 }, () =>
+      Array.from({ length: 50 }, () => Array(50).fill(null)),
+    );
+    const stressCases: Record<string, unknown> = {
+      plain: Array(10).fill("x".repeat(3000)),
+      escaped: Array(10).fill("\n".repeat(3000)),
+      nulls,
+    };
+    for (const [name, values] of Object.entries(stressCases)) {
+      for (const path of ["notify", "rpc"] as const) {
+        let loggedMeta: Record<string, unknown> | undefined;
+        const fakeCtx = {
+          logger: {
+            debug: () => {},
+            info: (_msg: string, m?: Record<string, unknown>) => {
+              loggedMeta = m;
+            },
+            warn: () => {},
+            error: () => {},
+          },
+        } as unknown as Parameters<typeof handleHostLogNotification>[0];
+        const params = {
+          level: "info",
+          message: `${path} ${name}`,
+          meta: { field: "demo-12345", password: "dummy", values },
+        };
+        if (path === "notify") {
+          handleHostLogNotification(fakeCtx, params, ["demo-12345"]);
+        } else {
+          await dispatchHostRpcCall(fakeCtx, "host/log", params, ["demo-12345"]);
+        }
+        expect(loggedMeta).toBeDefined();
+        const jsonBytes = Buffer.byteLength(JSON.stringify(loggedMeta), "utf8");
+        expect(jsonBytes).toBeLessThanOrEqual(16_384);
+        expect(loggedMeta?.field).toBe("[REDACTED]");
+        expect(loggedMeta?.password).toBe("[REDACTED]");
+        const vals = loggedMeta?.values as unknown[] | undefined;
+        if (Array.isArray(vals) && typeof vals[0] === "string") {
+          expect(Buffer.byteLength(vals[0], "utf8")).toBeLessThanOrEqual(2_048);
+        }
+      }
     }
   });
 
