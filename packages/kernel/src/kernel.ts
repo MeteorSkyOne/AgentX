@@ -277,18 +277,21 @@ export function createKernel(options: CreateKernelOptions): AgentXKernel {
         "queue.removed",
         "background_tasks.updated",
         "plugin.state_changed",
+        "plugin.management_updated",
         "plugin.custom",
       ];
       wsDisposers = broadcastEvents.map((evtName) =>
         engine.events.subscribe(evtName, "__ws_hub__", (payload) => {
-          if (evtName === "plugin.state_changed") {
-            const p = payload as { pluginId?: unknown; state?: unknown } | null;
+          if (evtName === "plugin.state_changed" || evtName === "plugin.management_updated") {
+            const p = payload as { pluginId?: unknown; state?: unknown; enabled?: unknown } | null;
             if (!p || typeof p.pluginId !== "string" || typeof p.state !== "string") return;
             const now = Date.now();
+            const wsPayload: Record<string, unknown> = { pluginId: p.pluginId, state: p.state };
+            if (typeof p.enabled === "boolean") wsPayload.enabled = p.enabled;
             const serialized = JSON.stringify({
               id: newId(IdPrefix.event),
               type: evtName,
-              payload: { pluginId: p.pluginId, state: p.state },
+              payload: wsPayload,
               createdAt: now,
               ts: now,
             });

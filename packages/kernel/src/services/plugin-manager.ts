@@ -160,17 +160,7 @@ export class PluginManagerService {
     const activated = await this.runActivationOp(pluginId, seq, () =>
       this.engine.startPlugin(pluginId),
     );
-    const snapAfter = this.engine.getSnapshot(pluginId);
-    if (
-      activated &&
-      !this.hasNewerDisable(pluginId, seq) &&
-      seq > (this.committedSeqById.get(pluginId) ?? 0)
-    ) {
-      this.committedSeqById.set(pluginId, seq);
-      this.setPersistedEnabled(pluginId, snapAfter, true);
-      return this.buildManagedInfo(snapAfter, true);
-    }
-    return this.buildManagedInfo(snapAfter, this.getPersistedEnabled(pluginId));
+    return this.finishActivation(pluginId, seq, activated);
   }
 
   async disablePlugin(
@@ -194,6 +184,7 @@ export class PluginManagerService {
     if (seq > (this.committedSeqById.get(pluginId) ?? 0)) {
       this.committedSeqById.set(pluginId, seq);
       this.setPersistedEnabled(pluginId, snapAfter, false);
+      this.emitManagementUpdated(pluginId, snapAfter.state, false);
       return this.buildManagedInfo(snapAfter, false);
     }
     return this.buildManagedInfo(snapAfter, this.getPersistedEnabled(pluginId));
@@ -208,17 +199,7 @@ export class PluginManagerService {
     const activated = await this.runActivationOp(pluginId, seq, () =>
       this.engine.reloadPlugin(pluginId, undefined, options),
     );
-    const snapAfter = this.engine.getSnapshot(pluginId);
-    if (
-      activated &&
-      !this.hasNewerDisable(pluginId, seq) &&
-      seq > (this.committedSeqById.get(pluginId) ?? 0)
-    ) {
-      this.committedSeqById.set(pluginId, seq);
-      this.setPersistedEnabled(pluginId, snapAfter, true);
-      return this.buildManagedInfo(snapAfter, true);
-    }
-    return this.buildManagedInfo(snapAfter, this.getPersistedEnabled(pluginId));
+    return this.finishActivation(pluginId, seq, activated);
   }
 
   getConfig(
@@ -306,6 +287,29 @@ export class PluginManagerService {
     };
   }
 
+  private finishActivation(pluginId: string, seq: number, activated: boolean): ManagedPluginInfo {
+    const snapAfter = this.engine.getSnapshot(pluginId);
+    if (
+      activated &&
+      snapAfter.state === "active" &&
+      seq > (this.committedSeqById.get(pluginId) ?? 0)
+    ) {
+      this.committedSeqById.set(pluginId, seq);
+      this.setPersistedEnabled(pluginId, snapAfter, true);
+      this.emitManagementUpdated(pluginId, snapAfter.state, true);
+      return this.buildManagedInfo(snapAfter, true);
+    }
+    return this.buildManagedInfo(snapAfter, this.getPersistedEnabled(pluginId));
+  }
+
+  private emitManagementUpdated(pluginId: string, state: string, enabled: boolean): void {
+    void this.engine.events.emit("plugin.management_updated", {
+      pluginId,
+      state,
+      enabled,
+    });
+  }
+
   private async runActivationOp(
     pluginId: string,
     seq: number,
@@ -323,9 +327,9 @@ export class PluginManagerService {
         error: current.error ?? (err instanceof Error ? err.message : String(err)),
       });
     }
-    if (this.hasNewerDisable(pluginId, seq)) return false;
     const snapAfter = this.engine.getSnapshot(pluginId);
     if (snapAfter.state !== "active") {
+      if (this.hasNewerDisable(pluginId, seq)) return false;
       throw new PluginActivationFailedError(
         this.buildManagedInfo(snapAfter, this.getPersistedEnabled(pluginId)),
       );

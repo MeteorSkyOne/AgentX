@@ -892,4 +892,149 @@ describe("PluginManagerService & /api/core/plugins management API (M3 Batch 8 TD
       await kernel.shutdown().catch(() => {});
     }
   });
+
+  test("R3 P1 #2 & P2 #3: concurrent rejected disable preserves persisted enabled=true on restart, unopposed disable still disables, and management commit emits post-commit sync event", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "agentx-pm-r3-"));
+    try {
+      for (const mode of ["serial", "during-enable", "during-reload", "unopposed"] as const) {
+        const dbPath = join(dir, `${mode}.db`);
+        const k1 = createKernel({ dbPath });
+        const enter = Promise.withResolvers<void>();
+        const release = Promise.withResolvers<void>();
+        const mgmtEvents: Array<{ pluginId: string; state: string; enabled: boolean }> = [];
+
+        const provider: PluginDefinition = {
+          manifest: {
+            id: "provider",
+            name: "Provider",
+            version: "1.0.0",
+            engineVersion: "^2.0.0",
+            mode: "in-process",
+            provides: ["svc"],
+            inject: { required: [], optional: [] },
+            permissions: [],
+          },
+          setup(ctx) {
+            ctx.provide("svc", { ok: true });
+          },
+        };
+        const consumer: PluginDefinition = {
+          manifest: {
+            id: "consumer",
+            name: "Consumer",
+            version: "1.0.0",
+            engineVersion: "^2.0.0",
+            mode: "in-process",
+            provides: [],
+            inject: { required: ["svc"], optional: [] },
+            permissions: [],
+          },
+          setup(ctx) {
+            ctx.service("svc");
+          },
+        };
+
+        k1.pluginManager.registerPlugin(provider);
+        k1.pluginManager.registerPlugin(consumer);
+        k1.pluginManager.syncWithDatabase();
+        await k1.pluginManager.disablePlugin("provider");
+        await k1.pluginManager.disablePlugin("consumer");
+
+        try {
+          await k1.start();
+          const { ownerToken } = await seedUsersAndOrgs(k1);
+          k1.engine.events.subscribe("plugin.state_changed", "slow-active", async (payload) => {
+            const e = payload as { pluginId?: string; state?: string };
+            if (e.pluginId === "provider" && e.state === "active") {
+              enter.resolve();
+              await release.promise;
+            }
+          });
+          k1.engine.events.subscribe("plugin.management_updated", "obs", (payload) => {
+            const e = payload as { pluginId: string; state: string; enabled: boolean };
+            // Verify DB already reflects committed enabled flag when event fires
+            const live = k1.pluginManager.getPlugin(e.pluginId);
+            expect(live?.enabled).toBe(e.enabled);
+            mgmtEvents.push(e);
+          });
+
+          const post = async (id: string, action: string) => {
+            const res = await k1.httpApp.request(`/api/core/plugins/${id}/${action}`, {
+              method: "POST",
+              headers: { authorization: `Bearer ${ownerToken}` },
+            });
+            const body = (await res.json()) as { enabled?: boolean; state?: string };
+            return { status: res.status, body };
+          };
+
+          const act = post("provider", mode === "during-reload" ? "reload" : "enable");
+          await enter.promise;
+          if (mode === "serial") {
+            release.resolve();
+            expect((await act).status).toBe(200);
+          }
+
+          const dep = mode === "unopposed" ? null : await post("consumer", "enable");
+          if (dep) {
+            expect(dep.status).toBe(200);
+            expect(dep.body.enabled).toBe(true);
+          }
+
+          const stop = post("provider", "disable");
+          await Bun.sleep(30);
+          release.resolve();
+
+          const [actRes, stopRes] = await Promise.all([act, stop]);
+          expect(actRes.status).toBe(200);
+          const info = k1.pluginManager.getPlugin("provider");
+
+          if (mode === "unopposed") {
+            expect(stopRes.status).toBe(200);
+            expect(stopRes.body.enabled).toBe(false);
+            expect(info?.enabled).toBe(false);
+            expect(info?.state).toBe("stopped");
+            expect(mgmtEvents.at(-1)).toEqual({
+              pluginId: "provider",
+              state: "stopped",
+              enabled: false,
+            });
+          } else {
+            expect(actRes.body.enabled).toBe(true);
+            expect(actRes.body.state).toBe("active");
+            expect(stopRes.status).toBe(409);
+            expect(info?.enabled).toBe(true);
+            expect(info?.state).toBe("active");
+            expect(info?.activationEpoch).toBe(1);
+            expect(
+              mgmtEvents.some(
+                (ev) => ev.pluginId === "provider" && ev.state === "active" && ev.enabled === true,
+              ),
+            ).toBe(true);
+          }
+        } finally {
+          release.resolve();
+          await k1.shutdown();
+        }
+
+        // Restart Kernel on same DB and confirm persisted enabled state matches
+        const k2 = createKernel({ dbPath });
+        k2.pluginManager.registerPlugin(provider);
+        k2.pluginManager.registerPlugin(consumer);
+        try {
+          await k2.start();
+          if (mode === "unopposed") {
+            expect(k2.engine.getSnapshot("provider").state).toBe("registered");
+            expect(k2.engine.getSnapshot("consumer").state).toBe("registered");
+          } else {
+            expect(k2.engine.getSnapshot("provider").state).toBe("active");
+            expect(k2.engine.getSnapshot("consumer").state).toBe("active");
+          }
+        } finally {
+          await k2.shutdown();
+        }
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

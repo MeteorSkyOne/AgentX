@@ -136,8 +136,10 @@ export function AppShell() {
             void queryClient.invalidateQueries({ queryKey: ["pending-input-requests"] });
             void queryClient.invalidateQueries({ queryKey: ["active-runs"] });
           }
-          if (env.type === "plugin.state_changed") {
-            void queryClient.invalidateQueries({ queryKey: ["plugins"] });
+          if (env.type === "plugin.state_changed" || env.type === "plugin.management_updated") {
+            void queryClient
+              .cancelQueries({ queryKey: ["plugins"] })
+              .then(() => queryClient.invalidateQueries({ queryKey: ["plugins"] }));
           }
         } catch {
           // ignore malformed frames
