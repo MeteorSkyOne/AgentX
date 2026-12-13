@@ -4,17 +4,22 @@ import { createTestHost } from "@agentx/plugin-sdk/testing";
 import { Hono } from "hono";
 import { DIAGRAMS_PLUGIN_ID, type DiagramRecord, MAX_DIAGRAMS_PER_PROJECT } from "../src/schema.ts";
 import { createDiagramsPlugin } from "../src/server/index.ts";
+import { mergeDiagramMonotonic } from "../src/web/editor-sync.ts";
 import {
   clearInFlightDiagramSaveIfOp,
   clearSelfSavedVersionTransitions,
   getInFlightDiagramSave,
   nextDiagramEditChainId,
   nextDiagramSaveOpId,
+  notifyDiagramsMutationSettled,
   recordSelfSavedVersionTransition,
   resetDiagramsWebState,
   resolveExpectedVersionFromBase,
   setInFlightDiagramSave,
+  setPendingFailedDiagramSave,
+  subscribeDiagramsMutationSettled,
   syncDiagramsAuthScope,
+  takePendingFailedDiagramSave,
 } from "../src/web/queue.ts";
 
 function makeTestHarness() {
@@ -397,6 +402,94 @@ describe("@agentx/plugin-diagrams isolated host tests (North Star #1 TDD)", () =
     recordSelfSavedVersionTransition("tok_a", "prj_a", "dgm_1", chain1, 1, 2);
     syncDiagramsAuthScope("tok_b");
     expect(resolveExpectedVersionFromBase("tok_a", "prj_a", "dgm_1", chain1, 1)).toBe(1);
+    resetDiagramsWebState();
+  });
+
+  test("P1 #1 & P1 #2 (R4): monotonic list merge, typed cross-mount settlement events, and one-shot pending failed saves", () => {
+    resetDiagramsWebState();
+    syncDiagramsAuthScope("tok_a");
+
+    const baseRec: DiagramRecord = {
+      id: "dgm_1",
+      orgId: "org_a",
+      projectId: "prj_a",
+      title: "Diag",
+      format: "mermaid",
+      source: "graph TD\nA-->B",
+      description: "",
+      version: 2,
+      createdBy: "usr_a",
+      updatedBy: "usr_a",
+      createdAt: 1000,
+      updatedAt: 2000,
+    };
+    const newerRec: DiagramRecord = {
+      ...baseRec,
+      source: "graph TD\nExternal-->V3",
+      description: "External desc",
+      version: 3,
+      updatedAt: 3000,
+    };
+
+    // Monotonic merge refuses to downgrade v3 -> v2, but allows v2 -> v3
+    const listV3 = mergeDiagramMonotonic([baseRec], newerRec, "");
+    expect(listV3[0]?.version).toBe(3);
+    expect(listV3[0]?.source).toBe("graph TD\nExternal-->V3");
+    const afterStale = mergeDiagramMonotonic(listV3, baseRec, "");
+    expect(afterStale[0]?.version).toBe(3);
+    expect(afterStale[0]?.source).toBe("graph TD\nExternal-->V3");
+
+    // Typed cross-mount settlement notifies subscribers and returns whether handled
+    const chain = nextDiagramEditChainId();
+    const op = nextDiagramSaveOpId();
+    const received: string[] = [];
+    const unsub = subscribeDiagramsMutationSettled("tok_a", "prj_a", (ev) => {
+      received.push(ev.kind);
+      if (ev.kind === "save_failed" && ev.chainId === chain) {
+        return true;
+      }
+      return false;
+    });
+    const handledConflict = notifyDiagramsMutationSettled("tok_a", "prj_a", {
+      kind: "save_failed",
+      originMountId: 1,
+      diagramId: "dgm_1",
+      chainId: chain,
+      opId: op,
+      isConflict: true,
+      message: "version conflict",
+      current: newerRec,
+    });
+    expect(handledConflict).toBe(true);
+    expect(received).toEqual(["save_failed"]);
+    unsub();
+
+    // Unhandled cross-mount failure stores a one-shot pending failure and clears on take or auth switch
+    const handledWhenUnmounted = notifyDiagramsMutationSettled("tok_a", "prj_a", {
+      kind: "save_failed",
+      originMountId: 1,
+      diagramId: "dgm_1",
+      chainId: chain,
+      opId: op,
+      isConflict: true,
+      message: "version conflict",
+      current: newerRec,
+    });
+    expect(handledWhenUnmounted).toBe(false);
+    setPendingFailedDiagramSave("tok_a", "prj_a", "dgm_1", {
+      opId: op,
+      chainId: chain,
+      baseVersion: 1,
+      draft: { title: "Diag", format: "mermaid", description: "", source: "graph TD\nSAVE-->THIS" },
+      isConflict: true,
+      message: "version conflict",
+      current: newerRec,
+    });
+    const taken = takePendingFailedDiagramSave("tok_a", "prj_a", "dgm_1");
+    expect(taken?.draft.source).toBe("graph TD\nSAVE-->THIS");
+    expect(taken?.current?.version).toBe(3);
+    expect(takePendingFailedDiagramSave("tok_a", "prj_a", "dgm_1")).toBeUndefined();
+
     resetDiagramsWebState();
   });
 });

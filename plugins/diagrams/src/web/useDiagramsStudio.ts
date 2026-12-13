@@ -7,8 +7,17 @@ import {
 } from "../schema.ts";
 import { createDiagramsClient, DiagramsApiError } from "./client.ts";
 import {
+  applySaveFailedToEditor,
+  applySaveSucceededToEditor,
+  type EditorSyncTarget,
+  EMPTY_DIAGRAM_DRAFT,
+  hydrateEditorForSelection,
+  mergeDiagramMonotonic,
+  syncCleanEditorFromRecord,
+} from "./editor-sync.ts";
+import {
   clearSelfSavedVersionTransitions,
-  getInFlightDiagramSave,
+  type DiagramDraftSnapshot,
   nextDiagramEditChainId,
   subscribeDiagramsMutationSettled,
   syncDiagramsAuthScope,
@@ -16,19 +25,8 @@ import {
 import { useDiagramPreview } from "./useDiagramPreview.ts";
 import { useDiagramsMutations } from "./useDiagramsMutations.ts";
 
-export interface DiagramDraftState {
-  title: string;
-  format: DiagramFormat;
-  description: string;
-  source: string;
-}
+export type DiagramDraftState = DiagramDraftSnapshot;
 
-const EMPTY_DRAFT: DiagramDraftState = {
-  title: "",
-  format: "mermaid",
-  description: "",
-  source: "",
-};
 let nextMountId = 1;
 
 export function useDiagramsStudio(token: string | null, projectId: string | null) {
@@ -38,7 +36,7 @@ export function useDiagramsStudio(token: string | null, projectId: string | null
   const [loadingMore, setLoadingMore] = useState(false);
   const [formatFilter, setFormatFilter] = useState<"" | DiagramFormat>("");
   const [selectedRecord, setSelectedRecord] = useState<DiagramRecord | null>(null);
-  const [draft, setDraft] = useState<DiagramDraftState>(EMPTY_DRAFT);
+  const [draft, setDraft] = useState<DiagramDraftState>(EMPTY_DIAGRAM_DRAFT);
   const [dirty, setDirty] = useState(false);
   const [conflictRecord, setConflictRecord] = useState<DiagramRecord | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
@@ -46,6 +44,14 @@ export function useDiagramsStudio(token: string | null, projectId: string | null
 
   const mountIdRef = useRef(0);
   if (mountIdRef.current === 0) mountIdRef.current = nextMountId++;
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const ownerKey = token && projectId ? `${token}\0${projectId}` : "";
   const ownerKeyRef = useRef(ownerKey);
@@ -80,6 +86,28 @@ export function useDiagramsStudio(token: string | null, projectId: string | null
     source: draft.source,
   });
 
+  const buildSyncTarget = useCallback(
+    (activeToken: string, activeProjectId: string): EditorSyncTarget => ({
+      token: activeToken,
+      projectId: activeProjectId,
+      formatFilterRef,
+      editRevisionRef,
+      dirtyRef,
+      draftBaseVersionRef,
+      draftChainIdRef,
+      selectedRecordRef,
+      activeSelectionRef,
+      setDiagrams,
+      setSelectedRecord,
+      setDraft,
+      setDirty,
+      setConflictRecord,
+      setErrorMessage,
+      setStatusMessage,
+    }),
+    [],
+  );
+
   const updateDraft = useCallback((patch: Partial<DiagramDraftState>) => {
     editRevisionRef.current += 1;
     dirtyRef.current = true;
@@ -90,43 +118,28 @@ export function useDiagramsStudio(token: string | null, projectId: string | null
 
   const applyDiagramToEditor = useCallback(
     (record: DiagramRecord | null) => {
-      selectedRecordRef.current = record;
-      activeSelectionRef.current = {
-        ownerKey: ownerKeyRef.current,
-        diagramId: record?.id ?? null,
-        seq: activeSelectionRef.current.seq + 1,
-      };
-      editRevisionRef.current += 1;
-      dirtyRef.current = false;
-      setSelectedRecord(record);
-
-      const pending =
-        record && token && projectId ? getInFlightDiagramSave(token, projectId, record.id) : null;
-      if (record && pending && pending.baseVersion >= record.version) {
-        // Reopening a diagram with an in-flight save from this client inherits its edit chain
-        // and hydrates its submitted draft so subsequent edits never overwrite confirmed fields.
-        draftChainIdRef.current = pending.chainId;
-        draftBaseVersionRef.current = pending.baseVersion;
-        setDraft({ ...pending.draft });
-      } else {
-        draftChainIdRef.current = nextDiagramEditChainId();
-        draftBaseVersionRef.current = record?.version ?? null;
-        setDraft(
-          record
-            ? {
-                title: record.title,
-                format: record.format,
-                description: record.description,
-                source: record.source,
-              }
-            : EMPTY_DRAFT,
-        );
-      }
-
-      setDirty(false);
-      setConflictRecord(null);
-      setStatusMessage(null);
-      setErrorMessage(null);
+      hydrateEditorForSelection(
+        {
+          token,
+          projectId,
+          ownerKey: ownerKeyRef.current,
+          formatFilterRef,
+          editRevisionRef,
+          dirtyRef,
+          draftBaseVersionRef,
+          draftChainIdRef,
+          selectedRecordRef,
+          activeSelectionRef,
+          setDiagrams,
+          setSelectedRecord,
+          setDraft,
+          setDirty,
+          setConflictRecord,
+          setErrorMessage,
+          setStatusMessage,
+        },
+        record,
+      );
     },
     [projectId, token],
   );
@@ -141,11 +154,12 @@ export function useDiagramsStudio(token: string | null, projectId: string | null
       filterChanged: boolean,
     ) => {
       const isRequestCurrent = () =>
+        mountedRef.current &&
         ownerKeyRef.current === expectedOwner &&
         listSeqRef.current === seq &&
         mutationGenRef.current === startGen;
 
-      if (!isRequestCurrent()) return;
+      if (!isRequestCurrent() || !token || !projectId) return;
 
       const currentSel = selectedRecordRef.current;
       if (!currentSel) {
@@ -153,28 +167,10 @@ export function useDiagramsStudio(token: string | null, projectId: string | null
         return;
       }
 
-      const hasPendingSaveCovering = (version: number): boolean => {
-        if (!token || !projectId) return false;
-        const pending = getInFlightDiagramSave(token, projectId, currentSel.id);
-        return Boolean(pending && pending.baseVersion >= version);
-      };
-
+      const syncTarget = buildSyncTarget(token, projectId);
       const matched = pageItems.find((d) => d.id === currentSel.id);
       if (matched) {
-        const currentVersion = selectedRecordRef.current?.version ?? 0;
-        if (matched.version >= currentVersion) {
-          selectedRecordRef.current = matched;
-          setSelectedRecord(matched);
-          if (!dirtyRef.current && !hasPendingSaveCovering(matched.version)) {
-            draftBaseVersionRef.current = matched.version;
-            setDraft({
-              title: matched.title,
-              format: matched.format,
-              description: matched.description,
-              source: matched.source,
-            });
-          }
-        }
+        syncCleanEditorFromRecord(syncTarget, matched);
         return;
       }
 
@@ -200,20 +196,7 @@ export function useDiagramsStudio(token: string | null, projectId: string | null
           ) {
             return;
           }
-          const currentVersion = selectedRecordRef.current?.version ?? 0;
-          if (latest.version < currentVersion) return;
-
-          selectedRecordRef.current = latest;
-          setSelectedRecord(latest);
-          if (!dirtyRef.current && !hasPendingSaveCovering(latest.version)) {
-            draftBaseVersionRef.current = latest.version;
-            setDraft({
-              title: latest.title,
-              format: latest.format,
-              description: latest.description,
-              source: latest.source,
-            });
-          }
+          syncCleanEditorFromRecord(syncTarget, latest);
         } catch (err) {
           if (
             err instanceof DiagramsApiError &&
@@ -231,7 +214,7 @@ export function useDiagramsStudio(token: string | null, projectId: string | null
 
       applyDiagramToEditor(pageItems[0] ?? null);
     },
-    [applyDiagramToEditor, client, projectId, token],
+    [applyDiagramToEditor, buildSyncTarget, client, projectId, token],
   );
 
   const fetchDiagrams = useCallback(
@@ -251,6 +234,7 @@ export function useDiagramsStudio(token: string | null, projectId: string | null
         format: effectiveFilter || undefined,
       });
       if (
+        !mountedRef.current ||
         ownerKeyRef.current !== expectedOwner ||
         listSeqRef.current !== seq ||
         mutationGenRef.current !== startGen
@@ -288,6 +272,7 @@ export function useDiagramsStudio(token: string | null, projectId: string | null
         format: formatFilterRef.current || undefined,
       });
       if (
+        !mountedRef.current ||
         ownerKeyRef.current !== expectedOwner ||
         listSeqRef.current !== seq ||
         mutationGenRef.current !== startGen
@@ -307,11 +292,11 @@ export function useDiagramsStudio(token: string | null, projectId: string | null
         false,
       );
     } catch (err) {
-      if (ownerKeyRef.current === expectedOwner) {
+      if (mountedRef.current && ownerKeyRef.current === expectedOwner) {
         setErrorMessage(err instanceof Error ? err.message : "Failed to load more diagrams");
       }
     } finally {
-      if (ownerKeyRef.current === expectedOwner) setLoadingMore(false);
+      if (mountedRef.current && ownerKeyRef.current === expectedOwner) setLoadingMore(false);
     }
   }, [client, hasMore, loadingMore, projectId, reconcileSelectionWithPage, token]);
 
@@ -333,7 +318,7 @@ export function useDiagramsStudio(token: string | null, projectId: string | null
     setHasMore(false);
     setLoadingMore(false);
     setSelectedRecord(null);
-    setDraft(EMPTY_DRAFT);
+    setDraft(EMPTY_DIAGRAM_DRAFT);
     setDirty(false);
     setConflictRecord(null);
     setErrorMessage(null);
@@ -342,17 +327,40 @@ export function useDiagramsStudio(token: string | null, projectId: string | null
     if (!token || !projectId) return;
     const expectedOwner = `${token}\0${projectId}`;
     void fetchDiagrams().catch((err) => {
-      if (ownerKeyRef.current === expectedOwner) {
+      if (mountedRef.current && ownerKeyRef.current === expectedOwner) {
         setErrorMessage(err instanceof Error ? err.message : "Failed to load diagrams");
       }
     });
 
-    return subscribeDiagramsMutationSettled(token, projectId, (originMountId) => {
-      if (originMountId !== mountIdRef.current) {
-        void fetchDiagrams().catch(() => {});
+    return subscribeDiagramsMutationSettled(token, projectId, (event) => {
+      if (
+        !mountedRef.current ||
+        event.originMountId === mountIdRef.current ||
+        ownerKeyRef.current !== expectedOwner
+      ) {
+        return false;
       }
+      const syncTarget = buildSyncTarget(token, projectId);
+      if (event.kind === "save_succeeded") {
+        mutationGenRef.current += 1;
+        return applySaveSucceededToEditor(syncTarget, {
+          updated: event.updated,
+          chainId: event.chainId,
+        });
+      }
+      if (event.kind === "save_failed") {
+        return applySaveFailedToEditor(syncTarget, {
+          diagramId: event.diagramId,
+          chainId: event.chainId,
+          isConflict: event.isConflict,
+          message: event.message,
+          current: event.current,
+        });
+      }
+      void fetchDiagrams().catch(() => {});
+      return true;
     });
-  }, [fetchDiagrams, ownerKey, projectId, token]);
+  }, [buildSyncTarget, fetchDiagrams, ownerKey, projectId, token]);
 
   const mutations = useDiagramsMutations({
     token,
@@ -361,6 +369,7 @@ export function useDiagramsStudio(token: string | null, projectId: string | null
     draft,
     client,
     mountId: mountIdRef.current,
+    mountedRef,
     ownerKeyRef,
     formatFilterRef,
     mutationGenRef,
@@ -400,7 +409,7 @@ export function useDiagramsStudio(token: string | null, projectId: string | null
     if (token && projectId) {
       clearSelfSavedVersionTransitions(token, projectId, latest.id);
     }
-    setDiagrams((prev) => prev.map((d) => (d.id === latest.id ? latest : d)));
+    setDiagrams((prev) => mergeDiagramMonotonic(prev, latest, formatFilterRef.current));
     applyDiagramToEditor(latest);
   };
 

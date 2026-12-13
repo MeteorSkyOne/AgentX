@@ -1,18 +1,60 @@
-import type { DiagramFormat } from "../schema.ts";
+import type { DiagramFormat, DiagramRecord } from "../schema.ts";
 
-type SettlementListener = (originMountId: number, updatedDiagramId?: string) => void;
+export interface DiagramDraftSnapshot {
+  title: string;
+  format: DiagramFormat;
+  description: string;
+  source: string;
+}
 
 export interface InFlightDiagramSave {
   opId: number;
   chainId: number;
   baseVersion: number;
-  draft: {
-    title: string;
-    format: DiagramFormat;
-    description: string;
-    source: string;
-  };
+  draft: DiagramDraftSnapshot;
 }
+
+export interface PendingFailedDiagramSave {
+  opId: number;
+  chainId: number;
+  baseVersion: number;
+  draft: DiagramDraftSnapshot;
+  isConflict: boolean;
+  message: string;
+  current?: DiagramRecord;
+}
+
+export type DiagramsMutationEvent =
+  | {
+      kind: "created";
+      originMountId: number;
+      diagram: DiagramRecord;
+    }
+  | {
+      kind: "deleted";
+      originMountId: number;
+      diagramId: string;
+    }
+  | {
+      kind: "save_succeeded";
+      originMountId: number;
+      diagramId: string;
+      chainId: number;
+      opId: number;
+      updated: DiagramRecord;
+    }
+  | {
+      kind: "save_failed";
+      originMountId: number;
+      diagramId: string;
+      chainId: number;
+      opId: number;
+      isConflict: boolean;
+      message: string;
+      current?: DiagramRecord;
+    };
+
+type SettlementListener = (event: DiagramsMutationEvent) => boolean | undefined;
 
 const MAX_TRANSITIONS_PER_CHAIN = 64;
 const MAX_TRANSITION_HOPS = 64;
@@ -21,6 +63,7 @@ const writeQueues = new Map<string, Promise<unknown>>();
 const settlementListeners = new Map<string, Set<SettlementListener>>();
 const selfSavedTransitions = new Map<string, Map<number, number>>();
 const inFlightSaves = new Map<string, InFlightDiagramSave>();
+const pendingFailedSaves = new Map<string, PendingFailedDiagramSave>();
 let activeAuthToken: string | null = null;
 let editChainCounter = 1;
 let saveOpCounter = 1;
@@ -57,6 +100,7 @@ export function syncDiagramsAuthScope(token: string | null): void {
   settlementListeners.clear();
   selfSavedTransitions.clear();
   inFlightSaves.clear();
+  pendingFailedSaves.clear();
 }
 
 export function resetDiagramsWebState(): void {
@@ -65,6 +109,7 @@ export function resetDiagramsWebState(): void {
   settlementListeners.clear();
   selfSavedTransitions.clear();
   inFlightSaves.clear();
+  pendingFailedSaves.clear();
 }
 
 export function setInFlightDiagramSave(
@@ -73,7 +118,9 @@ export function setInFlightDiagramSave(
   diagramId: string,
   save: InFlightDiagramSave,
 ): void {
-  inFlightSaves.set(writeQueueKey(token, projectId, diagramId), {
+  const key = writeQueueKey(token, projectId, diagramId);
+  pendingFailedSaves.delete(key);
+  inFlightSaves.set(key, {
     ...save,
     draft: { ...save.draft },
   });
@@ -98,6 +145,39 @@ export function clearInFlightDiagramSaveIfOp(
   if (current?.opId === opId) {
     inFlightSaves.delete(key);
   }
+}
+
+export function setPendingFailedDiagramSave(
+  token: string,
+  projectId: string,
+  diagramId: string,
+  failure: PendingFailedDiagramSave,
+): void {
+  pendingFailedSaves.set(writeQueueKey(token, projectId, diagramId), {
+    ...failure,
+    draft: { ...failure.draft },
+  });
+}
+
+export function takePendingFailedDiagramSave(
+  token: string,
+  projectId: string,
+  diagramId: string,
+): PendingFailedDiagramSave | undefined {
+  const key = writeQueueKey(token, projectId, diagramId);
+  const entry = pendingFailedSaves.get(key);
+  if (entry) {
+    pendingFailedSaves.delete(key);
+  }
+  return entry;
+}
+
+export function clearPendingFailedDiagramSave(
+  token: string,
+  projectId: string,
+  diagramId: string,
+): void {
+  pendingFailedSaves.delete(writeQueueKey(token, projectId, diagramId));
 }
 
 /**
@@ -160,6 +240,7 @@ export function clearSelfSavedVersionTransitions(
 ): void {
   const baseKey = writeQueueKey(token, projectId, diagramId);
   inFlightSaves.delete(baseKey);
+  pendingFailedSaves.delete(baseKey);
   const prefix = `${baseKey}\0`;
   for (const key of Array.from(selfSavedTransitions.keys())) {
     if (key.startsWith(prefix)) {
@@ -208,19 +289,26 @@ export function subscribeDiagramsMutationSettled(
   };
 }
 
+/**
+ * Broadcasts a typed mutation settlement event to all mounted studio instances in the same
+ * `(token, projectId)` scope. Returns `true` if at least one listener actively handled it.
+ */
 export function notifyDiagramsMutationSettled(
   token: string,
   projectId: string,
-  originMountId: number,
-  updatedDiagramId?: string,
-): void {
+  event: DiagramsMutationEvent,
+): boolean {
   const bucket = settlementListeners.get(projectScopeKey(token, projectId));
-  if (!bucket) return;
+  if (!bucket) return false;
+  let handled = false;
   for (const listener of Array.from(bucket)) {
     try {
-      listener(originMountId, updatedDiagramId);
+      if (listener(event) === true) {
+        handled = true;
+      }
     } catch {
       // isolate listener errors
     }
   }
+  return handled;
 }

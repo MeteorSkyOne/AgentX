@@ -3,7 +3,14 @@ import { useCallback, useState } from "react";
 import type { CreateDiagramInput, DiagramFormat, DiagramRecord } from "../schema.ts";
 import { DiagramsApiError, type DiagramsClient } from "./client.ts";
 import {
+  applySaveFailedToEditor,
+  applySaveSucceededToEditor,
+  type EditorSyncTarget,
+  mergeDiagramMonotonic,
+} from "./editor-sync.ts";
+import {
   clearInFlightDiagramSaveIfOp,
+  clearPendingFailedDiagramSave,
   clearSelfSavedVersionTransitions,
   enqueueDiagramWrite,
   getInFlightDiagramSave,
@@ -12,6 +19,7 @@ import {
   recordSelfSavedVersionTransition,
   resolveExpectedVersionFromBase,
   setInFlightDiagramSave,
+  setPendingFailedDiagramSave,
 } from "./queue.ts";
 import type { DiagramDraftState } from "./useDiagramsStudio.ts";
 
@@ -22,6 +30,7 @@ export interface DiagramsMutationDeps {
   draft: DiagramDraftState;
   client: DiagramsClient;
   mountId: number;
+  mountedRef: MutableRefObject<boolean>;
   ownerKeyRef: MutableRefObject<string>;
   formatFilterRef: MutableRefObject<"" | DiagramFormat>;
   mutationGenRef: MutableRefObject<number>;
@@ -58,6 +67,7 @@ export function useDiagramsMutations(deps: DiagramsMutationDeps) {
     draft,
     client,
     mountId,
+    mountedRef,
     ownerKeyRef,
     formatFilterRef,
     mutationGenRef,
@@ -79,6 +89,28 @@ export function useDiagramsMutations(deps: DiagramsMutationDeps) {
     fetchDiagrams,
   } = deps;
 
+  const isSameLiveMount = (expectedOwner: string): boolean =>
+    mountedRef.current && ownerKeyRef.current === expectedOwner;
+
+  const makeSyncTarget = (activeToken: string, activeProjectId: string): EditorSyncTarget => ({
+    token: activeToken,
+    projectId: activeProjectId,
+    formatFilterRef,
+    editRevisionRef,
+    dirtyRef,
+    draftBaseVersionRef,
+    draftChainIdRef,
+    selectedRecordRef,
+    activeSelectionRef,
+    setDiagrams,
+    setSelectedRecord,
+    setDraft,
+    setDirty,
+    setConflictRecord,
+    setErrorMessage,
+    setStatusMessage,
+  });
+
   const handleCreate = useCallback(
     async (input: CreateDiagramInput): Promise<boolean> => {
       if (!token || !projectId) return false;
@@ -96,7 +128,7 @@ export function useDiagramsMutations(deps: DiagramsMutationDeps) {
           client.createDiagram(projectId, input),
         );
       } catch (err) {
-        if (ownerKeyRef.current === expectedOwner) {
+        if (mountedRef.current && ownerKeyRef.current === expectedOwner) {
           setErrorMessage(
             `Create diagram failed: ${err instanceof Error ? err.message : String(err)}`,
           );
@@ -105,15 +137,19 @@ export function useDiagramsMutations(deps: DiagramsMutationDeps) {
         return false;
       }
 
-      if (ownerKeyRef.current === expectedOwner) mutationGenRef.current += 1;
-      notifyDiagramsMutationSettled(token, projectId, mountId, created.id);
+      if (mountedRef.current && ownerKeyRef.current === expectedOwner) mutationGenRef.current += 1;
+      notifyDiagramsMutationSettled(token, projectId, {
+        kind: "created",
+        originMountId: mountId,
+        diagram: created,
+      });
 
-      if (ownerKeyRef.current === expectedOwner) {
+      if (mountedRef.current && ownerKeyRef.current === expectedOwner) {
         setCreating(false);
         const matchesFilter =
           !formatFilterRef.current || formatFilterRef.current === created.format;
         if (matchesFilter) {
-          setDiagrams((prev) => [created, ...prev.filter((d) => d.id !== created.id)]);
+          setDiagrams((prev) => mergeDiagramMonotonic(prev, created, formatFilterRef.current));
           setTotalCount((c) => c + 1);
           const canAutoSelect =
             activeSelectionRef.current.seq === submittedSelSeq &&
@@ -128,9 +164,11 @@ export function useDiagramsMutations(deps: DiagramsMutationDeps) {
       }
 
       try {
-        await fetchDiagrams();
+        if (mountedRef.current && ownerKeyRef.current === expectedOwner) {
+          await fetchDiagrams();
+        }
       } catch (err) {
-        if (ownerKeyRef.current === expectedOwner) {
+        if (mountedRef.current && ownerKeyRef.current === expectedOwner) {
           setErrorMessage(
             `Created "${created.title}", but refreshing list failed: ${err instanceof Error ? err.message : String(err)}`,
           );
@@ -147,6 +185,7 @@ export function useDiagramsMutations(deps: DiagramsMutationDeps) {
       fetchDiagrams,
       formatFilterRef,
       mountId,
+      mountedRef,
       mutationGenRef,
       ownerKeyRef,
       projectId,
@@ -209,29 +248,56 @@ export function useDiagramsMutations(deps: DiagramsMutationDeps) {
       });
     } catch (err) {
       clearInFlightDiagramSaveIfOp(token, projectId, targetId, opId);
-      if (ownerKeyRef.current === expectedOwner) {
+      const isConflict =
+        err instanceof DiagramsApiError && err.status === 409 && Boolean(err.current);
+      const current = isConflict && err instanceof DiagramsApiError ? err.current : undefined;
+      const message = err instanceof Error ? err.message : String(err);
+
+      const sameLive = isSameLiveMount(expectedOwner);
+      if (sameLive) {
         setSavingCount((c) => Math.max(0, c - 1));
-        if (activeSelectionRef.current.diagramId === targetId) {
-          if (draftChainIdRef.current === capturedChainId && !dirtyRef.current) {
-            dirtyRef.current = true;
-            setDirty(true);
-          }
-          if (err instanceof DiagramsApiError && err.status === 409 && err.current) {
-            setConflictRecord(err.current);
-          }
-        }
-        if (err instanceof DiagramsApiError && err.status === 409 && err.current) {
-          setErrorMessage(`Save conflict: ${err.message}`);
-        } else {
-          setErrorMessage(
-            `Save diagram failed: ${err instanceof Error ? err.message : String(err)}`,
-          );
-        }
+        applySaveFailedToEditor(makeSyncTarget(token, projectId), {
+          diagramId: targetId,
+          chainId: capturedChainId,
+          isConflict,
+          message,
+          current,
+          showBannerEvenIfDifferentDiagram: true,
+        });
+      }
+
+      const handledByOtherMount = notifyDiagramsMutationSettled(token, projectId, {
+        kind: "save_failed",
+        originMountId: mountId,
+        diagramId: targetId,
+        chainId: capturedChainId,
+        opId,
+        isConflict,
+        message,
+        current,
+      });
+
+      if (
+        !sameLive &&
+        !handledByOtherMount &&
+        capturedBaseVersion !== null &&
+        !getInFlightDiagramSave(token, projectId, targetId)
+      ) {
+        setPendingFailedDiagramSave(token, projectId, targetId, {
+          opId,
+          chainId: capturedChainId,
+          baseVersion: capturedBaseVersion,
+          draft: patch,
+          isConflict,
+          message,
+          current,
+        });
       }
       return;
     }
 
     clearInFlightDiagramSaveIfOp(token, projectId, targetId, opId);
+    clearPendingFailedDiagramSave(token, projectId, targetId);
     if (sentExpectedVersion !== undefined) {
       recordSelfSavedVersionTransition(
         token,
@@ -242,64 +308,27 @@ export function useDiagramsMutations(deps: DiagramsMutationDeps) {
         updated.version,
       );
     }
-    if (ownerKeyRef.current === expectedOwner) mutationGenRef.current += 1;
-    notifyDiagramsMutationSettled(token, projectId, mountId, targetId);
 
-    if (ownerKeyRef.current === expectedOwner) {
+    const sameLive = isSameLiveMount(expectedOwner);
+    if (sameLive) mutationGenRef.current += 1;
+
+    notifyDiagramsMutationSettled(token, projectId, {
+      kind: "save_succeeded",
+      originMountId: mountId,
+      diagramId: targetId,
+      chainId: capturedChainId,
+      opId,
+      updated,
+    });
+
+    if (sameLive) {
       setSavingCount((c) => Math.max(0, c - 1));
-      setDiagrams((prev) => {
-        const exists = prev.some((d) => d.id === updated.id);
-        if (exists) return prev.map((d) => (d.id === updated.id ? updated : d));
-        const matchesFilter =
-          !formatFilterRef.current || formatFilterRef.current === updated.format;
-        return matchesFilter ? [updated, ...prev] : prev;
+      applySaveSucceededToEditor(makeSyncTarget(token, projectId), {
+        updated,
+        chainId: capturedChainId,
+        submittedSelSeq,
+        submittedEditRev,
       });
-
-      if (activeSelectionRef.current.diagramId === targetId) {
-        const isMonotonic = updated.version >= (selectedRecordRef.current?.version ?? 0);
-        if (isMonotonic) {
-          selectedRecordRef.current = updated;
-          setSelectedRecord(updated);
-        }
-
-        const sameSelection = activeSelectionRef.current.seq === submittedSelSeq;
-        const sameChain = draftChainIdRef.current === capturedChainId;
-        if (sameSelection) {
-          if (isMonotonic) draftBaseVersionRef.current = updated.version;
-          if (editRevisionRef.current === submittedEditRev) {
-            dirtyRef.current = false;
-            setDirty(false);
-            setConflictRecord(null);
-            setStatusMessage(`Saved "${updated.title}" (v${updated.version})`);
-          }
-        } else if (sameChain) {
-          if (isMonotonic) {
-            draftBaseVersionRef.current = Math.max(
-              draftBaseVersionRef.current ?? 0,
-              updated.version,
-            );
-          }
-          if (!dirtyRef.current && !getInFlightDiagramSave(token, projectId, targetId)) {
-            setDraft({
-              title: updated.title,
-              format: updated.format,
-              description: updated.description,
-              source: updated.source,
-            });
-            setConflictRecord(null);
-            setStatusMessage(`Saved "${updated.title}" (v${updated.version})`);
-          }
-        } else if (!dirtyRef.current && isMonotonic) {
-          draftBaseVersionRef.current = updated.version;
-          setDraft({
-            title: updated.title,
-            format: updated.format,
-            description: updated.description,
-            source: updated.source,
-          });
-          setConflictRecord(null);
-        }
-      }
     }
   };
 
@@ -313,7 +342,7 @@ export function useDiagramsMutations(deps: DiagramsMutationDeps) {
     try {
       await enqueueDiagramWrite(token, projectId, targetId, () => client.deleteDiagram(targetId));
     } catch (err) {
-      if (ownerKeyRef.current === expectedOwner) {
+      if (isSameLiveMount(expectedOwner)) {
         setErrorMessage(
           `Delete diagram failed: ${err instanceof Error ? err.message : String(err)}`,
         );
@@ -322,19 +351,32 @@ export function useDiagramsMutations(deps: DiagramsMutationDeps) {
     }
 
     clearSelfSavedVersionTransitions(token, projectId, targetId);
-    if (ownerKeyRef.current === expectedOwner) mutationGenRef.current += 1;
-    notifyDiagramsMutationSettled(token, projectId, mountId, targetId);
+    if (isSameLiveMount(expectedOwner)) mutationGenRef.current += 1;
+    notifyDiagramsMutationSettled(token, projectId, {
+      kind: "deleted",
+      originMountId: mountId,
+      diagramId: targetId,
+    });
 
-    if (ownerKeyRef.current === expectedOwner) {
-      setDiagrams((prev) => {
-        const remaining = prev.filter((d) => d.id !== targetId);
-        if (activeSelectionRef.current.diagramId === targetId) {
-          applyDiagramToEditor(remaining[0] ?? null);
-        }
-        return remaining;
-      });
+    if (isSameLiveMount(expectedOwner)) {
       setTotalCount((c) => Math.max(0, c - 1));
+      setDiagrams((prev) => prev.filter((d) => d.id !== targetId));
+      if (activeSelectionRef.current.diagramId === targetId) {
+        applyDiagramToEditor(null);
+      }
       setStatusMessage("Diagram deleted");
+    }
+
+    try {
+      if (isSameLiveMount(expectedOwner)) {
+        await fetchDiagrams();
+      }
+    } catch (err) {
+      if (isSameLiveMount(expectedOwner)) {
+        setErrorMessage(
+          `Deleted diagram, but refreshing list failed: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
     }
   };
 
