@@ -5,10 +5,15 @@ import { Hono } from "hono";
 import { DIAGRAMS_PLUGIN_ID, type DiagramRecord, MAX_DIAGRAMS_PER_PROJECT } from "../src/schema.ts";
 import { createDiagramsPlugin } from "../src/server/index.ts";
 import {
+  clearInFlightDiagramSaveIfOp,
   clearSelfSavedVersionTransitions,
+  getInFlightDiagramSave,
+  nextDiagramEditChainId,
+  nextDiagramSaveOpId,
   recordSelfSavedVersionTransition,
   resetDiagramsWebState,
   resolveExpectedVersionFromBase,
+  setInFlightDiagramSave,
   syncDiagramsAuthScope,
 } from "../src/web/queue.ts";
 
@@ -342,30 +347,56 @@ describe("@agentx/plugin-diagrams isolated host tests (North Star #1 TDD)", () =
     await host.close();
   });
 
-  test("P1 #1 (R1): self-save transition chain only advances confirmed own saves and never masks external version bumps", () => {
+  test("P1 #1 (R1) & P1 #2 (R3): self-save transition chain is strictly scoped to editChainId and tracks in-flight saves per opId", () => {
     resetDiagramsWebState();
     syncDiagramsAuthScope("tok_a");
 
-    // No own saves yet -> baseVersion 1 stays 1 (external bump to v2 triggers 409!)
-    expect(resolveExpectedVersionFromBase("tok_a", "prj_a", "dgm_1", 1)).toBe(1);
+    const chain1 = nextDiagramEditChainId();
+    const chain2 = nextDiagramEditChainId();
 
-    // Confirm own consecutive saves 1 -> 2 -> 3
-    recordSelfSavedVersionTransition("tok_a", "prj_a", "dgm_1", 1, 2);
-    expect(resolveExpectedVersionFromBase("tok_a", "prj_a", "dgm_1", 1)).toBe(2);
-    recordSelfSavedVersionTransition("tok_a", "prj_a", "dgm_1", 2, 3);
-    expect(resolveExpectedVersionFromBase("tok_a", "prj_a", "dgm_1", 1)).toBe(3);
+    // No own saves yet -> baseVersion 1 stays 1 (external bump to v2 triggers 409!)
+    expect(resolveExpectedVersionFromBase("tok_a", "prj_a", "dgm_1", chain1, 1)).toBe(1);
+
+    // Confirm own consecutive saves 1 -> 2 -> 3 on chain1
+    recordSelfSavedVersionTransition("tok_a", "prj_a", "dgm_1", chain1, 1, 2);
+    expect(resolveExpectedVersionFromBase("tok_a", "prj_a", "dgm_1", chain1, 1)).toBe(2);
+    recordSelfSavedVersionTransition("tok_a", "prj_a", "dgm_1", chain1, 2, 3);
+    expect(resolveExpectedVersionFromBase("tok_a", "prj_a", "dgm_1", chain1, 1)).toBe(3);
+
+    // Unrelated edit chain (e.g. stale snapshot or reopened diagram) MUST NOT inherit chain1's 1 -> 2 -> 3!
+    expect(resolveExpectedVersionFromBase("tok_a", "prj_a", "dgm_1", chain2, 1)).toBe(1);
 
     // If external client bumped 3 -> 4 (no transition from 3), expected version stays 3 -> 409!
-    expect(resolveExpectedVersionFromBase("tok_a", "prj_a", "dgm_1", 1)).toBe(3);
+    expect(resolveExpectedVersionFromBase("tok_a", "prj_a", "dgm_1", chain1, 1)).toBe(3);
+
+    // In-flight save tracking only clears when opId matches the latest registered save
+    const op1 = nextDiagramSaveOpId();
+    const op2 = nextDiagramSaveOpId();
+    setInFlightDiagramSave("tok_a", "prj_a", "dgm_1", {
+      opId: op1,
+      chainId: chain1,
+      baseVersion: 1,
+      draft: { title: "A", format: "mermaid", description: "", source: "graph LR\nA-->B" },
+    });
+    setInFlightDiagramSave("tok_a", "prj_a", "dgm_1", {
+      opId: op2,
+      chainId: chain1,
+      baseVersion: 1,
+      draft: { title: "A2", format: "mermaid", description: "", source: "graph LR\nA-->C" },
+    });
+    clearInFlightDiagramSaveIfOp("tok_a", "prj_a", "dgm_1", op1);
+    expect(getInFlightDiagramSave("tok_a", "prj_a", "dgm_1")?.opId).toBe(op2);
+    clearInFlightDiagramSaveIfOp("tok_a", "prj_a", "dgm_1", op2);
+    expect(getInFlightDiagramSave("tok_a", "prj_a", "dgm_1")).toBeUndefined();
 
     // Clear transitions on reload latest or delete
     clearSelfSavedVersionTransitions("tok_a", "prj_a", "dgm_1");
-    expect(resolveExpectedVersionFromBase("tok_a", "prj_a", "dgm_1", 1)).toBe(1);
+    expect(resolveExpectedVersionFromBase("tok_a", "prj_a", "dgm_1", chain1, 1)).toBe(1);
 
     // Auth scope switch wipes transitions
-    recordSelfSavedVersionTransition("tok_a", "prj_a", "dgm_1", 1, 2);
+    recordSelfSavedVersionTransition("tok_a", "prj_a", "dgm_1", chain1, 1, 2);
     syncDiagramsAuthScope("tok_b");
-    expect(resolveExpectedVersionFromBase("tok_a", "prj_a", "dgm_1", 1)).toBe(1);
+    expect(resolveExpectedVersionFromBase("tok_a", "prj_a", "dgm_1", chain1, 1)).toBe(1);
     resetDiagramsWebState();
   });
 });

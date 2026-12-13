@@ -1,12 +1,29 @@
+import type { DiagramFormat } from "../schema.ts";
+
 type SettlementListener = (originMountId: number, updatedDiagramId?: string) => void;
 
-const MAX_TRANSITIONS_PER_DIAGRAM = 64;
+export interface InFlightDiagramSave {
+  opId: number;
+  chainId: number;
+  baseVersion: number;
+  draft: {
+    title: string;
+    format: DiagramFormat;
+    description: string;
+    source: string;
+  };
+}
+
+const MAX_TRANSITIONS_PER_CHAIN = 64;
 const MAX_TRANSITION_HOPS = 64;
 
 const writeQueues = new Map<string, Promise<unknown>>();
 const settlementListeners = new Map<string, Set<SettlementListener>>();
 const selfSavedTransitions = new Map<string, Map<number, number>>();
+const inFlightSaves = new Map<string, InFlightDiagramSave>();
 let activeAuthToken: string | null = null;
+let editChainCounter = 1;
+let saveOpCounter = 1;
 
 function projectScopeKey(token: string, projectId: string): string {
   return `${token}\0${projectId}`;
@@ -16,12 +33,30 @@ function writeQueueKey(token: string, projectId: string, targetId: string): stri
   return `${token}\0${projectId}\0${targetId}`;
 }
 
+function chainTransitionKey(
+  token: string,
+  projectId: string,
+  diagramId: string,
+  chainId: number,
+): string {
+  return `${token}\0${projectId}\0${diagramId}\0${chainId}`;
+}
+
+export function nextDiagramEditChainId(): number {
+  return editChainCounter++;
+}
+
+export function nextDiagramSaveOpId(): number {
+  return saveOpCounter++;
+}
+
 export function syncDiagramsAuthScope(token: string | null): void {
   if (token === activeAuthToken) return;
   activeAuthToken = token;
   writeQueues.clear();
   settlementListeners.clear();
   selfSavedTransitions.clear();
+  inFlightSaves.clear();
 }
 
 export function resetDiagramsWebState(): void {
@@ -29,22 +64,57 @@ export function resetDiagramsWebState(): void {
   writeQueues.clear();
   settlementListeners.clear();
   selfSavedTransitions.clear();
+  inFlightSaves.clear();
+}
+
+export function setInFlightDiagramSave(
+  token: string,
+  projectId: string,
+  diagramId: string,
+  save: InFlightDiagramSave,
+): void {
+  inFlightSaves.set(writeQueueKey(token, projectId, diagramId), {
+    ...save,
+    draft: { ...save.draft },
+  });
+}
+
+export function getInFlightDiagramSave(
+  token: string,
+  projectId: string,
+  diagramId: string,
+): InFlightDiagramSave | undefined {
+  return inFlightSaves.get(writeQueueKey(token, projectId, diagramId));
+}
+
+export function clearInFlightDiagramSaveIfOp(
+  token: string,
+  projectId: string,
+  diagramId: string,
+  opId: number,
+): void {
+  const key = writeQueueKey(token, projectId, diagramId);
+  const current = inFlightSaves.get(key);
+  if (current?.opId === opId) {
+    inFlightSaves.delete(key);
+  }
 }
 
 /**
- * Records a version transition confirmed by THIS client's own successful PATCH.
- * List refreshes (GET) MUST NEVER call this, so external edits always trigger
- * 409 version_conflict against a dirty local draft's base version.
+ * Records a version transition confirmed by THIS client's own successful PATCH,
+ * strictly scoped to `chainId` so unrelated/stale snapshots on another edit chain
+ * can never advance their expectedVersion and silently overwrite confirmed saves.
  */
 export function recordSelfSavedVersionTransition(
   token: string,
   projectId: string,
   diagramId: string,
+  chainId: number,
   fromVersion: number,
   toVersion: number,
 ): void {
   if (toVersion <= fromVersion) return;
-  const key = writeQueueKey(token, projectId, diagramId);
+  const key = chainTransitionKey(token, projectId, diagramId, chainId);
   let transitions = selfSavedTransitions.get(key);
   if (!transitions) {
     transitions = new Map();
@@ -52,7 +122,7 @@ export function recordSelfSavedVersionTransition(
   }
   transitions.delete(fromVersion);
   transitions.set(fromVersion, toVersion);
-  while (transitions.size > MAX_TRANSITIONS_PER_DIAGRAM) {
+  while (transitions.size > MAX_TRANSITIONS_PER_CHAIN) {
     const oldest = transitions.keys().next().value;
     if (oldest === undefined) break;
     transitions.delete(oldest);
@@ -60,17 +130,19 @@ export function recordSelfSavedVersionTransition(
 }
 
 /**
- * Advances a draft's baseVersion ONLY along confirmed self-save transitions
- * (e.g., queued consecutive saves or remounted edit queued behind our own
- * in-flight save). Unconfirmed or external server bumps are never followed.
+ * Advances a draft's baseVersion ONLY along confirmed self-save transitions belonging
+ * to the SAME `chainId`. External bumps or saves from other edit chains are never followed.
  */
 export function resolveExpectedVersionFromBase(
   token: string,
   projectId: string,
   diagramId: string,
+  chainId: number,
   baseVersion: number,
 ): number {
-  const transitions = selfSavedTransitions.get(writeQueueKey(token, projectId, diagramId));
+  const transitions = selfSavedTransitions.get(
+    chainTransitionKey(token, projectId, diagramId, chainId),
+  );
   if (!transitions) return baseVersion;
   let current = baseVersion;
   for (let hop = 0; hop < MAX_TRANSITION_HOPS; hop += 1) {
@@ -86,7 +158,14 @@ export function clearSelfSavedVersionTransitions(
   projectId: string,
   diagramId: string,
 ): void {
-  selfSavedTransitions.delete(writeQueueKey(token, projectId, diagramId));
+  const baseKey = writeQueueKey(token, projectId, diagramId);
+  inFlightSaves.delete(baseKey);
+  const prefix = `${baseKey}\0`;
+  for (const key of Array.from(selfSavedTransitions.keys())) {
+    if (key.startsWith(prefix)) {
+      selfSavedTransitions.delete(key);
+    }
+  }
 }
 
 export function enqueueDiagramWrite<T>(

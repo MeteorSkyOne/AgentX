@@ -3,11 +3,15 @@ import { useCallback, useState } from "react";
 import type { CreateDiagramInput, DiagramFormat, DiagramRecord } from "../schema.ts";
 import { DiagramsApiError, type DiagramsClient } from "./client.ts";
 import {
+  clearInFlightDiagramSaveIfOp,
   clearSelfSavedVersionTransitions,
   enqueueDiagramWrite,
+  getInFlightDiagramSave,
+  nextDiagramSaveOpId,
   notifyDiagramsMutationSettled,
   recordSelfSavedVersionTransition,
   resolveExpectedVersionFromBase,
+  setInFlightDiagramSave,
 } from "./queue.ts";
 import type { DiagramDraftState } from "./useDiagramsStudio.ts";
 
@@ -24,6 +28,7 @@ export interface DiagramsMutationDeps {
   editRevisionRef: MutableRefObject<number>;
   dirtyRef: MutableRefObject<boolean>;
   draftBaseVersionRef: MutableRefObject<number | null>;
+  draftChainIdRef: MutableRefObject<number>;
   selectedRecordRef: MutableRefObject<DiagramRecord | null>;
   activeSelectionRef: MutableRefObject<{
     ownerKey: string;
@@ -32,6 +37,7 @@ export interface DiagramsMutationDeps {
   }>;
   setDiagrams: Dispatch<SetStateAction<DiagramRecord[]>>;
   setSelectedRecord: Dispatch<SetStateAction<DiagramRecord | null>>;
+  setDraft: Dispatch<SetStateAction<DiagramDraftState>>;
   setTotalCount: Dispatch<SetStateAction<number>>;
   setDirty: Dispatch<SetStateAction<boolean>>;
   setConflictRecord: Dispatch<SetStateAction<DiagramRecord | null>>;
@@ -58,10 +64,12 @@ export function useDiagramsMutations(deps: DiagramsMutationDeps) {
     editRevisionRef,
     dirtyRef,
     draftBaseVersionRef,
+    draftChainIdRef,
     selectedRecordRef,
     activeSelectionRef,
     setDiagrams,
     setSelectedRecord,
+    setDraft,
     setTotalCount,
     setDirty,
     setConflictRecord,
@@ -157,6 +165,8 @@ export function useDiagramsMutations(deps: DiagramsMutationDeps) {
     const submittedSelSeq = activeSelectionRef.current.seq;
     const submittedEditRev = editRevisionRef.current;
     const capturedBaseVersion = draftBaseVersionRef.current;
+    const capturedChainId = draftChainIdRef.current;
+    const opId = nextDiagramSaveOpId();
     const patch = {
       title: draft.title.trim(),
       format: draft.format,
@@ -164,6 +174,15 @@ export function useDiagramsMutations(deps: DiagramsMutationDeps) {
       source: draft.source,
     };
     if (!patch.title || !patch.source.trim()) return;
+
+    if (capturedBaseVersion !== null) {
+      setInFlightDiagramSave(token, projectId, targetId, {
+        opId,
+        chainId: capturedChainId,
+        baseVersion: capturedBaseVersion,
+        draft: patch,
+      });
+    }
 
     setSavingCount((c) => c + 1);
     setErrorMessage(null);
@@ -175,7 +194,13 @@ export function useDiagramsMutations(deps: DiagramsMutationDeps) {
       updated = await enqueueDiagramWrite(token, projectId, targetId, () => {
         sentExpectedVersion =
           capturedBaseVersion !== null
-            ? resolveExpectedVersionFromBase(token, projectId, targetId, capturedBaseVersion)
+            ? resolveExpectedVersionFromBase(
+                token,
+                projectId,
+                targetId,
+                capturedChainId,
+                capturedBaseVersion,
+              )
             : undefined;
         return client.updateDiagram(targetId, {
           ...patch,
@@ -183,10 +208,19 @@ export function useDiagramsMutations(deps: DiagramsMutationDeps) {
         });
       });
     } catch (err) {
+      clearInFlightDiagramSaveIfOp(token, projectId, targetId, opId);
       if (ownerKeyRef.current === expectedOwner) {
         setSavingCount((c) => Math.max(0, c - 1));
+        if (activeSelectionRef.current.diagramId === targetId) {
+          if (draftChainIdRef.current === capturedChainId && !dirtyRef.current) {
+            dirtyRef.current = true;
+            setDirty(true);
+          }
+          if (err instanceof DiagramsApiError && err.status === 409 && err.current) {
+            setConflictRecord(err.current);
+          }
+        }
         if (err instanceof DiagramsApiError && err.status === 409 && err.current) {
-          if (activeSelectionRef.current.diagramId === targetId) setConflictRecord(err.current);
           setErrorMessage(`Save conflict: ${err.message}`);
         } else {
           setErrorMessage(
@@ -197,11 +231,13 @@ export function useDiagramsMutations(deps: DiagramsMutationDeps) {
       return;
     }
 
+    clearInFlightDiagramSaveIfOp(token, projectId, targetId, opId);
     if (sentExpectedVersion !== undefined) {
       recordSelfSavedVersionTransition(
         token,
         projectId,
         targetId,
+        capturedChainId,
         sentExpectedVersion,
         updated.version,
       );
@@ -218,18 +254,50 @@ export function useDiagramsMutations(deps: DiagramsMutationDeps) {
           !formatFilterRef.current || formatFilterRef.current === updated.format;
         return matchesFilter ? [updated, ...prev] : prev;
       });
-      if (
-        activeSelectionRef.current.seq === submittedSelSeq &&
-        activeSelectionRef.current.diagramId === targetId
-      ) {
-        selectedRecordRef.current = updated;
-        setSelectedRecord(updated);
-        draftBaseVersionRef.current = updated.version;
-        if (editRevisionRef.current === submittedEditRev) {
-          dirtyRef.current = false;
-          setDirty(false);
+
+      if (activeSelectionRef.current.diagramId === targetId) {
+        const isMonotonic = updated.version >= (selectedRecordRef.current?.version ?? 0);
+        if (isMonotonic) {
+          selectedRecordRef.current = updated;
+          setSelectedRecord(updated);
+        }
+
+        const sameSelection = activeSelectionRef.current.seq === submittedSelSeq;
+        const sameChain = draftChainIdRef.current === capturedChainId;
+        if (sameSelection) {
+          if (isMonotonic) draftBaseVersionRef.current = updated.version;
+          if (editRevisionRef.current === submittedEditRev) {
+            dirtyRef.current = false;
+            setDirty(false);
+            setConflictRecord(null);
+            setStatusMessage(`Saved "${updated.title}" (v${updated.version})`);
+          }
+        } else if (sameChain) {
+          if (isMonotonic) {
+            draftBaseVersionRef.current = Math.max(
+              draftBaseVersionRef.current ?? 0,
+              updated.version,
+            );
+          }
+          if (!dirtyRef.current && !getInFlightDiagramSave(token, projectId, targetId)) {
+            setDraft({
+              title: updated.title,
+              format: updated.format,
+              description: updated.description,
+              source: updated.source,
+            });
+            setConflictRecord(null);
+            setStatusMessage(`Saved "${updated.title}" (v${updated.version})`);
+          }
+        } else if (!dirtyRef.current && isMonotonic) {
+          draftBaseVersionRef.current = updated.version;
+          setDraft({
+            title: updated.title,
+            format: updated.format,
+            description: updated.description,
+            source: updated.source,
+          });
           setConflictRecord(null);
-          setStatusMessage(`Saved "${updated.title}" (v${updated.version})`);
         }
       }
     }

@@ -2508,6 +2508,86 @@ def main() -> None:
                 assert "Promoted Page2 Target" in page.get_by_test_id("diagrams-list").inner_text(), (
                     "R2 P2 #2: Externally promoted page-2 diagram was missed after Load more!"
                 )
+
+                # R3 P1 #1: Clean pagination-boundary Refresh spawns GET /diagrams/:id -> hold that v1 GET ->
+                # edit & save SAVE --> THIS (v2) -> release stale v1 GET -> rename title & save -> MUST keep SAVE --> THIS!
+                page.get_by_role("button", name="Refresh", exact=True).click()
+                page.wait_for_function(
+                    "() => document.querySelectorAll('[data-testid^=\"diagram-item-\"]').length >= 101",
+                    timeout=5000,
+                )
+                # Reset to 100-item window via remount
+                page.get_by_role("button", name="# alice-secret").click()
+                page.get_by_test_id("diagrams-view").wait_for(state="detached", timeout=5000)
+                page.get_by_role("button", name="Diagrams", exact=True).click()
+                page.wait_for_function(
+                    "() => document.querySelectorAll('[data-testid^=\"diagram-item-\"]').length === 100",
+                    timeout=5000,
+                )
+                r3_btn = page.locator('[data-testid^="diagram-item-"]').last
+                r3_id = (r3_btn.get_attribute("data-testid") or "").removeprefix("diagram-item-")
+                r3_btn.click()
+                page.evaluate(
+                    """
+                    () => {
+                      const origFetch = window.fetch.bind(window);
+                      window.__r3HoldNextGet = true;
+                      window.__r3ReleaseGet = null;
+                      window.__restoreR3Get = () => { window.fetch = origFetch; };
+                      window.fetch = async (input, init) => {
+                        const url = typeof input === 'string' ? input : input.url;
+                        const method = (init?.method || 'GET').toUpperCase();
+                        if (window.__r3HoldNextGet && method === 'GET' && url.includes('/api/plugins/diagrams/diagrams/')) {
+                          window.__r3HoldNextGet = false;
+                          const res = await origFetch(input, init);
+                          await new Promise((resolve) => { window.__r3ReleaseGet = resolve; });
+                          return res;
+                        }
+                        return origFetch(input, init);
+                      };
+                    }
+                    """
+                )
+                ext_push = api_req(
+                    base_url,
+                    f"/api/plugins/diagrams/projects/{project_id}/diagrams",
+                    alice_token,
+                    method="POST",
+                    body={
+                        "title": "R3 Push External",
+                        "format": "mermaid",
+                        "source": "flowchart LR\n  Push --> Out",
+                    },
+                )["diagram"]
+                filler_ids.append(ext_push["id"])
+                page.get_by_role("button", name="Refresh", exact=True).click()
+                page.wait_for_function("() => window.__r3ReleaseGet !== null", timeout=5000)
+
+                page.get_by_test_id("diagram-source-editor").fill("flowchart LR\n  SAVE --> THIS")
+                page.get_by_test_id("diagram-save-btn").click()
+                page.wait_for_function(
+                    "() => (document.querySelector('[data-testid=\"diagrams-status-banner\"]')?.textContent || '').includes('Saved')",
+                    timeout=5000,
+                )
+                page.evaluate("() => { window.__r3ReleaseGet(); window.__restoreR3Get(); }")
+                page.wait_for_timeout(150)
+                assert page.get_by_test_id("diagram-source-editor").input_value() == "flowchart LR\n  SAVE --> THIS", (
+                    "R3 P1 #1: Stale GET /diagrams/:id reverted confirmed SAVE --> THIS!"
+                )
+                page.get_by_label("Edit diagram title").fill("R3 Renamed After Stale Get")
+                page.get_by_test_id("diagram-save-btn").click()
+                page.wait_for_function(
+                    "() => (document.querySelector('[data-testid=\"diagrams-status-banner\"]')?.textContent || '').includes('R3 Renamed After Stale Get')",
+                    timeout=5000,
+                )
+                r3_final = api_req(
+                    base_url,
+                    f"/api/plugins/diagrams/diagrams/{r3_id}",
+                    alice_token,
+                )["diagram"]
+                assert "SAVE --> THIS" in r3_final["source"], (
+                    f"R3 P1 #1: Confirmed SAVE --> THIS lost after rename: {r3_final}"
+                )
             finally:
                 for fid in filler_ids:
                     api_req(
@@ -2516,6 +2596,75 @@ def main() -> None:
                         alice_token,
                         method="DELETE",
                     )
+
+            # 5f-ii) R3 P1 #2: Save A (hold response after server persists v2) -> switch A -> B -> A ->
+            # release PATCH response -> rename only A's title & save -> DB MUST preserve SAVE --> THIS!
+            page.get_by_role("button", name="Refresh", exact=True).click()
+            page.wait_for_function(
+                "() => document.querySelectorAll('[data-testid^=\"diagram-item-\"]').length < 20",
+                timeout=5000,
+            )
+            page.get_by_test_id("diagrams-list").get_by_text("Arch Diagram").click()
+            page.wait_for_function(
+                "() => document.querySelector('[data-testid=\"diagram-editor-heading\"]')?.textContent === 'Arch Diagram'",
+                timeout=5000,
+            )
+            page.evaluate(
+                """
+                () => {
+                  const origFetch = window.fetch.bind(window);
+                  window.__r3HoldPatchResp = true;
+                  window.__r3ReleasePatchResp = null;
+                  window.__restoreR3PatchResp = () => { window.fetch = origFetch; };
+                  window.fetch = async (input, init) => {
+                    const url = typeof input === 'string' ? input : input.url;
+                    const method = (init?.method || 'GET').toUpperCase();
+                    if (window.__r3HoldPatchResp && method === 'PATCH' && url.includes('/api/plugins/diagrams/diagrams/')) {
+                      window.__r3HoldPatchResp = false;
+                      const res = await origFetch(input, init);
+                      await new Promise((resolve) => { window.__r3ReleasePatchResp = resolve; });
+                      return res;
+                    }
+                    return origFetch(input, init);
+                  };
+                }
+                """
+            )
+            page.get_by_test_id("diagram-source-editor").fill("flowchart LR\n  REOPEN_SAVE --> PRESERVED")
+            page.get_by_test_id("diagram-save-btn").click()
+            page.wait_for_function("() => window.__r3ReleasePatchResp !== null", timeout=5000)
+
+            # Switch A -> B -> A while PATCH response is held
+            page.get_by_test_id("diagrams-list").get_by_text("XSS Diagram").click()
+            page.wait_for_function(
+                "() => document.querySelector('[data-testid=\"diagram-editor-heading\"]')?.textContent === 'XSS Diagram'",
+                timeout=5000,
+            )
+            page.get_by_test_id("diagrams-list").get_by_text("Arch Diagram").click()
+            page.wait_for_function(
+                "() => document.querySelector('[data-testid=\"diagram-editor-heading\"]')?.textContent === 'Arch Diagram'",
+                timeout=5000,
+            )
+            page.evaluate("() => { window.__r3ReleasePatchResp(); window.__restoreR3PatchResp(); }")
+            page.wait_for_timeout(150)
+            assert page.get_by_test_id("diagram-source-editor").input_value() == "flowchart LR\n  REOPEN_SAVE --> PRESERVED", (
+                "R3 P1 #2: Reopening A during in-flight save lost REOPEN_SAVE --> PRESERVED!"
+            )
+            page.get_by_label("Edit diagram title").fill("Arch Diagram Renamed")
+            page.get_by_test_id("diagram-save-btn").click()
+            page.wait_for_function(
+                "() => (document.querySelector('[data-testid=\"diagrams-status-banner\"]')?.textContent || '').includes('Arch Diagram Renamed')",
+                timeout=5000,
+            )
+            arch_after_reopen = api_req(
+                base_url,
+                f"/api/plugins/diagrams/diagrams/{arch_dgm['id']}",
+                alice_token,
+            )["diagram"]
+            assert arch_after_reopen["title"] == "Arch Diagram Renamed"
+            assert "REOPEN_SAVE --> PRESERVED" in arch_after_reopen["source"], (
+                f"R3 P1 #2: Confirmed save lost after A->B->A reopen & rename: {arch_after_reopen}"
+            )
 
             # 5g) R2 P2 #1 (XML-illegal control char rejected + DiagramPreview onError decode fallback & recovery)
             #     AND R2 P2 #4 (Nested loop/alt sequence SVG getBBox() non-overlapping header geometry)

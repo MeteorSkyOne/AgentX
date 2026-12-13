@@ -8,6 +8,8 @@ import {
 import { createDiagramsClient, DiagramsApiError } from "./client.ts";
 import {
   clearSelfSavedVersionTransitions,
+  getInFlightDiagramSave,
+  nextDiagramEditChainId,
   subscribeDiagramsMutationSettled,
   syncDiagramsAuthScope,
 } from "./queue.ts";
@@ -57,6 +59,7 @@ export function useDiagramsStudio(token: string | null, projectId: string | null
   const editRevisionRef = useRef(0);
   const dirtyRef = useRef(false);
   const draftBaseVersionRef = useRef<number | null>(null);
+  const draftChainIdRef = useRef(0);
   const loadedLimitRef = useRef(DEFAULT_DIAGRAMS_LIMIT);
   const selectedRecordRef = useRef<DiagramRecord | null>(null);
   const activeSelectionRef = useRef<{ ownerKey: string; diagramId: string | null; seq: number }>({
@@ -85,63 +88,97 @@ export function useDiagramsStudio(token: string | null, projectId: string | null
     setStatusMessage(null);
   }, []);
 
-  const applyDiagramToEditor = useCallback((record: DiagramRecord | null) => {
-    selectedRecordRef.current = record;
-    activeSelectionRef.current = {
-      ownerKey: ownerKeyRef.current,
-      diagramId: record?.id ?? null,
-      seq: activeSelectionRef.current.seq + 1,
-    };
-    editRevisionRef.current += 1;
-    draftBaseVersionRef.current = record?.version ?? null;
-    dirtyRef.current = false;
-    setSelectedRecord(record);
-    setDraft(
-      record
-        ? {
-            title: record.title,
-            format: record.format,
-            description: record.description,
-            source: record.source,
-          }
-        : EMPTY_DRAFT,
-    );
-    setDirty(false);
-    setConflictRecord(null);
-    setStatusMessage(null);
-    setErrorMessage(null);
-  }, []);
+  const applyDiagramToEditor = useCallback(
+    (record: DiagramRecord | null) => {
+      selectedRecordRef.current = record;
+      activeSelectionRef.current = {
+        ownerKey: ownerKeyRef.current,
+        diagramId: record?.id ?? null,
+        seq: activeSelectionRef.current.seq + 1,
+      };
+      editRevisionRef.current += 1;
+      dirtyRef.current = false;
+      setSelectedRecord(record);
+
+      const pending =
+        record && token && projectId ? getInFlightDiagramSave(token, projectId, record.id) : null;
+      if (record && pending && pending.baseVersion >= record.version) {
+        // Reopening a diagram with an in-flight save from this client inherits its edit chain
+        // and hydrates its submitted draft so subsequent edits never overwrite confirmed fields.
+        draftChainIdRef.current = pending.chainId;
+        draftBaseVersionRef.current = pending.baseVersion;
+        setDraft({ ...pending.draft });
+      } else {
+        draftChainIdRef.current = nextDiagramEditChainId();
+        draftBaseVersionRef.current = record?.version ?? null;
+        setDraft(
+          record
+            ? {
+                title: record.title,
+                format: record.format,
+                description: record.description,
+                source: record.source,
+              }
+            : EMPTY_DRAFT,
+        );
+      }
+
+      setDirty(false);
+      setConflictRecord(null);
+      setStatusMessage(null);
+      setErrorMessage(null);
+    },
+    [projectId, token],
+  );
 
   const reconcileSelectionWithPage = useCallback(
     async (
       expectedOwner: string,
+      seq: number,
+      startGen: number,
       pageItems: DiagramRecord[],
       pageHasMore: boolean,
       filterChanged: boolean,
     ) => {
+      const isRequestCurrent = () =>
+        ownerKeyRef.current === expectedOwner &&
+        listSeqRef.current === seq &&
+        mutationGenRef.current === startGen;
+
+      if (!isRequestCurrent()) return;
+
       const currentSel = selectedRecordRef.current;
       if (!currentSel) {
         applyDiagramToEditor(pageItems[0] ?? null);
         return;
       }
 
+      const hasPendingSaveCovering = (version: number): boolean => {
+        if (!token || !projectId) return false;
+        const pending = getInFlightDiagramSave(token, projectId, currentSel.id);
+        return Boolean(pending && pending.baseVersion >= version);
+      };
+
       const matched = pageItems.find((d) => d.id === currentSel.id);
       if (matched) {
-        selectedRecordRef.current = matched;
-        setSelectedRecord(matched);
-        if (!dirtyRef.current) {
-          draftBaseVersionRef.current = matched.version;
-          setDraft({
-            title: matched.title,
-            format: matched.format,
-            description: matched.description,
-            source: matched.source,
-          });
+        const currentVersion = selectedRecordRef.current?.version ?? 0;
+        if (matched.version >= currentVersion) {
+          selectedRecordRef.current = matched;
+          setSelectedRecord(matched);
+          if (!dirtyRef.current && !hasPendingSaveCovering(matched.version)) {
+            draftBaseVersionRef.current = matched.version;
+            setDraft({
+              title: matched.title,
+              format: matched.format,
+              description: matched.description,
+              source: matched.source,
+            });
+          }
         }
         return;
       }
 
-      // Decoupled editor ownership (P1 #1): never discard a dirty draft just because the
+      // Decoupled editor ownership (R2 P1 #1): never discard a dirty draft just because the
       // selected diagram fell outside the current page window or active format filter.
       if (dirtyRef.current) return;
 
@@ -150,34 +187,40 @@ export function useDiagramsStudio(token: string | null, projectId: string | null
         return;
       }
 
-      // Clean editor not present in current page: distinguish pagination-invisible from deleted.
+      // Clean editor not present in current page: distinguish pagination-invisible from deleted,
+      // while enforcing listSeqRef, mutationGenRef, and monotonic version guards (R3 P1 #1).
       if (pageHasMore) {
         const checkSeq = activeSelectionRef.current.seq;
         try {
           const latest = await client.getDiagram(currentSel.id);
           if (
-            ownerKeyRef.current === expectedOwner &&
-            activeSelectionRef.current.seq === checkSeq &&
-            activeSelectionRef.current.diagramId === currentSel.id
+            !isRequestCurrent() ||
+            activeSelectionRef.current.seq !== checkSeq ||
+            activeSelectionRef.current.diagramId !== currentSel.id
           ) {
-            selectedRecordRef.current = latest;
-            setSelectedRecord(latest);
-            if (!dirtyRef.current) {
-              draftBaseVersionRef.current = latest.version;
-              setDraft({
-                title: latest.title,
-                format: latest.format,
-                description: latest.description,
-                source: latest.source,
-              });
-            }
+            return;
+          }
+          const currentVersion = selectedRecordRef.current?.version ?? 0;
+          if (latest.version < currentVersion) return;
+
+          selectedRecordRef.current = latest;
+          setSelectedRecord(latest);
+          if (!dirtyRef.current && !hasPendingSaveCovering(latest.version)) {
+            draftBaseVersionRef.current = latest.version;
+            setDraft({
+              title: latest.title,
+              format: latest.format,
+              description: latest.description,
+              source: latest.source,
+            });
           }
         } catch (err) {
           if (
             err instanceof DiagramsApiError &&
             err.status === 404 &&
-            ownerKeyRef.current === expectedOwner &&
+            isRequestCurrent() &&
             activeSelectionRef.current.seq === checkSeq &&
+            activeSelectionRef.current.diagramId === currentSel.id &&
             !dirtyRef.current
           ) {
             applyDiagramToEditor(pageItems[0] ?? null);
@@ -188,7 +231,7 @@ export function useDiagramsStudio(token: string | null, projectId: string | null
 
       applyDiagramToEditor(pageItems[0] ?? null);
     },
-    [applyDiagramToEditor, client],
+    [applyDiagramToEditor, client, projectId, token],
   );
 
   const fetchDiagrams = useCallback(
@@ -220,6 +263,8 @@ export function useDiagramsStudio(token: string | null, projectId: string | null
       setHasMore(data.hasMore);
       await reconcileSelectionWithPage(
         expectedOwner,
+        seq,
+        startGen,
         data.diagrams,
         data.hasMore,
         targetFilter !== undefined,
@@ -237,8 +282,6 @@ export function useDiagramsStudio(token: string | null, projectId: string | null
     setLoadingMore(true);
     setErrorMessage(null);
     try {
-      // Re-fetch expanded prefix from offset=0 (P2 #2) so concurrent updates moving items
-      // across page boundaries never cause missed diagrams or premature pagination termination.
       const data = await client.listDiagrams(projectId, {
         limit: nextLimit,
         offset: 0,
@@ -255,7 +298,14 @@ export function useDiagramsStudio(token: string | null, projectId: string | null
       setDiagrams(data.diagrams);
       setTotalCount(data.totalCount);
       setHasMore(data.hasMore);
-      await reconcileSelectionWithPage(expectedOwner, data.diagrams, data.hasMore, false);
+      await reconcileSelectionWithPage(
+        expectedOwner,
+        seq,
+        startGen,
+        data.diagrams,
+        data.hasMore,
+        false,
+      );
     } catch (err) {
       if (ownerKeyRef.current === expectedOwner) {
         setErrorMessage(err instanceof Error ? err.message : "Failed to load more diagrams");
@@ -271,6 +321,7 @@ export function useDiagramsStudio(token: string | null, projectId: string | null
     loadedLimitRef.current = DEFAULT_DIAGRAMS_LIMIT;
     selectedRecordRef.current = null;
     draftBaseVersionRef.current = null;
+    draftChainIdRef.current = nextDiagramEditChainId();
     dirtyRef.current = false;
     activeSelectionRef.current = {
       ownerKey,
@@ -316,10 +367,12 @@ export function useDiagramsStudio(token: string | null, projectId: string | null
     editRevisionRef,
     dirtyRef,
     draftBaseVersionRef,
+    draftChainIdRef,
     selectedRecordRef,
     activeSelectionRef,
     setDiagrams,
     setSelectedRecord,
+    setDraft,
     setTotalCount,
     setDirty,
     setConflictRecord,
