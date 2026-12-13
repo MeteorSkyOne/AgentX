@@ -9,8 +9,8 @@ export interface WebKernelEvent {
   payload: unknown;
 }
 
-type WebKernelEventListener = (event: WebKernelEvent) => void;
-type WebSessionResetListener = () => void;
+type WebKernelEventListener = (event: WebKernelEvent) => void | Promise<void>;
+type WebSessionResetListener = () => void | Promise<void>;
 
 const eventListeners = new Set<WebKernelEventListener>();
 const sessionResetListeners = new Set<WebSessionResetListener>();
@@ -28,7 +28,7 @@ export function subscribeWebKernelEvent(listener: WebKernelEventListener): Dispo
 export function emitWebKernelEvent(event: WebKernelEvent): void {
   for (const listener of Array.from(eventListeners)) {
     try {
-      listener(event);
+      void Promise.resolve(listener(event)).catch(() => {});
     } catch {
       // Isolate plugin event listener errors so host & sibling listeners continue cleanly
     }
@@ -48,7 +48,7 @@ export function subscribeWebSessionReset(listener: WebSessionResetListener): Dis
 export function emitWebSessionReset(): void {
   for (const listener of Array.from(sessionResetListeners)) {
     try {
-      listener();
+      void Promise.resolve(listener()).catch(() => {});
     } catch {
       // Isolate plugin session reset errors
     }

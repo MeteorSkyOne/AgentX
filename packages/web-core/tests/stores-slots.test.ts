@@ -825,4 +825,46 @@ describe("@agentx/web-core Zustand stores & UI Slot Registry (TDD)", () => {
     offReset();
     expect(getWebEventHubListenerCount()).toEqual({ events: 0, sessionResets: 0 });
   });
+
+  test("webEventHub isolates async listener promise rejections without leaking unhandledRejection", async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on("unhandledRejection", onUnhandled);
+
+    let eventPeers = 0;
+    let resetPeers = 0;
+
+    const offAsyncEvent = subscribeWebKernelEvent(async () => {
+      throw new Error("async-event-boom");
+    });
+    const offSyncEventPeer = subscribeWebKernelEvent(() => {
+      eventPeers += 1;
+    });
+    const offAsyncReset = subscribeWebSessionReset(async () => {
+      throw new Error("async-reset-boom");
+    });
+    const offSyncResetPeer = subscribeWebSessionReset(() => {
+      resetPeers += 1;
+    });
+
+    try {
+      emitWebKernelEvent({ type: "plugin.custom", payload: { ok: true } });
+      const qc = new QueryClient();
+      await destroyClientSession(qc);
+      await Bun.sleep(20);
+
+      expect(eventPeers).toBe(1);
+      expect(resetPeers).toBe(1);
+      expect(unhandled).toEqual([]);
+    } finally {
+      offAsyncEvent();
+      offSyncEventPeer();
+      offAsyncReset();
+      offSyncResetPeer();
+      process.off("unhandledRejection", onUnhandled);
+    }
+    expect(getWebEventHubListenerCount()).toEqual({ events: 0, sessionResets: 0 });
+  });
 });
