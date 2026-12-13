@@ -15,14 +15,24 @@ export interface MessageBodySegmentCode {
 
 export type MessageBodySegment = MessageBodySegmentText | MessageBodySegmentCode;
 
-const OPEN_FENCE_RE = /^[ \t]{0,3}(`{3,}|~{3,})([^\r\n]*)$/;
+const OPEN_FENCE_RE = /^( {0,3})(`{3,}|~{3,})([^\n]*)$/;
+
+function stripLeadingIndent(line: string, maxSpaces: number): string {
+  if (maxSpaces <= 0) return line;
+  let removed = 0;
+  while (removed < maxSpaces && removed < line.length && line[removed] === " ") {
+    removed += 1;
+  }
+  return line.slice(removed);
+}
 
 export function parseMessageCodeBlocks(body: string): MessageBodySegment[] {
-  if (!body.includes("```") && !body.includes("~~~")) {
+  const normalized = body.replace(/\r\n?/g, "\n");
+  if (!normalized.includes("```") && !normalized.includes("~~~")) {
     return [{ kind: "text", text: body }];
   }
 
-  const lines = body.split("\n");
+  const lines = normalized.split("\n");
   const segments: MessageBodySegment[] = [];
   let textLines: string[] = [];
 
@@ -35,17 +45,19 @@ export function parseMessageCodeBlocks(body: string): MessageBodySegment[] {
   let i = 0;
   while (i < lines.length) {
     const line = lines[i] ?? "";
+    // CommonMark §4.5: fenced code blocks may only be indented 0-3 spaces (never a tab or 4+ spaces).
     const openMatch = OPEN_FENCE_RE.exec(line);
-    if (!openMatch?.[1]) {
+    if (!openMatch?.[2]) {
       textLines.push(line);
       i += 1;
       continue;
     }
 
-    const fence = openMatch[1];
+    const openIndent = (openMatch[1] ?? "").length;
+    const fence = openMatch[2];
     const fenceChar = fence[0] ?? "`";
-    const info = (openMatch[2] ?? "").trim();
-    // CommonMark: backtick fence info strings cannot contain backticks
+    const info = (openMatch[3] ?? "").trim();
+    // CommonMark: backtick fence info strings cannot contain backticks.
     if (fenceChar === "`" && info.includes("`")) {
       textLines.push(line);
       i += 1;
@@ -53,7 +65,7 @@ export function parseMessageCodeBlocks(body: string): MessageBodySegment[] {
     }
 
     const language = (info.split(/\s+/)[0] ?? "").toLowerCase();
-    const closeRe = new RegExp(`^[ \\t]{0,3}${fenceChar}{${fence.length},}[ \\t]*\\r?$`);
+    const closeRe = new RegExp(`^ {0,3}${fenceChar}{${fence.length},}[ \\t]*$`);
 
     let closeIdx = -1;
     for (let j = i + 1; j < lines.length; j++) {
@@ -64,14 +76,19 @@ export function parseMessageCodeBlocks(body: string): MessageBodySegment[] {
     }
 
     if (closeIdx === -1) {
-      // Unclosed fence: keep as plain text
-      textLines.push(line);
-      i += 1;
-      continue;
+      // CommonMark §4.5: an unclosed outer fence consumes all remaining lines through EOF so
+      // inner example fences (e.g. ```d2 inside unclosed ````markdown) are never parsed separately.
+      for (let j = i; j < lines.length; j++) {
+        textLines.push(lines[j] ?? "");
+      }
+      break;
     }
 
     flushText();
-    const source = lines.slice(i + 1, closeIdx).join("\n");
+    const source = lines
+      .slice(i + 1, closeIdx)
+      .map((inner) => stripLeadingIndent(inner, openIndent))
+      .join("\n");
     const raw = lines.slice(i, closeIdx + 1).join("\n");
     segments.push({ kind: "code", language, source, raw });
     i = closeIdx + 1;

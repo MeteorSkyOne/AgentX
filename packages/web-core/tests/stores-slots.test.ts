@@ -905,5 +905,38 @@ describe("@agentx/web-core Zustand stores & UI Slot Registry (TDD)", () => {
       },
       { kind: "text", text: "```unclosed\nstill text" },
     ]);
+
+    // P2 #3 (R1): CRLF fences work, Tab / 4-space indented examples are NOT parsed as fences,
+    // and unclosed/closed outer 4-backtick fences swallow inner 3-backtick diagram examples.
+    expect(parseMessageCodeBlocks("```mermaid\r\nflowchart TD\r\n  A --> B\r\n```\r\n")).toEqual([
+      {
+        kind: "code",
+        language: "mermaid",
+        source: "flowchart TD\n  A --> B",
+        raw: "```mermaid\nflowchart TD\n  A --> B\n```",
+      },
+      { kind: "text", text: "" },
+    ]);
+
+    expect(parseMessageCodeBlocks("\t```d2\n\ta -> b\n\t```")).toEqual([
+      { kind: "text", text: "\t```d2\n\ta -> b\n\t```" },
+    ]);
+
+    expect(parseMessageCodeBlocks("    ```d2\n    a -> b\n    ```")).toEqual([
+      { kind: "text", text: "    ```d2\n    a -> b\n    ```" },
+    ]);
+
+    const unclosedOuter = "````markdown\n```d2\na -> b\n```";
+    expect(parseMessageCodeBlocks(unclosedOuter)).toEqual([{ kind: "text", text: unclosedOuter }]);
+
+    const closedOuter = "````markdown\n```d2\na -> b\n```\n````";
+    expect(parseMessageCodeBlocks(closedOuter)).toEqual([
+      {
+        kind: "code",
+        language: "markdown",
+        source: "```d2\na -> b\n```",
+        raw: closedOuter,
+      },
+    ]);
   });
 });
