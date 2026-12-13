@@ -31,10 +31,12 @@ export function DiagramPreview({
   testIdPrefix = "diagram",
 }: DiagramPreviewProps) {
   const [objectUrl, setObjectUrl] = useState<string | null>(null);
+  const [decodeError, setDecodeError] = useState<string | null>(null);
   const [modalOpen, setModalOpen] = useState(false);
   const [scale, setScale] = useState(1);
 
   useEffect(() => {
+    setDecodeError(null);
     if (!svg) {
       setObjectUrl(null);
       return;
@@ -52,9 +54,11 @@ export function DiagramPreview({
     setLastViewKey(viewKey);
     setScale(1);
     setModalOpen(false);
+    setDecodeError(null);
   }
 
-  if (error) {
+  const effectiveError = error ?? decodeError;
+  if (effectiveError) {
     return (
       <div
         role="alert"
@@ -71,7 +75,7 @@ export function DiagramPreview({
         <div style={{ fontWeight: 600, color: "#991b1b", fontSize: 13 }}>
           {format.toUpperCase()} render failed
         </div>
-        <div style={{ color: "#7f1d1d", fontSize: 12 }}>{error}</div>
+        <div style={{ color: "#7f1d1d", fontSize: 12 }}>{effectiveError}</div>
         <pre
           style={{
             margin: 0,
@@ -159,6 +163,18 @@ export function DiagramPreview({
             src={objectUrl}
             alt={`${format} diagram`}
             data-testid={`${testIdPrefix}-image`}
+            onError={() => {
+              setModalOpen(false);
+              setDecodeError("Failed to decode rendered SVG image");
+            }}
+            onLoad={(e) => {
+              if (e.currentTarget.naturalWidth === 0) {
+                setModalOpen(false);
+                setDecodeError("Rendered SVG image failed to decode");
+              } else {
+                setDecodeError(null);
+              }
+            }}
             style={{
               display: "block",
               transform: scale === 1 ? undefined : `scale(${scale})`,
@@ -231,6 +247,16 @@ export function DiagramPreview({
                 src={objectUrl}
                 alt={`${format} diagram fullscreen`}
                 data-testid={`${testIdPrefix}-modal-image`}
+                onError={() => {
+                  setModalOpen(false);
+                  setDecodeError("Failed to decode rendered SVG image");
+                }}
+                onLoad={(e) => {
+                  if (e.currentTarget.naturalWidth === 0) {
+                    setModalOpen(false);
+                    setDecodeError("Rendered SVG image failed to decode");
+                  }
+                }}
                 style={{
                   display: "block",
                   transform: `scale(${scale})`,

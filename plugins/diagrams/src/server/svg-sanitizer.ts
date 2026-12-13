@@ -76,6 +76,71 @@ const FORBIDDEN_ATTR_NAMES = new Set([
 
 const URI_ATTR_NAMES = new Set(["href", "xlink:href", "src"]);
 const SAFE_FRAGMENT_RE = /^#[A-Za-z0-9_.:-]+$/;
+const NUMERIC_CHAR_REF_RE = /&#(?:x([0-9a-f]+)|([0-9]+));/gi;
+const VALID_XML_ENTITY_RE = /^&(?:amp|lt|gt|quot|apos|#[0-9]+|#x[0-9a-fA-F]+);/;
+
+function isLegalXml10CodePoint(cp: number): boolean {
+  return (
+    cp === 0x09 ||
+    cp === 0x0a ||
+    cp === 0x0d ||
+    (cp >= 0x20 && cp <= 0xd7ff) ||
+    (cp >= 0xe000 && cp <= 0xfffd) ||
+    (cp >= 0x10000 && cp <= 0x10ffff)
+  );
+}
+
+function assertLegalXmlCharacters(input: string): void {
+  for (let i = 0; i < input.length; i++) {
+    const code = input.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = i + 1 < input.length ? input.charCodeAt(i + 1) : 0;
+      if (next < 0xdc00 || next > 0xdfff) {
+        throw new DiagramRenderError(
+          400,
+          "invalid_svg_xml",
+          "SVG contains unpaired UTF-16 surrogate",
+        );
+      }
+      const cp = ((code - 0xd800) << 10) + (next - 0xdc00) + 0x10000;
+      if (!isLegalXml10CodePoint(cp)) {
+        throw new DiagramRenderError(
+          400,
+          "invalid_svg_xml",
+          "SVG contains illegal XML 1.0 character",
+        );
+      }
+      i += 1;
+      continue;
+    }
+    if (code >= 0xdc00 && code <= 0xdfff) {
+      throw new DiagramRenderError(
+        400,
+        "invalid_svg_xml",
+        "SVG contains unpaired UTF-16 surrogate",
+      );
+    }
+    if (!isLegalXml10CodePoint(code)) {
+      throw new DiagramRenderError(
+        400,
+        "invalid_svg_xml",
+        `SVG contains illegal XML 1.0 control character (0x${code.toString(16).padStart(2, "0")})`,
+      );
+    }
+  }
+
+  for (const match of input.matchAll(NUMERIC_CHAR_REF_RE)) {
+    const cp =
+      match[1] !== undefined ? Number.parseInt(match[1], 16) : Number.parseInt(match[2] ?? "", 10);
+    if (!Number.isFinite(cp) || !isLegalXml10CodePoint(cp)) {
+      throw new DiagramRenderError(
+        400,
+        "invalid_svg_xml",
+        "SVG contains illegal XML numeric character reference",
+      );
+    }
+  }
+}
 
 function decodeEntitiesForCheck(input: string): string {
   return input
@@ -89,7 +154,9 @@ function decodeEntitiesForCheck(input: string): string {
     })
     .replace(/&colon;/gi, ":")
     .replace(/&tab;/gi, "\t")
-    .replace(/&newline;/gi, "\n");
+    .replace(/&newline;/gi, "\n")
+    .replace(/&lpar;/gi, "(")
+    .replace(/&rpar;/gi, ")");
 }
 
 function stripControlAndWhitespace(input: string): string {
@@ -109,6 +176,20 @@ function isSafeInternalUri(rawValue: string): boolean {
   return SAFE_FRAGMENT_RE.test(compact);
 }
 
+function hasDisallowedUrlReference(decodedValue: string): boolean {
+  const lowerCompact = stripControlAndWhitespace(decodedValue).toLowerCase();
+  if (lowerCompact.includes("image-set(") || lowerCompact.includes("-webkit-image-set(")) {
+    return true;
+  }
+  for (const match of decodedValue.matchAll(/url\s*\(([^)]*)\)/gi)) {
+    const inner = (match[1] ?? "").trim().replace(/^['"]|['"]$/g, "");
+    if (!isSafeInternalUri(inner)) return true;
+  }
+  // Catch unclosed `url(` obfuscation too
+  if (/url\s*\([^)]*$/i.test(decodedValue)) return true;
+  return false;
+}
+
 function sanitizeStyleText(rawCss: string): string {
   const noComments = rawCss.replace(/\/\*[\s\S]*?\*\//g, "");
   const decoded = decodeEntitiesForCheck(noComments);
@@ -119,12 +200,15 @@ function sanitizeStyleText(rawCss: string): string {
     lowerCompact.includes("javascript:") ||
     lowerCompact.includes("vbscript:") ||
     lowerCompact.includes("-moz-binding") ||
-    lowerCompact.includes("behavior:")
+    lowerCompact.includes("behavior:") ||
+    lowerCompact.includes("image-set(") ||
+    lowerCompact.includes("-webkit-image-set(")
   ) {
     return "";
   }
-  // Allow only internal url(#fragment) references in CSS; strip external or data URLs.
-  const sanitized = noComments.replace(/url\s*\(([^)]*)\)/gi, (full, inner: string) => {
+  // Allow only internal url(#fragment) references in CSS; strip external or data URLs
+  // (operate on entity-decoded text so `&#x75;rl(...)` cannot slip past the check).
+  const sanitized = decoded.replace(/url\s*\(([^)]*)\)/gi, (full, inner: string) => {
     const trimmed = inner.trim().replace(/^['"]|['"]$/g, "");
     return isSafeInternalUri(trimmed) ? full : "none";
   });
@@ -143,7 +227,6 @@ function sanitizeStyleBlocks(svg: string): string {
 }
 
 function sanitizeTagAttributes(rawTag: string): string {
-  // Closing tags or processing instructions remain untouched here
   if (rawTag.startsWith("</") || rawTag.startsWith("<!") || rawTag.startsWith("<?")) {
     return rawTag;
   }
@@ -186,22 +269,29 @@ function sanitizeTagAttributes(rawTag: string): string {
       continue;
     }
 
-    // Reject attribute values that embed javascript:/vbscript:/data:text/html URIs in unexpected attrs
-    const compactVal = stripControlAndWhitespace(decodeEntitiesForCheck(value)).toLowerCase();
+    // Unified URI & script-scheme guard across ALL presentation & general attributes
+    // (fill, stroke, filter, clip-path, mask, marker-start/mid/end, cursor, etc.)
+    const decodedVal = decodeEntitiesForCheck(value);
+    const compactVal = stripControlAndWhitespace(decodedVal).toLowerCase();
     if (
-      compactVal.startsWith("javascript:") ||
-      compactVal.startsWith("vbscript:") ||
-      compactVal.startsWith("data:text/html") ||
-      compactVal.startsWith("data:image/svg+xml")
+      compactVal.includes("javascript:") ||
+      compactVal.includes("vbscript:") ||
+      compactVal.includes("data:text/html") ||
+      compactVal.includes("data:image/svg+xml") ||
+      compactVal.includes("expression(") ||
+      hasDisallowedUrlReference(decodedVal)
     ) {
       continue;
     }
 
     if (m[2] !== undefined || m[3] !== undefined || m[4] !== undefined) {
-      const escapedVal = value.replaceAll('"', "&quot;");
+      const escapedVal = value
+        .replaceAll('"', "&quot;")
+        .replaceAll("<", "&lt;")
+        .replaceAll(">", "&gt;");
       safeAttrs.push(`${rawName}="${escapedVal}"`);
     } else {
-      safeAttrs.push(rawName);
+      safeAttrs.push(`${rawName}=""`);
     }
   }
 
@@ -216,6 +306,83 @@ function ensureSvgNamespace(svg: string): string {
   });
 }
 
+function findTagCloseIndex(svg: string, openIdx: number): number {
+  let quote: '"' | "'" | null = null;
+  for (let j = openIdx + 1; j < svg.length; j++) {
+    const ch = svg[j];
+    if (quote) {
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (ch === "<") {
+      throw new DiagramRenderError(400, "invalid_svg_xml", "SVG contains malformed nested '<'");
+    }
+    if (ch === ">") return j;
+  }
+  return -1;
+}
+
+function assertWellFormedSvgXml(svg: string): void {
+  const stack: string[] = [];
+  let rootCount = 0;
+  let i = 0;
+  while (i < svg.length) {
+    const ch = svg[i];
+    if (ch === "<") {
+      const closeIdx = findTagCloseIndex(svg, i);
+      if (closeIdx === -1) {
+        throw new DiagramRenderError(400, "invalid_svg_xml", "SVG contains unclosed XML tag");
+      }
+      const rawTag = svg.slice(i + 1, closeIdx);
+      if (rawTag.startsWith("/")) {
+        const closeName = rawTag.slice(1).trim();
+        const expected = stack.pop();
+        if (!closeName || expected !== closeName) {
+          throw new DiagramRenderError(
+            400,
+            "invalid_svg_xml",
+            `Mismatched closing XML tag </${closeName}>`,
+          );
+        }
+      } else if (!rawTag.startsWith("!") && !rawTag.startsWith("?")) {
+        const selfClosing = rawTag.endsWith("/");
+        const nameMatch = /^([A-Za-z_][A-Za-z0-9_.:-]*)/.exec(rawTag);
+        if (!nameMatch?.[1]) {
+          throw new DiagramRenderError(400, "invalid_svg_xml", "SVG contains invalid XML tag name");
+        }
+        if (stack.length === 0) {
+          rootCount += 1;
+          if (rootCount > 1 || nameMatch[1].toLowerCase() !== "svg") {
+            throw new DiagramRenderError(
+              400,
+              "invalid_svg_xml",
+              "SVG must have a single <svg> root",
+            );
+          }
+        }
+        if (!selfClosing) stack.push(nameMatch[1]);
+      }
+      i = closeIdx + 1;
+      continue;
+    }
+    if (ch === "&") {
+      const slice = svg.slice(i, i + 16);
+      if (!VALID_XML_ENTITY_RE.test(slice)) {
+        throw new DiagramRenderError(400, "invalid_svg_xml", "SVG contains unescaped '&' entity");
+      }
+    }
+    i += 1;
+  }
+
+  if (rootCount !== 1 || stack.length !== 0) {
+    throw new DiagramRenderError(400, "invalid_svg_xml", "SVG has unbalanced XML tags");
+  }
+}
+
 export function sanitizeSvg(rawSvg: string, maxSvgBytes = MAX_DIAGRAM_SVG_BYTES): string {
   const inputBytes = Buffer.byteLength(rawSvg, "utf8");
   if (inputBytes === 0) {
@@ -228,6 +395,8 @@ export function sanitizeSvg(rawSvg: string, maxSvgBytes = MAX_DIAGRAM_SVG_BYTES)
       `Rendered SVG output exceeds ${maxSvgBytes} bytes`,
     );
   }
+
+  assertLegalXmlCharacters(rawSvg);
 
   let current = rawSvg.replace(/^\uFEFF/, "");
   current = current.replace(XML_PROLOG_RE, "");
@@ -261,6 +430,9 @@ export function sanitizeSvg(rawSvg: string, maxSvgBytes = MAX_DIAGRAM_SVG_BYTES)
   if (/<!(?:DOCTYPE|ENTITY)\b/i.test(current)) {
     throw new DiagramRenderError(400, "unsafe_svg_output", "SVG contains disallowed declarations");
   }
+  assertLegalXmlCharacters(current);
+  assertWellFormedSvgXml(current);
+
   if (Buffer.byteLength(current, "utf8") > maxSvgBytes) {
     throw new DiagramRenderError(
       400,

@@ -64,4 +64,39 @@ describe("@agentx/plugin-diagrams SVG sanitizer security (TDD)", () => {
     const big = `<svg xmlns="http://www.w3.org/2000/svg">${"a".repeat(2048)}</svg>`;
     expect(() => sanitizeSvg(big, 1024)).toThrow(DiagramRenderError);
   });
+
+  test("P2 #1 (R2 / R1 P2 #4): strips external url() from presentation attributes while keeping internal url(#id), and rejects illegal XML 1.0 chars/structure", () => {
+    const withPresentationUris = `<svg xmlns="http://www.w3.org/2000/svg" width="120" height="80">
+      <defs><linearGradient id="grad1"></linearGradient></defs>
+      <rect fill="url(https://evil.example/paint.svg#p)" stroke="url('http://evil.example/s.svg#x')" filter="url(//evil.example/f.svg#f)" clip-path="url(/external.svg#c)" mask="&#x75;rl(https://evil.example/m.svg#m)" marker-end="url(https://evil.example/a.svg#a)" width="40" height="40" />
+      <rect fill="url(#grad1)" marker-end="url(#arrow-ok)" style="stroke: &#x75;rl(https://evil.example/css.svg#p); fill: url(#grad1)" width="40" height="40" />
+    </svg>`;
+
+    const clean = sanitizeSvg(withPresentationUris);
+    expect(clean).toContain('fill="url(#grad1)"');
+    expect(clean).toContain('marker-end="url(#arrow-ok)"');
+    expect(clean.toLowerCase()).not.toContain("evil.example");
+    expect(clean.toLowerCase()).not.toContain("/external.svg");
+
+    // Illegal XML 1.0 control characters and numeric references MUST be rejected with 400
+    for (const invalid of [
+      `<svg xmlns="http://www.w3.org/2000/svg"><text>bad\u0007bell</text></svg>`,
+      `<svg xmlns="http://www.w3.org/2000/svg"><text>bad\u0000nul</text></svg>`,
+      `<svg xmlns="http://www.w3.org/2000/svg"><text>bad\u001besc</text></svg>`,
+      `<svg xmlns="http://www.w3.org/2000/svg"><text>bad&#7;ref</text></svg>`,
+      `<svg xmlns="http://www.w3.org/2000/svg"><text>bad&#x1b;ref</text></svg>`,
+      `<svg xmlns="http://www.w3.org/2000/svg"><g><rect /></svg>`,
+      `<svg xmlns="http://www.w3.org/2000/svg"><text>raw & ampersand</text></svg>`,
+    ]) {
+      let caught: unknown;
+      try {
+        sanitizeSvg(invalid);
+      } catch (err) {
+        caught = err;
+      }
+      expect(caught).toBeInstanceOf(DiagramRenderError);
+      expect((caught as DiagramRenderError).status).toBe(400);
+      expect((caught as DiagramRenderError).code).toBe("invalid_svg_xml");
+    }
+  });
 });
