@@ -79,6 +79,7 @@ def main() -> None:
         greeting: { type: "string", title: "Greeting", minLength: 1 },
         retries: { type: "integer", title: "Retries", minimum: 0, maximum: 5 },
         rank: { type: "integer", title: "Rank", enum: [1, 2, 3] },
+        emptyValue: { type: "string", title: "EmptyValue", enum: ["x", ""] },
         enableFeature: { type: "boolean", title: "Enable Feature" }
       }
     }
@@ -4120,18 +4121,21 @@ def main() -> None:
             page.get_by_test_id("settings-section-ext-widget-section").wait_for(timeout=5000)
             assert "External Settings Active" in page.get_by_test_id("ext-widget-settings-body").inner_text()
 
-            # 3. Auto-generated configJsonSchema form -> save org-scoped config (including typed integer enum) -> persists across reload
+            # 3. Auto-generated configJsonSchema form -> save org-scoped config (including typed integer enum & explicit empty-string enum) -> persists across reload
             ext_card.get_by_role("button", name="Configure", exact=True).click()
             cfg_form = page.get_by_test_id("plugin-config-form-e2e-ext-widget")
             cfg_form.wait_for(timeout=5000)
             cfg_form.get_by_label("Greeting").fill("Hello Batch 8")
             cfg_form.get_by_label("Retries").fill("3")
             cfg_form.get_by_label("Rank").select_option("2")
+            cfg_form.get_by_label("EmptyValue").select_option(index=2)
+            assert cfg_form.get_by_label("EmptyValue").evaluate("el => el.selectedIndex") == 2
             cfg_form.get_by_label("Enable Feature").check()
             cfg_form.get_by_role("button", name="Save Config", exact=True).click()
             cfg_form.get_by_text("Configuration saved").wait_for(timeout=5000)
             assert "Hello Batch 8" in cfg_form.inner_text()
             assert '"rank":2' in cfg_form.inner_text()
+            assert '"emptyValue":""' in cfg_form.inner_text()
 
             # 3b. R1 P2 #3: Scoped `@test/demo` plugin Disable / Enable / Configure works via Web UI
             scoped_card = page.get_by_test_id("plugin-card-@test/demo")
@@ -4206,13 +4210,25 @@ def main() -> None:
             global_cfg_check = api_req(base_url, "/api/core/plugins/e2e-ext-widget/config?scopeType=global", alice_token)["config"]
             assert global_cfg_check == {"greeting": "GLOBAL_SAFE", "retries": 5}, f"Global config corrupted: {global_cfg_check}"
 
-            # Slow PUT on Org, switch to Global mid-PUT, release PUT -> Save Config MUST NOT stay stuck on Saving...
+            # R2 P2 #4: Editing while PUT is in flight preserves newer edit after old PUT settles
             cfg_form.get_by_label("Config scope for e2e-ext-widget").select_option("org")
             page.wait_for_function(
                 "() => document.querySelector('[data-testid=\"plugin-config-form-e2e-ext-widget\"] input[aria-label=\"Greeting\"]')?.value === 'Hello Batch 8'",
                 timeout=5000,
             )
-            page.evaluate("() => { window.__cfgHoldPut = true; }")
+            page.evaluate("() => { window.__cfgHoldPut = true; window.__cfgPutRelease = null; }")
+            cfg_form.get_by_role("button", name="Save Config", exact=True).click()
+            page.wait_for_function("() => window.__cfgPutRelease !== null", timeout=5000)
+            cfg_form.get_by_label("Greeting").fill("SECOND_IN_FLIGHT")
+            page.evaluate("() => { window.__cfgPutRelease(); }")
+            page.wait_for_timeout(150)
+            assert cfg_form.get_by_label("Greeting").input_value() == "SECOND_IN_FLIGHT", (
+                "Stale PUT response clobbered edit made during save!"
+            )
+
+            # Slow PUT on Org, switch to Global mid-PUT, release PUT -> Save Config MUST NOT stay stuck on Saving...
+            cfg_form.get_by_label("Greeting").fill("Hello Batch 8")
+            page.evaluate("() => { window.__cfgHoldPut = true; window.__cfgPutRelease = null; }")
             cfg_form.get_by_role("button", name="Save Config", exact=True).click()
             page.wait_for_function("() => window.__cfgPutRelease !== null", timeout=5000)
             cfg_form.get_by_label("Config scope for e2e-ext-widget").select_option("global")

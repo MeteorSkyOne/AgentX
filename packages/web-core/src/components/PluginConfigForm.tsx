@@ -2,8 +2,10 @@ import type { PluginConfigScopeType } from "@agentx/protocol";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { createApiClient } from "../api/client.ts";
 import {
+  applyConfigFieldEdit,
   applyConfigLoadFailure,
   applyConfigLoadSuccess,
+  applyConfigRawJsonEdit,
   applyConfigSaveFailure,
   applyConfigSaveSuccess,
   beginConfigSave,
@@ -110,21 +112,9 @@ export function PluginConfigForm({
   const showRetry =
     Boolean(targetKey) && !formState.loading && !isLoaded && Boolean(formState.error);
 
-  const updateField = (key: string, value: unknown) => {
+  const updateField = (key: string, value: unknown, options?: { allowEmptyString?: boolean }) => {
     setFormState((prev) => {
-      if (prev.loadedTargetKey !== targetKey) return prev;
-      const nextDraft = { ...prev.draft };
-      if (value === undefined || value === "") {
-        delete nextDraft[key];
-      } else {
-        nextDraft[key] = value;
-      }
-      const updated = {
-        ...prev,
-        draft: nextDraft,
-        rawJson: JSON.stringify(nextDraft, null, 2),
-        savedNotice: null,
-      };
+      const updated = applyConfigFieldEdit(prev, targetKey, key, value, options);
       formStateRef.current = updated;
       return updated;
     });
@@ -133,7 +123,7 @@ export function PluginConfigForm({
   const handleSave = async () => {
     const started = beginConfigSave(formStateRef.current);
     if (!started) return;
-    const { state: savingState, saveSeq } = started;
+    const { state: savingState, saveSeq, saveDraftVersion } = started;
     const saveTargetKey = savingState.targetKey;
     const targetPluginId = pluginId;
     const targetScopeType = scopeType;
@@ -164,6 +154,7 @@ export function PluginConfigForm({
           saveTargetKey,
           res.config,
           res.effectiveConfig,
+          saveDraftVersion,
         );
         formStateRef.current = updated;
         return updated;
@@ -253,18 +244,19 @@ export function PluginConfigForm({
                   <select
                     aria-label={label}
                     disabled={!isLoaded}
-                    value={selectedIdx === -1 ? "" : String(enumValues[selectedIdx])}
+                    value={selectedIdx === -1 ? "" : `opt:${selectedIdx}`}
                     onChange={(e) =>
                       updateField(
                         key,
                         resolveTypedEnumValue(enumValues, e.target.selectedIndex, e.target.value),
+                        { allowEmptyString: true },
                       )
                     }
                   >
                     <option value="">(inherit / unset)</option>
-                    {enumValues.map((opt) => (
-                      <option key={`${typeof opt}:${JSON.stringify(opt)}`} value={String(opt)}>
-                        {String(opt)}
+                    {enumValues.map((opt, idx) => (
+                      <option key={`${typeof opt}:${JSON.stringify(opt)}`} value={`opt:${idx}`}>
+                        {opt === "" ? "(empty string)" : String(opt)}
                       </option>
                     ))}
                   </select>
@@ -340,8 +332,7 @@ export function PluginConfigForm({
             onChange={(e) => {
               const val = e.target.value;
               setFormState((prev) => {
-                if (prev.loadedTargetKey !== targetKey) return prev;
-                const updated = { ...prev, rawJson: val, savedNotice: null };
+                const updated = applyConfigRawJsonEdit(prev, targetKey, val);
                 formStateRef.current = updated;
                 return updated;
               });

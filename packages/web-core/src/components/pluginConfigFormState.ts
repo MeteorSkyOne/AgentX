@@ -5,6 +5,7 @@ export interface PluginConfigFormState {
   loadedTargetKey: string | null;
   draft: Record<string, unknown>;
   rawJson: string;
+  draftVersion: number;
   effectiveConfig: Record<string, unknown>;
   loading: boolean;
   saving: boolean;
@@ -32,6 +33,7 @@ export function createInitialPluginConfigFormState(targetKey = ""): PluginConfig
     loadedTargetKey: null,
     draft: {},
     rawJson: "{}",
+    draftVersion: 0,
     effectiveConfig: {},
     loading: false,
     saving: false,
@@ -55,6 +57,7 @@ export function beginConfigTargetLoad(
       loadedTargetKey: null,
       draft: {},
       rawJson: "{}",
+      draftVersion: 0,
       effectiveConfig: {},
       loading: Boolean(nextTargetKey),
       saving: false,
@@ -79,6 +82,7 @@ export function applyConfigLoadSuccess(
     loadedTargetKey: targetKey,
     draft: config,
     rawJson: JSON.stringify(config, null, 2),
+    draftVersion: 0,
     effectiveConfig,
     loading: false,
     error: null,
@@ -97,9 +101,47 @@ export function applyConfigLoadFailure(
     loadedTargetKey: null,
     draft: {},
     rawJson: "{}",
+    draftVersion: 0,
     effectiveConfig: {},
     loading: false,
     error: message,
+  };
+}
+
+export function applyConfigFieldEdit(
+  prev: PluginConfigFormState,
+  targetKey: string,
+  key: string,
+  value: unknown,
+  options: { allowEmptyString?: boolean } = {},
+): PluginConfigFormState {
+  if (prev.loadedTargetKey !== targetKey) return prev;
+  const nextDraft = { ...prev.draft };
+  if (value === undefined || (!options.allowEmptyString && value === "")) {
+    delete nextDraft[key];
+  } else {
+    nextDraft[key] = value;
+  }
+  return {
+    ...prev,
+    draft: nextDraft,
+    rawJson: JSON.stringify(nextDraft, null, 2),
+    draftVersion: prev.draftVersion + 1,
+    savedNotice: null,
+  };
+}
+
+export function applyConfigRawJsonEdit(
+  prev: PluginConfigFormState,
+  targetKey: string,
+  rawJson: string,
+): PluginConfigFormState {
+  if (prev.loadedTargetKey !== targetKey) return prev;
+  return {
+    ...prev,
+    rawJson,
+    draftVersion: prev.draftVersion + 1,
+    savedNotice: null,
   };
 }
 
@@ -114,11 +156,12 @@ export function canSavePluginConfig(state: PluginConfigFormState): boolean {
 
 export function beginConfigSave(
   prev: PluginConfigFormState,
-): { state: PluginConfigFormState; saveSeq: number } | null {
+): { state: PluginConfigFormState; saveSeq: number; saveDraftVersion: number } | null {
   if (!canSavePluginConfig(prev)) return null;
   const saveSeq = prev.activeSaveSeq + 1;
   return {
     saveSeq,
+    saveDraftVersion: prev.draftVersion,
     state: {
       ...prev,
       saving: true,
@@ -135,8 +178,20 @@ export function applyConfigSaveSuccess(
   targetKey: string,
   config: Record<string, unknown>,
   effectiveConfig: Record<string, unknown>,
+  saveDraftVersion?: number,
 ): PluginConfigFormState {
   if (prev.activeSaveSeq !== saveSeq || prev.targetKey !== targetKey) return prev;
+  const editedDuringSave = saveDraftVersion !== undefined && prev.draftVersion !== saveDraftVersion;
+  if (editedDuringSave) {
+    return {
+      ...prev,
+      loadedTargetKey: targetKey,
+      effectiveConfig,
+      saving: false,
+      error: null,
+      savedNotice: null,
+    };
+  }
   return {
     ...prev,
     loadedTargetKey: targetKey,
@@ -164,8 +219,9 @@ export function applyConfigSaveFailure(
 }
 
 /**
- * Maps a `<select>` selection (where index 0 is the unset/inherit placeholder) back to
- * the original JSON-typed enum value (preserving numbers, booleans, nulls, and strings).
+ * Maps a `<select>` selection (where index 0 / value "" is the unset/inherit placeholder and
+ * option i+1 uses value "opt:<i>") back to the original JSON-typed enum value, preserving
+ * numbers, booleans, nulls, and explicit empty strings.
  */
 export function resolveTypedEnumValue(
   enumValues: readonly unknown[],
@@ -177,6 +233,12 @@ export function resolveTypedEnumValue(
     return enumValues[selectedIndex - 1];
   }
   if (rawValue === "") return undefined;
+  if (rawValue.startsWith("opt:")) {
+    const idx = Number(rawValue.slice(4));
+    if (Number.isInteger(idx) && idx >= 0 && idx < enumValues.length) {
+      return enumValues[idx];
+    }
+  }
   const matched = enumValues.find((opt) => String(opt) === rawValue);
   return matched !== undefined ? matched : rawValue;
 }

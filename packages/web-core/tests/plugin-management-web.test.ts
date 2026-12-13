@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { createApiClient } from "../src/api/client.ts";
 import {
+  applyConfigFieldEdit,
   applyConfigLoadFailure,
   applyConfigLoadSuccess,
   applyConfigSaveSuccess,
@@ -455,5 +456,52 @@ describe("ExternalPluginWebLoader lifecycle, slot cleanup, and async race safety
         .map((s) => s.label),
     ).toEqual(["Widget V2"]);
     loader.reset();
+  });
+
+  test("R2 P2 #4 & P2 #5: preserves edits made while PUT is in flight and supports explicit empty-string enum values", () => {
+    const key = buildConfigTargetKey("tok_edit", "ext-widget", "org", "org_1");
+    let state = createInitialPluginConfigFormState(key);
+    const load = beginConfigTargetLoad(state, key);
+    state = applyConfigLoadSuccess(load.state, load.loadSeq, key, {}, {});
+
+    // 1. P2 #4: type FIRST -> start PUT -> type SECOND while PUT in flight -> PUT resolves -> SECOND preserved!
+    state = applyConfigFieldEdit(state, key, "greeting", "FIRST");
+    const save = beginConfigSave(state);
+    if (!save) throw new Error("Expected save to begin");
+    state = save.state;
+    state = applyConfigFieldEdit(state, key, "greeting", "SECOND");
+    expect(state.draft.greeting).toBe("SECOND");
+
+    state = applyConfigSaveSuccess(
+      state,
+      save.saveSeq,
+      key,
+      { greeting: "FIRST" },
+      { greeting: "FIRST" },
+      save.saveDraftVersion,
+    );
+    expect(state.saving).toBe(false);
+    expect(state.draft.greeting).toBe("SECOND");
+    expect(state.savedNotice).toBeNull();
+
+    // 2. P2 #5: explicit empty-string enum ["x", ""] stays "" in draft instead of being deleted
+    const enumOpts = ["x", ""] as const;
+    expect(resolveTypedEnumValue(enumOpts, 2, "opt:1")).toBe("");
+    expect(resolveTypedEnumValue(enumOpts, 0, "")).toBeUndefined();
+    state = applyConfigFieldEdit(
+      state,
+      key,
+      "emptyValue",
+      resolveTypedEnumValue(enumOpts, 2, "opt:1"),
+      { allowEmptyString: true },
+    );
+    expect(state.draft.emptyValue).toBe("");
+    expect("emptyValue" in state.draft).toBe(true);
+
+    // Selecting placeholder (index 0) unsets the enum property cleanly
+    state = applyConfigFieldEdit(state, key, "emptyValue", resolveTypedEnumValue(enumOpts, 0, ""), {
+      allowEmptyString: true,
+    });
+    expect("emptyValue" in state.draft).toBe(false);
   });
 });
