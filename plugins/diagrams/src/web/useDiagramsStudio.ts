@@ -91,9 +91,13 @@ export function useDiagramsStudio(token: string | null, projectId: string | null
       if (!current) return;
       editRevRef.current += 1;
       setViewStatus(null);
-      commitEditor(editEditorDraft(current, patch));
+      const entry =
+        token && projectId
+          ? getOrCreateDiagramEntry(token, projectId, current.diagramId)
+          : undefined;
+      commitEditor(editEditorDraft(current, patch, entry));
     },
-    [commitEditor],
+    [commitEditor, projectId, token],
   );
 
   const applyDiagramToEditor = useCallback(

@@ -10,7 +10,6 @@ import {
   nextDiagramSaveOpId,
   projectSaveFailureToEditor,
   projectSaveSuccessToEditor,
-  recordUnhandledSaveFailure,
   resolveEntryExpectedVersion,
   type SaveFailureInfo,
   submitEditorSave,
@@ -204,7 +203,6 @@ export function useDiagramsMutations(deps: DiagramsMutationDeps) {
 
       commitSaveFailureToEntry(entry, op, failure);
 
-      let handledByOrigin = false;
       if (isSameLiveMount(expectedOwner)) {
         setSavingCount((c) => Math.max(0, c - 1));
         if (failure.isConflict && failure.current) {
@@ -215,20 +213,15 @@ export function useDiagramsMutations(deps: DiagramsMutationDeps) {
         if (res.nextEditor !== editorRef.current) {
           commitEditor(res.nextEditor);
         }
-        handledByOrigin = res.handled;
       }
 
-      const handledByOtherMount = notifyDiagramsMutationSettled(token, projectId, {
+      notifyDiagramsMutationSettled(token, projectId, {
         kind: "save_failed",
         originMountId: mountId,
         diagramId: targetId,
         op,
         failure,
       });
-
-      if (!handledByOrigin && !handledByOtherMount) {
-        recordUnhandledSaveFailure(entry, op, failure);
-      }
       return;
     }
 

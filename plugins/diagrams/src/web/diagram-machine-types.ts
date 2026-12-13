@@ -46,6 +46,7 @@ export interface EditorSnapshot {
   dirty: boolean;
   conflictRecord: DiagramRecord | null;
   errorMessage: string | null;
+  errorOpId: number | null;
   statusMessage: string | null;
 }
 
@@ -125,12 +126,13 @@ export function mergeDiagramListMonotonic(
   incoming: DiagramRecord,
   formatFilter: "" | DiagramFormat,
 ): DiagramRecord[] {
+  const matchesFilter = !formatFilter || formatFilter === incoming.format;
   const existing = prev.find((d) => d.id === incoming.id);
   if (existing) {
     if (incoming.version < existing.version) return prev;
+    if (!matchesFilter) return prev.filter((d) => d.id !== incoming.id);
     return prev.map((d) => (d.id === incoming.id ? incoming : d));
   }
-  const matchesFilter = !formatFilter || formatFilter === incoming.format;
   return matchesFilter ? [incoming, ...prev] : prev;
 }
 

@@ -248,4 +248,158 @@ describe("@agentx/plugin-diagrams pure editor state machine (R1-R5 invariants)",
     // Initial GET returning stale v1 upgrades monotonically to v3 via entry.server
     expect(mergeWithKnownServer(entryA, recA1).version).toBe(3);
   });
+
+  test("R6 P1 #1 (active / active-net / retry): failure while A is selected persists across A->B->A, Refresh, and failed retry without polluting B", () => {
+    for (const isConflict of [true, false]) {
+      const entryA = createEmptyDiagramEntry();
+      const entryB = createEmptyDiagramEntry();
+      const recA1 = makeRecord({ id: "dgm_a", version: 1, source: "graph TD\nA --> B" });
+      const recA2 = makeRecord({
+        id: "dgm_a",
+        version: 2,
+        source: "graph TD\nExternal --> Update",
+      });
+      const recB1 = makeRecord({ id: "dgm_b", title: "Diagram B", version: 1 });
+
+      // Stay on A while op1 fails
+      let editor = selectDiagramInEditor(entryA, recA1);
+      editor = editEditorDraft(editor, { source: "graph TD\nSAVE --> THIS" }, entryA);
+      const op1 = submitEditorSave(entryA, editor, nextDiagramSaveOpId(), editor.draft);
+      editor = op1.nextEditor;
+      editor = requireEditor(
+        settleSaveFailure(entryA, editor, op1.op, "dgm_a", {
+          isConflict,
+          message: isConflict ? "current version is 2" : "Failed to fetch",
+          current: isConflict ? recA2 : undefined,
+        }).nextEditor,
+      );
+      expect(editor.dirty).toBe(true);
+      expect(editor.errorMessage).toContain(isConflict ? "Save conflict" : "Failed to fetch");
+
+      // Switch A -> B -> A: B stays clean, A restores failed SAVE --> THIS!
+      editor = selectDiagramInEditor(entryB, recB1);
+      expect(editor.errorMessage).toBeNull();
+      editor = selectDiagramInEditor(entryA, isConflict ? recA2 : recA1);
+      expect(editor.draft.source).toBe("graph TD\nSAVE --> THIS");
+      expect(editor.dirty).toBe(true);
+      expect(editor.errorMessage).toContain(isConflict ? "Save conflict" : "Failed to fetch");
+
+      // Refresh preserves SAVE --> THIS
+      editor = requireEditor(
+        reconcileServerRecordInEditor(entryA, editor, isConflict ? recA2 : recA1),
+      );
+      expect(editor.draft.source).toBe("graph TD\nSAVE --> THIS");
+
+      // Edit to SECOND --> TRY and retry -> fails again -> switch A -> B -> A MUST recover SECOND --> TRY!
+      editor = editEditorDraft(editor, { source: "graph TD\nSECOND --> TRY" }, entryA);
+      const op2 = submitEditorSave(entryA, editor, nextDiagramSaveOpId(), editor.draft);
+      editor = op2.nextEditor;
+      editor = requireEditor(
+        settleSaveFailure(entryA, editor, op2.op, "dgm_a", {
+          isConflict,
+          message: isConflict ? "current version is 2" : "Failed to fetch",
+          current: isConflict ? recA2 : undefined,
+        }).nextEditor,
+      );
+      editor = selectDiagramInEditor(entryB, recB1);
+      expect(editor.errorMessage).toBeNull();
+      editor = selectDiagramInEditor(entryA, isConflict ? recA2 : recA1);
+      expect(editor.draft.source).toBe("graph TD\nSECOND --> TRY");
+      expect(editor.dirty).toBe(true);
+
+      // Explicit Reload latest clears recovery state
+      editor = reloadLatestInEditor(entryA, isConflict ? recA2 : recA1);
+      expect(editor.draft.source).toBe(
+        isConflict ? "graph TD\nExternal --> Update" : "graph TD\nA --> B",
+      );
+      expect(editor.dirty).toBe(false);
+      expect(entryA.unhandledFailure).toBeNull();
+    }
+  });
+
+  test("R6 P2 #1 (early.py): Refresh BEFORE op1 response during consecutive saves keeps Second --> Body without false 409", () => {
+    const entryA = createEmptyDiagramEntry();
+    const entryB = createEmptyDiagramEntry();
+    const recA1 = makeRecord({ id: "dgm_a", version: 1, source: "graph TD\nA --> B" });
+    const recA2 = makeRecord({ id: "dgm_a", version: 2, source: "graph TD\nFirst --> Body" });
+    const recA3 = makeRecord({ id: "dgm_a", version: 3, source: "graph TD\nSecond --> Body" });
+    const recB1 = makeRecord({ id: "dgm_b", title: "Diagram B", version: 1 });
+
+    let editor = selectDiagramInEditor(entryA, recA1);
+    editor = editEditorDraft(editor, { source: "graph TD\nFirst --> Body" }, entryA);
+    const op1 = submitEditorSave(entryA, editor, nextDiagramSaveOpId(), editor.draft);
+    editor = op1.nextEditor;
+
+    editor = editEditorDraft(editor, { source: "graph TD\nSecond --> Body" }, entryA);
+    const op2 = submitEditorSave(entryA, editor, nextDiagramSaveOpId(), editor.draft);
+    editor = op2.nextEditor;
+
+    // Switch A -> B -> A
+    editor = selectDiagramInEditor(entryB, recB1);
+    editor = selectDiagramInEditor(entryA, recA1);
+    expect(editor.draft.source).toBe("graph TD\nSecond --> Body");
+
+    // Refresh BEFORE op1 response arrives (server already persisted op1 as v2)
+    editor = requireEditor(reconcileServerRecordInEditor(entryA, editor, recA2));
+    expect(editor.draft.source).toBe("graph TD\nSecond --> Body");
+    expect(editor.draftChainId).toBe(op2.op.chainId);
+
+    // Now op1 settles -> advances op2 effectiveExpectedVersion 1 -> 2 and editor baseVersion 1 -> 2
+    editor = requireEditor(
+      settleSaveSuccess(entryA, editor, op1.op.opId, op1.op.chainId, 1, recA2).nextEditor,
+    );
+    expect(editor.draft.source).toBe("graph TD\nSecond --> Body");
+    expect(editor.draftBaseVersion).toBe(2);
+
+    // Rename title only -> op2 settles -> save title sends expectedVersion=3 + Second --> Body!
+    editor = editEditorDraft(editor, { title: "Renamed" }, entryA);
+    const op2Expected = resolveEntryExpectedVersion(
+      entryA,
+      op2.op.chainId,
+      op2.op.effectiveExpectedVersion,
+    );
+    expect(op2Expected).toBe(2);
+    editor = requireEditor(
+      settleSaveSuccess(entryA, editor, op2.op.opId, op2.op.chainId, op2Expected, recA3).nextEditor,
+    );
+    const op3 = submitEditorSave(entryA, editor, nextDiagramSaveOpId(), editor.draft);
+    expect(op3.op.effectiveExpectedVersion).toBe(3);
+    expect(op3.op.draft.title).toBe("Renamed");
+    expect(op3.op.draft.source).toBe("graph TD\nSecond --> Body");
+  });
+
+  test("R6 P2 #2 (queued-net.py): later successful op clears superseded earlier network error banner", () => {
+    const entryA = createEmptyDiagramEntry();
+    const recA1 = makeRecord({ id: "dgm_a", version: 1, source: "graph TD\nA --> B" });
+    const recA2 = makeRecord({ id: "dgm_a", version: 2, source: "graph TD\nSecond --> Body" });
+
+    let editor = selectDiagramInEditor(entryA, recA1);
+    editor = editEditorDraft(editor, { source: "graph TD\nFirst --> Body" }, entryA);
+    const op1 = submitEditorSave(entryA, editor, nextDiagramSaveOpId(), editor.draft);
+    editor = op1.nextEditor;
+
+    editor = editEditorDraft(editor, { source: "graph TD\nSecond --> Body" }, entryA);
+    const op2 = submitEditorSave(entryA, editor, nextDiagramSaveOpId(), editor.draft);
+    editor = op2.nextEditor;
+
+    // op1 fails with network error while op2 is still queued
+    editor = requireEditor(
+      settleSaveFailure(entryA, editor, op1.op, "dgm_a", {
+        isConflict: false,
+        message: "Failed to fetch",
+      }).nextEditor,
+    );
+    expect(editor.errorMessage).toContain("Failed to fetch");
+    expect(editor.errorOpId).toBe(op1.op.opId);
+    expect(entryA.unhandledFailure).toBeNull(); // op2 is still pending!
+
+    // op2 succeeds -> clears superseded errorMessage & errorOpId and shows Saved (v2)!
+    editor = requireEditor(
+      settleSaveSuccess(entryA, editor, op2.op.opId, op2.op.chainId, 1, recA2).nextEditor,
+    );
+    expect(editor.errorMessage).toBeNull();
+    expect(editor.errorOpId).toBeNull();
+    expect(editor.dirty).toBe(false);
+    expect(editor.statusMessage).toContain("v2");
+  });
 });
