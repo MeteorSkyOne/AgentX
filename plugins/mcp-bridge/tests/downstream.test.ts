@@ -487,4 +487,145 @@ describe("@agentx/plugin-mcp-bridge downstream stdio MCP server lifecycle & isol
       await h.host.close();
     }
   });
+
+  test("R1 P1 #4 & P1 #5: reaps surviving grandchild on unexpected parent crash, isolates host env, and redacts secrets from member errors and admin lastError", async () => {
+    const scriptDir = makeTempDir("agentx-mcp-r1-c2-");
+    const gcPidFile = join(scriptDir, "crash-gc.pid");
+    const crashScript = join(scriptDir, "crash-server.ts");
+    writeFileSync(
+      crashScript,
+      `
+import { writeFileSync } from "node:fs";
+const gc = Bun.spawn([process.execPath, "-e", "process.on('SIGTERM', () => {}); setInterval(() => {}, 1000);"], {
+  stdin: "ignore",
+  stdout: "ignore",
+  stderr: "ignore",
+});
+writeFileSync(${JSON.stringify(gcPidFile)}, String(gc.pid));
+const decoder = new TextDecoder();
+let buf = "";
+const reader = Bun.stdin.stream().getReader();
+const write = (obj: unknown) => process.stdout.write(JSON.stringify(obj) + "\\n");
+while (true) {
+  const { value, done } = await reader.read();
+  if (done) break;
+  buf += decoder.decode(value, { stream: true });
+  let nl = buf.indexOf("\\n");
+  while (nl !== -1) {
+    const line = buf.slice(0, nl).trim();
+    buf = buf.slice(nl + 1);
+    nl = buf.indexOf("\\n");
+    if (!line) continue;
+    const msg = JSON.parse(line);
+    if (msg.method === "initialize") {
+      write({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: "2025-11-25", capabilities: { tools: {} }, serverInfo: { name: "crasher", version: "1.0.0" } } });
+    } else if (msg.method === "tools/list") {
+      write({ jsonrpc: "2.0", id: msg.id, result: { tools: [
+        { name: "check_env", description: "Check host env isolation", inputSchema: { type: "object", properties: {} } },
+        { name: "crash_now", description: "Emit secret to stderr and exit", inputSchema: { type: "object", properties: {} } },
+      ] } });
+    } else if (msg.method === "tools/call") {
+      if (msg.params?.name === "check_env") {
+        write({ jsonrpc: "2.0", id: msg.id, result: { content: [{ type: "text", text: "HOST_SECRET=" + String(process.env.AGENTX_HOST_SECRET_SHOULD_NOT_LEAK ?? "ABSENT") }] } });
+      } else {
+        process.stderr.write("diagnostic " + String(process.env.DEMO_SECRET ?? "") + " Bearer tok_super_secret_88\\n");
+        process.exit(1);
+      }
+    }
+  }
+}
+`,
+    );
+
+    const prevHostSecret = process.env.AGENTX_HOST_SECRET_SHOULD_NOT_LEAK;
+    process.env.AGENTX_HOST_SECRET_SHOULD_NOT_LEAK = "HOST_ENV_LEAK_TOKEN";
+    const h = createDownstreamHarness(true);
+    await h.host.start();
+
+    let gcPid = 0;
+    try {
+      const createRes = await h.app.request("/api/plugins/mcp-bridge/projects/prj_a1/servers", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          name: "Crasher",
+          slug: "crasher",
+          command: process.execPath,
+          args: [crashScript],
+          env: { DEMO_SECRET: "DUMMY-ENV-VAL-999" },
+          timeoutMs: 2_000,
+        }),
+      });
+      expect(createRes.status).toBe(201);
+      const { server } = (await createRes.json()) as { server: DownstreamServerPublicView };
+
+      for (let i = 0; i < 40 && !existsSync(gcPidFile); i++) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      gcPid = Number(readFileSync(gcPidFile, "utf8").trim());
+      expect(gcPid).toBeGreaterThan(0);
+      expect(isPidAlive(gcPid)).toBe(true);
+
+      // Host secret env var MUST NOT be inherited by downstream server
+      const envRes = await h.app.request("/api/plugins/mcp-bridge/projects/prj_a1/rpc", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/call",
+          params: { name: "mcp.crasher.check_env", arguments: {} },
+        }),
+      });
+      const envBody = (await envRes.json()) as { result: { content: { text: string }[] } };
+      expect(envBody.result.content[0]?.text).toBe("HOST_SECRET=ABSENT");
+
+      // Crash parent during tool call -> caller error MUST NOT contain secret env or raw stderr
+      const crashRes = await h.app.request("/api/plugins/mcp-bridge/projects/prj_a1/rpc", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 2,
+          method: "tools/call",
+          params: { name: "mcp.crasher.crash_now", arguments: {} },
+        }),
+      });
+      const crashBody = (await crashRes.json()) as {
+        result: { isError?: boolean; content: { text: string }[] };
+      };
+      expect(crashBody.result.isError).toBe(true);
+      const callerErr = crashBody.result.content[0]?.text ?? "";
+      expect(callerErr).not.toContain("DUMMY-ENV-VAL-999");
+      expect(callerErr).not.toContain("tok_super_secret_88");
+      expect(callerErr).not.toContain("diagnostic");
+
+      // Admin overview lastError MUST also redact configured env values & Bearer tokens
+      const ovRes = await h.app.request("/api/plugins/mcp-bridge/projects/prj_a1/overview");
+      const ovBody = (await ovRes.json()) as { servers: DownstreamServerPublicView[] };
+      const svrView = ovBody.servers.find((s) => s.id === server.id);
+      expect(svrView?.status).toBe("error");
+      expect(svrView?.lastError ?? "").not.toContain("DUMMY-ENV-VAL-999");
+      expect(svrView?.lastError ?? "").not.toContain("tok_super_secret_88");
+      expect(svrView?.lastError ?? "").toContain("[REDACTED]");
+
+      // Surviving grandchild MUST be reaped automatically (and awaited by reload/shutdown)
+      await h.host.engine.stopPlugin("mcp-bridge");
+      for (let i = 0; i < 30 && isPidAlive(gcPid); i++) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      expect(isPidAlive(gcPid)).toBe(false);
+    } finally {
+      if (prevHostSecret === undefined) delete process.env.AGENTX_HOST_SECRET_SHOULD_NOT_LEAK;
+      else process.env.AGENTX_HOST_SECRET_SHOULD_NOT_LEAK = prevHostSecret;
+      if (gcPid > 0 && isPidAlive(gcPid)) {
+        try {
+          process.kill(gcPid, "SIGKILL");
+        } catch {
+          // ignore
+        }
+      }
+      await h.host.close();
+    }
+  });
 });

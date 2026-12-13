@@ -1,4 +1,3 @@
-import { existsSync, realpathSync, statSync } from "node:fs";
 import type { ChatServiceContract, McpToolRegistration } from "@agentx/plugin-sdk";
 import type {
   DownstreamServerPublicView,
@@ -6,8 +5,16 @@ import type {
   DownstreamServerStatus,
 } from "../schema.ts";
 import { type DownstreamDiscoveredTool, StdioMcpClient } from "./downstream-client.ts";
+import {
+  DownstreamPublicError,
+  redactDiagnosticText,
+  resolveValidatedWorkspaceDir,
+  sanitizeToolSegment,
+} from "./downstream-security.ts";
 import type { McpCallScope } from "./protocol.ts";
 import type { McpBridgeStore } from "./store.ts";
+
+export { resolveValidatedWorkspaceDir } from "./downstream-security.ts";
 
 interface RuntimeServerState {
   record: DownstreamServerRecord;
@@ -32,43 +39,11 @@ export interface DownstreamMcpManagerOptions {
   killGraceMs?: number;
 }
 
-function sanitizeToolSegment(name: string): string {
-  const cleaned = name.replace(/[^a-zA-Z0-9_.-]/g, "_");
-  return cleaned || "tool";
-}
-
-export function resolveValidatedWorkspaceDir(
-  chat: ChatServiceContract,
-  orgId: string,
-  projectId: string,
-  workspaceId: string | null,
-): string {
-  let targetWorkspaceId = workspaceId;
-  if (!targetWorkspaceId) {
-    const project = chat.getProject(projectId);
-    if (!project || project.orgId !== orgId) {
-      throw new Error("Project not found in organization");
-    }
-    targetWorkspaceId = project.workspaceId;
-  }
-  const ws = chat.getWorkspace(targetWorkspaceId);
-  if (!ws || ws.orgId !== orgId) {
-    throw new Error("Workspace does not belong to organization");
-  }
-  if (!existsSync(ws.path)) {
-    throw new Error(`Workspace path does not exist: ${ws.path}`);
-  }
-  const realPath = realpathSync(ws.path);
-  if (!statSync(realPath).isDirectory()) {
-    throw new Error(`Workspace path is not a directory: ${realPath}`);
-  }
-  return realPath;
-}
-
 export class DownstreamMcpManager {
   private readonly states = new Map<string, RuntimeServerState>();
   private readonly locks = new Map<string, Promise<unknown>>();
   private readonly liveClients = new Set<StdioMcpClient>();
+  private readonly pendingCleanups = new Set<Promise<void>>();
   private stopped = false;
 
   constructor(private readonly options: DownstreamMcpManagerOptions) {}
@@ -219,15 +194,22 @@ export class DownstreamMcpManager {
       starting.client = client;
 
       try {
-        const discovered = await client.connect((reason) => {
-          this.liveClients.delete(client);
+        const discovered = await client.connect((reason, cleanupPromise) => {
           const current = this.states.get(record.id);
           if (current && current.client === client && !this.stopped) {
             current.status = "error";
-            current.lastError = reason;
+            current.lastError = redactDiagnosticText(reason, record.env);
             current.client = null;
             current.tools = [];
           }
+          const tracked = cleanupPromise
+            .catch(() => undefined)
+            .then(() => client.close().catch(() => undefined))
+            .finally(() => {
+              this.liveClients.delete(client);
+              this.pendingCleanups.delete(tracked);
+            });
+          this.pendingCleanups.add(tracked);
         });
 
         if (this.stopped) {
@@ -248,7 +230,9 @@ export class DownstreamMcpManager {
         this.liveClients.delete(client);
         await client.close();
         starting.status = this.stopped ? "stopped" : "error";
-        starting.lastError = this.stopped ? null : err instanceof Error ? err.message : String(err);
+        starting.lastError = this.stopped
+          ? null
+          : redactDiagnosticText(err instanceof Error ? err.message : String(err), record.env);
         starting.client = null;
         starting.tools = [];
         return this.toPublicView(starting);
@@ -313,8 +297,10 @@ export class DownstreamMcpManager {
     this.stopped = true;
     const activeClients = Array.from(this.liveClients);
     this.liveClients.clear();
-    // Immediately abort any connecting or running clients so locks unblock fast.
-    await Promise.allSettled(activeClients.map((client) => client.close()));
+    await Promise.allSettled([
+      ...activeClients.map((client) => client.close()),
+      ...Array.from(this.pendingCleanups),
+    ]);
     const ids = Array.from(this.states.keys());
     await Promise.allSettled(
       ids.map((id) =>
@@ -328,6 +314,9 @@ export class DownstreamMcpManager {
         }),
       ),
     );
+    if (this.pendingCleanups.size > 0) {
+      await Promise.allSettled(Array.from(this.pendingCleanups));
+    }
     this.states.clear();
   }
 
@@ -369,7 +358,18 @@ export class DownstreamMcpManager {
               throw new Error(`Downstream MCP server "${record.slug}" is disabled or outdated`);
             }
           }
-          return client.callTool(item.rawName, args, record.timeoutMs, context?.signal);
+          try {
+            return await client.callTool(item.rawName, args, record.timeoutMs, context?.signal);
+          } catch (err) {
+            if (err instanceof DownstreamPublicError) throw err;
+            const rawMsg = err instanceof Error ? err.message : String(err);
+            if (/timed out|cancelled|canceled/i.test(rawMsg)) {
+              throw new DownstreamPublicError(redactDiagnosticText(rawMsg, record.env));
+            }
+            throw new DownstreamPublicError(
+              `Downstream MCP tool "${item.rawName}" on server "${record.slug}" failed`,
+            );
+          }
         },
       });
     }

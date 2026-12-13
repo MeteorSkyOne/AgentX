@@ -1,5 +1,10 @@
 import type { McpToolAnnotations } from "@agentx/protocol";
 import { MCP_LATEST_PROTOCOL_VERSION } from "../schema.ts";
+import {
+  buildIsolatedChildEnv,
+  DownstreamPublicError,
+  redactDiagnosticText,
+} from "./downstream-security.ts";
 
 export interface DownstreamDiscoveredTool {
   rawName: string;
@@ -56,6 +61,7 @@ function signalGroup(pid: number, sig: NodeJS.Signals): void {
 
 export class StdioMcpClient {
   private proc: ReturnType<typeof Bun.spawn> | null = null;
+  private processGroupPid: number | null = null;
   private stdoutReader: ReadableStreamDefaultReader<Uint8Array> | null = null;
   private stderrReader: ReadableStreamDefaultReader<Uint8Array> | null = null;
   private readonly pending = new Map<number, PendingRpc>();
@@ -63,9 +69,10 @@ export class StdioMcpClient {
   private stderrTail = "";
   private closed = false;
   private closePromise: Promise<void> | null = null;
+  private exitCleanupPromise: Promise<void> | null = null;
   private readonly initTimeoutMs: number;
   private readonly killGraceMs: number;
-  private onUnexpectedExit?: (reason: string) => void;
+  private onUnexpectedExit?: (reason: string, cleanupPromise: Promise<void>) => void;
 
   constructor(private readonly options: DownstreamClientOptions) {
     this.initTimeoutMs = options.initTimeoutMs ?? 10_000;
@@ -73,22 +80,18 @@ export class StdioMcpClient {
   }
 
   get pid(): number | null {
-    return this.proc?.pid ?? null;
+    return this.proc?.pid ?? this.processGroupPid;
   }
 
   get isAlive(): boolean {
     return !this.closed && this.proc !== null;
   }
 
-  async connect(onExit?: (reason: string) => void): Promise<DownstreamDiscoveredTool[]> {
+  async connect(
+    onExit?: (reason: string, cleanupPromise: Promise<void>) => void,
+  ): Promise<DownstreamDiscoveredTool[]> {
     this.onUnexpectedExit = onExit;
-    const childEnv: Record<string, string> = {};
-    for (const [k, v] of Object.entries(process.env)) {
-      if (v !== undefined) childEnv[k] = v;
-    }
-    for (const [k, v] of Object.entries(this.options.env)) {
-      childEnv[k] = v;
-    }
+    const childEnv = buildIsolatedChildEnv(this.options.env);
 
     const proc = Bun.spawn([this.options.command, ...this.options.args], {
       cwd: this.options.cwd,
@@ -99,17 +102,23 @@ export class StdioMcpClient {
       detached: true,
     });
     this.proc = proc;
+    this.processGroupPid = proc.pid;
     this.startStdoutPump(proc);
     this.startStderrPump(proc);
 
     void proc.exited.then((code) => {
       if (this.closed) return;
-      const detail = this.stderrTail.trim();
-      const reason = detail
-        ? `MCP server exited (code ${code}): ${detail}`
+      const redactedDetail = redactDiagnosticText(this.stderrTail, this.options.env);
+      const adminReason = redactedDetail
+        ? `MCP server exited (code ${code}): ${redactedDetail}`
         : `MCP server exited unexpectedly (code ${code})`;
-      this.failAllPending(new Error(reason));
-      this.onUnexpectedExit?.(reason);
+      // Never leak raw stderr or configured env values to tool callers
+      this.failAllPending(
+        new DownstreamPublicError(`Downstream MCP server exited unexpectedly (code ${code})`),
+      );
+      // Immediately reap any surviving descendants in the detached process group
+      const cleanup = this.ensureExitGroupCleanup(proc.pid);
+      this.onUnexpectedExit?.(adminReason, cleanup);
     });
 
     try {
@@ -138,45 +147,67 @@ export class StdioMcpClient {
     signal?: AbortSignal,
   ): Promise<unknown> {
     if (this.closed || !this.proc) {
-      throw new Error("Downstream MCP server is not connected");
+      throw new DownstreamPublicError("Downstream MCP server is not connected");
     }
     return this.request("tools/call", { name: rawName, arguments: args }, timeoutMs, signal);
+  }
+
+  private ensureExitGroupCleanup(pid: number): Promise<void> {
+    if (this.exitCleanupPromise) return this.exitCleanupPromise;
+    this.exitCleanupPromise = this.terminateProcessGroup(pid);
+    return this.exitCleanupPromise;
+  }
+
+  private async terminateProcessGroup(pid: number): Promise<void> {
+    void this.stdoutReader?.cancel().catch(() => undefined);
+    void this.stderrReader?.cancel().catch(() => undefined);
+    if (!isProcessGroupAlive(pid)) return;
+    signalGroup(pid, "SIGTERM");
+    const deadline = Date.now() + this.killGraceMs;
+    while (Date.now() < deadline && isProcessGroupAlive(pid)) {
+      await new Promise<void>((r) => setTimeout(r, 25));
+    }
+    if (isProcessGroupAlive(pid)) {
+      signalGroup(pid, "SIGKILL");
+      const killDeadline = Date.now() + 300;
+      while (Date.now() < killDeadline && isProcessGroupAlive(pid)) {
+        await new Promise<void>((r) => setTimeout(r, 15));
+      }
+    }
   }
 
   async close(): Promise<void> {
     if (this.closePromise) return this.closePromise;
     this.closed = true;
     const proc = this.proc;
+    const pgid = proc?.pid ?? this.processGroupPid;
     this.proc = null;
-    this.failAllPending(new Error("Downstream MCP server closed"));
+    this.failAllPending(new DownstreamPublicError("Downstream MCP server closed"));
 
     this.closePromise = (async () => {
       void this.stdoutReader?.cancel().catch(() => undefined);
       void this.stderrReader?.cancel().catch(() => undefined);
-      if (!proc) return;
-      try {
-        if (proc.stdin && typeof proc.stdin !== "number") {
-          proc.stdin.end();
-        }
-      } catch {
-        // ignore stdin close errors
-      }
-      signalGroup(proc.pid, "SIGTERM");
-      const deadline = Date.now() + this.killGraceMs;
-      while (Date.now() < deadline && isProcessGroupAlive(proc.pid)) {
-        await new Promise<void>((r) => setTimeout(r, 25));
-      }
-      if (isProcessGroupAlive(proc.pid)) {
-        signalGroup(proc.pid, "SIGKILL");
-        const killDeadline = Date.now() + 250;
-        while (Date.now() < killDeadline && isProcessGroupAlive(proc.pid)) {
-          await new Promise<void>((r) => setTimeout(r, 15));
+      if (proc) {
+        try {
+          if (proc.stdin && typeof proc.stdin !== "number") {
+            proc.stdin.end();
+          }
+        } catch {
+          // ignore stdin close errors
         }
       }
-      await Promise.race([
-        proc.exited.catch(() => undefined),
-        new Promise<void>((r) => setTimeout(r, 250)),
-      ]);
+      if (this.exitCleanupPromise) {
+        await this.exitCleanupPromise;
+      }
+      if (pgid !== null && pgid > 0) {
+        await this.terminateProcessGroup(pgid);
+      }
+      if (proc) {
+        await Promise.race([
+          proc.exited.catch(() => undefined),
+          new Promise<void>((r) => setTimeout(r, 250)),
+        ]);
+      }
     })();
 
     return this.closePromise;
