@@ -5702,4 +5702,203 @@ module.exports = {
       rmSync(dir, { recursive: true, force: true });
     }
   }, 30_000);
+
+  test("R11 P1 #4 & P2 #1: explicit lazy reload commits atomically after full resolution and rolls back core/kernel state when SQLite rejects persistence", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "agentx-cli-r11-p1-4-"));
+    try {
+      const { attachLazyPluginMetadata } = await import("@agentx/plugin-sdk");
+      const modes = [
+        "direct",
+        "error",
+        "replace-error",
+        "replace-cancel",
+        "replace-cycle",
+        "dbfail",
+        "db-chain",
+      ] as const;
+
+      for (const mode of modes) {
+        const sub = join(dir, mode);
+        const work = join(sub, "plugins", "work");
+        const dbPath = join(sub, "db.sqlite");
+        mkdirSync(work, { recursive: true });
+
+        const m = PluginManifestSchema.parse({
+          id: "probe",
+          name: "probe",
+          version: "1.0.0",
+          engineVersion: "^2.0.0",
+          mode: "in-process",
+          provides: [],
+          inject: { required: [], optional: [] },
+          permissions: [],
+          contributes: { mcpTools: ["demo"] },
+          entry: { web: "web.js" },
+          configJsonSchema: {
+            type: "object",
+            properties: { retries: { type: "integer", minimum: 0 } },
+          },
+        });
+        const v2 = PluginManifestSchema.parse({
+          ...m,
+          version: "2.0.0",
+          entry: undefined,
+          configJsonSchema: undefined,
+        });
+        const v3 = PluginManifestSchema.parse({
+          ...m,
+          version: "3.0.0",
+          entry: undefined,
+        });
+
+        const executed: string[] = [];
+        const calls: string[] = [];
+        const finalDef: PluginDefinition<unknown> = {
+          manifest: { ...v3, configJsonSchema: undefined },
+          setup() {
+            executed.push("real");
+          },
+        };
+        const makeNode = (
+          next: (signal: AbortSignal) => Promise<PluginDefinition<unknown> | null>,
+          n = 2,
+        ): PluginDefinition<unknown> =>
+          attachLazyPluginMetadata(
+            {
+              manifest: { ...v2, version: `${n}.0.0` },
+              setup() {
+                executed.push("stub");
+              },
+            },
+            { resolveDefinition: next },
+          );
+
+        const entered = Promise.withResolvers<void>();
+        let second = false;
+        const step = async (signal: AbortSignal): Promise<PluginDefinition<unknown>> => {
+          calls.push("inner");
+          entered.resolve();
+          if (mode.endsWith("error") && !second) throw new Error("unavailable");
+          if (mode.endsWith("cancel") && !second) {
+            await new Promise<void>((r) =>
+              signal.addEventListener("abort", () => r(), { once: true }),
+            );
+          }
+          return finalDef;
+        };
+        const cycle = async (): Promise<PluginDefinition<unknown>> => {
+          calls.push("cycle");
+          return makeNode(cycle);
+        };
+        const first = async (): Promise<PluginDefinition<unknown>> => {
+          calls.push("outer");
+          if (second) {
+            return {
+              ...finalDef,
+              manifest: { ...v3, version: "4.0.0" },
+            };
+          }
+          if (mode === "dbfail") return finalDef;
+          if (mode === "replace-cycle") return makeNode(cycle);
+          return makeNode(step);
+        };
+
+        writeFileSync(join(work, "web.js"), "export const v=1");
+        const k = createKernel({ dbPath });
+        const pm = k.pluginManager;
+        try {
+          const isExplicit = mode.startsWith("replace-");
+          pm.registerPlugin(
+            {
+              manifest: m,
+              setup() {
+                executed.push("initial");
+              },
+            },
+            {
+              source: "local",
+              pluginDir: work,
+              resolveDefinition: isExplicit ? undefined : first,
+            },
+          );
+          pm.syncWithDatabase();
+
+          const triggerConn = new Database(dbPath);
+          if (mode.startsWith("db")) {
+            triggerConn.exec(
+              "CREATE TRIGGER reject_final BEFORE UPDATE ON plugins WHEN NEW.id='probe' AND NEW.version='3.0.0' BEGIN SELECT RAISE(ABORT, 'test rejection'); END;",
+            );
+          }
+          if (isExplicit) await k.start();
+          const starting = isExplicit ? k.engine.reloadPlugin("probe", makeNode(first)) : k.start();
+          const observed = starting.catch(() => undefined);
+          if (mode.endsWith("cancel")) {
+            await Promise.race([entered.promise, observed]);
+            await k.engine.stopPlugin("probe");
+          }
+          await observed;
+          if (mode.startsWith("db")) triggerConn.exec("DROP TRIGGER reject_final");
+          triggerConn.close();
+
+          const { token } = await k.auth.setupAdmin({
+            setupToken: k.auth.setupToken,
+            username: "alice",
+            displayName: "Alice",
+            password: "password123",
+            orgName: "Primary",
+          });
+
+          const assertSnap = async (tag: "" | "-retry") => {
+            const active = mode === "direct" || Boolean(tag);
+            const expectedState = active
+              ? "active"
+              : mode.endsWith("cancel")
+                ? "stopped"
+                : "failed";
+            const expectedVer = mode === "direct" ? "3.0.0" : active ? "4.0.0" : "1.0.0";
+
+            const info = pm.getPlugin("probe");
+            expect(info?.version).toBe(expectedVer);
+            expect(info?.state).toBe(expectedState);
+
+            const db = new Database(dbPath, { readonly: true });
+            const dbRow = db.query("SELECT version FROM plugins WHERE id = 'probe'").get() as {
+              version: string;
+            } | null;
+            const persisted = db
+              .query("SELECT config_json FROM plugin_configs WHERE plugin_id = 'probe'")
+              .all();
+            db.close();
+            expect(dbRow?.version).toBe(expectedVer);
+
+            const http = await k.httpApp.request("/api/plugins/probe/web/entry.js", {
+              headers: { authorization: `Bearer ${token}` },
+            });
+            expect(http.status).toBe(404);
+            expect(executed).not.toContain("stub");
+            if (mode !== "direct") {
+              expect(() => pm.setConfig("probe", "global", "", { retries: -1 })).toThrow();
+              expect(persisted).toEqual([]);
+            }
+            if (tag) {
+              expect(calls.filter((c) => c === "outer").length).toBe(2);
+              expect(executed).toContain("real");
+            }
+          };
+
+          await assertSnap("");
+          if (mode !== "direct") {
+            second = true;
+            await pm.enablePlugin("probe").catch(() => undefined);
+            await assertSnap("-retry");
+            entered.resolve();
+          }
+        } finally {
+          await k.shutdown();
+        }
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 30_000);
 });

@@ -98,6 +98,8 @@ export interface RegisteredPlugin {
   stopRequestedDuringStart: boolean;
   /** Optional lazy definition resolver invoked on first start before dependency checks & setup(). */
   resolveDefinition?: (signal: AbortSignal) => Promise<PluginDefinition<unknown> | null>;
+  /** Metadata staged from an explicit lazy replacement until full resolution commits. */
+  pendingReplacementMeta?: LazyPluginMetadata;
   /** Optional callback notified once a plugin definition is promoted or explicitly replaced. */
   onDefinitionResolved?: (
     manifest: PluginManifest,

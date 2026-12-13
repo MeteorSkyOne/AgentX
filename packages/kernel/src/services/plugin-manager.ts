@@ -107,18 +107,30 @@ export class PluginManagerService {
         _reason: DefinitionResolvedReason,
         replacementMeta?: LazyPluginMetadata,
       ) => {
-        if (replacementMeta?.pluginDir !== undefined) {
-          stored.pluginDir = replacementMeta.pluginDir;
+        const prevPluginDir = stored.pluginDir;
+        const prevManifest = stored.manifest;
+        const prevPlaceholder = stored.isPlaceholderManifest;
+        const prevWebEntry = stored.webEntryPath;
+        try {
+          if (replacementMeta?.pluginDir !== undefined) {
+            stored.pluginDir = replacementMeta.pluginDir;
+          }
+          stored.manifest = resolvedManifest;
+          stored.isPlaceholderManifest = Boolean(replacementMeta?.isPlaceholderManifest);
+          const nextWeb = replacementMeta?.webEntryPath;
+          stored.webEntryPath =
+            nextWeb && stored.pluginDir
+              ? resolveSafeWebEntryPath(stored.pluginDir, relative(stored.pluginDir, nextWeb))
+              : resolveSafeWebEntryPath(stored.pluginDir, resolvedManifest.entry?.web);
+          const snap = this.findSnapshot(id);
+          if (snap) this.persistPluginRow(snap, undefined, Date.now());
+        } catch (err) {
+          stored.pluginDir = prevPluginDir;
+          stored.manifest = prevManifest;
+          stored.isPlaceholderManifest = prevPlaceholder;
+          stored.webEntryPath = prevWebEntry;
+          throw err;
         }
-        stored.manifest = resolvedManifest;
-        stored.isPlaceholderManifest = Boolean(replacementMeta?.isPlaceholderManifest);
-        const nextWeb = replacementMeta?.webEntryPath;
-        stored.webEntryPath =
-          nextWeb && stored.pluginDir
-            ? resolveSafeWebEntryPath(stored.pluginDir, relative(stored.pluginDir, nextWeb))
-            : resolveSafeWebEntryPath(stored.pluginDir, resolvedManifest.entry?.web);
-        const snap = this.findSnapshot(id);
-        if (snap) this.persistPluginRow(snap, undefined, Date.now());
       },
     });
     this.metaById.set(id, stored);

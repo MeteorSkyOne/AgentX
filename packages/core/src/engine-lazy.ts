@@ -26,13 +26,31 @@ export function applyReloadReplacement<TConfig>(
     );
   }
   const replacementMeta = getLazyPluginMetadata(replacement as PluginDefinition<unknown>);
+  if (reason === "replace" && replacementMeta?.resolveDefinition) {
+    record.resolveDefinition = replacementMeta.resolveDefinition;
+    record.pendingReplacementMeta = replacementMeta;
+    return;
+  }
+  const prevDef = record.definition;
+  const prevPermissions = record.permissions;
+  const prevResolver = record.resolveDefinition;
+  const prevPendingMeta = record.pendingReplacementMeta;
   record.definition = {
     manifest,
     setup: replacement.setup as PluginDefinition<unknown>["setup"],
   };
   record.permissions = new Set(manifest.permissions);
   record.resolveDefinition = replacementMeta?.resolveDefinition;
-  record.onDefinitionResolved?.(manifest, reason, replacementMeta);
+  record.pendingReplacementMeta = undefined;
+  try {
+    record.onDefinitionResolved?.(manifest, reason, replacementMeta);
+  } catch (err) {
+    record.definition = prevDef;
+    record.permissions = prevPermissions;
+    record.resolveDefinition = prevResolver;
+    record.pendingReplacementMeta = prevPendingMeta;
+    throw err;
+  }
 }
 
 export async function resolveLazyPluginDefinition(
@@ -44,7 +62,7 @@ export async function resolveLazyPluginDefinition(
   const pluginId = record.definition.manifest.id;
   const seen = new Set<NonNullable<RegisteredPlugin["resolveDefinition"]>>();
   let finalDef: PluginDefinition<unknown> | undefined;
-  let lastPluginDir: string | undefined;
+  let lastPluginDir: string | undefined = record.pendingReplacementMeta?.pluginDir;
   let finalMeta: LazyPluginMetadata | undefined;
 
   for (let depth = 0; resolver; depth++) {
