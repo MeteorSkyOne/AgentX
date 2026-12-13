@@ -1608,4 +1608,196 @@ describe("serveMcpStdio concurrent NDJSON transport", () => {
       ControlResponseBuffer.prototype.push = origPush;
     }
   });
+
+  test("R10 P1 #1 & P2: releases cancelled/dequeued input payloads immediately and enforces 2MiB parsedQueue budget", async () => {
+    const { IndexedInputQueue } = await import("../src/server/stdio-queue.ts");
+    const encoder = new TextEncoder();
+
+    // 1. Direct IndexedInputQueue physical storage: cancelled & shifted items release references immediately
+    const q = new IndexedInputQueue<{ raw: string }>();
+    const headPayload = { raw: "head-item" };
+    q.push(headPayload, 9, 1);
+    const cancelledRefs: Array<WeakRef<{ raw: string }>> = [];
+    for (let i = 0; i < 512; i++) {
+      const id = 1000 + i;
+      const item = { raw: "x".repeat(65_536) };
+      cancelledRefs.push(new WeakRef(item));
+      q.push(item, 65_536, id);
+      expect(q.cancelById(id)).toBe(true);
+    }
+    const retainedAfterCancel = Array.from(q);
+    expect(retainedAfterCancel.length).toBe(1);
+    expect(retainedAfterCancel[0]).toBe(headPayload);
+    expect(q.length).toBe(1);
+    expect(q.bytes).toBe(9);
+    expect(q.shift()).toBe(headPayload);
+    expect(Array.from(q).length).toBe(0);
+    expect(q.length).toBe(0);
+    expect(q.bytes).toBe(0);
+
+    // Sequential 1.5 MiB push+shift retains zero items after drain
+    const shiftedRefs: Array<WeakRef<{ raw: string }>> = [];
+    for (let i = 0; i < 24; i++) {
+      const item = { raw: "y".repeat(1_536 * 1024) };
+      shiftedRefs.push(new WeakRef(item));
+      q.push(item, 1_536 * 1024, i + 1);
+      expect(q.shift()).toBe(item);
+      expect(Array.from(q).length).toBe(0);
+      expect(q.bytes).toBe(0);
+    }
+    Bun.gc(true);
+    await Bun.sleep(10);
+    Bun.gc(true);
+    const aliveCancelled = cancelledRefs.filter((r) => r.deref() !== undefined).length;
+    const aliveShifted = shiftedRefs.filter((r) => r.deref() !== undefined).length;
+    expect(aliveCancelled).toBeLessThan(512);
+    expect(aliveShifted).toBeLessThan(24);
+
+    // 2. Real serveMcpStdio(): fixed-head cancel bursts in both pendingOrdinary and parsedQueue,
+    //    plus 2x 1.5 MiB parsedQueue byte budget, single 2.5 MiB exception, and 24x 1.5 MiB normal drain
+    const queues = new Map<
+      "ordinary" | "parsed",
+      InstanceType<typeof IndexedInputQueue<unknown>>
+    >();
+    const origPush = IndexedInputQueue.prototype.push;
+    IndexedInputQueue.prototype.push = function (...args) {
+      queues.set(
+        typeof args[0] === "string" ? "ordinary" : "parsed",
+        this as InstanceType<typeof IndexedInputQueue<unknown>>,
+      );
+      return origPush.apply(this, args);
+    };
+    const retainedRawBytes = (queue: InstanceType<typeof IndexedInputQueue<unknown>>): number => {
+      let total = 0;
+      for (const item of queue) {
+        if (typeof item === "string") {
+          total += Buffer.byteLength(item, "utf8");
+        } else if (item && typeof item === "object" && "raw" in item) {
+          total += Buffer.byteLength(String((item as { raw: string }).raw), "utf8");
+        }
+      }
+      return total;
+    };
+    const mkLine = (obj: Record<string, unknown>) =>
+      `${JSON.stringify({ jsonrpc: "2.0", ...obj })}\n`;
+    const mkPing = (id: number, padLen = 0) =>
+      mkLine({ id, method: "ping", params: padLen > 0 ? { pad: "x".repeat(padLen) } : {} });
+    const mkCancel = (requestId: number) =>
+      mkLine({ method: "notifications/cancelled", params: { requestId } });
+
+    try {
+      for (const mode of ["ordinary", "parsed", "budget", "single_large"] as const) {
+        queues.clear();
+        const gate = Promise.withResolvers<void>();
+        let push!: (s: string) => void;
+        let close!: () => void;
+        const input = new ReadableStream<Uint8Array>({
+          start(c) {
+            push = (s) => c.enqueue(encoder.encode(s));
+            close = () => c.close();
+          },
+        });
+        const mcp = new McpProtocolServer({ mcp: createFakeMcpRegistry([]) });
+        let responses = 0;
+        const serve = serveMcpStdio(mcp, input, async (line) => {
+          await gate.promise;
+          JSON.parse(line);
+          responses++;
+        });
+        push(Array.from({ length: 8 }, (_, i) => mkPing(i)).join(""));
+        await Bun.sleep(20);
+        const preload = mode === "ordinary" ? 1 : mode === "parsed" ? 289 : 288;
+        push(Array.from({ length: preload }, (_, i) => mkPing(i + 10)).join(""));
+        await Bun.sleep(20);
+
+        if (mode === "ordinary" || mode === "parsed") {
+          for (let round = 1; round <= 4; round++) {
+            let chunk = "";
+            for (let j = 0; j < 128; j++) {
+              const id = 1000 + round * 128 + j;
+              chunk += mkPing(id, 65_536) + mkCancel(id);
+            }
+            push(chunk);
+            await Bun.sleep(25);
+            const target = queues.get(mode);
+            expect(target).toBeDefined();
+            if (target) {
+              expect(target.length).toBe(1);
+              expect(Array.from(target).length).toBe(1);
+              expect(retainedRawBytes(target)).toBeLessThan(256);
+            }
+          }
+          close();
+          gate.resolve();
+          expect(await serve).toEqual({ complete: true, truncatedFrame: false });
+          expect(responses).toBe(mode === "ordinary" ? 41 : 297);
+        } else if (mode === "budget") {
+          push(mkPing(3001, 1_536 * 1024));
+          await Bun.sleep(20);
+          push(mkPing(3002, 1_536 * 1024));
+          await Bun.sleep(20);
+          const parsedQ = queues.get("parsed");
+          expect(parsedQ).toBeDefined();
+          if (parsedQ) {
+            expect(parsedQ.length).toBe(1);
+            expect(parsedQ.bytes).toBeLessThanOrEqual(2 * 1024 * 1024);
+            expect(retainedRawBytes(parsedQ)).toBeLessThanOrEqual(2 * 1024 * 1024);
+          }
+          close();
+          gate.resolve();
+          expect(await serve).toEqual({ complete: true, truncatedFrame: false });
+          expect(responses).toBe(298);
+        } else {
+          // Single >2MiB request into empty parsedQueue still allowed and completes cleanly
+          push(mkPing(4001, 2_560 * 1024));
+          await Bun.sleep(20);
+          const parsedQ = queues.get("parsed");
+          expect(parsedQ?.length).toBe(1);
+          close();
+          gate.resolve();
+          expect(await serve).toEqual({ complete: true, truncatedFrame: false });
+          expect(responses).toBe(297);
+        }
+      }
+
+      // 3. Normal sequential 1.5 MiB requests retain 0 items/bytes in pendingOrdinary after drain
+      queues.clear();
+      let pushSeq!: (s: string) => void;
+      let closeSeq!: () => void;
+      let ready = Promise.withResolvers<void>();
+      let seqResponses = 0;
+      const seqInput = new ReadableStream<Uint8Array>({
+        start(c) {
+          pushSeq = (s) => c.enqueue(encoder.encode(s));
+          closeSeq = () => c.close();
+        },
+      });
+      const seqMcp = new McpProtocolServer({ mcp: createFakeMcpRegistry([]) });
+      const seqServe = serveMcpStdio(seqMcp, seqInput, (line) => {
+        JSON.parse(line);
+        seqResponses++;
+        ready.resolve();
+      });
+      for (let n = 1; n <= 24; n++) {
+        ready = Promise.withResolvers<void>();
+        pushSeq(mkPing(n, 1_536 * 1024));
+        await ready.promise;
+        if (n % 8 === 0) {
+          const ordQ = queues.get("ordinary");
+          expect(ordQ).toBeDefined();
+          if (ordQ) {
+            expect(ordQ.length).toBe(0);
+            expect(ordQ.bytes).toBe(0);
+            expect(Array.from(ordQ).length).toBe(0);
+            expect(retainedRawBytes(ordQ)).toBe(0);
+          }
+        }
+      }
+      closeSeq();
+      expect(await seqServe).toEqual({ complete: true, truncatedFrame: false });
+      expect(seqResponses).toBe(24);
+    } finally {
+      IndexedInputQueue.prototype.push = origPush;
+    }
+  });
 });

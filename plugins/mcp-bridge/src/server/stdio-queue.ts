@@ -16,28 +16,31 @@ export {
   classifyIncomingStdioLine,
   type PendingControlResponse,
   typedRequestKey,
+  waitWithStallTimers,
 } from "./stdio-classify.ts";
 
-import { typedRequestKey } from "./stdio-classify.ts";
+import { ControlResponseBuffer, typedRequestKey } from "./stdio-classify.ts";
 
-interface IndexedSlot<T> {
+interface IndexedNode<T> {
   value: T;
   key: string | null;
   byteLength: number;
-  cancelled: boolean;
+  prev: IndexedNode<T> | null;
+  next: IndexedNode<T> | null;
 }
 
 /**
- * Amortized O(1) FIFO queue with O(1) typed request-ID cancellation lookup and exact byte accounting.
+ * Worst-case O(1) FIFO queue with O(1) typed request-ID cancellation lookup, exact byte accounting,
+ * and immediate physical release of dequeued or cancelled payloads (zero tombstone retention).
  * Used both for admitted-pending ordinary requests and parse-once deferred input frames so
- * incoming lines are never re-parsed or linearly scanned on backpressure wakeups.
+ * incoming lines are never re-parsed, linearly scanned, or leaked under sustained backpressure.
  */
 export class IndexedInputQueue<T> {
-  private slots: Array<IndexedSlot<T>> = [];
-  private head = 0;
+  private head: IndexedNode<T> | null = null;
+  private tail: IndexedNode<T> | null = null;
   private activeCount = 0;
   private activeBytes = 0;
-  private readonly byKey = new Map<string, Array<IndexedSlot<T>>>();
+  private readonly byKey = new Map<string, Set<IndexedNode<T>>>();
 
   get length(): number {
     return this.activeCount;
@@ -60,138 +63,195 @@ export class IndexedInputQueue<T> {
 
   push(value: T, byteLength: number, requestId: string | number | null): void {
     const key = requestId === null ? null : typedRequestKey(requestId);
-    const slot: IndexedSlot<T> = { value, key, byteLength, cancelled: false };
-    this.slots.push(slot);
+    const node: IndexedNode<T> = {
+      value,
+      key,
+      byteLength,
+      prev: this.tail,
+      next: null,
+    };
+    if (this.tail) {
+      this.tail.next = node;
+    } else {
+      this.head = node;
+    }
+    this.tail = node;
     this.activeCount++;
     this.activeBytes += byteLength;
     if (key !== null) {
-      let list = this.byKey.get(key);
-      if (!list) {
-        list = [];
-        this.byKey.set(key, list);
+      let bucket = this.byKey.get(key);
+      if (!bucket) {
+        bucket = new Set();
+        this.byKey.set(key, bucket);
       }
-      list.push(slot);
+      bucket.add(node);
     }
   }
 
   peek(): T | undefined {
-    this.skipCancelled();
-    return this.slots[this.head]?.value;
+    return this.head?.value;
   }
 
   shift(): T | undefined {
-    this.skipCancelled();
-    const slot = this.slots[this.head];
-    if (!slot) return undefined;
-    this.head++;
-    this.activeCount = Math.max(0, this.activeCount - 1);
-    this.activeBytes = Math.max(0, this.activeBytes - slot.byteLength);
-    if (slot.key !== null) this.unlinkKey(slot.key, slot);
-    if (this.head >= 64 && this.head * 2 >= this.slots.length) {
-      this.slots = this.slots.slice(this.head);
-      this.head = 0;
-    }
-    return slot.value;
+    const node = this.head;
+    if (!node) return undefined;
+    this.unlinkNode(node);
+    if (node.key !== null) this.unlinkKey(node.key, node);
+    return node.value;
   }
 
   cancelById(requestId: string | number): boolean {
     const key = typedRequestKey(requestId);
-    const list = this.byKey.get(key);
-    if (!list || list.length === 0) return false;
-    const slot = list.shift();
-    if (list.length === 0) this.byKey.delete(key);
-    if (!slot || slot.cancelled) return false;
-    slot.cancelled = true;
-    this.activeCount = Math.max(0, this.activeCount - 1);
-    this.activeBytes = Math.max(0, this.activeBytes - slot.byteLength);
+    const bucket = this.byKey.get(key);
+    if (!bucket || bucket.size === 0) return false;
+    const node = bucket.values().next().value;
+    if (!node) return false;
+    bucket.delete(node);
+    if (bucket.size === 0) this.byKey.delete(key);
+    this.unlinkNode(node);
     return true;
   }
 
   clear(): void {
-    this.slots = [];
-    this.head = 0;
+    let curr = this.head;
+    while (curr) {
+      const next = curr.next;
+      curr.prev = null;
+      curr.next = null;
+      curr = next;
+    }
+    this.head = null;
+    this.tail = null;
     this.activeCount = 0;
     this.activeBytes = 0;
     this.byKey.clear();
   }
 
-  private skipCancelled(): void {
-    while (this.head < this.slots.length && this.slots[this.head]?.cancelled) {
-      this.head++;
-    }
-    if (this.head >= 64 && this.head * 2 >= this.slots.length) {
-      this.slots = this.slots.slice(this.head);
-      this.head = 0;
+  *[Symbol.iterator](): IterableIterator<T> {
+    let curr = this.head;
+    while (curr) {
+      yield curr.value;
+      curr = curr.next;
     }
   }
 
-  private unlinkKey(key: string, target: IndexedSlot<T>): void {
-    const list = this.byKey.get(key);
-    if (!list) return;
-    const idx = list.indexOf(target);
-    if (idx !== -1) list.splice(idx, 1);
-    if (list.length === 0) this.byKey.delete(key);
+  private unlinkNode(node: IndexedNode<T>): void {
+    if (node.prev) {
+      node.prev.next = node.next;
+    } else {
+      this.head = node.next;
+    }
+    if (node.next) {
+      node.next.prev = node.prev;
+    } else {
+      this.tail = node.prev;
+    }
+    node.prev = null;
+    node.next = null;
+    this.activeCount = Math.max(0, this.activeCount - 1);
+    this.activeBytes = Math.max(0, this.activeBytes - node.byteLength);
+  }
+
+  private unlinkKey(key: string, target: IndexedNode<T>): void {
+    const bucket = this.byKey.get(key);
+    if (!bucket) return;
+    bucket.delete(target);
+    if (bucket.size === 0) this.byKey.delete(key);
   }
 }
 
+interface PendingOrdinaryResponse {
+  serialized: string;
+  byteLength: number;
+  resolve: () => void;
+}
+
 /**
- * Waits until `isDone()` becomes true or `signal` aborts, guarded by a progress-resetting
- * stall timer and an optional hard upper-bound timer.
+ * Coordinates bounded control responses and pending ordinary JSON-RPC responses in front of
+ * `StdioOutputQueue`, prioritizing control frames while strictly gating `StdioOutputQueue`
+ * within `(maxOutMsgs, maxOutBytes)`.
  */
-export function waitWithStallTimers(params: {
-  signal: AbortSignal;
-  isDone: () => boolean;
-  stallTimeoutMs: number;
-  stallReason: string;
-  maxTimeoutMs?: number;
-  maxReason?: string;
-  registerWatchers: (check: () => void, onProgress: () => void) => void;
-  clearWatchers: () => void;
-  onTimeout: (reason: string) => void;
-}): Promise<void> {
-  if (params.isDone() || params.signal.aborted) return Promise.resolve();
-  return new Promise<void>((resolve) => {
-    let settled = false;
-    let stallTimer: ReturnType<typeof setTimeout> | undefined;
-    let hardTimer: ReturnType<typeof setTimeout> | undefined;
+export class StdioOutboundStager {
+  private readonly control: ControlResponseBuffer;
+  private readonly ordinary: PendingOrdinaryResponse[] = [];
 
-    const finish = () => {
-      if (settled) return;
-      settled = true;
-      if (stallTimer !== undefined) clearTimeout(stallTimer);
-      if (hardTimer !== undefined) clearTimeout(hardTimer);
-      params.clearWatchers();
-      params.signal.removeEventListener("abort", finish);
-      resolve();
-    };
+  constructor(
+    private readonly output: StdioOutputQueue,
+    private readonly signal: AbortSignal,
+    private readonly maxOutBytes: number,
+    private readonly maxOutMsgs: number,
+    maxCtrlMsgs: number,
+    maxCtrlBytes: number,
+  ) {
+    this.control = new ControlResponseBuffer(maxCtrlMsgs, maxCtrlBytes);
+  }
 
-    const resetStallTimer = () => {
-      if (settled) return;
-      if (stallTimer !== undefined) clearTimeout(stallTimer);
-      stallTimer = setTimeout(() => {
-        params.onTimeout(params.stallReason);
-        finish();
-      }, params.stallTimeoutMs);
-    };
+  get hasPending(): boolean {
+    return this.control.length > 0 || this.ordinary.length > 0;
+  }
 
-    params.registerWatchers(() => {
-      if (params.isDone()) finish();
-    }, resetStallTimer);
-    params.signal.addEventListener("abort", finish, { once: true });
-
-    if (params.isDone() || params.signal.aborted) {
-      finish();
-      return;
+  drainToOutput(): void {
+    while (!this.signal.aborted) {
+      const ctrl = this.control.peek();
+      if (ctrl && this.output.canEnqueue(ctrl.byteLength, this.maxOutBytes, this.maxOutMsgs)) {
+        this.control.shift();
+        void this.output.enqueueSerialized(ctrl.serialized, ctrl.byteLength);
+        continue;
+      }
+      if (this.control.length === 0) {
+        const ord = this.ordinary[0];
+        if (ord && this.output.canEnqueue(ord.byteLength, this.maxOutBytes, this.maxOutMsgs)) {
+          this.ordinary.shift();
+          void this.output.enqueueSerialized(ord.serialized, ord.byteLength).then(ord.resolve);
+          continue;
+        }
+      }
+      break;
     }
-    resetStallTimer();
-    if (params.maxTimeoutMs !== undefined && params.maxReason) {
-      const hardReason = params.maxReason;
-      hardTimer = setTimeout(() => {
-        params.onTimeout(hardReason);
-        finish();
-      }, params.maxTimeoutMs);
+  }
+
+  tryEnqueueControlError(
+    id: string | number | null,
+    code: number,
+    message: string,
+    droppable: boolean,
+  ): boolean {
+    if (this.signal.aborted) return true;
+    const serialized = `${JSON.stringify({ jsonrpc: "2.0", id, error: { code, message } })}\n`;
+    const byteLength = Buffer.byteLength(serialized, "utf8");
+    if (
+      this.control.length === 0 &&
+      this.output.canEnqueue(byteLength, this.maxOutBytes, this.maxOutMsgs)
+    ) {
+      void this.output.enqueueSerialized(serialized, byteLength);
+      return true;
     }
-  });
+    return this.control.push(serialized, byteLength, droppable);
+  }
+
+  enqueueOrdinaryResponse(payload: unknown): Promise<void> {
+    if (this.signal.aborted) return Promise.resolve();
+    const serialized = `${JSON.stringify(payload)}\n`;
+    const byteLength = Buffer.byteLength(serialized, "utf8");
+    if (
+      this.control.length === 0 &&
+      this.ordinary.length === 0 &&
+      this.output.canEnqueue(byteLength, this.maxOutBytes, this.maxOutMsgs)
+    ) {
+      return this.output.enqueueSerialized(serialized, byteLength);
+    }
+    return new Promise<void>((resolve) => {
+      this.ordinary.push({ serialized, byteLength, resolve });
+      this.drainToOutput();
+    });
+  }
+
+  clear(): void {
+    this.control.clear();
+    while (this.ordinary.length > 0) {
+      this.ordinary.shift()?.resolve();
+    }
+  }
 }
 
 /**

@@ -194,3 +194,63 @@ export class ControlResponseBuffer {
     this.totalBytes = 0;
   }
 }
+
+/**
+ * Waits until `isDone()` becomes true or `signal` aborts, guarded by a progress-resetting
+ * stall timer and an optional hard upper-bound timer.
+ */
+export function waitWithStallTimers(params: {
+  signal: AbortSignal;
+  isDone: () => boolean;
+  stallTimeoutMs: number;
+  stallReason: string;
+  maxTimeoutMs?: number;
+  maxReason?: string;
+  registerWatchers: (check: () => void, onProgress: () => void) => void;
+  clearWatchers: () => void;
+  onTimeout: (reason: string) => void;
+}): Promise<void> {
+  if (params.isDone() || params.signal.aborted) return Promise.resolve();
+  return new Promise<void>((resolve) => {
+    let settled = false;
+    let stallTimer: ReturnType<typeof setTimeout> | undefined;
+    let hardTimer: ReturnType<typeof setTimeout> | undefined;
+
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      if (stallTimer !== undefined) clearTimeout(stallTimer);
+      if (hardTimer !== undefined) clearTimeout(hardTimer);
+      params.clearWatchers();
+      params.signal.removeEventListener("abort", finish);
+      resolve();
+    };
+
+    const resetStallTimer = () => {
+      if (settled) return;
+      if (stallTimer !== undefined) clearTimeout(stallTimer);
+      stallTimer = setTimeout(() => {
+        params.onTimeout(params.stallReason);
+        finish();
+      }, params.stallTimeoutMs);
+    };
+
+    params.registerWatchers(() => {
+      if (params.isDone()) finish();
+    }, resetStallTimer);
+    params.signal.addEventListener("abort", finish, { once: true });
+
+    if (params.isDone() || params.signal.aborted) {
+      finish();
+      return;
+    }
+    resetStallTimer();
+    if (params.maxTimeoutMs !== undefined && params.maxReason) {
+      const hardReason = params.maxReason;
+      hardTimer = setTimeout(() => {
+        params.onTimeout(hardReason);
+        finish();
+      }, params.maxTimeoutMs);
+    }
+  });
+}

@@ -6,14 +6,15 @@ import {
 } from "./protocol.ts";
 import {
   type ClassifiedStdioLine,
-  ControlResponseBuffer,
   classifyIncomingStdioLine,
   MAX_STDIO_LINE_BYTES,
   resolveStdioLimits,
   type StdioLimitInputs,
+  typedRequestKey,
 } from "./stdio-classify.ts";
 import {
   IndexedInputQueue,
+  StdioOutboundStager,
   StdioOutputQueue,
   type StdioWriteLineFn,
   waitWithStallTimers,
@@ -49,12 +50,6 @@ export interface ServeMcpStdioResult {
 
 type DeferredStdioItem = Exclude<ClassifiedStdioLine, { kind: "cancel" | "notification" }>;
 
-interface PendingOrdinaryResponse {
-  serialized: string;
-  byteLength: number;
-  resolve: () => void;
-}
-
 /**
  * Serves NDJSON MCP JSON-RPC 2.0 over arbitrary readable/writable streams (e.g. process stdin/stdout).
  * Unifies parse-once O(n) input classification, O(1) indexed cancellation, strict control/output
@@ -77,8 +72,7 @@ export async function serveMcpStdio(
 
   const pendingOrdinary = new IndexedInputQueue<string>();
   const parsedQueue = new IndexedInputQueue<DeferredStdioItem>();
-  const controlResponses = new ControlResponseBuffer(lim.maxCtrlMsgs, lim.maxCtrlBytes);
-  const pendingOrdinaryResponses: PendingOrdinaryResponse[] = [];
+  let stalledParsedItem: DeferredStdioItem | null = null;
   let inFlightRequests = 0;
   let executingRequests = 0;
   const pendingTasks = new Set<Promise<void>>();
@@ -101,12 +95,23 @@ export async function serveMcpStdio(
     onDrainCheck: () => notifyDrainCheck(),
     onFatalWriteError: (msg) => abortTransport(msg),
   });
+  const outbound = new StdioOutboundStager(
+    output,
+    writeController.signal,
+    maxOutBytes,
+    maxOutMsgs,
+    lim.maxCtrlMsgs,
+    lim.maxCtrlBytes,
+  );
+
+  const isParsedSaturated = (): boolean =>
+    stalledParsedItem !== null || parsedQueue.isFull(maxQueuedReqs, maxQueuedBytes);
 
   const hasRemainingWork = (): boolean =>
-    controlResponses.length > 0 ||
-    pendingOrdinaryResponses.length > 0 ||
+    outbound.hasPending ||
     pendingOrdinary.length > 0 ||
     parsedQueue.length > 0 ||
+    stalledParsedItem !== null ||
     pendingTasks.size > 0 ||
     output.hasPending;
 
@@ -120,75 +125,25 @@ export async function serveMcpStdio(
     bufferPos = 0;
     pendingOrdinary.clear();
     parsedQueue.clear();
-    controlResponses.clear();
-    while (pendingOrdinaryResponses.length > 0) {
-      pendingOrdinaryResponses.shift()?.resolve();
-    }
+    stalledParsedItem = null;
+    outbound.clear();
     notifyParsedCapacity();
     notifyDrainCheck();
-  };
-
-  const drainOutboundToOutput = () => {
-    while (!writeController.signal.aborted) {
-      const ctrl = controlResponses.peek();
-      if (ctrl && output.canEnqueue(ctrl.byteLength, maxOutBytes, maxOutMsgs)) {
-        controlResponses.shift();
-        void output.enqueueSerialized(ctrl.serialized, ctrl.byteLength);
-        continue;
-      }
-      if (controlResponses.length === 0) {
-        const ord = pendingOrdinaryResponses[0];
-        if (ord && output.canEnqueue(ord.byteLength, maxOutBytes, maxOutMsgs)) {
-          pendingOrdinaryResponses.shift();
-          void output.enqueueSerialized(ord.serialized, ord.byteLength).then(ord.resolve);
-          continue;
-        }
-      }
-      break;
-    }
-  };
-
-  const tryEnqueueControlError = (
-    id: string | number | null,
-    code: number,
-    message: string,
-    droppable: boolean,
-  ): boolean => {
-    if (writeController.signal.aborted) return true;
-    const serialized = `${JSON.stringify({ jsonrpc: "2.0", id, error: { code, message } })}\n`;
-    const byteLength = Buffer.byteLength(serialized, "utf8");
-    if (controlResponses.length === 0 && output.canEnqueue(byteLength, maxOutBytes, maxOutMsgs)) {
-      void output.enqueueSerialized(serialized, byteLength);
-      return true;
-    }
-    return controlResponses.push(serialized, byteLength, droppable);
-  };
-
-  const enqueueOrdinaryResponse = (payload: unknown): Promise<void> => {
-    if (writeController.signal.aborted) return Promise.resolve();
-    const serialized = `${JSON.stringify(payload)}\n`;
-    const byteLength = Buffer.byteLength(serialized, "utf8");
-    if (
-      controlResponses.length === 0 &&
-      pendingOrdinaryResponses.length === 0 &&
-      output.canEnqueue(byteLength, maxOutBytes, maxOutMsgs)
-    ) {
-      return output.enqueueSerialized(serialized, byteLength);
-    }
-    return new Promise<void>((resolve) => {
-      pendingOrdinaryResponses.push({ serialized, byteLength, resolve });
-      drainOutboundToOutput();
-    });
   };
 
   const tryCommitClassified = (item: DeferredStdioItem): boolean => {
     switch (item.kind) {
       case "parse_error":
-        return tryEnqueueControlError(null, JSONRPC_PARSE_ERROR, "Parse error", false);
+        return outbound.tryEnqueueControlError(null, JSONRPC_PARSE_ERROR, "Parse error", false);
       case "invalid_request":
-        return tryEnqueueControlError(item.id, JSONRPC_INVALID_REQUEST, "Invalid Request", false);
+        return outbound.tryEnqueueControlError(
+          item.id,
+          JSONRPC_INVALID_REQUEST,
+          "Invalid Request",
+          false,
+        );
       case "oversized_error":
-        return tryEnqueueControlError(
+        return outbound.tryEnqueueControlError(
           null,
           JSONRPC_PARSE_ERROR,
           "Message exceeds max line size",
@@ -199,7 +154,7 @@ export async function serveMcpStdio(
           pendingOrdinary.push(item.raw, item.byteLength, item.id);
           return true;
         }
-        return tryEnqueueControlError(
+        return outbound.tryEnqueueControlError(
           item.id,
           -32000,
           "Server overloaded: request queue full",
@@ -211,18 +166,39 @@ export async function serveMcpStdio(
   const drainParsedQueue = () => {
     while (!writeController.signal.aborted) {
       const head = parsedQueue.peek();
-      if (!head || !tryCommitClassified(head)) break;
-      parsedQueue.shift();
+      if (head) {
+        if (!tryCommitClassified(head)) break;
+        parsedQueue.shift();
+        continue;
+      }
+      if (stalledParsedItem) {
+        if (!tryCommitClassified(stalledParsedItem)) break;
+        stalledParsedItem = null;
+        continue;
+      }
+      break;
     }
-    if (!parsedQueue.isFull(maxQueuedReqs, maxQueuedBytes)) notifyParsedCapacity();
+    if (
+      !writeController.signal.aborted &&
+      stalledParsedItem &&
+      parsedQueue.canAccept(stalledParsedItem.byteLength, maxQueuedReqs, maxQueuedBytes)
+    ) {
+      parsedQueue.push(
+        stalledParsedItem,
+        stalledParsedItem.byteLength,
+        stalledParsedItem.kind === "request" ? stalledParsedItem.id : null,
+      );
+      stalledParsedItem = null;
+    }
+    if (!isParsedSaturated()) notifyParsedCapacity();
   };
 
   const canAdmitOrdinary = (): boolean => {
     if (
       writeController.signal.aborted ||
-      controlResponses.length > 0 ||
+      outbound.hasPending ||
       parsedQueue.length > 0 ||
-      pendingOrdinaryResponses.length > 0
+      stalledParsedItem !== null
     ) {
       return false;
     }
@@ -247,7 +223,7 @@ export async function serveMcpStdio(
       } finally {
         executingRequests = Math.max(0, executingRequests - 1);
       }
-      if (resp !== null) await enqueueOrdinaryResponse(resp);
+      if (resp !== null) await outbound.enqueueOrdinaryResponse(resp);
     })()
       .catch(() => undefined)
       .finally(() => {
@@ -261,9 +237,9 @@ export async function serveMcpStdio(
   };
 
   const pumpAdmission = () => {
-    drainOutboundToOutput();
+    outbound.drainToOutput();
     drainParsedQueue();
-    drainOutboundToOutput();
+    outbound.drainToOutput();
     while (canAdmitOrdinary()) {
       const nextRaw = pendingOrdinary.shift();
       if (nextRaw === undefined) break;
@@ -272,12 +248,26 @@ export async function serveMcpStdio(
     notifyDrainCheck();
   };
 
+  const cancelStalledParsed = (requestId: string | number): boolean => {
+    if (
+      stalledParsedItem?.kind === "request" &&
+      stalledParsedItem.id !== null &&
+      typedRequestKey(stalledParsedItem.id) === typedRequestKey(requestId)
+    ) {
+      stalledParsedItem = null;
+      if (!isParsedSaturated()) notifyParsedCapacity();
+      return true;
+    }
+    return false;
+  };
+
   const handleCancelLine = (classified: Extract<ClassifiedStdioLine, { kind: "cancel" }>) => {
     if (
       parsedQueue.cancelById(classified.requestId) ||
+      cancelStalledParsed(classified.requestId) ||
       pendingOrdinary.cancelById(classified.requestId)
     ) {
-      tryEnqueueControlError(classified.requestId, -32000, "Request cancelled", true);
+      outbound.tryEnqueueControlError(classified.requestId, -32000, "Request cancelled", true);
       return;
     }
     const resolved = options.resolveScope ? options.resolveScope() : (options.scope ?? {});
@@ -291,8 +281,15 @@ export async function serveMcpStdio(
   };
 
   const admitOrDefer = (item: DeferredStdioItem) => {
-    if (parsedQueue.length === 0 && tryCommitClassified(item)) return;
-    parsedQueue.push(item, item.byteLength, item.kind === "request" ? item.id : null);
+    if (parsedQueue.length === 0 && !stalledParsedItem && tryCommitClassified(item)) return;
+    if (
+      !stalledParsedItem &&
+      parsedQueue.canAccept(item.byteLength, maxQueuedReqs, maxQueuedBytes)
+    ) {
+      parsedQueue.push(item, item.byteLength, item.kind === "request" ? item.id : null);
+      return;
+    }
+    stalledParsedItem = item;
   };
 
   const ingestSingleLine = (trimmed: string) => {
@@ -310,7 +307,7 @@ export async function serveMcpStdio(
   };
 
   const ingestBuffer = () => {
-    while (!writeController.signal.aborted && !parsedQueue.isFull(maxQueuedReqs, maxQueuedBytes)) {
+    while (!writeController.signal.aborted && !isParsedSaturated()) {
       const nl = buffer.indexOf("\n", bufferPos);
       if (nl === -1) {
         if (bufferPos > 0) {
@@ -341,11 +338,7 @@ export async function serveMcpStdio(
       bufferPos = 0;
     }
     pumpAdmission();
-    if (
-      !writeController.signal.aborted &&
-      parsedQueue.isFull(maxQueuedReqs, maxQueuedBytes) &&
-      server.activeCallCount > 0
-    ) {
+    if (!writeController.signal.aborted && isParsedSaturated() && server.activeCallCount > 0) {
       abortTransport(
         "Stdio session overloaded: input, output, and control capacity exhausted with active tool calls",
       );
@@ -355,7 +348,7 @@ export async function serveMcpStdio(
   const waitForParsedCapacity = (): Promise<void> =>
     waitWithStallTimers({
       signal: writeController.signal,
-      isDone: () => !parsedQueue.isFull(maxQueuedReqs, maxQueuedBytes),
+      isDone: () => !isParsedSaturated(),
       stallTimeoutMs: lim.stallTimeoutMs,
       stallReason: `Stdio output stalled for ${lim.stallTimeoutMs}ms under backpressure`,
       registerWatchers: (check, onProgress) => {
@@ -379,7 +372,7 @@ export async function serveMcpStdio(
     while (!options.signal?.aborted && !writeController.signal.aborted) {
       ingestBuffer();
       if (writeController.signal.aborted) break;
-      if (parsedQueue.isFull(maxQueuedReqs, maxQueuedBytes)) {
+      if (isParsedSaturated()) {
         await waitForParsedCapacity();
         continue;
       }
@@ -392,12 +385,14 @@ export async function serveMcpStdio(
     while (!options.signal?.aborted && !writeController.signal.aborted) {
       ingestBuffer();
       if (writeController.signal.aborted || buffer.indexOf("\n", bufferPos) === -1) break;
-      if (parsedQueue.isFull(maxQueuedReqs, maxQueuedBytes)) await waitForParsedCapacity();
+      if (isParsedSaturated()) await waitForParsedCapacity();
     }
 
     const tail = buffer.slice(bufferPos).trim();
     if (!options.signal?.aborted && !writeController.signal.aborted && !droppingOversized && tail) {
-      if (parsedQueue.isFull(maxQueuedReqs, maxQueuedBytes)) await waitForParsedCapacity();
+      while (isParsedSaturated() && !options.signal?.aborted && !writeController.signal.aborted) {
+        await waitForParsedCapacity();
+      }
       if (!options.signal?.aborted && !writeController.signal.aborted) {
         ingestSingleLine(tail);
         pumpAdmission();

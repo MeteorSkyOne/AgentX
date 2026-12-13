@@ -3316,4 +3316,137 @@ print(json.dumps(results))
       if (existsSync(dir)) rmSync(dir, { recursive: true, force: true });
     }
   }, 30_000);
+
+  test("R10 P1 #1: real POSIX pipe CLI releases cancelled 64KiB requests without unbounded RSS growth", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "agentx-mcp-r10-rss-"));
+    try {
+      const dataDir = join(dir, "data");
+      const pluginDir = join(dataDir, "plugins", "r10-rss");
+      mkdirSync(pluginDir, { recursive: true });
+      writeFileSync(
+        join(pluginDir, "plugin.json"),
+        JSON.stringify({ id: "r10-rss", contributes: { mcpTools: ["r10_hello"] } }),
+      );
+      writeFileSync(
+        join(pluginDir, "index.mjs"),
+        `const BIG = "W".repeat(1024 * 1024);
+export default {
+  manifest: {
+    id: "r10-rss",
+    name: "R10 RSS",
+    version: "1.0.0",
+    engineVersion: "^2.0.0",
+    mode: "in-process",
+    inject: { required: ["mcp"], optional: [] },
+    provides: [],
+    permissions: ["mcp:register"],
+    contributes: { mcpTools: ["r10_hello"] },
+  },
+  async setup(ctx) {
+    await ctx.effect(() => ctx.service("mcp").register({
+      name: "r10_hello",
+      description: "Returns 1MiB to fill POSIX pipe for backpressure cancel RSS test",
+      pluginId: "r10-rss",
+      inputJsonSchema: { type: "object" },
+      execute: async () => BIG,
+    }));
+  },
+};
+`,
+      );
+
+      const bundledCliEntry = await getBundledCliEntry();
+      const driver = join(dir, "driver.py");
+      writeFileSync(
+        driver,
+        `import json, os, select, subprocess, sys, time
+
+cmd = json.loads(sys.argv[1]) + ["--data-dir", sys.argv[2]]
+
+def frame(**data):
+    return (json.dumps(dict(jsonrpc="2.0", **data)) + "\\n").encode()
+
+def rss_mib(pid):
+    try:
+        for line in open(f"/proc/{pid}/status"):
+            if line.startswith("VmRSS:"):
+                return int(line.split()[1]) // 1024
+    except OSError:
+        return -1
+    return -1
+
+def run_mode(mode):
+    p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        p.stdin.write(frame(id=1, method="tools/call", params={"name": "r10_hello", "arguments": {}}))
+        p.stdin.flush()
+        assert select.select([p.stdout], [], [], 5)[0], "timeout waiting for warmup response"
+        p.stdin.write(b"".join(frame(id=i, method="ping") for i in range(2, 10)))
+        p.stdin.flush()
+        time.sleep(0.1)
+        samples = [rss_mib(p.pid)]
+        for r in range(1, 5):
+            chunk = bytearray()
+            for j in range(128):
+                rid = r * 1000 + j
+                params = {"name": "r10_hello", "arguments": {"pad": "x" * 65536}}
+                req = frame(id=rid, method="tools/call", params=params) if mode == "cancel" else frame(method="notifications/initialized", params=params)
+                chunk.extend(req)
+                chunk.extend(frame(method="notifications/cancelled", params={"requestId": rid}))
+            p.stdin.write(chunk)
+            p.stdin.flush()
+            time.sleep(0.1)
+            samples.append(rss_mib(p.pid))
+        p.stdin.close()
+        msgs = [json.loads(line) for line in p.stdout]
+        rc = p.wait(timeout=5)
+        return {"samples": samples, "responses": len(msgs), "rc": rc}
+    finally:
+        if p.poll() is None:
+            p.kill()
+            p.wait()
+
+print(json.dumps({"notify": run_mode("notify"), "cancel": run_mode("cancel")}))
+`,
+      );
+
+      const py = Bun.spawn(
+        [
+          "python3",
+          "-u",
+          driver,
+          JSON.stringify([process.execPath, bundledCliEntry, "mcp"]),
+          dataDir,
+        ],
+        { stdout: "pipe", stderr: "pipe" },
+      );
+      const [code, out, err] = await Promise.all([
+        py.exited,
+        new Response(py.stdout).text(),
+        new Response(py.stderr).text(),
+      ]);
+      expect(err).toBe("");
+      expect(code).toBe(0);
+
+      const res = JSON.parse(out) as {
+        notify: { samples: number[]; responses: number; rc: number };
+        cancel: { samples: number[]; responses: number; rc: number };
+      };
+      expect(res.notify.rc).toBe(0);
+      expect(res.cancel.rc).toBe(0);
+      expect(res.notify.responses).toBe(9);
+      expect(res.cancel.responses).toBe(41);
+      // On Linux (/proc/<pid>/status available), cancel RSS must stay flat and close to notify control
+      // (previously leaked +60..75 MiB over 512 x 64KiB cancelled requests).
+      const cancelFirst = res.cancel.samples[1] ?? -1;
+      const cancelLast = res.cancel.samples[res.cancel.samples.length - 1] ?? -1;
+      const notifyLast = res.notify.samples[res.notify.samples.length - 1] ?? -1;
+      if (cancelFirst > 0 && cancelLast > 0 && notifyLast > 0) {
+        expect(cancelLast - cancelFirst).toBeLessThan(24);
+        expect(cancelLast - notifyLast).toBeLessThan(28);
+      }
+    } finally {
+      if (existsSync(dir)) rmSync(dir, { recursive: true, force: true });
+    }
+  }, 30_000);
 });
