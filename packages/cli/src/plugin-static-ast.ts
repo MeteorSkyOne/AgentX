@@ -1,17 +1,21 @@
 import ts from "typescript";
 import {
+  collectBindingNames,
+  getMemberAccessPropName,
   getPropertyNameText,
   hasModifier,
   isPureReadOnlyReference,
+  isPureStaticInitializer,
   isValueReferenceIdentifier,
+  type ScopeLookup,
   unwrapExpr,
   walkWithLexicalScopes,
 } from "./plugin-static-scope.ts";
 
-export { getPropertyNameText, hasModifier, unwrapExpr };
+export { getPropertyNameText, hasModifier, isPureStaticInitializer, unwrapExpr };
 
 export type TopLevelBinding =
-  | { kind: "var"; init: ts.Expression }
+  | { kind: "var"; init: ts.Expression; isConst: boolean }
   | { kind: "function"; node: ts.FunctionDeclaration }
   | { kind: "class"; node: ts.ClassDeclaration }
   | { kind: "ambiguous" };
@@ -25,22 +29,8 @@ export interface ScanState {
   topLevelCjsExports: ts.Expression[];
   safeCjsIdentNodes: Set<ts.Identifier>;
   usedBindings: Set<string>;
+  bindingRoles: Map<string, "plugin" | "manifest" | "ambiguous">;
   safeBindingRefNodes: Set<ts.Identifier>;
-}
-
-function getMemberAccessPropName(
-  node: ts.PropertyAccessExpression | ts.ElementAccessExpression,
-): string | null {
-  if (ts.isPropertyAccessExpression(node)) return node.name.text;
-  const arg = unwrapExpr(node.argumentExpression);
-  if (
-    ts.isStringLiteral(arg) ||
-    ts.isNoSubstitutionTemplateLiteral(arg) ||
-    ts.isNumericLiteral(arg)
-  ) {
-    return arg.text;
-  }
-  return null;
 }
 
 function getModuleExportsRootIdent(expr: ts.Expression): ts.Identifier | null {
@@ -66,26 +56,43 @@ function isAssignmentOperator(kind: ts.SyntaxKind): boolean {
 function recordBindingName(
   name: ts.BindingName,
   bindings: Map<string, TopLevelBinding>,
+  isConst: boolean,
   init?: ts.Expression,
 ): void {
   if (ts.isIdentifier(name)) {
     bindings.set(
       name.text,
-      bindings.has(name.text) || !init ? { kind: "ambiguous" } : { kind: "var", init },
+      bindings.has(name.text) || !init ? { kind: "ambiguous" } : { kind: "var", init, isConst },
     );
     return;
   }
   for (const el of name.elements) {
-    if (ts.isBindingElement(el)) recordBindingName(el.name, bindings);
+    if (ts.isBindingElement(el)) recordBindingName(el.name, bindings, false);
   }
+}
+
+function markNestedModuleHoistedDecls(node: ts.Node, bindings: Map<string, TopLevelBinding>): void {
+  if (ts.isFunctionLike(node) || ts.isClassLike(node)) return;
+  if (
+    ts.isVariableDeclarationList(node) &&
+    (node.flags & (ts.NodeFlags.Const | ts.NodeFlags.Let)) === 0
+  ) {
+    const names = new Set<string>();
+    for (const decl of node.declarations) collectBindingNames(decl.name, names);
+    for (const name of names) bindings.set(name, { kind: "ambiguous" });
+  } else if (ts.isFunctionDeclaration(node) && node.name) {
+    bindings.set(node.name.text, { kind: "ambiguous" });
+  }
+  ts.forEachChild(node, (child) => markNestedModuleHoistedDecls(child, bindings));
 }
 
 export function indexTopLevelBindings(sourceFile: ts.SourceFile): Map<string, TopLevelBinding> {
   const bindings = new Map<string, TopLevelBinding>();
   for (const stmt of sourceFile.statements) {
     if (ts.isVariableStatement(stmt)) {
+      const isConst = (stmt.declarationList.flags & ts.NodeFlags.Const) !== 0;
       for (const decl of stmt.declarationList.declarations) {
-        recordBindingName(decl.name, bindings, decl.initializer);
+        recordBindingName(decl.name, bindings, isConst, decl.initializer);
       }
     } else if (ts.isFunctionDeclaration(stmt) && stmt.name) {
       bindings.set(
@@ -104,6 +111,8 @@ export function indexTopLevelBindings(sourceFile: ts.SourceFile): Map<string, To
         if (ts.isNamespaceImport(nb)) bindings.set(nb.name.text, { kind: "ambiguous" });
         else for (const spec of nb.elements) bindings.set(spec.name.text, { kind: "ambiguous" });
       }
+    } else {
+      markNestedModuleHoistedDecls(stmt, bindings);
     }
   }
   return bindings;
@@ -112,12 +121,12 @@ export function indexTopLevelBindings(sourceFile: ts.SourceFile): Map<string, To
 function markWriteTarget(
   target: ts.Expression,
   state: ScanState,
-  isShadowed: (name: string) => boolean,
+  lookup: ScopeLookup,
   topLevelPlainAssignRight?: ts.Expression,
 ): void {
   const lhs = unwrapExpr(target);
   const modExpIdent = getModuleExportsRootIdent(lhs);
-  if (modExpIdent && !isShadowed("module")) {
+  if (modExpIdent && !lookup.isShadowed("module")) {
     if (topLevelPlainAssignRight) {
       state.safeCjsIdentNodes.add(modExpIdent);
       state.topLevelCjsExports.push(topLevelPlainAssignRight);
@@ -132,14 +141,14 @@ function markWriteTarget(
     if (
       ts.isIdentifier(base) &&
       base.text === "module" &&
-      !isShadowed("module") &&
+      !lookup.isShadowed("module") &&
       (prop === null || prop === "exports")
     ) {
       state.hasDynamicExport = true;
       return;
     }
     const exportsRoot = getExportsObjRootIdent(base);
-    if (exportsRoot && !isShadowed(exportsRoot.text)) {
+    if (exportsRoot && !lookup.isShadowed(exportsRoot.text)) {
       if (prop === "__esModule" && topLevelPlainAssignRight) {
         state.safeCjsIdentNodes.add(exportsRoot);
         return;
@@ -152,6 +161,9 @@ function markWriteTarget(
       state.hasDynamicExport = true;
       return;
     }
+    if (ts.isIdentifier(base) && lookup.isFreshLocalObject(base.text) && prop !== "__proto__") {
+      return;
+    }
     if (prop === "id") state.hasIdMutation = true;
     else if (prop === "manifest" || prop === "__proto__") state.hasManifestMutation = true;
     else if (prop === null) {
@@ -161,7 +173,7 @@ function markWriteTarget(
     return;
   }
   if (ts.isIdentifier(lhs)) {
-    if (!isShadowed(lhs.text)) {
+    if (!lookup.isShadowed(lhs.text)) {
       state.mutatedNames.add(lhs.text);
       if (lhs.text === "exports" || lhs.text === "module") state.hasDynamicExport = true;
     }
@@ -169,18 +181,17 @@ function markWriteTarget(
   }
   if (ts.isObjectLiteralExpression(lhs)) {
     for (const prop of lhs.properties) {
-      if (ts.isShorthandPropertyAssignment(prop) && !isShadowed(prop.name.text)) {
+      if (ts.isShorthandPropertyAssignment(prop) && !lookup.isShadowed(prop.name.text)) {
         state.mutatedNames.add(prop.name.text);
-      } else if (ts.isPropertyAssignment(prop))
-        markWriteTarget(prop.initializer, state, isShadowed);
-      else if (ts.isSpreadAssignment(prop)) markWriteTarget(prop.expression, state, isShadowed);
+      } else if (ts.isPropertyAssignment(prop)) markWriteTarget(prop.initializer, state, lookup);
+      else if (ts.isSpreadAssignment(prop)) markWriteTarget(prop.expression, state, lookup);
     }
     return;
   }
   if (ts.isArrayLiteralExpression(lhs)) {
     for (const el of lhs.elements) {
-      if (ts.isSpreadElement(el)) markWriteTarget(el.expression, state, isShadowed);
-      else if (!ts.isOmittedExpression(el)) markWriteTarget(el, state, isShadowed);
+      if (ts.isSpreadElement(el)) markWriteTarget(el.expression, state, lookup);
+      else if (!ts.isOmittedExpression(el)) markWriteTarget(el, state, lookup);
     }
   }
 }
@@ -234,47 +245,51 @@ export function scanMutationsAndCjsExports(sourceFile: ts.SourceFile, state: Sca
     if (ts.isExpressionStatement(stmt)) topLevelExprStmts.add(unwrapExpr(stmt.expression));
   }
 
-  walkWithLexicalScopes(sourceFile, (node, isShadowed) => {
+  walkWithLexicalScopes(sourceFile, (node, lookup) => {
     if (ts.isBinaryExpression(node) && isAssignmentOperator(node.operatorToken.kind)) {
       const isTopLevelPlain =
         topLevelExprStmts.has(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken;
-      markWriteTarget(node.left, state, isShadowed, isTopLevelPlain ? node.right : undefined);
+      markWriteTarget(node.left, state, lookup, isTopLevelPlain ? node.right : undefined);
     } else if (
       (ts.isForOfStatement(node) || ts.isForInStatement(node)) &&
       !ts.isVariableDeclarationList(node.initializer)
     ) {
-      markWriteTarget(node.initializer, state, isShadowed);
+      markWriteTarget(node.initializer, state, lookup);
     } else if (
       (ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node)) &&
       (node.operator === ts.SyntaxKind.PlusPlusToken ||
         node.operator === ts.SyntaxKind.MinusMinusToken)
     ) {
-      markWriteTarget(node.operand, state, isShadowed);
+      markWriteTarget(node.operand, state, lookup);
     } else if (ts.isDeleteExpression(node)) {
-      markWriteTarget(node.expression, state, isShadowed);
+      markWriteTarget(node.expression, state, lookup);
     } else if (ts.isCallExpression(node)) {
       const mutator = getReflectOrObjectMutatorName(node.expression);
       if (mutator) {
         const esModRoot =
           mutator === "Object.defineProperty"
-            ? getTsEsModuleDefinePropertyRoot(node, isShadowed)
+            ? getTsEsModuleDefinePropertyRoot(node, lookup.isShadowed)
             : null;
         if (esModRoot) {
           state.safeCjsIdentNodes.add(esModRoot);
         } else {
           const target = node.arguments[0];
+          const unwrappedTarget = target ? unwrapExpr(target) : undefined;
           const expRoot = target ? getExportsObjRootIdent(target) : null;
-          if (expRoot && !isShadowed(expRoot.text)) {
+          if (expRoot && !lookup.isShadowed(expRoot.text)) {
             state.hasDynamicExport = true;
-          } else if (
-            !(
-              mutator === "Object.assign" &&
-              target &&
-              ts.isObjectLiteralExpression(unwrapExpr(target))
-            )
-          ) {
-            state.hasIdMutation = true;
-            state.hasManifestMutation = true;
+          } else {
+            const isSafeFreshTarget =
+              unwrappedTarget !== undefined &&
+              ((mutator === "Object.assign" && ts.isObjectLiteralExpression(unwrappedTarget)) ||
+                (mutator !== "Object.setPrototypeOf" &&
+                  mutator !== "Reflect.setPrototypeOf" &&
+                  ts.isIdentifier(unwrappedTarget) &&
+                  lookup.isFreshLocalObject(unwrappedTarget.text)));
+            if (!isSafeFreshTarget) {
+              state.hasIdMutation = true;
+              state.hasManifestMutation = true;
+            }
           }
         }
       }
@@ -282,12 +297,12 @@ export function scanMutationsAndCjsExports(sourceFile: ts.SourceFile, state: Sca
     return false;
   });
 
-  walkWithLexicalScopes(sourceFile, (node, isShadowed) => {
+  walkWithLexicalScopes(sourceFile, (node, lookup) => {
     if (state.hasDynamicExport) return true;
     if (
       ts.isIdentifier(node) &&
       (node.text === "module" || node.text === "exports") &&
-      !isShadowed(node.text) &&
+      !lookup.isShadowed(node.text) &&
       isValueReferenceIdentifier(node) &&
       !state.safeCjsIdentNodes.has(node)
     ) {
@@ -301,15 +316,15 @@ export function scanMutationsAndCjsExports(sourceFile: ts.SourceFile, state: Sca
 export function hasEscapedUsedBinding(sourceFile: ts.SourceFile, state: ScanState): boolean {
   if (state.usedBindings.size === 0) return false;
   let escaped = false;
-  walkWithLexicalScopes(sourceFile, (node, isShadowed) => {
+  walkWithLexicalScopes(sourceFile, (node, lookup) => {
     if (escaped) return true;
     if (
       ts.isIdentifier(node) &&
       state.usedBindings.has(node.text) &&
-      !isShadowed(node.text) &&
+      !lookup.isShadowed(node.text) &&
       isValueReferenceIdentifier(node) &&
       !state.safeBindingRefNodes.has(node) &&
-      !isPureReadOnlyReference(node)
+      !isPureReadOnlyReference(node, state.bindingRoles.get(node.text))
     ) {
       escaped = true;
       return true;

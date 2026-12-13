@@ -1,5 +1,10 @@
 import ts from "typescript";
 
+export interface ScopeLookup {
+  isShadowed: (name: string) => boolean;
+  isFreshLocalObject: (name: string) => boolean;
+}
+
 export function unwrapExpr(expr: ts.Expression): ts.Expression {
   let cur = expr;
   while (
@@ -32,6 +37,64 @@ export function getPropertyNameText(name: ts.PropertyName | undefined): string |
   return null;
 }
 
+export function getMemberAccessPropName(
+  node: ts.PropertyAccessExpression | ts.ElementAccessExpression,
+): string | null {
+  if (ts.isPropertyAccessExpression(node)) return node.name.text;
+  const arg = unwrapExpr(node.argumentExpression);
+  if (
+    ts.isStringLiteral(arg) ||
+    ts.isNoSubstitutionTemplateLiteral(arg) ||
+    ts.isNumericLiteral(arg)
+  ) {
+    return arg.text;
+  }
+  return null;
+}
+
+export function isPureStaticInitializer(expr: ts.Expression): boolean {
+  const e = unwrapExpr(expr);
+  if (
+    ts.isStringLiteral(e) ||
+    ts.isNoSubstitutionTemplateLiteral(e) ||
+    ts.isNumericLiteral(e) ||
+    e.kind === ts.SyntaxKind.TrueKeyword ||
+    e.kind === ts.SyntaxKind.FalseKeyword ||
+    e.kind === ts.SyntaxKind.NullKeyword ||
+    (ts.isIdentifier(e) && e.text === "undefined") ||
+    ts.isFunctionExpression(e) ||
+    ts.isArrowFunction(e)
+  ) {
+    return true;
+  }
+  if (
+    ts.isPrefixUnaryExpression(e) &&
+    (e.operator === ts.SyntaxKind.PlusToken ||
+      e.operator === ts.SyntaxKind.MinusToken ||
+      e.operator === ts.SyntaxKind.ExclamationToken ||
+      e.operator === ts.SyntaxKind.TildeToken)
+  ) {
+    return isPureStaticInitializer(e.operand);
+  }
+  if (ts.isArrayLiteralExpression(e)) {
+    return e.elements.every(
+      (el) =>
+        !ts.isSpreadElement(el) && (ts.isOmittedExpression(el) || isPureStaticInitializer(el)),
+    );
+  }
+  if (ts.isObjectLiteralExpression(e)) {
+    return e.properties.every((prop) => {
+      if (ts.isSpreadAssignment(prop)) return false;
+      if (prop.name && ts.isComputedPropertyName(prop.name)) return false;
+      if (getPropertyNameText(prop.name) === "__proto__") return false;
+      if (ts.isMethodDeclaration(prop)) return true;
+      if (ts.isPropertyAssignment(prop)) return isPureStaticInitializer(prop.initializer);
+      return false;
+    });
+  }
+  return false;
+}
+
 function isComparisonOperator(kind: ts.SyntaxKind): boolean {
   return (
     kind === ts.SyntaxKind.EqualsEqualsToken ||
@@ -45,7 +108,7 @@ function isComparisonOperator(kind: ts.SyntaxKind): boolean {
   );
 }
 
-function collectBindingNames(name: ts.BindingName, out: Set<string>): void {
+export function collectBindingNames(name: ts.BindingName, out: Set<string>): void {
   if (ts.isIdentifier(name)) {
     out.add(name.text);
     return;
@@ -55,7 +118,16 @@ function collectBindingNames(name: ts.BindingName, out: Set<string>): void {
   }
 }
 
-function collectHoistedVars(node: ts.Node, out: Set<string>): void {
+function visitBindingInitializers(name: ts.BindingName, visit: (node: ts.Node) => void): void {
+  if (ts.isIdentifier(name)) return;
+  for (const el of name.elements) {
+    if (!ts.isBindingElement(el)) continue;
+    if (el.initializer) visit(el.initializer);
+    visitBindingInitializers(el.name, visit);
+  }
+}
+
+export function collectHoistedVars(node: ts.Node, out: Set<string>): void {
   if (
     ts.isVariableDeclarationList(node) &&
     (node.flags & (ts.NodeFlags.Const | ts.NodeFlags.Let)) === 0
@@ -66,29 +138,41 @@ function collectHoistedVars(node: ts.Node, out: Set<string>): void {
   ts.forEachChild(node, (child) => collectHoistedVars(child, out));
 }
 
-function collectInnerScopeDecls(node: ts.Node): Set<string> | null {
-  if (ts.isFunctionLike(node)) {
-    const names = new Set<string>();
-    if ((ts.isFunctionExpression(node) || ts.isFunctionDeclaration(node)) && node.name) {
-      names.add(node.name.text);
-    }
-    for (const param of node.parameters) collectBindingNames(param.name, names);
-    if ("body" in node && node.body) collectHoistedVars(node.body, names);
-    return names;
-  }
+interface ScopeFrame {
+  names: Set<string>;
+  freshLocalObjects: Set<string>;
+}
+
+function makeFrame(): ScopeFrame {
+  return { names: new Set(), freshLocalObjects: new Set() };
+}
+
+function collectNonFunctionFrame(node: ts.Node): ScopeFrame | null {
   if (ts.isBlock(node)) {
-    const names = new Set<string>();
+    const frame = makeFrame();
     for (const stmt of node.statements) {
       if (
         ts.isVariableStatement(stmt) &&
         (stmt.declarationList.flags & (ts.NodeFlags.Const | ts.NodeFlags.Let)) !== 0
       ) {
-        for (const decl of stmt.declarationList.declarations) collectBindingNames(decl.name, names);
+        const isConst = (stmt.declarationList.flags & ts.NodeFlags.Const) !== 0;
+        for (const decl of stmt.declarationList.declarations) {
+          collectBindingNames(decl.name, frame.names);
+          if (
+            isConst &&
+            ts.isIdentifier(decl.name) &&
+            decl.initializer &&
+            ts.isObjectLiteralExpression(unwrapExpr(decl.initializer)) &&
+            isPureStaticInitializer(decl.initializer)
+          ) {
+            frame.freshLocalObjects.add(decl.name.text);
+          }
+        }
       } else if ((ts.isFunctionDeclaration(stmt) || ts.isClassDeclaration(stmt)) && stmt.name) {
-        names.add(stmt.name.text);
+        frame.names.add(stmt.name.text);
       }
     }
-    return names.size > 0 ? names : null;
+    return frame.names.size > 0 ? frame : null;
   }
   if (
     (ts.isForStatement(node) || ts.isForInStatement(node) || ts.isForOfStatement(node)) &&
@@ -96,28 +180,64 @@ function collectInnerScopeDecls(node: ts.Node): Set<string> | null {
     ts.isVariableDeclarationList(node.initializer) &&
     (node.initializer.flags & (ts.NodeFlags.Const | ts.NodeFlags.Let)) !== 0
   ) {
-    const names = new Set<string>();
-    for (const decl of node.initializer.declarations) collectBindingNames(decl.name, names);
-    return names;
+    const frame = makeFrame();
+    for (const decl of node.initializer.declarations) collectBindingNames(decl.name, frame.names);
+    return frame;
   }
   if (ts.isCatchClause(node) && node.variableDeclaration) {
-    const names = new Set<string>();
-    collectBindingNames(node.variableDeclaration.name, names);
-    return names;
+    const frame = makeFrame();
+    collectBindingNames(node.variableDeclaration.name, frame.names);
+    return frame;
   }
   return null;
 }
 
 export function walkWithLexicalScopes(
   sourceFile: ts.SourceFile,
-  onNode: (node: ts.Node, isShadowed: (name: string) => boolean) => boolean,
+  onNode: (node: ts.Node, lookup: ScopeLookup) => boolean,
 ): void {
-  const scopes: Set<string>[] = [];
-  const isShadowed = (name: string): boolean => scopes.some((s) => s.has(name));
+  const scopes: ScopeFrame[] = [];
+  const lookup: ScopeLookup = {
+    isShadowed: (name) => scopes.some((s) => s.names.has(name)),
+    isFreshLocalObject: (name) => {
+      for (let i = scopes.length - 1; i >= 0; i--) {
+        const frame = scopes[i];
+        if (frame?.names.has(name)) return frame.freshLocalObjects.has(name);
+      }
+      return false;
+    },
+  };
   const visit = (node: ts.Node): void => {
-    const frame = collectInnerScopeDecls(node);
+    if (ts.isFunctionLike(node)) {
+      const fnNameFrame = ts.isFunctionExpression(node) && node.name ? makeFrame() : null;
+      if (fnNameFrame && ts.isFunctionExpression(node) && node.name) {
+        fnNameFrame.names.add(node.name.text);
+        scopes.push(fnNameFrame);
+      }
+      const stop = onNode(node, lookup);
+      if (!stop) {
+        const paramFrame = makeFrame();
+        scopes.push(paramFrame);
+        for (const param of node.parameters) {
+          if (param.initializer) visit(param.initializer);
+          visitBindingInitializers(param.name, visit);
+          collectBindingNames(param.name, paramFrame.names);
+        }
+        if ("body" in node && node.body) {
+          const bodyVarFrame = makeFrame();
+          collectHoistedVars(node.body, bodyVarFrame.names);
+          if (bodyVarFrame.names.size > 0) scopes.push(bodyVarFrame);
+          visit(node.body);
+          if (bodyVarFrame.names.size > 0) scopes.pop();
+        }
+        scopes.pop();
+      }
+      if (fnNameFrame) scopes.pop();
+      return;
+    }
+    const frame = collectNonFunctionFrame(node);
     if (frame) scopes.push(frame);
-    const stop = onNode(node, isShadowed);
+    const stop = onNode(node, lookup);
     if (!stop) ts.forEachChild(node, visit);
     if (frame) scopes.pop();
   };
@@ -167,12 +287,25 @@ export function isValueReferenceIdentifier(ident: ts.Identifier): boolean {
   return true;
 }
 
-export function isPureReadOnlyReference(ident: ts.Identifier): boolean {
+export function isPureReadOnlyReference(
+  ident: ts.Identifier,
+  bindingRole?: "plugin" | "manifest" | "ambiguous",
+): boolean {
   let cur: ts.Node = ident;
+  const props: string[] = [];
   while (cur.parent) {
     const p = cur.parent;
     if (
-      (ts.isPropertyAccessExpression(p) && p.expression === cur) ||
+      (ts.isPropertyAccessExpression(p) || ts.isElementAccessExpression(p)) &&
+      p.expression === cur
+    ) {
+      const prop = getMemberAccessPropName(p);
+      if (prop === null) return false;
+      props.push(prop);
+      cur = p;
+      continue;
+    }
+    if (
       ts.isParenthesizedExpression(p) ||
       ts.isAsExpression(p) ||
       ts.isSatisfiesExpression(p) ||
@@ -185,6 +318,17 @@ export function isPureReadOnlyReference(ident: ts.Identifier): boolean {
   }
   const parent = cur.parent;
   if (!parent) return false;
-  if (ts.isTypeOfExpression(parent)) return true;
-  return ts.isBinaryExpression(parent) && isComparisonOperator(parent.operatorToken.kind);
+  const isReadOnlyConsumer =
+    ts.isTypeOfExpression(parent) ||
+    (ts.isBinaryExpression(parent) && isComparisonOperator(parent.operatorToken.kind));
+  if (!isReadOnlyConsumer) return false;
+
+  if (props.length === 0) return true;
+  if (bindingRole === "plugin" && props.length === 2) {
+    return props[0] === "manifest" && props[1] === "id";
+  }
+  if (bindingRole === "manifest" && props.length === 1) {
+    return props[0] === "id";
+  }
+  return false;
 }

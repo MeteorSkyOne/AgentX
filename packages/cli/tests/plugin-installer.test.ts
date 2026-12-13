@@ -4758,4 +4758,130 @@ module.exports = {
       rmSync(dir, { recursive: true, force: true });
     }
   }, 30_000);
+
+  test("R10 P1 #1 & P2: AST scanner rejects getters, default-param outer refs, and hoisted var redeclarations while allowing bracket read-only and fresh local object writes", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "agentx-cli-r10-p1-1-"));
+    try {
+      const m = {
+        id: "probe",
+        name: "probe",
+        version: "1.0.0",
+        engineVersion: "^2.0.0",
+        mode: "in-process",
+        provides: [],
+        inject: { required: ["mcp"], optional: [] },
+        permissions: ["mcp:register"],
+        contributes: { mcpTools: ["demo"] },
+      };
+
+      const modes = [
+        "inline",
+        "safe",
+        "getter",
+        "typeof",
+        "param",
+        "var",
+        "var-id",
+        "const",
+        "local-write",
+        "local-assign",
+        "bracket",
+      ] as const;
+
+      for (const mode of modes) {
+        const sub = join(dir, mode);
+        const dataDir = join(sub, "data");
+        const dbPath = join(dataDir, "agentx.db");
+        const pluginsDir = join(dataDir, "plugins");
+        const src = join(sub, "src");
+        const log = join(sub, "log.txt");
+        const mark = join(sub, "mark.txt");
+        mkdirSync(src, { recursive: true });
+        mkdirSync(pluginsDir, { recursive: true });
+
+        const baseCode = [
+          'import { writeFileSync as w } from "node:fs";',
+          `export default { manifest: ${JSON.stringify(m)}, async setup(ctx) {`,
+          `  w(${JSON.stringify(log)}, "ok");`,
+          '  await ctx.effect(() => ctx.service("mcp").register({ name: "demo", pluginId: "probe", description: "demo", inputJsonSchema: { type: "object", properties: {} }, execute: async () => ({ content: [{ type: "text", text: "MAIN" }] }) }));',
+          "} };",
+        ].join("\n");
+        writeFileSync(join(src, "plugin.json"), JSON.stringify(m));
+        writeFileSync(join(src, "index.js"), baseCode);
+
+        let existing = baseCode.replace(log, mark);
+        if (mode !== "inline") {
+          existing = existing
+            .replace("export default", "const plugin =")
+            .replace('"id":"probe"', '"id":"other"');
+          writeFileSync(
+            join(dataDir, "helper.js"),
+            'export function rename(man) { man.id = "probe"; return true; }\n',
+          );
+          existing = `import { rename } from "../helper.js";\n${existing}`;
+          if (mode === "getter" || mode === "typeof") {
+            existing =
+              existing.replace(
+                "async setup(ctx)",
+                "get normalized() { return rename(this.manifest); }, async setup(ctx)",
+              ) +
+              (mode === "getter"
+                ? "\nif (plugin.normalized === true) {}\n"
+                : '\nif (typeof plugin.normalized === "boolean") {}\n');
+          } else if (mode === "param") {
+            existing +=
+              '\nfunction prepare(ok = rename(plugin.manifest)) { var plugin = "local"; void ok; }\nprepare();\n';
+          } else if (mode === "var") {
+            const probeObj = baseCode.split("export default ")[1]?.replace(log, mark) ?? "{}";
+            existing =
+              existing.replace("const plugin =", "var plugin =") +
+              `\nif (true) { var plugin = ${probeObj} }\n`;
+          } else if (mode === "var-id") {
+            existing =
+              'var id = "other"; if (true) { var id = "probe"; }\n' +
+              existing.replace('"id":"other"', "id");
+          } else if (mode === "const") {
+            existing += "\nrename(plugin.manifest);\n";
+          } else {
+            existing = existing
+              .replaceAll('"probe"', '"other"')
+              .replaceAll('"demo"', '"otherdemo"');
+            const extra: Record<string, string> = {
+              safe: 'const ok = plugin.manifest.id === "other"; void ok;',
+              bracket: 'const ok = plugin["manifest"].id === "other"; void ok;',
+              "local-write": 'const plugin = {}; plugin.id = "abc";',
+              "local-assign": 'const plugin = {}; Object.assign(plugin, { name: "abc" });',
+            };
+            existing = existing.replace(
+              "async setup(ctx) {",
+              `async setup(ctx) { ${extra[mode] ?? ""}`,
+            );
+          }
+          existing += "\nexport default plugin;\n";
+        }
+
+        writeFileSync(join(pluginsDir, "work.js"), existing);
+
+        const res = await execCli(["plugin", "install", src, "--data-dir", dataDir]);
+        expect(existsSync(mark)).toBe(false);
+        const allow = ["safe", "local-write", "local-assign", "bracket"].includes(mode);
+        if (allow) {
+          expect(res.code).toBe(0);
+          expect(existsSync(join(pluginsDir, "probe"))).toBe(true);
+        } else {
+          expect(res.code).toBe(1);
+          expect(existsSync(join(pluginsDir, "probe"))).toBe(false);
+        }
+
+        const k = await assembleAgentX({ dbPath, dataDir, pluginsDir });
+        try {
+          expect((await k.start()).failed).toEqual([]);
+        } finally {
+          await k.shutdown();
+        }
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 30_000);
 });
