@@ -1037,4 +1037,88 @@ describe("PluginManagerService & /api/core/plugins management API (M3 Batch 8 TD
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("R4 P1 #1: successful enable/reload commits persisted enabled=true before a queued subsequent reload starts and fails", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "agentx-pm-r4-"));
+    try {
+      for (const mode of ["serial", "concurrent-enable", "concurrent-reload"] as const) {
+        const dbPath = join(dir, `${mode}.db`);
+        let calls = 0;
+        const enter = Promise.withResolvers<void>();
+        const release = Promise.withResolvers<void>();
+        const plugin: PluginDefinition = {
+          manifest: {
+            id: "probe",
+            name: "Probe",
+            version: "1.0.0",
+            engineVersion: "^2.0.0",
+            mode: "in-process",
+            provides: [],
+            inject: { required: [], optional: [] },
+            permissions: [],
+          },
+          async setup() {
+            if (++calls === 2) throw new Error("failed on second start");
+            if (calls === 1) {
+              enter.resolve();
+              await release.promise;
+            }
+          },
+        };
+
+        const k1 = createKernel({ dbPath });
+        k1.pluginManager.registerPlugin(plugin);
+        k1.pluginManager.syncWithDatabase();
+        await k1.pluginManager.disablePlugin("probe");
+        try {
+          await k1.start();
+          const { ownerToken } = await seedUsersAndOrgs(k1);
+          const post = async (action: string) => {
+            const res = await k1.httpApp.request(`/api/core/plugins/probe/${action}`, {
+              method: "POST",
+              headers: { authorization: `Bearer ${ownerToken}` },
+            });
+            const body = (await res.json()) as { enabled?: boolean; state?: string };
+            return { status: res.status, body };
+          };
+
+          const first = post(mode === "concurrent-reload" ? "reload" : "enable");
+          await enter.promise;
+          if (mode === "serial") {
+            release.resolve();
+            const serialFirst = await first;
+            expect(serialFirst.status).toBe(200);
+            expect(serialFirst.body.enabled).toBe(true);
+          }
+
+          const second = post("reload");
+          await Bun.sleep(25);
+          release.resolve();
+
+          const [firstRes, secondRes] = await Promise.all([first, second]);
+          expect(firstRes.status).toBe(200);
+          expect(firstRes.body.enabled).toBe(true);
+          expect(firstRes.body.state).toBe("active");
+          expect(secondRes.status).toBe(422);
+          expect(k1.pluginManager.getPlugin("probe")?.enabled).toBe(true);
+        } finally {
+          release.resolve();
+          await k1.shutdown();
+        }
+
+        // Restart Kernel on same DB: probe MUST stay enabled and activate (calls === 3)
+        const k2 = createKernel({ dbPath });
+        k2.pluginManager.registerPlugin(plugin);
+        try {
+          await k2.start();
+          expect(k2.engine.getSnapshot("probe").state).toBe("active");
+          expect(calls).toBe(3);
+        } finally {
+          await k2.shutdown();
+        }
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
