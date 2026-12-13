@@ -938,5 +938,70 @@ describe("@agentx/web-core Zustand stores & UI Slot Registry (TDD)", () => {
         raw: closedOuter,
       },
     ]);
+
+    // P2 #3 (R2): CommonMark container blocks (unordered lists, ordered lists, blockquotes,
+    // nested containers) wrapping outer fences must NEVER emit inner example diagram fences.
+    const unorderedListNested = ["- ~~~~md", "  ~~~d2", "  A -> B", "  ~~~", "  ~~~~"].join("\n");
+    expect(parseMessageCodeBlocks(unorderedListNested)).toEqual([
+      { kind: "text", text: unorderedListNested },
+    ]);
+
+    const orderedListNested = ["1. ~~~~md", "   ~~~d2", "   A -> B", "   ~~~", "   ~~~~"].join(
+      "\n",
+    );
+    expect(parseMessageCodeBlocks(orderedListNested)).toEqual([
+      { kind: "text", text: orderedListNested },
+    ]);
+
+    const orderedParenNested = [
+      "1) ````markdown",
+      "   ```d2",
+      "   A -> B",
+      "   ```",
+      "   ````",
+    ].join("\n");
+    expect(parseMessageCodeBlocks(orderedParenNested)).toEqual([
+      { kind: "text", text: orderedParenNested },
+    ]);
+
+    const blockquoteNested = ["> ~~~~md", "> ~~~d2", "> A -> B", "> ~~~", "> ~~~~"].join("\n");
+    expect(parseMessageCodeBlocks(blockquoteNested)).toEqual([
+      { kind: "text", text: blockquoteNested },
+    ]);
+
+    const nestedListAndQuote = [
+      "- > ~~~~md",
+      "  > ~~~d2",
+      "  > A -> B",
+      "  > ~~~",
+      "  > ~~~~",
+    ].join("\n");
+    expect(parseMessageCodeBlocks(nestedListAndQuote)).toEqual([
+      { kind: "text", text: nestedListAndQuote },
+    ]);
+
+    // Unclosed outer fence inside a list item ends when the list item ends; a subsequent top-level fence still parses.
+    const unclosedInListThenTopLevel = [
+      "- ~~~~md",
+      "  ~~~d2",
+      "  A -> B",
+      "  ~~~",
+      "",
+      "```mermaid",
+      "graph TD; A-->B",
+      "```",
+    ].join("\n");
+    expect(parseMessageCodeBlocks(unclosedInListThenTopLevel)).toEqual([
+      {
+        kind: "text",
+        text: ["- ~~~~md", "  ~~~d2", "  A -> B", "  ~~~", ""].join("\n"),
+      },
+      {
+        kind: "code",
+        language: "mermaid",
+        source: "graph TD; A-->B",
+        raw: "```mermaid\ngraph TD; A-->B\n```",
+      },
+    ]);
   });
 });
