@@ -1531,4 +1531,192 @@ while (true) {
       if (existsSync(dir)) rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("R4 P1 #2: EOF followed by SIGTERM, SIGINT, or repeated SIGTERM cleanly finishes kernel.shutdown and reaps stubborn child + grandchild", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "agentx-mcp-r4-eof-"));
+    const dataDir = join(dir, "data");
+    const dbPath = join(dataDir, "agentx.db");
+    const wsDir = join(dir, "ws");
+    const childPidFile = join(dir, "child.pid");
+    const gcPidFile = join(dir, "gc.pid");
+    const closingFile = join(dir, "closing.flag");
+    mkdirSync(join(dataDir, "attachments"), { recursive: true });
+    mkdirSync(wsDir, { recursive: true });
+
+    const stubbornScript = join(dir, "stubborn-eof.ts");
+    writeFileSync(
+      stubbornScript,
+      `
+import { writeFileSync } from "node:fs";
+const isCliChild = process.ppid !== ${process.pid};
+if (isCliChild) {
+  process.on("SIGTERM", () => {});
+  writeFileSync(${JSON.stringify(childPidFile)}, String(process.pid));
+  const gc = Bun.spawn([process.execPath, "-e", "process.on('SIGTERM', () => {}); setInterval(() => {}, 1000);"], {
+    stdin: "ignore",
+    stdout: "ignore",
+    stderr: "ignore",
+  });
+  writeFileSync(${JSON.stringify(gcPidFile)}, String(gc.pid));
+}
+const decoder = new TextDecoder();
+let buf = "";
+const reader = Bun.stdin.stream().getReader();
+const write = (obj: unknown) => process.stdout.write(JSON.stringify(obj) + "\\n");
+while (true) {
+  const { value, done } = await reader.read();
+  if (done) break;
+  buf += decoder.decode(value, { stream: true });
+  let nl = buf.indexOf("\\n");
+  while (nl !== -1) {
+    const line = buf.slice(0, nl).trim();
+    buf = buf.slice(nl + 1);
+    nl = buf.indexOf("\\n");
+    if (!line) continue;
+    const msg = JSON.parse(line);
+    if (msg.method === "initialize") {
+      write({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: "2025-11-25", capabilities: { tools: {} }, serverInfo: { name: "eof-stub", version: "1.0.0" } } });
+    } else if (msg.method === "tools/list") {
+      write({ jsonrpc: "2.0", id: msg.id, result: { tools: [{ name: "ok", description: "OK", inputSchema: { type: "object" } }] } });
+    }
+  }
+}
+if (isCliChild) {
+  writeFileSync(${JSON.stringify(closingFile)}, "eof");
+  await Bun.sleep(8_000);
+}
+`,
+    );
+
+    const prevExt = process.env.AGENTX_MCP_EXTERNAL_SERVERS_ENABLED;
+    process.env.AGENTX_MCP_EXTERNAL_SERVERS_ENABLED = "true";
+    const kernel = await assembleAgentX({ dbPath, dataDir, setupToken: "setup-r4-eof" });
+    let srv: ReturnType<typeof kernel.listen> | null = null;
+    const pidsToClean: number[] = [];
+
+    try {
+      await kernel.start();
+      srv = kernel.listen(0, "127.0.0.1");
+      const base = `http://127.0.0.1:${srv.port}/api/plugins/${MCP_BRIDGE_PLUGIN_ID}`;
+      const admin = await kernel.auth.setupAdmin({
+        setupToken: "setup-r4-eof",
+        username: "admin",
+        displayName: "Admin",
+        password: "password123",
+        orgName: "Org R4EOF",
+      });
+      const headers = {
+        Authorization: `Bearer ${admin.token}`,
+        "Content-Type": "application/json",
+      };
+      const ws = kernel.chat.createWorkspace({
+        orgId: admin.org.id,
+        name: "WS",
+        path: wsDir,
+        createdBy: admin.user.id,
+      });
+      const proj = kernel.chat.createProject({
+        orgId: admin.org.id,
+        name: "Proj",
+        workspaceId: ws.id,
+        createdBy: admin.user.id,
+      });
+      const createRes = await fetch(`${base}/projects/${proj.id}/servers`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          name: "EofStub",
+          slug: "eofstub",
+          command: process.execPath,
+          args: [stubbornScript],
+        }),
+      });
+      expect(createRes.status).toBe(201);
+
+      const cliEntry = join(import.meta.dir, "..", "src", "index.ts");
+      for (const mode of ["eof-sigterm", "eof-sigint", "eof-double-sigterm"] as const) {
+        for (const f of [childPidFile, gcPidFile, closingFile]) {
+          if (existsSync(f)) rmSync(f);
+        }
+        const proc = Bun.spawn(
+          [
+            process.execPath,
+            cliEntry,
+            "mcp",
+            "--db",
+            dbPath,
+            "--data-dir",
+            dataDir,
+            "--org",
+            admin.org.id,
+            "--project",
+            proj.id,
+          ],
+          {
+            stdin: "pipe",
+            stdout: "pipe",
+            stderr: "pipe",
+            env: { ...process.env, AGENTX_MCP_EXTERNAL_SERVERS_ENABLED: "true" },
+          },
+        );
+        // Ensure CLI is ready before closing stdin
+        proc.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" })}\n`);
+        await proc.stdin.flush();
+        const outReader = proc.stdout.getReader();
+        await outReader.read();
+        outReader.releaseLock();
+
+        for (let i = 0; i < 100 && (!existsSync(childPidFile) || !existsSync(gcPidFile)); i++) {
+          await Bun.sleep(10);
+        }
+        const childPid = Number(readFileSync(childPidFile, "utf8").trim());
+        const gcPid = Number(readFileSync(gcPidFile, "utf8").trim());
+        pidsToClean.push(childPid, gcPid);
+        expect(isPidAlive(childPid)).toBe(true);
+        expect(isPidAlive(gcPid)).toBe(true);
+
+        // Close stdin -> wait for child to observe EOF -> send SIGTERM / SIGINT / repeated SIGTERM during grace period
+        proc.stdin.end();
+        for (let i = 0; i < 100 && !existsSync(closingFile); i++) {
+          await Bun.sleep(10);
+        }
+        expect(existsSync(closingFile)).toBe(true);
+        await Bun.sleep(150);
+
+        if (mode === "eof-sigint") {
+          proc.kill("SIGINT");
+        } else if (mode === "eof-double-sigterm") {
+          proc.kill("SIGTERM");
+          await Bun.sleep(40);
+          proc.kill("SIGTERM");
+        } else {
+          proc.kill("SIGTERM");
+        }
+
+        const exitCode = await Promise.race([proc.exited, Bun.sleep(3_000).then(() => -999)]);
+        expect(exitCode).toBe(0);
+
+        for (let i = 0; i < 30 && (isPidAlive(childPid) || isPidAlive(gcPid)); i++) {
+          await Bun.sleep(25);
+        }
+        expect(isPidAlive(childPid)).toBe(false);
+        expect(isPidAlive(gcPid)).toBe(false);
+      }
+    } finally {
+      for (const pid of pidsToClean) {
+        if (pid > 0 && isPidAlive(pid)) {
+          try {
+            process.kill(pid, "SIGKILL");
+          } catch {
+            // ignore
+          }
+        }
+      }
+      if (prevExt === undefined) delete process.env.AGENTX_MCP_EXTERNAL_SERVERS_ENABLED;
+      else process.env.AGENTX_MCP_EXTERNAL_SERVERS_ENABLED = prevExt;
+      srv?.stop(true);
+      await kernel.shutdown();
+      if (existsSync(dir)) rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

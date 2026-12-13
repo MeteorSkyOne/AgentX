@@ -4,6 +4,7 @@ import { createBuiltinMcpTools } from "./builtin-tools.ts";
 import { DownstreamMcpManager, type DownstreamScopeFilter } from "./downstream.ts";
 import { MCP_BRIDGE_MIGRATIONS, MCP_BRIDGE_TABLE_PREFIX } from "./migrations.ts";
 import { McpProtocolServer } from "./protocol.ts";
+import { raceWithAbort } from "./protocol-wire.ts";
 import { createMcpBridgeRoutes, type McpBridgeRoutes } from "./routes.ts";
 import { McpBridgeStore } from "./store.ts";
 
@@ -170,9 +171,11 @@ export function createMcpBridgePlugin(options: McpBridgePluginOptions = {}) {
         protocol.quiesce();
       });
 
-      ctx.onDrain(async () => {
+      ctx.onDrain(async ({ signal }) => {
         await protocol.drain(options.drainTimeoutMs ?? 2_000);
-        await downstream.shutdownAll();
+        // Kick off shared downstream shutdown immediately; if a stubborn child exceeds the
+        // drain window, LIFO ctx.effect awaits the exact same shutdownPromise to completion.
+        await raceWithAbort(downstream.shutdownAll(), signal).catch(() => {});
       });
 
       await ctx.effect(() => async () => {

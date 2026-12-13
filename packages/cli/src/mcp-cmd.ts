@@ -220,8 +220,10 @@ export async function runMcpCommand(args: string[], io: McpCommandIO = {}): Prom
     if (io.signal.aborted) controller.abort();
     else io.signal.addEventListener("abort", onExternalAbort, { once: true });
   }
-  process.once("SIGINT", onSigInt);
-  process.once("SIGTERM", onSigTerm);
+  // Keep signal listeners active (and idempotent on repeated signals) through kernel.shutdown()
+  // so EOF -> SIGTERM / SIGINT never terminates before downstream process groups are reaped.
+  process.on("SIGINT", onSigInt);
+  process.on("SIGTERM", onSigTerm);
 
   // Open bare Kernel WITHOUT background workers (scheduled-tasks, notifications, metrics, runtimes).
   let kernel: ReturnType<typeof createKernel> | null = null;
@@ -331,12 +333,12 @@ export async function runMcpCommand(args: string[], io: McpCommandIO = {}): Prom
 
     return 0;
   } finally {
-    process.off("SIGINT", onSigInt);
-    process.off("SIGTERM", onSigTerm);
-    io.signal?.removeEventListener("abort", onExternalAbort);
     try {
       if (kernel) await kernel.shutdown();
     } finally {
+      process.off("SIGINT", onSigInt);
+      process.off("SIGTERM", onSigTerm);
+      io.signal?.removeEventListener("abort", onExternalAbort);
       restoreConsole();
     }
   }

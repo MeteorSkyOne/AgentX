@@ -53,6 +53,7 @@ export class DownstreamMcpManager {
   private reconcileTimer: ReturnType<typeof setInterval> | null = null;
   private reapInProgress = false;
   private stopped = false;
+  private shutdownPromise: Promise<void> | null = null;
   private readonly onStartupAbort = () => {
     this.stopped = true;
     if (this.reconcileTimer) {
@@ -389,33 +390,37 @@ export class DownstreamMcpManager {
     return collectScopedTools(this.states, scope.orgId, scope.projectId);
   }
 
-  async shutdownAll(): Promise<void> {
+  shutdownAll(): Promise<void> {
+    if (this.shutdownPromise) return this.shutdownPromise;
     this.stopped = true;
     this.options.startupSignal?.removeEventListener("abort", this.onStartupAbort);
     if (this.reconcileTimer) {
       clearInterval(this.reconcileTimer);
       this.reconcileTimer = null;
     }
-    const activeClients = Array.from(this.liveClients);
-    this.liveClients.clear();
-    await Promise.allSettled([
-      ...activeClients.map((client) => client.close()),
-      ...Array.from(this.pendingCleanups),
-    ]);
-    await Promise.allSettled(
-      Array.from(this.states.keys()).map((id) =>
-        this.withServerLock(id, async () => {
-          await this.stopClientOnly(id);
-          const st = this.states.get(id);
-          if (st) {
-            st.status = "stopped";
-            st.tools = [];
-          }
-        }),
-      ),
-    );
-    if (this.pendingCleanups.size > 0) await Promise.allSettled(Array.from(this.pendingCleanups));
-    this.states.clear();
+    this.shutdownPromise = (async () => {
+      const activeClients = Array.from(this.liveClients);
+      this.liveClients.clear();
+      await Promise.allSettled([
+        ...activeClients.map((client) => client.close()),
+        ...Array.from(this.pendingCleanups),
+      ]);
+      await Promise.allSettled(
+        Array.from(this.states.keys()).map((id) =>
+          this.withServerLock(id, async () => {
+            await this.stopClientOnly(id);
+            const st = this.states.get(id);
+            if (st) {
+              st.status = "stopped";
+              st.tools = [];
+            }
+          }),
+        ),
+      );
+      if (this.pendingCleanups.size > 0) await Promise.allSettled(Array.from(this.pendingCleanups));
+      this.states.clear();
+    })();
+    return this.shutdownPromise;
   }
 
   private async stopClientOnly(serverId: string): Promise<void> {
