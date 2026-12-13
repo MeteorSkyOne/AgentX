@@ -1,7 +1,12 @@
 import { existsSync, realpathSync } from "node:fs";
 import { isAbsolute, relative, resolve } from "node:path";
 import type { PluginContext, PluginDefinition } from "@agentx/core";
-import { type KernelEventType, type PluginManifest, PluginManifestSchema } from "@agentx/protocol";
+import {
+  KernelEventMapSchema,
+  type KernelEventType,
+  type PluginManifest,
+  PluginManifestSchema,
+} from "@agentx/protocol";
 import { dispatchHostRpcCall, handleHostLogNotification } from "./host-api.ts";
 import { registerBridgedHttpRoutes } from "./http-bridge.ts";
 import {
@@ -50,21 +55,7 @@ function combineAbortSignals(
   };
 }
 
-const KNOWN_KERNEL_EVENTS = new Set<string>([
-  "message.created",
-  "message.updated",
-  "message.deleted",
-  "run.started",
-  "run.delta",
-  "run.completed",
-  "run.failed",
-  "run.canceled",
-  "input_request.created",
-  "input_request.answered",
-  "background_task.updated",
-  "agent.updated",
-  "plugin.state_changed",
-]);
+const KNOWN_KERNEL_EVENTS = new Set<string>(Object.keys(KernelEventMapSchema));
 
 function resolveConfinedCwd(
   pluginDir: string | undefined,
@@ -176,8 +167,8 @@ export function createOutOfProcessPlugin(
           await transport
             .request("plugin/drain", {}, { timeoutMs: requestTimeoutMs, signal })
             .catch(() => undefined);
-          await transport.waitForInFlight(signal);
         }
+        await transport.waitForInFlight(signal);
       });
 
       const initSignal = combineAbortSignals(ctx.signal, options.startupSignal);

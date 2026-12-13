@@ -29,6 +29,7 @@ export {
   DEFAULT_BRIDGE_STARTUP_TIMEOUT_MS,
   MAX_BRIDGE_HTTP_BODY_BYTES,
   MAX_BRIDGE_LINE_BYTES,
+  MAX_BRIDGE_STDERR_BYTES,
   redactBridgeSecrets,
   sanitizeRequestHeadersForBridge,
   sanitizeResponseHeadersFromBridge,

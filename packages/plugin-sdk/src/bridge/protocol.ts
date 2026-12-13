@@ -24,6 +24,13 @@ export const DEFAULT_BRIDGE_REQUEST_TIMEOUT_MS = 30_000;
 export const DEFAULT_BRIDGE_GRACEFUL_KILL_MS = 500;
 export const DEFAULT_BRIDGE_MAX_CONCURRENT_HOST_CALLS = 32;
 
+export type BridgeIncomingRequestHandler = (
+  method: string,
+  params: unknown,
+) => unknown | Promise<unknown>;
+
+export type BridgeIncomingNotificationHandler = (method: string, params: unknown) => void;
+
 export const BridgeCommandDeclarationSchema = z.object({
   name: z.string().regex(/^[a-z0-9][a-z0-9_-]*$/),
   description: z.string().min(1),

@@ -3,13 +3,16 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "no
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { PluginEngine } from "@agentx/core";
-import type { PluginManifest } from "@agentx/protocol";
+import { KernelEventMapSchema, type PluginManifest } from "@agentx/protocol";
+import { appendBoundedStderr, pumpBridgeStdout } from "../src/bridge/transport-io.ts";
 import {
   type AuthServiceContract,
   BridgeOutboundQueue,
   buildBridgeChildEnv,
   type CommandRegistryContract,
   createOutOfProcessPlugin,
+  MAX_BRIDGE_LINE_BYTES,
+  MAX_BRIDGE_STDERR_BYTES,
   type McpRegistryContract,
   type McpToolRegistration,
   OutOfProcessTransport,
@@ -965,6 +968,182 @@ for line in sys.stdin:
         expect(cmdCrashMsg).not.toContain(stderrMarker);
       } finally {
         await host.engine.shutdownAll({ force: true });
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("R1 P2 #1, #4 & #5: subscribes to all protocol kernel events, waits for bidirectional in-flight host RPCs on drain, blocks post-shutdown KV writes, and enforces UTF-8 stdout/stderr byte caps", async () => {
+    // 1. P2 #5: Strict UTF-8 byte caps for 4 MiB stdout lines across all chunk boundaries & 16 KiB stderr tail
+    const enc = new TextEncoder();
+    for (const splitMode of [0, 1, 2]) {
+      const oversized = enc.encode(`{"v":"${"a".repeat(MAX_BRIDGE_LINE_BYTES - 7)}"}\n`);
+      expect(oversized.byteLength - 1).toBe(MAX_BRIDGE_LINE_BYTES + 1);
+      const received: string[] = [];
+      await pumpBridgeStdout(
+        new ReadableStream<Uint8Array>({
+          start(c) {
+            if (splitMode === 0) {
+              c.enqueue(oversized);
+            } else {
+              const cut = MAX_BRIDGE_LINE_BYTES + splitMode - 1;
+              c.enqueue(oversized.subarray(0, cut));
+              c.enqueue(oversized.subarray(cut));
+            }
+            c.enqueue(enc.encode('{"ok":true}\n'));
+            c.close();
+          },
+        }),
+        (line) => received.push(line),
+      );
+      expect(received).toEqual(['{"ok":true}']);
+    }
+
+    // Exact MAX_BRIDGE_LINE_BYTES frame is accepted
+    const exactLine = `{"v":"${"b".repeat(MAX_BRIDGE_LINE_BYTES - 8)}"}`;
+    expect(Buffer.byteLength(exactLine, "utf8")).toBe(MAX_BRIDGE_LINE_BYTES);
+    const exactOut: number[] = [];
+    await pumpBridgeStdout(
+      new ReadableStream<Uint8Array>({
+        start(c) {
+          c.enqueue(enc.encode(`${exactLine}\n`));
+          c.close();
+        },
+      }),
+      (l) => exactOut.push(Buffer.byteLength(l, "utf8")),
+    );
+    expect(exactOut).toEqual([MAX_BRIDGE_LINE_BYTES]);
+
+    // Multibyte UTF-8 stderr tail strictly <= MAX_BRIDGE_STDERR_BYTES without splitting UTF-8 chars
+    const cjkTail = appendBoundedStderr("", "测".repeat(20_000));
+    expect(Buffer.byteLength(cjkTail, "utf8")).toBeLessThanOrEqual(MAX_BRIDGE_STDERR_BYTES);
+    expect(cjkTail).not.toContain("\uFFFD");
+
+    // 2. P2 #1: All official KernelEventMapSchema events + custom events arrive in Python
+    const dir = mkdtempSync(join(tmpdir(), "agentx-oop-p2-"));
+    try {
+      const allKernelEvents = Object.keys(KernelEventMapSchema);
+      writeFileSync(
+        join(dir, "events_probe.py"),
+        `import json, sys
+def send(m):
+    print(json.dumps({"jsonrpc": "2.0", **m}), flush=True)
+for line in sys.stdin:
+    m = json.loads(line)
+    meth = m.get("method")
+    p = m.get("params") or {}
+    if meth == "plugin/initialize":
+        send({"id": m["id"], "result": {"protocolVersion": "2.0", "events": ${JSON.stringify([...allKernelEvents, "probe.custom"])}}})
+    elif meth == "event/notify":
+        with open("seen.log", "a") as f:
+            f.write(str(p.get("name")) + "\\n")
+    elif meth == "plugin/drain":
+        send({"id": m["id"], "result": {}})
+    elif meth == "plugin/shutdown":
+        break
+`,
+      );
+      const hostEv = createMemoryHostEngine();
+      hostEv.engine.register(
+        createOutOfProcessPlugin(
+          {
+            id: "ev-probe",
+            name: "Events Probe",
+            version: "1.0.0",
+            engineVersion: "^2.0.0",
+            mode: "out-of-process",
+            process: { command: "python3", args: ["-u", "events_probe.py"] },
+            inject: { required: [], optional: [] },
+            provides: [],
+            permissions: ["events:subscribe"],
+          },
+          { pluginDir: dir },
+        ),
+      );
+      expect((await hostEv.engine.startAll()).failed).toEqual([]);
+      try {
+        for (const evtName of allKernelEvents) {
+          await hostEv.engine.events.emit(evtName, { test: true });
+        }
+        await hostEv.engine.events.emit("custom:probe.custom", { ok: true });
+        await Bun.sleep(120);
+        const seen = new Set(readFileSync(join(dir, "seen.log"), "utf8").trim().split("\n"));
+        for (const evtName of allKernelEvents) {
+          expect(seen.has(evtName)).toBe(true);
+        }
+        expect(seen.has("probe.custom")).toBe(true);
+      } finally {
+        await hostEv.engine.shutdownAll({ force: true });
+      }
+
+      // 3. P2 #4: Bidirectional drain waits for child-initiated host/events.emit AND rejects post-shutdown KV write
+      writeFileSync(
+        join(dir, "drain_probe.py"),
+        `import json, sys
+def send(m):
+    print(json.dumps({"jsonrpc": "2.0", **m}), flush=True)
+for line in sys.stdin:
+    m = json.loads(line)
+    meth = m.get("method")
+    if meth == "plugin/initialize":
+        send({"id": m["id"], "result": {"protocolVersion": "2.0"}})
+        send({"id": "ev1", "method": "host/events.emit", "params": {"name": "slow_cb", "payload": "wait"}})
+    elif meth == "plugin/drain":
+        send({"id": m["id"], "result": {}})
+    elif meth == "plugin/shutdown":
+        send({"id": "late_kv", "method": "host/storage.kv.set", "params": {"scopeKey": "s", "key": "after_shutdown", "value": True}})
+        break
+`,
+      );
+      const hostDrain = createMemoryHostEngine();
+      hostDrain.engine.register(
+        createOutOfProcessPlugin(
+          {
+            id: "drain-probe",
+            name: "Drain Probe",
+            version: "1.0.0",
+            engineVersion: "^2.0.0",
+            mode: "out-of-process",
+            process: { command: "python3", args: ["-u", "drain_probe.py"] },
+            inject: { required: ["storage"], optional: [] },
+            provides: [],
+            permissions: ["events:emit", "storage:kv"],
+          },
+          { pluginDir: dir },
+        ),
+      );
+      let entered = false;
+      let finished = false;
+      const disposeSub = hostDrain.engine.events.subscribe("custom:slow_cb", "test", async () => {
+        entered = true;
+        await Bun.sleep(250);
+        finished = true;
+      });
+      try {
+        expect((await hostDrain.engine.startAll()).failed).toEqual([]);
+        for (let i = 0; i < 60 && !entered; i++) await Bun.sleep(10);
+        expect(entered).toBe(true);
+        expect(finished).toBe(false);
+
+        await hostDrain.engine.stopPlugin("drain-probe", { drainTimeoutMs: 1_500 });
+        expect(finished).toBe(true);
+        expect(hostDrain.engine.getSnapshot("drain-probe").state).toBe("stopped");
+        // Late host/storage.kv.set sent upon plugin/shutdown must be rejected
+        expect(hostDrain.storage.getKv("drain-probe", "s", "after_shutdown")).toBeUndefined();
+
+        // Force stop does not hang on slow child->host RPC
+        entered = false;
+        finished = false;
+        await hostDrain.engine.startPlugin("drain-probe");
+        for (let i = 0; i < 60 && !entered; i++) await Bun.sleep(10);
+        const tForce = Date.now();
+        await hostDrain.engine.stopPlugin("drain-probe", { force: true, drainTimeoutMs: 1_500 });
+        expect(Date.now() - tForce).toBeLessThan(200);
+        await Bun.sleep(280);
+      } finally {
+        disposeSub();
+        await hostDrain.engine.shutdownAll({ force: true });
       }
     } finally {
       rmSync(dir, { recursive: true, force: true });

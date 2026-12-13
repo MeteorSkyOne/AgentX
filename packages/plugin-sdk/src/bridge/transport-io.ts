@@ -47,8 +47,20 @@ export async function waitForProcessExit(
   }
 }
 
+function mergeChunks(chunks: Uint8Array[], totalBytes: number): Uint8Array {
+  if (chunks.length === 1 && chunks[0]) return chunks[0];
+  const merged = new Uint8Array(totalBytes);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return merged;
+}
+
 /**
- * Reads NDJSON lines from child stdout with strict `MAX_BRIDGE_LINE_BYTES` line bounding.
+ * Reads NDJSON lines from child stdout with strict UTF-8 byte enforcement of `MAX_BRIDGE_LINE_BYTES`
+ * across arbitrary chunk boundaries (including complete oversized frames in a single chunk).
  */
 export async function pumpBridgeStdout(
   stream: ReadableStream<Uint8Array>,
@@ -56,36 +68,61 @@ export async function pumpBridgeStdout(
 ): Promise<void> {
   const reader = stream.getReader();
   const decoder = new TextDecoder("utf-8");
-  let buffer = "";
+  let chunks: Uint8Array[] = [];
+  let lineBytes = 0;
   let droppingOversized = false;
+
+  const emitLine = (finalSeg?: Uint8Array) => {
+    const segLen = finalSeg?.byteLength ?? 0;
+    const total = lineBytes + segLen;
+    if (droppingOversized || total > MAX_BRIDGE_LINE_BYTES) {
+      chunks = [];
+      lineBytes = 0;
+      droppingOversized = false;
+      return;
+    }
+    if (total === 0) {
+      chunks = [];
+      lineBytes = 0;
+      return;
+    }
+    if (finalSeg && segLen > 0) chunks.push(finalSeg);
+    const merged = mergeChunks(chunks, total);
+    chunks = [];
+    lineBytes = 0;
+    const trimmed = decoder.decode(merged).trim();
+    if (trimmed) onLine(trimmed);
+  };
+
   try {
     while (true) {
       const { value, done } = await reader.read();
       if (done) break;
-      buffer += decoder.decode(value, { stream: true });
-      while (true) {
-        const nl = buffer.indexOf("\n");
+      if (!value || value.byteLength === 0) continue;
+      let start = 0;
+      while (start < value.byteLength) {
+        const nl = value.indexOf(0x0a, start);
         if (nl === -1) {
-          if (Buffer.byteLength(buffer, "utf8") > MAX_BRIDGE_LINE_BYTES) {
-            buffer = "";
-            droppingOversized = true;
+          const rem = value.subarray(start);
+          if (!droppingOversized) {
+            if (lineBytes + rem.byteLength > MAX_BRIDGE_LINE_BYTES) {
+              chunks = [];
+              lineBytes = 0;
+              droppingOversized = true;
+            } else if (rem.byteLength > 0) {
+              chunks.push(rem.slice());
+              lineBytes += rem.byteLength;
+            }
           }
           break;
         }
-        const line = buffer.slice(0, nl);
-        buffer = buffer.slice(nl + 1);
-        if (droppingOversized) {
-          droppingOversized = false;
-          continue;
-        }
-        const trimmed = line.trim();
-        if (trimmed) onLine(trimmed);
+        const seg = value.subarray(start, nl);
+        emitLine(seg);
+        start = nl + 1;
       }
     }
-    buffer += decoder.decode();
-    const tail = buffer.trim();
-    if (!droppingOversized && tail && Buffer.byteLength(tail, "utf8") <= MAX_BRIDGE_LINE_BYTES) {
-      onLine(tail);
+    if (!droppingOversized && lineBytes > 0) {
+      emitLine();
     }
   } catch {
     // Stream closed on shutdown.
@@ -124,7 +161,14 @@ export async function pumpBridgeStderr(
 
 export function appendBoundedStderr(current: string, chunk: string): string {
   const next = current + chunk;
-  return next.length > MAX_BRIDGE_STDERR_BYTES ? next.slice(-MAX_BRIDGE_STDERR_BYTES) : next;
+  const buf = Buffer.from(next, "utf8");
+  if (buf.byteLength <= MAX_BRIDGE_STDERR_BYTES) return next;
+  let start = buf.byteLength - MAX_BRIDGE_STDERR_BYTES;
+  // Advance past UTF-8 continuation bytes (10xxxxxx) so multibyte chars are never split.
+  while (start < buf.byteLength && ((buf[start] ?? 0) & 0xc0) === 0x80) {
+    start++;
+  }
+  return buf.subarray(start).toString("utf8");
 }
 
 export type BridgeIncomingFrame =

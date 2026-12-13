@@ -8,6 +8,8 @@ import { BridgeOutboundWriter } from "./outbound-writer.ts";
 import {
   BRIDGE_INVALID_REQUEST,
   BRIDGE_SERVER_ERROR,
+  type BridgeIncomingNotificationHandler,
+  type BridgeIncomingRequestHandler,
   BridgeRpcError,
   DEFAULT_BRIDGE_GRACEFUL_KILL_MS,
   DEFAULT_BRIDGE_MAX_CONCURRENT_HOST_CALLS,
@@ -25,12 +27,7 @@ import {
   waitForProcessExit,
 } from "./transport-io.ts";
 
-export type BridgeIncomingRequestHandler = (
-  method: string,
-  params: unknown,
-) => unknown | Promise<unknown>;
-
-export type BridgeIncomingNotificationHandler = (method: string, params: unknown) => void;
+export type { BridgeIncomingNotificationHandler, BridgeIncomingRequestHandler };
 
 export interface OutOfProcessTransportOptions {
   pluginId: string;
@@ -71,6 +68,7 @@ export class OutOfProcessTransport {
   private readonly gracefulKillTimeoutMs: number;
   private readonly maxConcurrentHostCalls: number;
   private readonly pending = new Map<number, PendingHostRequest>();
+  private readonly inFlightWaiters = new Set<() => void>();
   private readonly outbound: BridgeOutboundQueue;
   private readonly writer: BridgeOutboundWriter;
   private proc: Subprocess<"pipe", "pipe", "pipe"> | null = null;
@@ -120,6 +118,10 @@ export class OutOfProcessTransport {
     return this.pending.size;
   }
 
+  get inFlightHostCallCount(): number {
+    return this.inFlightHostCalls;
+  }
+
   get outboundQueuedBytes(): number {
     return this.outbound.bytes;
   }
@@ -164,7 +166,24 @@ export class OutOfProcessTransport {
         this.crashCleanupPromise = reapBridgeProcessGroup(proc.pid, this.gracefulKillTimeoutMs);
         this.options.onUnexpectedExit?.(code, this.stderrTail);
       }
+      this.notifyInFlightWaiters();
     });
+  }
+
+  private settlePendingCancel(id: number, reason: string, err: Error): void {
+    const entry = this.pending.get(id);
+    if (!entry) return;
+    const prevState = entry.state;
+    this.pending.delete(id);
+    clearTimeout(entry.timer);
+    entry.cleanupAbort?.();
+    if (prevState === "queued") {
+      this.outbound.remove(entry.outboundEntry);
+    } else {
+      this.enqueueControl("notifications/cancelled", { requestId: id, reason });
+    }
+    entry.reject(err);
+    this.notifyInFlightWaiters();
   }
 
   async request(
@@ -200,23 +219,9 @@ export class OutOfProcessTransport {
     }
 
     return new Promise<unknown>((resolve, reject) => {
-      const settleCancel = (reason: string, err: Error) => {
-        const entry = this.pending.get(id);
-        if (!entry) return;
-        const prevState = entry.state;
-        this.pending.delete(id);
-        clearTimeout(entry.timer);
-        entry.cleanupAbort?.();
-        if (prevState === "queued") {
-          this.outbound.remove(entry.outboundEntry);
-        } else {
-          this.enqueueControl("notifications/cancelled", { requestId: id, reason });
-        }
-        reject(err);
-      };
-
       const timer = setTimeout(() => {
-        settleCancel(
+        this.settlePendingCancel(
+          id,
           `Request "${method}" timed out after ${timeoutMs}ms`,
           new BridgeRpcError(
             BRIDGE_SERVER_ERROR,
@@ -228,12 +233,12 @@ export class OutOfProcessTransport {
       let cleanupAbort: (() => void) | undefined;
       if (options?.signal) {
         const sig = options.signal;
-        const onAbort = () => {
-          settleCancel(
+        const onAbort = () =>
+          this.settlePendingCancel(
+            id,
             "Cancelled by host",
             new BridgeRpcError(BRIDGE_SERVER_ERROR, "Request cancelled"),
           );
-        };
         sig.addEventListener("abort", onAbort, { once: true });
         cleanupAbort = () => sig.removeEventListener("abort", onAbort);
       }
@@ -271,37 +276,38 @@ export class OutOfProcessTransport {
   }
 
   cancelAllPending(reason: string): void {
-    for (const [id, entry] of Array.from(this.pending.entries())) {
-      const prevState = entry.state;
-      this.pending.delete(id);
-      clearTimeout(entry.timer);
-      entry.cleanupAbort?.();
-      if (prevState === "queued") {
-        this.outbound.remove(entry.outboundEntry);
-      } else {
-        this.enqueueControl("notifications/cancelled", { requestId: id, reason });
-      }
-      entry.reject(new BridgeRpcError(BRIDGE_SERVER_ERROR, reason));
+    const err = new BridgeRpcError(BRIDGE_SERVER_ERROR, reason);
+    for (const id of Array.from(this.pending.keys())) {
+      this.settlePendingCancel(id, reason, err);
     }
   }
 
   async waitForInFlight(signal?: AbortSignal): Promise<void> {
-    if (this.pending.size === 0) return;
+    if (!this.hasActiveInFlight() || signal?.aborted) return;
     await new Promise<void>((resolve) => {
       let done = false;
-      const finish = () => {
+      const check = () => {
         if (done) return;
-        done = true;
-        clearInterval(poll);
-        signal?.removeEventListener("abort", finish);
-        resolve();
+        if (signal?.aborted || !this.hasActiveInFlight()) {
+          done = true;
+          this.inFlightWaiters.delete(check);
+          signal?.removeEventListener("abort", check);
+          resolve();
+        }
       };
-      const poll = setInterval(() => {
-        if (this.pending.size === 0 || !this.isAlive) finish();
-      }, 15);
-      signal?.addEventListener("abort", finish, { once: true });
-      if (signal?.aborted || this.pending.size === 0) finish();
+      this.inFlightWaiters.add(check);
+      signal?.addEventListener("abort", check, { once: true });
+      check();
     });
+  }
+
+  private hasActiveInFlight(): boolean {
+    return (this.isAlive && this.pending.size > 0) || this.inFlightHostCalls > 0;
+  }
+
+  private notifyInFlightWaiters(): void {
+    if (this.inFlightWaiters.size === 0) return;
+    for (const check of Array.from(this.inFlightWaiters)) check();
   }
 
   shutdown(reason = "Plugin stopped"): Promise<void> {
@@ -356,6 +362,10 @@ export class OutOfProcessTransport {
     if (entry) this.writer.schedule();
   }
 
+  private sendErrorResponse(id: string | number | null, code: number, message: string): void {
+    this.sendResponse({ jsonrpc: "2.0", id, error: { code, message } });
+  }
+
   private rejectAllPending(err: Error): void {
     for (const [id, entry] of Array.from(this.pending.entries())) {
       this.pending.delete(id);
@@ -364,6 +374,7 @@ export class OutOfProcessTransport {
       this.outbound.remove(entry.outboundEntry);
       entry.reject(err);
     }
+    this.notifyInFlightWaiters();
   }
 
   private handleIncomingLine(trimmed: string): void {
@@ -371,11 +382,7 @@ export class OutOfProcessTransport {
     if (!frame) return;
 
     if (frame.kind === "invalid_request_id") {
-      this.sendResponse({
-        jsonrpc: "2.0",
-        id: null,
-        error: { code: BRIDGE_INVALID_REQUEST, message: "Invalid Request" },
-      });
+      this.sendErrorResponse(null, BRIDGE_INVALID_REQUEST, "Invalid Request");
       return;
     }
 
@@ -404,6 +411,7 @@ export class OutOfProcessTransport {
     } else {
       entry.resolve(frame.result);
     }
+    this.notifyInFlightWaiters();
   }
 
   private async handleChildRequest(
@@ -411,12 +419,12 @@ export class OutOfProcessTransport {
     method: string,
     params: unknown,
   ): Promise<void> {
+    if (this.closing && method !== "host/log") {
+      this.sendErrorResponse(id, BRIDGE_SERVER_ERROR, "Plugin is shutting down");
+      return;
+    }
     if (this.inFlightHostCalls >= this.maxConcurrentHostCalls) {
-      this.sendResponse({
-        jsonrpc: "2.0",
-        id,
-        error: { code: BRIDGE_SERVER_ERROR, message: "Too many concurrent host RPC requests" },
-      });
+      this.sendErrorResponse(id, BRIDGE_SERVER_ERROR, "Too many concurrent host RPC requests");
       return;
     }
     this.inFlightHostCalls++;
@@ -427,6 +435,7 @@ export class OutOfProcessTransport {
       this.sendResponse(formatChildRpcErrorPayload(id, err));
     } finally {
       this.inFlightHostCalls = Math.max(0, this.inFlightHostCalls - 1);
+      this.notifyInFlightWaiters();
     }
   }
 }
