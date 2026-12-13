@@ -1,6 +1,7 @@
-import { existsSync, readdirSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, readdirSync, readFileSync, realpathSync } from "node:fs";
+import { isAbsolute, join, relative, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
+import { resolveSafeWebEntryPath } from "@agentx/kernel";
 import diagramsPlugin from "@agentx/plugin-diagrams";
 import exampleNotesPlugin from "@agentx/plugin-example-notes";
 import { createMcpBridgePlugin } from "@agentx/plugin-mcp-bridge";
@@ -18,9 +19,11 @@ import {
   createOutOfProcessPlugin,
   type PluginDefinition,
   PluginManifestSchema,
+  type PluginSource,
 } from "@agentx/plugin-sdk";
 import terminalPlugin from "@agentx/plugin-terminal";
 import workspaceFilesPlugin from "@agentx/plugin-workspace-files";
+import { readInstallMeta } from "./plugin-installer.ts";
 
 export {
   getMcpCliBuiltinPlugins,
@@ -59,9 +62,13 @@ export function getBuiltinPlugins(
   ];
 }
 
+export function getBuiltinPluginIds(): ReadonlySet<string> {
+  return new Set(getBuiltinPlugins().map((p) => p.manifest.id));
+}
+
 /**
  * Dynamically loads local plugins placed under `$AGENTX_DATA_DIR/plugins/`.
- * Supports both in-process TS/ESM plugins (`index.ts|mjs|js` or `*.ts|mjs|js`) and
+ * Supports both in-process TS/ESM plugins (`index.ts|mjs|js`, `entry.server`, or `*.ts|mjs|js`) and
  * out-of-process JSON-RPC 2.0 plugins (`plugin.json` with `"mode": "out-of-process"`).
  * Works both in dev mode and inside `bun build --compile` single binaries.
  */
@@ -70,46 +77,90 @@ export interface LocalPluginsLoadOptions {
   processTracker?: BridgeProcessTracker;
 }
 
-export async function loadLocalDirectoryPlugins(
+export interface LoadedLocalPlugin {
+  definition: PluginDefinition<unknown>;
+  source: Exclude<PluginSource, "builtin">;
+  origin?: string;
+  pluginDir?: string;
+  webEntryPath?: string;
+}
+
+function resolveConfinedServerEntry(pluginDir: string, declared: string): string | undefined {
+  const trimmed = declared.trim();
+  if (!trimmed || isAbsolute(trimmed)) return undefined;
+  const rootReal = realpathSync(pluginDir);
+  const full = resolve(rootReal, trimmed);
+  if (!existsSync(full)) return undefined;
+  const targetReal = realpathSync(full);
+  const rel = relative(rootReal, targetReal);
+  if (!rel || rel.startsWith("..") || isAbsolute(rel)) return undefined;
+  return targetReal;
+}
+
+export async function loadLocalDirectoryPluginEntries(
   pluginsDir: string,
   options: LocalPluginsLoadOptions = {},
-): Promise<PluginDefinition<unknown>[]> {
+): Promise<LoadedLocalPlugin[]> {
   if (!existsSync(pluginsDir)) return [];
-  const loaded: PluginDefinition<unknown>[] = [];
+  const loaded: LoadedLocalPlugin[] = [];
 
   for (const entry of readdirSync(pluginsDir, { withFileTypes: true })) {
+    if (entry.name.startsWith(".")) continue;
     if (entry.isDirectory()) {
       const dir = join(pluginsDir, entry.name);
+      const installMeta = readInstallMeta(dir);
+      const source: Exclude<PluginSource, "builtin"> = installMeta?.source ?? "local";
+      const origin = installMeta?.origin;
       const manifestPath = join(dir, "plugin.json");
+      let declaredServerEntry: string | undefined;
+      let declaredWebEntry: string | undefined;
+
       if (existsSync(manifestPath)) {
         try {
           const raw = JSON.parse(readFileSync(manifestPath, "utf8")) as Record<string, unknown>;
           if (raw && typeof raw === "object" && raw.mode === "out-of-process") {
             const manifest = PluginManifestSchema.parse(raw);
-            loaded.push(
-              createOutOfProcessPlugin(manifest, {
+            loaded.push({
+              definition: createOutOfProcessPlugin(manifest, {
                 pluginDir: dir,
                 startupSignal: options.startupSignal,
                 processTracker: options.processTracker,
               }) as PluginDefinition<unknown>,
-            );
+              source,
+              origin,
+              pluginDir: dir,
+              webEntryPath: resolveSafeWebEntryPath(dir, manifest.entry?.web),
+            });
             continue;
+          }
+          if (raw && typeof raw === "object") {
+            const manifest = PluginManifestSchema.parse(raw);
+            declaredServerEntry = manifest.entry?.server;
+            declaredWebEntry = manifest.entry?.web;
           }
         } catch (err) {
           throw new Error(
-            `Failed to parse out-of-process plugin manifest "${manifestPath}": ${err instanceof Error ? err.message : String(err)}`,
+            `Failed to parse plugin manifest "${manifestPath}": ${err instanceof Error ? err.message : String(err)}`,
           );
         }
       }
-      const target = ["index.ts", "index.mjs", "index.js"]
-        .map((f) => join(dir, f))
-        .find((p) => existsSync(p));
+
+      const target = declaredServerEntry
+        ? resolveConfinedServerEntry(dir, declaredServerEntry)
+        : ["index.ts", "index.mjs", "index.js"].map((f) => join(dir, f)).find((p) => existsSync(p));
       if (!target) continue;
       const mod = (await import(pathToFileURL(target).href)) as {
         default?: PluginDefinition<unknown>;
       };
       if (mod.default?.manifest && typeof mod.default.setup === "function") {
-        loaded.push(mod.default);
+        const webRel = mod.default.manifest.entry?.web ?? declaredWebEntry;
+        loaded.push({
+          definition: mod.default,
+          source,
+          origin,
+          pluginDir: dir,
+          webEntryPath: resolveSafeWebEntryPath(dir, webRel),
+        });
       }
       continue;
     }
@@ -122,8 +173,16 @@ export async function loadLocalDirectoryPlugins(
       default?: PluginDefinition<unknown>;
     };
     if (mod.default?.manifest && typeof mod.default.setup === "function") {
-      loaded.push(mod.default);
+      loaded.push({ definition: mod.default, source: "local" });
     }
   }
   return loaded;
+}
+
+export async function loadLocalDirectoryPlugins(
+  pluginsDir: string,
+  options: LocalPluginsLoadOptions = {},
+): Promise<PluginDefinition<unknown>[]> {
+  const entries = await loadLocalDirectoryPluginEntries(pluginsDir, options);
+  return entries.map((e) => e.definition);
 }

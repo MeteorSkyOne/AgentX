@@ -3,8 +3,9 @@ import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { type AgentXKernel, createKernel, migrateV1DatabaseFile } from "@agentx/kernel";
 import { BridgeProcessTracker } from "@agentx/plugin-sdk";
-import { getBuiltinPlugins, loadLocalDirectoryPlugins } from "./builtins.ts";
+import { getBuiltinPlugins, loadLocalDirectoryPluginEntries } from "./builtins.ts";
 import { runMcpCommand } from "./mcp-cmd.ts";
+import { runPluginCommand } from "./plugin-cmd.ts";
 import { createStaticWebHandler } from "./web-assets.ts";
 
 export const AGENTX_VERSION = "2.0.0";
@@ -33,15 +34,20 @@ export async function assembleAgentX(options: AssembleOptions): Promise<AgentXKe
     dataDir: options.dataDir,
     startupSignal: options.startupSignal,
   })) {
-    kernel.engine.register(plugin);
+    kernel.pluginManager.registerPlugin(plugin, { source: "builtin" });
   }
   if (options.pluginsDir) {
-    const locals = await loadLocalDirectoryPlugins(options.pluginsDir, {
+    const locals = await loadLocalDirectoryPluginEntries(options.pluginsDir, {
       startupSignal: options.startupSignal,
       processTracker: options.processTracker,
     });
-    for (const plugin of locals) {
-      kernel.engine.register(plugin);
+    for (const item of locals) {
+      kernel.pluginManager.registerPlugin(item.definition, {
+        source: item.source,
+        origin: item.origin,
+        pluginDir: item.pluginDir,
+        webEntryPath: item.webEntryPath,
+      });
     }
   }
   return kernel;
@@ -61,7 +67,7 @@ export async function runCli(argv: string[], io: CliIO = {}): Promise<number> {
 
   if (!cmd || cmd === "--help" || cmd === "-h" || cmd === "help") {
     writeOut(
-      `AgentX v${AGENTX_VERSION}\n\nUsage:\n  agentx start [--port 3000] [--host 127.0.0.1] [--db <path>] [--plugins-dir <dir>]\n  agentx mcp [--db <path>] [--data-dir <dir>] [--org <orgId>] [--project <projectId>] [--agent <agentId>] [--workspace <workspaceId>]\n  agentx migrate-v1 <v1.db> --to <v2.db> [--dry-run]\n  agentx --version\n`,
+      `AgentX v${AGENTX_VERSION}\n\nUsage:\n  agentx start [--port 3000] [--host 127.0.0.1] [--db <path>] [--plugins-dir <dir>]\n  agentx plugin <list|install|remove|enable|disable> [args...]\n  agentx mcp [--db <path>] [--data-dir <dir>] [--org <orgId>] [--project <projectId>] [--agent <agentId>] [--workspace <workspaceId>]\n  agentx migrate-v1 <v1.db> --to <v2.db> [--dry-run]\n  agentx --version\n`,
     );
     return 0;
   }
@@ -69,6 +75,10 @@ export async function runCli(argv: string[], io: CliIO = {}): Promise<number> {
   if (cmd === "--version" || cmd === "-v" || cmd === "version") {
     writeOut(`agentx ${AGENTX_VERSION}\n`);
     return 0;
+  }
+
+  if (cmd === "plugin") {
+    return runPluginCommand(argv.slice(1), io);
   }
 
   if (cmd === "migrate-v1") {
