@@ -6,55 +6,15 @@ import {
   findActiveDependents,
   findCascadeDependents,
   isCascadeGuardValid,
+  pruneQueuedStops,
   type RegisteredPlugin,
+  resolveDeadlineAt,
+  resolveMinDeadline,
 } from "./engine-helpers.ts";
 import { PluginLifecycleError } from "./errors.ts";
 import type { PluginScope } from "./scope.ts";
 import type { ServiceRegistry } from "./services.ts";
 import type { Logger, StopPluginOptions } from "./types.ts";
-
-export function resolveDeadlineAt(options: StopPluginOptions): number | undefined {
-  if (options.deadlineAt !== undefined) return options.deadlineAt;
-  if (options.totalTimeoutMs !== undefined && options.totalTimeoutMs > 0) {
-    return Date.now() + options.totalTimeoutMs;
-  }
-  return undefined;
-}
-
-export function resolveMinDeadline(a?: number, b?: number): number | undefined {
-  if (a === undefined) return b;
-  if (b === undefined) return a;
-  return Math.min(a, b);
-}
-
-export function isStopStronger(
-  incoming: StopPluginOptions,
-  existing?: { cascade: boolean; force: boolean },
-): boolean {
-  if (!existing) return false;
-  return (
-    (Boolean(incoming.cascade) && !existing.cascade) || (Boolean(incoming.force) && !existing.force)
-  );
-}
-
-export function createStopEntry(
-  options: StopPluginOptions,
-  strength: { cascade: boolean; force: boolean },
-  predecessor?: ActiveStopEntry,
-  unwindingScope?: PluginScope,
-  cascadeGuard?: CascadeStopGuard,
-): ActiveStopEntry {
-  return {
-    promise: Promise.resolve(),
-    queueTail: Promise.resolve(),
-    strength,
-    options,
-    phase: "queued",
-    predecessor,
-    unwindingScope,
-    cascadeGuard,
-  };
-}
 
 export function getCoalescableTailStop(record: RegisteredPlugin): ActiveStopEntry | undefined {
   if (
@@ -74,6 +34,7 @@ export function finishStopEntry(record: RegisteredPlugin, entry: ActiveStopEntry
   entry.unwindingScope = undefined;
   entry.onCascadeDeadlineTighten = undefined;
   entry.predecessor = undefined;
+  pruneQueuedStops(record);
   if (record.currentStop === entry) {
     record.currentStop = undefined;
   }
@@ -167,7 +128,10 @@ export function preparePluginsForShutdown(
   deadlineAt: number | undefined,
 ): void {
   for (const record of plugins.values()) {
-    if (record.scope.getState() === "starting") {
+    const state = record.scope.getState();
+    if (state === "registered") {
+      record.scope.tightenShutdownDeadline(deadlineAt);
+    } else if (state === "starting") {
       record.stopRequestedDuringStart = true;
       record.scope.tightenShutdownDeadline(deadlineAt);
       void record.scope.quiesce({ timeoutMs: options.quiesceTimeoutMs, deadlineAt });
@@ -300,6 +264,32 @@ export interface ExecutePluginStopDeps {
   ) => Promise<void>;
 }
 
+export async function executePluginFault(
+  record: RegisteredPlugin,
+  scope: PluginScope,
+  error: string,
+  deps: ExecutePluginStopDeps,
+): Promise<void> {
+  if (record.scope !== scope || scope.getState() !== "active") return;
+  const pluginId = record.definition.manifest.id;
+  deps.logger.error(`Plugin "${pluginId}" reported a runtime fault; unwinding capabilities`, {
+    pluginId,
+    error,
+  });
+  scope.setState("draining", error);
+  await scope.quiesce({ timeoutMs: 250 });
+  await cascadeFaultDependents(
+    pluginId,
+    scope,
+    deps.plugins,
+    deps.services,
+    deps.logger,
+    deps.stopDependent,
+  );
+  await scope.disposeEffects({ timeoutMs: 2_000 });
+  await deps.transitionState(record, "failed", error);
+}
+
 export async function executePluginStop(
   record: RegisteredPlugin,
   entry: ActiveStopEntry,
@@ -316,6 +306,7 @@ export async function executePluginStop(
     record.currentStop = entry;
     entry.unwindingScope = undefined;
     entry.phase = "checking";
+    pruneQueuedStops(record);
 
     const options = entry.options;
     const pluginId = record.definition.manifest.id;

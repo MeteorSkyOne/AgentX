@@ -1202,20 +1202,17 @@ describe("PluginEngine lifecycle & topology", () => {
         const settled = await Promise.allSettled([first, extra, restart, last].filter(Boolean));
         expect(settled.every((r) => r.status === "fulfilled")).toBe(true);
         expect(engine.getSnapshot("probe").state).toBe("stopped");
-        if (mode.includes("shutdown")) {
-          // shutdownAll() is active when queued restart runs, so doomed gen-2 setup is skipped.
-          expect(gen).toBe(1);
-          expect(trace).toEqual(["setup1", "dispose1"]);
-        } else {
-          expect(gen).toBe(2);
-          expect(trace).toEqual(["setup1", "dispose1", "setup2", "dispose2"]);
-        }
+        // Queued restart is superseded by the subsequent stop/shutdown in the same tick, so
+        // doomed gen-2 setup is cleanly skipped without leaking an active instance.
+        expect(gen).toBe(1);
+        expect(trace).toEqual(["setup1", "dispose1"]);
       } finally {
         await engine.shutdownAll();
       }
     }
 
-    // 2. Coalesced deadline tightening after start binds strictly to gen-2 stop, not gen-1 stop.
+    // 2. Coalesced deadline tightening after start never leaks back to gen-1 stop,
+    //    and once gen-2 is running, coalescing tightens gen-2 stop.
     {
       const engine = new PluginEngine({ logger: silentLogger });
       const observedDeadlines: Array<number | undefined> = [];
@@ -1244,6 +1241,14 @@ describe("PluginEngine lifecycle & topology", () => {
         const settled = await Promise.allSettled([s1, start, s2, s3]);
         expect(settled.every((r) => r.status === "fulfilled")).toBe(true);
         expect(engine.getSnapshot("probe").state).toBe("stopped");
+        expect(observedDeadlines).toEqual([gen1Deadline]);
+
+        // Explicit start after stop settles activates gen-2 and honors coalesced tightening.
+        await engine.startPlugin("probe");
+        const g2Stop1 = engine.stopPlugin("probe", { deadlineAt: gen1Deadline });
+        const g2Stop2 = engine.stopPlugin("probe", { deadlineAt: gen2TightDeadline });
+        expect(g2Stop2).toBe(g2Stop1);
+        await g2Stop2;
         expect(observedDeadlines).toEqual([gen1Deadline, gen2TightDeadline]);
       } finally {
         await engine.shutdownAll();
@@ -1933,7 +1938,7 @@ describe("PluginEngine lifecycle & topology", () => {
       expect(v1Ctx.getShutdownDeadlineAt?.()).toBe(v1DeadlineBefore);
       releaseV1Dispose.resolve();
       await Promise.all([root, reload, stopV2]);
-      expect(v2Starts).toBe(1);
+      expect(v2Starts).toBe(0);
       expect(engine.getSnapshot("p").version).toBe("2.0.0");
       expect(engine.getSnapshot("p").state).toBe("stopped");
     }
@@ -2007,6 +2012,134 @@ describe("PluginEngine lifecycle & topology", () => {
         await engine.shutdownAll({ force: true });
         rmSync(dir, { recursive: true, force: true });
       }
+    }
+  });
+
+  test("R10 P1 #2, P1 #3 & P2 #2: blocks starts/reloads during shutdown, cancels queued starts on independent stopPlugin(), and bounds skipped stopped notifications", async () => {
+    // 1. P1 #2: startPlugin/reloadPlugin submitted while shutdownAll() is unwinding a disposer
+    //    must never reactivate the plugin after shutdownAll() settles, while post-shutdown restart works.
+    for (const opsSeq of ["s", "ss", "r"] as const) {
+      const engine = new PluginEngine({ logger: silentLogger });
+      const enteredDispose = Promise.withResolvers<void>();
+      const releaseDispose = Promise.withResolvers<void>();
+      let starts = 0;
+
+      engine.register(
+        makePlugin({ id: "probe" }, async (ctx) => {
+          starts++;
+          await ctx.effect(() => async () => {
+            enteredDispose.resolve();
+            await releaseDispose.promise;
+          });
+        }),
+      );
+      await engine.startAll();
+
+      const closing = engine.shutdownAll({ totalTimeoutMs: 500 });
+      await enteredDispose.promise;
+      const lateOps = [...opsSeq].map((c) =>
+        c === "s" ? engine.startPlugin("probe") : engine.reloadPlugin("probe"),
+      );
+      releaseDispose.resolve();
+
+      const settled = await Promise.allSettled([closing, ...lateOps]);
+      expect(settled.every((r) => r.status === "fulfilled")).toBe(true);
+      expect(starts).toBe(1);
+      expect(engine.getSnapshot("probe").state).toBe("stopped");
+
+      // Post-shutdown explicit restart still works normally.
+      await engine.startPlugin("probe");
+      expect(starts).toBe(2);
+      expect(engine.getSnapshot("probe").state).toBe("active");
+      await engine.shutdownAll({ force: true });
+    }
+
+    // 2. P1 #3: independent stopPlugin() cancels queued starts/reloads (with or without timeout,
+    //    and even when a later startPlugin() is queued behind stopPlugin()).
+    for (const mode of [
+      "single",
+      "duplicate",
+      "reload",
+      "same-tick",
+      "same-tick-no-timeout",
+      "reload-first",
+      "twice",
+      "stop-then-restart",
+    ] as const) {
+      const engine = new PluginEngine({ logger: silentLogger });
+      const entered = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      const signals: AbortSignal[] = [];
+
+      engine.register(
+        makePlugin({ id: "p", version: "1.0.0" }, async (ctx) => {
+          signals.push(ctx.signal);
+          entered.resolve();
+          if (!ctx.signal.aborted && mode !== "stop-then-restart") {
+            await Promise.race([
+              release.promise,
+              new Promise<void>((resolve) => {
+                ctx.signal.addEventListener("abort", () => resolve(), { once: true });
+              }),
+            ]);
+          }
+        }),
+      );
+
+      const ops: Promise<unknown>[] = [engine.startPlugin("p")];
+      if (!mode.startsWith("same-tick") && mode !== "stop-then-restart") await entered.promise;
+      if (mode === "duplicate" || mode === "twice") ops.push(engine.startPlugin("p"));
+      if (mode === "reload" || mode === "twice") ops.push(engine.reloadPlugin("p"));
+      if (mode === "reload-first") {
+        ops.push(
+          engine.reloadPlugin(
+            "p",
+            makePlugin({ id: "p", version: "2.0.0" }, () => {}),
+          ),
+        );
+      }
+      const stop = engine.stopPlugin(
+        "p",
+        mode === "same-tick-no-timeout" ? {} : { totalTimeoutMs: 100 },
+      );
+      const laterStart = mode === "stop-then-restart" ? engine.startPlugin("p") : undefined;
+
+      const outcome = await Promise.race([
+        stop.then(() => "done"),
+        Bun.sleep(350).then(() => "timeout"),
+      ]);
+      release.resolve();
+      await Promise.allSettled([...ops, stop, laterStart].filter(Boolean));
+
+      expect(outcome).toBe("done");
+      if (mode === "stop-then-restart") {
+        expect(signals.length).toBe(1);
+        expect(engine.getSnapshot("p").state).toBe("active");
+        await engine.shutdownAll({ force: true });
+      } else {
+        expect(signals.every((s) => s.aborted)).toBe(true);
+        expect(engine.getSnapshot("p").state).toBe("stopped");
+      }
+    }
+
+    // 3. P2 #2: skipping a queued "registered" start during shutdownAll() bounds slow/hanging
+    //    stopped state_changed listeners to the shutdown totalTimeoutMs budget.
+    for (const mode of ["same-tick-slow", "same-tick-stuck"] as const) {
+      const engine = new PluginEngine({ logger: silentLogger });
+      engine.register(makePlugin({ id: "p" }, () => {}));
+      engine.events.subscribe("plugin.state_changed", "r10-p2-2", async (ev) => {
+        if ((ev as { state?: string }).state === "stopped") {
+          await (mode === "same-tick-stuck" ? new Promise(() => {}) : Bun.sleep(450));
+        }
+      });
+
+      const start = engine.startPlugin("p");
+      const t0 = Date.now();
+      await Promise.all([start, engine.shutdownAll({ totalTimeoutMs: 100 })]);
+      const elapsed = Date.now() - t0;
+
+      expect(elapsed).toBeLessThan(250);
+      expect(engine.getSnapshot("p").state).toBe("stopped");
     }
   });
 });

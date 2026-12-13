@@ -56,6 +56,10 @@ export interface RegisteredPlugin {
   activeFault?: Promise<void>;
   /** The opQueue tail immediately after activeFault was enqueued. */
   activeFaultTail?: Promise<void>;
+  /** Monotonic per-plugin operation sequence number for matching queued stops to earlier starts. */
+  opSeq: number;
+  /** Non-guarded stops currently queued in opQueue, ordered by opSeq. */
+  queuedStops: Array<{ opSeq: number; entry: ActiveStopEntry }>;
   /** Set when stopPlugin() is requested while setup() is still running. */
   stopRequestedDuringStart: boolean;
 }
@@ -279,4 +283,127 @@ export function resolveShutdownOrder(
     // Fallback if registry contains unresolved graphs during partial failure.
     return Array.from(plugins.keys()).reverse();
   }
+}
+
+export function resolveDeadlineAt(options: StopPluginOptions): number | undefined {
+  if (options.deadlineAt !== undefined) return options.deadlineAt;
+  if (options.totalTimeoutMs !== undefined && options.totalTimeoutMs > 0) {
+    return Date.now() + options.totalTimeoutMs;
+  }
+  return undefined;
+}
+
+export function resolveMinDeadline(a?: number, b?: number): number | undefined {
+  if (a === undefined) return b;
+  if (b === undefined) return a;
+  return Math.min(a, b);
+}
+
+export function isStopStronger(
+  incoming: StopPluginOptions,
+  existing?: { cascade: boolean; force: boolean },
+): boolean {
+  if (!existing) return false;
+  return (
+    (Boolean(incoming.cascade) && !existing.cascade) || (Boolean(incoming.force) && !existing.force)
+  );
+}
+
+export function createStopEntry(
+  options: StopPluginOptions,
+  strength: { cascade: boolean; force: boolean },
+  predecessor?: ActiveStopEntry,
+  unwindingScope?: PluginScope,
+  cascadeGuard?: CascadeStopGuard,
+): ActiveStopEntry {
+  return {
+    promise: Promise.resolve(),
+    queueTail: Promise.resolve(),
+    strength,
+    options,
+    phase: "queued",
+    predecessor,
+    unwindingScope,
+    cascadeGuard,
+  };
+}
+
+export function registerQueuedStop(record: RegisteredPlugin, entry: ActiveStopEntry): void {
+  const stopSeq = ++record.opSeq;
+  record.queuedStops.push({ opSeq: stopSeq, entry });
+}
+
+export function pruneQueuedStops(record: RegisteredPlugin): void {
+  if (record.queuedStops.length === 0) return;
+  record.queuedStops = record.queuedStops.filter((item) => item.entry.phase === "queued");
+}
+
+export function findCancelingQueuedStop(
+  record: RegisteredPlugin,
+  startOpSeq: number,
+): ActiveStopEntry | undefined {
+  for (const item of record.queuedStops) {
+    if (item.opSeq > startOpSeq && item.entry.phase === "queued") {
+      return item.entry;
+    }
+  }
+  return undefined;
+}
+
+export function resolveStopEntryDeadline(entry: ActiveStopEntry): number | undefined {
+  return resolveMinDeadline(resolveDeadlineAt(entry.options), entry.pendingDeadlineAt);
+}
+
+export async function trySkipQueuedStart(
+  record: RegisteredPlugin,
+  opts: {
+    skipForShutdown: boolean;
+    activeShutdownDeadlineAt?: number;
+    opSeq: number;
+    transitionState: (
+      rec: RegisteredPlugin,
+      state: PluginLifecycleState,
+      error?: string,
+    ) => Promise<void>;
+  },
+): Promise<boolean> {
+  const cancelingStop = findCancelingQueuedStop(record, opts.opSeq);
+  if (!opts.skipForShutdown && !cancelingStop) return false;
+  if (record.scope.getState() === "registered") {
+    const skipDeadlineAt = resolveMinDeadline(
+      opts.skipForShutdown ? opts.activeShutdownDeadlineAt : undefined,
+      cancelingStop ? resolveStopEntryDeadline(cancelingStop) : undefined,
+    );
+    record.scope.tightenShutdownDeadline(skipDeadlineAt);
+    if (cancelingStop) cancelingStop.unwindingScope = record.scope;
+    await opts.transitionState(record, "stopped");
+  }
+  return true;
+}
+
+export async function settleCanceledOrFailedSetup(
+  record: RegisteredPlugin,
+  scope: PluginScope,
+  err: unknown,
+  logger: Logger,
+  transitionState: (
+    rec: RegisteredPlugin,
+    state: PluginLifecycleState,
+    error?: string,
+  ) => Promise<void>,
+): Promise<void> {
+  if (record.stopRequestedDuringStart && scope.isClosed) {
+    await scope.disposeEffects();
+    await transitionState(record, "stopped");
+    return;
+  }
+  const pluginId = record.definition.manifest.id;
+  const message = err instanceof Error ? err.message : String(err);
+  logger.error(`Plugin "${pluginId}" failed during setup; rolling back partial effects`, {
+    pluginId,
+    error: message,
+  });
+  await scope.disposeEffects();
+  await transitionState(record, "failed", message);
+  throw err;
 }

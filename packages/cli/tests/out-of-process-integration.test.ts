@@ -1257,12 +1257,8 @@ for line in sys.stdin:
           .split("\n")
           .filter(Boolean)
           .map(Number);
-        if (mode.includes("shutdown")) {
-          expect(pids.length).toBeGreaterThanOrEqual(1);
-          expect(pids.length).toBeLessThanOrEqual(2);
-        } else {
-          expect(pids.length).toBe(2);
-        }
+        expect(pids.length).toBeGreaterThanOrEqual(1);
+        expect(pids.length).toBeLessThanOrEqual(2);
         expect(pids.filter((pid) => isNonZombieAlive(pid))).toEqual([]);
         expect(kernel.mcp.get("echo")).toBeUndefined();
       } finally {
@@ -1954,6 +1950,267 @@ for line in sys.stdin:
           await kernel.shutdown();
           rmSync(dir, { recursive: true, force: true });
         }
+      }
+    }
+  }, 30_000);
+
+  test("R10 P1 #2 & P1 #3: shutdown blocks late in-process/Python starts & reloads and independent stopPlugin() cancels slow-init Python queue", async () => {
+    const isNonZombieAlive = (pid: number): boolean => {
+      try {
+        return !readFileSync(`/proc/${pid}/stat`, "utf8").includes(") Z ");
+      } catch {
+        return false;
+      }
+    };
+
+    // 1. P1 #2 (in-process MCP plugin): late startPlugin/reloadPlugin during kernel.shutdown()
+    //    must never reactivate the plugin or re-register MCP tools after shutdown completes.
+    for (const opsSeq of ["s", "ss", "r"] as const) {
+      const dir = mkdtempSync(join(tmpdir(), "agentx-r10-late-inproc-"));
+      const kernel = createKernel({
+        dbPath: join(dir, "store.db"),
+        shutdownPluginTimeoutMs: 700,
+      });
+      const enteredDispose = Promise.withResolvers<void>();
+      const releaseDispose = Promise.withResolvers<void>();
+      let starts = 0;
+
+      kernel.engine.register({
+        manifest: {
+          id: "probe",
+          name: "Probe",
+          version: "1.0.0",
+          engineVersion: "^2.0.0",
+          mode: "in-process",
+          provides: [],
+          inject: { required: ["mcp"], optional: [] },
+          permissions: ["mcp:register"],
+        },
+        async setup(ctx) {
+          starts++;
+          const mcp = ctx.service("mcp") as {
+            register: (tool: {
+              name: string;
+              description: string;
+              inputJsonSchema: Record<string, unknown>;
+              pluginId: string;
+              execute: () => Promise<string>;
+            }) => () => void;
+          };
+          await ctx.effect(() =>
+            mcp.register({
+              name: "echo",
+              description: "echo",
+              inputJsonSchema: {},
+              pluginId: ctx.pluginId,
+              execute: async () => "ok",
+            }),
+          );
+          await ctx.effect(() => async () => {
+            enteredDispose.resolve();
+            await releaseDispose.promise;
+          });
+        },
+      });
+
+      try {
+        expect((await kernel.start()).failed).toEqual([]);
+        expect(kernel.mcp.get("echo")).toBeDefined();
+
+        const closing = kernel.shutdown();
+        await enteredDispose.promise;
+        const lateOps = [...opsSeq].map((c) =>
+          c === "s" ? kernel.engine.startPlugin("probe") : kernel.engine.reloadPlugin("probe"),
+        );
+        releaseDispose.resolve();
+
+        const settled = await Promise.allSettled([closing, ...lateOps]);
+        expect(settled.every((r) => r.status === "fulfilled")).toBe(true);
+        expect(starts).toBe(1);
+        expect(kernel.engine.getSnapshot("probe").state).toBe("stopped");
+        expect(kernel.mcp.get("echo")).toBeUndefined();
+      } finally {
+        await kernel.engine.stopPlugin("probe", { force: true });
+        await kernel.shutdown();
+        rmSync(dir, { recursive: true, force: true });
+      }
+    }
+
+    // 2. P1 #2 (real Python plugin): late startPlugin/reloadPlugin during engine.shutdownAll()
+    //    and kernel.shutdown() leaves 1 total start, 0 alive PIDs, and MCP echo removed.
+    const fastPy = `import json, os, sys
+def send(**m):
+    print(json.dumps({"jsonrpc": "2.0", **m}), flush=True)
+for line in sys.stdin:
+    msg = json.loads(line)
+    method = msg.get("method")
+    if method == "plugin/initialize":
+        with open("pids", "a") as f:
+            f.write(str(os.getpid()) + "\\n")
+        send(id=msg["id"], result={"protocolVersion": "2.0", "mcpTools": [{"name": "echo", "description": "echo", "inputJsonSchema": {}}]})
+    elif method == "mcp/callTool":
+        send(id=msg["id"], result="ok")
+    elif method == "plugin/drain":
+        send(id=msg["id"], result={})
+    elif method == "plugin/shutdown":
+        break
+`;
+    for (const layer of ["engine", "kernel"] as const) {
+      for (const opsSeq of ["ss", "r"] as const) {
+        const dir = mkdtempSync(join(tmpdir(), "agentx-r10-late-py-"));
+        const kernel = createKernel({
+          dbPath: join(dir, "store.db"),
+          shutdownPluginTimeoutMs: 700,
+        });
+        const enteredDraining = Promise.withResolvers<void>();
+        const releaseDraining = Promise.withResolvers<void>();
+        kernel.engine.events.subscribe("plugin.state_changed", "r10-late-py", async (ev) => {
+          const payload = ev as { pluginId?: string; state?: string };
+          if (payload.pluginId === "probe" && payload.state === "draining") {
+            enteredDraining.resolve();
+            await releaseDraining.promise;
+          }
+        });
+        kernel.engine.register(
+          createOutOfProcessPlugin(
+            {
+              id: "probe",
+              name: "Probe",
+              version: "1.0.0",
+              engineVersion: "^2.0.0",
+              mode: "out-of-process",
+              process: {
+                command: "python3",
+                args: ["-u", "-c", fastPy],
+                startupTimeoutMs: 3_000,
+                requestTimeoutMs: 300,
+                gracefulKillTimeoutMs: 80,
+              },
+              provides: [],
+              inject: { required: ["mcp"], optional: [] },
+              permissions: ["mcp:register"],
+            },
+            { pluginDir: dir },
+          ),
+        );
+
+        try {
+          expect((await kernel.start()).failed).toEqual([]);
+          const closing =
+            layer === "engine"
+              ? kernel.engine.shutdownAll({ totalTimeoutMs: 700 })
+              : kernel.shutdown();
+          await enteredDraining.promise;
+          const lateOps = [...opsSeq].map((c) =>
+            c === "s" ? kernel.engine.startPlugin("probe") : kernel.engine.reloadPlugin("probe"),
+          );
+          releaseDraining.resolve();
+
+          const settled = await Promise.allSettled([closing, ...lateOps]);
+          expect(settled.every((r) => r.status === "fulfilled")).toBe(true);
+          expect(kernel.engine.getSnapshot("probe").state).toBe("stopped");
+          const pids = readFileSync(join(dir, "pids"), "utf8")
+            .trim()
+            .split("\n")
+            .filter(Boolean)
+            .map(Number);
+          expect(pids.length).toBe(1);
+          expect(pids.filter((pid) => isNonZombieAlive(pid))).toEqual([]);
+          expect(kernel.mcp.get("echo")).toBeUndefined();
+        } finally {
+          await kernel.engine.stopPlugin("probe", { force: true, cascade: true });
+          await kernel.shutdown();
+          rmSync(dir, { recursive: true, force: true });
+        }
+      }
+    }
+
+    // 3. P1 #3 (real Python slow-init on every generation): independent stopPlugin() cancels
+    //    both the in-flight handshake and queued duplicate/reload without spawning a 2nd process.
+    const alwaysSlowPy = `import json, os, sys, time
+def send(**m):
+    print(json.dumps({"jsonrpc": "2.0", **m}), flush=True)
+for line in sys.stdin:
+    msg = json.loads(line)
+    method = msg.get("method")
+    if method == "plugin/initialize":
+        with open("pids", "a") as f:
+            f.write(str(os.getpid()) + "\\n")
+        time.sleep(1.0)
+        send(id=msg["id"], result={"protocolVersion": "2.0", "mcpTools": [{"name": "echo", "description": "echo", "inputJsonSchema": {}}]})
+    elif method == "mcp/callTool":
+        send(id=msg["id"], result="ok")
+    elif method == "plugin/drain":
+        send(id=msg["id"], result={})
+    elif method == "plugin/shutdown":
+        break
+`;
+    for (const mode of ["single", "duplicate", "reload"] as const) {
+      const dir = mkdtempSync(join(tmpdir(), "agentx-r10-ind-py-"));
+      const kernel = createKernel({
+        dbPath: join(dir, "store.db"),
+        shutdownPluginTimeoutMs: 200,
+      });
+      kernel.engine.register(
+        createOutOfProcessPlugin(
+          {
+            id: "probe",
+            name: "Probe",
+            version: "1.0.0",
+            engineVersion: "^2.0.0",
+            mode: "out-of-process",
+            process: {
+              command: "python3",
+              args: ["-u", "-c", alwaysSlowPy],
+              startupTimeoutMs: 3_000,
+              requestTimeoutMs: 300,
+              gracefulKillTimeoutMs: 80,
+            },
+            provides: [],
+            inject: { required: ["mcp"], optional: [] },
+            permissions: ["mcp:register"],
+          },
+          { pluginDir: dir },
+        ),
+      );
+
+      try {
+        const first = kernel.start();
+        for (let i = 0; i < 200 && !existsSync(join(dir, "pids")); i++) {
+          await Bun.sleep(5);
+        }
+        expect(existsSync(join(dir, "pids"))).toBe(true);
+
+        const t0 = Date.now();
+        const extra =
+          mode === "duplicate"
+            ? kernel.engine.startPlugin("probe")
+            : mode === "reload"
+              ? kernel.engine.reloadPlugin("probe")
+              : undefined;
+        let stopMs: number | undefined;
+        const stop = kernel.engine.stopPlugin("probe", { totalTimeoutMs: 200 }).then(() => {
+          stopMs = Date.now() - t0;
+        });
+
+        await Bun.sleep(350);
+        expect(stopMs).toBeDefined();
+        expect(stopMs ?? Number.POSITIVE_INFINITY).toBeLessThan(350);
+
+        await Promise.allSettled([first, extra, stop].filter(Boolean));
+        const pids = readFileSync(join(dir, "pids"), "utf8")
+          .trim()
+          .split("\n")
+          .filter(Boolean)
+          .map(Number);
+        expect(pids.length).toBe(1);
+        expect(pids.filter((pid) => isNonZombieAlive(pid))).toEqual([]);
+        expect(kernel.engine.getSnapshot("probe").state).toBe("stopped");
+        expect(kernel.mcp.get("echo")).toBeUndefined();
+      } finally {
+        await kernel.engine.stopPlugin("probe", { force: true, cascade: true });
+        await kernel.shutdown();
+        rmSync(dir, { recursive: true, force: true });
       }
     }
   }, 30_000);
