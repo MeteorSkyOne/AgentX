@@ -1,7 +1,8 @@
+import { Console } from "node:console";
 import { existsSync, mkdirSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
-import { format } from "node:util";
+import { Writable } from "node:stream";
 import { createKernel } from "@agentx/kernel";
 import {
   type McpBridgeRuntimeService,
@@ -17,6 +18,72 @@ export interface McpCommandIO {
   writeOut?: (text: string) => void;
   writeErr?: (text: string) => void;
   signal?: AbortSignal;
+}
+
+const CONSOLE_REDIRECT_METHODS = [
+  "log",
+  "info",
+  "warn",
+  "debug",
+  "error",
+  "dir",
+  "dirxml",
+  "table",
+  "trace",
+  "assert",
+  "count",
+  "countReset",
+  "group",
+  "groupCollapsed",
+  "groupEnd",
+  "time",
+  "timeLog",
+  "timeEnd",
+] as const;
+
+type RedirectableConsoleMethod = (typeof CONSOLE_REDIRECT_METHODS)[number];
+
+/**
+ * Redirects all Console output methods (including `dir`, `table`, `trace`, `group`, etc.)
+ * to `writeErr` so third-party plugin diagnostics can never corrupt the stdout NDJSON stream.
+ */
+function installConsoleStderrGuard(writeErr: (text: string) => void): () => void {
+  const errStream = new Writable({
+    write(chunk: unknown, _encoding: BufferEncoding, callback: (error?: Error | null) => void) {
+      const text =
+        typeof chunk === "string"
+          ? chunk
+          : chunk instanceof Uint8Array
+            ? Buffer.from(chunk).toString("utf8")
+            : String(chunk);
+      writeErr(text);
+      callback();
+    },
+  });
+  const stderrConsole = new Console({ stdout: errStream, stderr: errStream });
+  const target = console as unknown as Record<
+    RedirectableConsoleMethod,
+    (...args: unknown[]) => void
+  >;
+  const source = stderrConsole as unknown as Record<
+    RedirectableConsoleMethod,
+    (...args: unknown[]) => void
+  >;
+  const originals = new Map<RedirectableConsoleMethod, (...args: unknown[]) => void>();
+
+  for (const method of CONSOLE_REDIRECT_METHODS) {
+    originals.set(method, target[method]);
+    const replacement = source[method];
+    if (typeof replacement === "function") {
+      target[method] = replacement.bind(stderrConsole);
+    }
+  }
+
+  return () => {
+    for (const [method, orig] of originals.entries()) {
+      target[method] = orig;
+    }
+  };
 }
 
 const VALID_ROLES = new Set<OrgRole>(["owner", "admin", "member"]);
@@ -140,19 +207,7 @@ export async function runMcpCommand(args: string[], io: McpCommandIO = {}): Prom
     error: (msg: string, meta?: Record<string, unknown>) => formatLog("error", msg, meta),
   };
 
-  const origConsole = {
-    log: console.log,
-    info: console.info,
-    warn: console.warn,
-    debug: console.debug,
-  };
-  const redirectConsole = (...items: unknown[]) => {
-    writeErr(`${format(...items)}\n`);
-  };
-  console.log = redirectConsole;
-  console.info = redirectConsole;
-  console.warn = redirectConsole;
-  console.debug = redirectConsole;
+  const restoreConsole = installConsoleStderrGuard(writeErr);
 
   // Register shutdown signals BEFORE starting any plugin or spawning any downstream child
   // so SIGTERM/SIGINT/AbortSignal during startup cleanly cancels handshakes and reaps process groups.
@@ -282,10 +337,7 @@ export async function runMcpCommand(args: string[], io: McpCommandIO = {}): Prom
     try {
       if (kernel) await kernel.shutdown();
     } finally {
-      console.log = origConsole.log;
-      console.info = origConsole.info;
-      console.warn = origConsole.warn;
-      console.debug = origConsole.debug;
+      restoreConsole();
     }
   }
 }

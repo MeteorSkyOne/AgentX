@@ -15,6 +15,7 @@ import type {
 import { createTestHost } from "@agentx/plugin-sdk/testing";
 import { Hono } from "hono";
 import type { DownstreamServerPublicView } from "../src/schema.ts";
+import { validateDownstreamInitializeResult } from "../src/server/downstream-security.ts";
 import { createMcpBridgePlugin, type McpBridgeRuntimeService } from "../src/server/index.ts";
 
 const tempDirs: string[] = [];
@@ -1062,6 +1063,125 @@ while (true) {
       await runCase("disable", "qdis");
       await runCase("delete", "qdel");
     } finally {
+      await h.host.close();
+    }
+  });
+
+  test("R3 P2 #2: strictly validates initialize capabilities.tools schema and rejects invalid capability shapes", async () => {
+    // Valid capability shapes
+    expect(
+      validateDownstreamInitializeResult({
+        protocolVersion: "2025-11-25",
+        capabilities: { tools: {} },
+      }),
+    ).toEqual({ protocolVersion: "2025-11-25", supportsTools: true });
+    expect(
+      validateDownstreamInitializeResult({
+        protocolVersion: "2025-06-18",
+        capabilities: { tools: { listChanged: true } },
+      }),
+    ).toEqual({ protocolVersion: "2025-06-18", supportsTools: true });
+    expect(
+      validateDownstreamInitializeResult({
+        protocolVersion: "2025-06-18",
+        capabilities: {},
+      }),
+    ).toEqual({ protocolVersion: "2025-06-18", supportsTools: false });
+    expect(
+      validateDownstreamInitializeResult({
+        protocolVersion: "2025-06-18",
+      }),
+    ).toEqual({ protocolVersion: "2025-06-18", supportsTools: false });
+
+    // Invalid capability shapes MUST throw
+    for (const badCapabilities of [
+      "invalid",
+      [],
+      null,
+      { tools: "false" },
+      { tools: [] },
+      { tools: null },
+      { tools: true },
+      { tools: false },
+      { tools: { listChanged: "yes" } },
+    ]) {
+      expect(() =>
+        validateDownstreamInitializeResult({
+          protocolVersion: "2025-11-25",
+          capabilities: badCapabilities,
+        }),
+      ).toThrow(/Invalid downstream MCP capabilities/);
+    }
+
+    // End-to-end downstream spawn returning capabilities.tools = "false" -> error status, 0 tools, child reaped
+    const scriptDir = makeTempDir("agentx-mcp-r3-cap-");
+    const pidFile = join(scriptDir, "bad-cap.pid");
+    const badCapScript = join(scriptDir, "bad-cap.ts");
+    writeFileSync(
+      badCapScript,
+      `
+import { writeFileSync } from "node:fs";
+writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));
+const decoder = new TextDecoder();
+let buf = "";
+const reader = Bun.stdin.stream().getReader();
+const write = (obj: unknown) => process.stdout.write(JSON.stringify(obj) + "\\n");
+while (true) {
+  const { value, done } = await reader.read();
+  if (done) break;
+  buf += decoder.decode(value, { stream: true });
+  let nl = buf.indexOf("\\n");
+  while (nl !== -1) {
+    const line = buf.slice(0, nl).trim();
+    buf = buf.slice(nl + 1);
+    nl = buf.indexOf("\\n");
+    if (!line) continue;
+    const msg = JSON.parse(line);
+    if (msg.method === "initialize") {
+      write({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: "2025-11-25", capabilities: { tools: "false" }, serverInfo: { name: "bad-cap", version: "1.0.0" } } });
+    } else if (msg.method === "tools/list") {
+      write({ jsonrpc: "2.0", id: msg.id, result: { tools: [{ name: "echo1", description: "Should not be discovered", inputSchema: { type: "object" } }] } });
+    }
+  }
+}
+`,
+    );
+
+    const h = createDownstreamHarness(true);
+    await h.host.start();
+    let badPid = 0;
+    try {
+      const res = await h.app.request("/api/plugins/mcp-bridge/projects/prj_a1/servers", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          name: "BadCap",
+          slug: "badcap",
+          command: process.execPath,
+          args: [badCapScript],
+          timeoutMs: 2_000,
+        }),
+      });
+      expect(res.status).toBe(201);
+      const { server } = (await res.json()) as { server: DownstreamServerPublicView };
+      expect(server.status).toBe("error");
+      expect(server.toolCount).toBe(0);
+      expect(server.lastError ?? "").toContain("capabilities.tools");
+      if (existsSync(pidFile)) {
+        badPid = Number(readFileSync(pidFile, "utf8").trim());
+        for (let i = 0; i < 30 && isPidAlive(badPid); i++) {
+          await Bun.sleep(20);
+        }
+        expect(isPidAlive(badPid)).toBe(false);
+      }
+    } finally {
+      if (badPid > 0 && isPidAlive(badPid)) {
+        try {
+          process.kill(badPid, "SIGKILL");
+        } catch {
+          // ignore
+        }
+      }
       await h.host.close();
     }
   });

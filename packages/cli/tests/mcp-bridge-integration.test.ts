@@ -1034,6 +1034,8 @@ export default {
     writeFileSync(
       join(goodPluginDir, "index.mjs"),
       `console.log("GOOD_PLUGIN_LOG_TO_STDERR");
+console.dir({ diagnostic: 1 });
+console.table([{ plugin: "good" }]);
 export default {
   manifest: {
     id: "good-mcp",
@@ -1099,10 +1101,43 @@ export default {
       expect(
         (byId.get(2)?.result as { content?: Array<{ text: string }> })?.content?.[0]?.text,
       ).toBe("HELLO_LOCAL_MCP");
-      // Good plugin's console.log went to stderr, NOT stdout
+      // Good plugin's console.log / console.dir / console.table went to stderr, NOT stdout
       expect(errChunks.join("")).toContain("GOOD_PLUGIN_LOG_TO_STDERR");
+      expect(errChunks.join("")).toContain("diagnostic");
+      expect(errChunks.join("")).toContain("good");
       expect(outChunks.join("")).not.toContain("GOOD_PLUGIN_LOG_TO_STDERR");
+      expect(outChunks.join("")).not.toContain("diagnostic");
       expect(outChunks.join("")).not.toContain("UNRELATED_STDOUT_POLLUTION");
+
+      // Also verify real subprocess stdout purity line-by-line (console.dir / console.table never leak to stdout)
+      const cliEntry = join(import.meta.dir, "..", "src", "index.ts");
+      const subProc = Bun.spawn(
+        [process.execPath, cliEntry, "mcp", "--db", dbPath, "--data-dir", dataDir],
+        { stdin: "pipe", stdout: "pipe", stderr: "pipe" },
+      );
+      subProc.stdin.write(
+        `${JSON.stringify({ jsonrpc: "2.0", id: 7, method: "tools/call", params: { name: "custom_hello", arguments: {} } })}\n`,
+      );
+      subProc.stdin.end();
+      const [subExit, subOut, subErr] = await Promise.all([
+        subProc.exited,
+        new Response(subProc.stdout).text(),
+        new Response(subProc.stderr).text(),
+      ]);
+      expect(subExit).toBe(0);
+      const subLines = subOut
+        .split("\n")
+        .map((l) => l.trim())
+        .filter(Boolean);
+      expect(subLines).toHaveLength(1);
+      const subMsg = JSON.parse(subLines[0] ?? "{}") as {
+        id?: number;
+        result?: { content?: Array<{ text: string }> };
+      };
+      expect(subMsg.id).toBe(7);
+      expect(subMsg.result?.content?.[0]?.text).toBe("HELLO_LOCAL_MCP");
+      expect(subErr).toContain("GOOD_PLUGIN_LOG_TO_STDERR");
+      expect(subErr).toContain("diagnostic");
     } finally {
       if (existsSync(dir)) rmSync(dir, { recursive: true, force: true });
     }

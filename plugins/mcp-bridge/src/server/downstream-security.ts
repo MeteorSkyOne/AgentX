@@ -217,12 +217,25 @@ export function validateDownstreamInitializeResult(raw: unknown): {
   ) {
     throw new Error(`Unsupported downstream MCP protocol version: ${protocolVersion || "missing"}`);
   }
-  const capabilities = isPlainObject(raw.capabilities) ? raw.capabilities : null;
-  const supportsTools =
-    capabilities !== null &&
-    Object.hasOwn(capabilities, "tools") &&
-    capabilities.tools !== null &&
-    capabilities.tools !== undefined &&
-    capabilities.tools !== false;
-  return { protocolVersion, supportsTools };
+  if (raw.capabilities === undefined) {
+    return { protocolVersion, supportsTools: false };
+  }
+  if (!isPlainObject(raw.capabilities)) {
+    throw new Error("Invalid downstream MCP capabilities: must be an object");
+  }
+  if (!Object.hasOwn(raw.capabilities, "tools") || raw.capabilities.tools === undefined) {
+    return { protocolVersion, supportsTools: false };
+  }
+  const toolsCap = raw.capabilities.tools;
+  if (!isPlainObject(toolsCap)) {
+    throw new Error("Invalid downstream MCP capabilities.tools: must be an object");
+  }
+  if (
+    Object.hasOwn(toolsCap, "listChanged") &&
+    toolsCap.listChanged !== undefined &&
+    typeof toolsCap.listChanged !== "boolean"
+  ) {
+    throw new Error("Invalid downstream MCP capabilities.tools.listChanged: must be a boolean");
+  }
+  return { protocolVersion, supportsTools: true };
 }
