@@ -13,6 +13,7 @@ import {
   buildConfigTargetKey,
   canSavePluginConfig,
   createInitialPluginConfigFormState,
+  enqueuePluginConfigWrite,
   resolveTypedEnumValue,
 } from "./pluginConfigFormState.ts";
 
@@ -141,11 +142,8 @@ export function PluginConfigForm({
         }
         payload = parsed as Record<string, unknown>;
       }
-      const res = await api.savePluginConfig(
-        targetPluginId,
-        targetScopeType,
-        targetScopeId,
-        payload,
+      const res = await enqueuePluginConfigWrite(saveTargetKey, () =>
+        api.savePluginConfig(targetPluginId, targetScopeType, targetScopeId, payload),
       );
       setFormState((prev) => {
         const updated = applyConfigSaveSuccess(

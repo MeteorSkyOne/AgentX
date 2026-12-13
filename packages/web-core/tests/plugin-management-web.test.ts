@@ -10,6 +10,8 @@ import {
   buildConfigTargetKey,
   canSavePluginConfig,
   createInitialPluginConfigFormState,
+  enqueuePluginConfigWrite,
+  resetPluginConfigWriteQueues,
   resolveTypedEnumValue,
 } from "../src/components/pluginConfigFormState.ts";
 import {
@@ -503,5 +505,68 @@ describe("ExternalPluginWebLoader lifecycle, slot cleanup, and async race safety
       allowEmptyString: true,
     });
     expect("emptyValue" in state.draft).toBe(false);
+  });
+
+  test("R3 P1 #6: serializes writes per config target across scope switches while allowing independent scopes to save concurrently", async () => {
+    resetPluginConfigWriteQueues();
+    const orgKey = buildConfigTargetKey("tok_r3", "ext-widget", "org", "org_1");
+    const globalKey = buildConfigTargetKey("tok_r3", "ext-widget", "global", "org_1");
+
+    const dbByTarget = new Map<string, string>();
+    const started: string[] = [];
+    const firstGate = Promise.withResolvers<void>();
+    const secondGate = Promise.withResolvers<void>();
+
+    // 1. Start slow Org PUT #1 (FIRST)
+    const p1 = enqueuePluginConfigWrite(orgKey, async () => {
+      started.push("org-1");
+      await firstGate.promise;
+      dbByTarget.set(orgKey, "FIRST");
+      return "FIRST";
+    });
+    await Promise.resolve();
+    expect(started).toEqual(["org-1"]);
+
+    // 2. Switch to Global and save immediately -> MUST NOT wait for slow Org PUT #1
+    const pGlobal = enqueuePluginConfigWrite(globalKey, async () => {
+      started.push("global-1");
+      dbByTarget.set(globalKey, "GLOBAL_OK");
+      return "GLOBAL_OK";
+    });
+    expect(await pGlobal).toBe("GLOBAL_OK");
+    expect(started).toEqual(["org-1", "global-1"]);
+    expect(dbByTarget.get(globalKey)).toBe("GLOBAL_OK");
+
+    // 3. Switch back to Org and submit PUT #2 (SECOND) while PUT #1 is still in flight
+    const p2 = enqueuePluginConfigWrite(orgKey, async () => {
+      started.push("org-2");
+      await secondGate.promise;
+      dbByTarget.set(orgKey, "SECOND");
+      return "SECOND";
+    });
+    await Bun.sleep(20);
+    // PUT #2 MUST NOT have started on the wire yet (preventing out-of-order overwrite)
+    expect(started).toEqual(["org-1", "global-1"]);
+
+    // 4. Release PUT #1 -> PUT #2 starts right after, then release PUT #2 -> DB ends on SECOND
+    firstGate.resolve();
+    expect(await p1).toBe("FIRST");
+    await Bun.sleep(10);
+    expect(started).toEqual(["org-1", "global-1", "org-2"]);
+    secondGate.resolve();
+    expect(await p2).toBe("SECOND");
+    expect(dbByTarget.get(orgKey)).toBe("SECOND");
+
+    // 5. Failed PUT #1 never wedges subsequent PUT #2 on same target
+    const fail1 = enqueuePluginConfigWrite(orgKey, async () => {
+      throw new Error("transient 503");
+    });
+    const ok2 = enqueuePluginConfigWrite(orgKey, async () => {
+      dbByTarget.set(orgKey, "THIRD");
+      return "THIRD";
+    });
+    await expect(fail1).rejects.toThrow("transient 503");
+    expect(await ok2).toBe("THIRD");
+    expect(dbByTarget.get(orgKey)).toBe("THIRD");
   });
 });

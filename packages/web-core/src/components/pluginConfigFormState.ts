@@ -242,3 +242,31 @@ export function resolveTypedEnumValue(
   const matched = enumValues.find((opt) => String(opt) === rawValue);
   return matched !== undefined ? matched : rawValue;
 }
+
+const targetWriteQueues = new Map<string, Promise<void>>();
+
+/**
+ * Serializes configuration writes per concrete `(token, pluginId, scopeType, scopeId)` target
+ * across scope switches and component remounts so an older delayed PUT can never overtake and
+ * overwrite a newer confirmed save, while independent scopes/plugins write concurrently.
+ */
+export function enqueuePluginConfigWrite<T>(targetKey: string, run: () => Promise<T>): Promise<T> {
+  if (!targetKey) return run();
+  const prev = targetWriteQueues.get(targetKey) ?? Promise.resolve();
+  const next = prev.then(run, run);
+  const tail = next.then(
+    () => undefined,
+    () => undefined,
+  );
+  targetWriteQueues.set(targetKey, tail);
+  void tail.finally(() => {
+    if (targetWriteQueues.get(targetKey) === tail) {
+      targetWriteQueues.delete(targetKey);
+    }
+  });
+  return next;
+}
+
+export function resetPluginConfigWriteQueues(): void {
+  targetWriteQueues.clear();
+}

@@ -69,7 +69,7 @@ def main() -> None:
     mode: "in-process",
     provides: [],
     inject: { required: [], optional: [] },
-    permissions: [],
+    permissions: ["events:subscribe"],
     entry: { web: "web/entry.js" },
     configJsonSchema: {
       type: "object",
@@ -84,7 +84,13 @@ def main() -> None:
       }
     }
   },
-  setup() {}
+  setup(ctx) {
+    ctx.events.on("plugin.state_changed", async (e) => {
+      if (e && e.pluginId === ctx.pluginId && e.state === "active") {
+        await Bun.sleep(300);
+      }
+    });
+  }
 };
 """
         )
@@ -4241,6 +4247,80 @@ def main() -> None:
             save_btn = cfg_form.get_by_role("button", name="Save Config", exact=True)
             assert save_btn.is_visible() and save_btn.is_enabled(), "Save Config button stayed stuck on Saving...!"
 
+            # R3 P1 #6: Delayed Org PUT #1 -> switch to Global -> save Global independently -> switch back to Org -> save SECOND
+            # -> PUT #2 waits strictly behind PUT #1 -> API readback confirms SECOND is persisted (never overwritten by late FIRST)
+            held_org_puts = []
+            captured_org_id = ""
+
+            def hold_org_put(route):
+                nonlocal captured_org_id
+                if route.request.method == "PUT":
+                    body = json.loads(route.request.post_data or "{}")
+                    if body.get("scopeType") == "org":
+                        captured_org_id = body.get("scopeId", "")
+                        held_org_puts.append(route)
+                        return
+                route.continue_()
+
+            page.route("**/api/core/plugins/e2e-ext-widget/config*", hold_org_put)
+            try:
+                cfg_form.get_by_label("Config scope for e2e-ext-widget").select_option("org")
+                page.wait_for_function(
+                    "() => document.querySelector('[data-testid=\"plugin-config-form-e2e-ext-widget\"] input[aria-label=\"Greeting\"]')?.value === 'Hello Batch 8'",
+                    timeout=5000,
+                )
+                cfg_form.get_by_label("Greeting").fill("FIRST_DELAYED")
+                cfg_form.get_by_role("button", name="Save Config", exact=True).click()
+                page.wait_for_timeout(150)
+                assert len(held_org_puts) == 1, f"Expected 1 held Org PUT, got {len(held_org_puts)}"
+
+                # Independent Global save succeeds immediately while Org PUT #1 is still held
+                cfg_form.get_by_label("Config scope for e2e-ext-widget").select_option("global")
+                page.wait_for_function(
+                    "() => document.querySelector('[data-testid=\"plugin-config-form-e2e-ext-widget\"] input[aria-label=\"Greeting\"]')?.value === 'GLOBAL_SAFE'",
+                    timeout=5000,
+                )
+                cfg_form.get_by_label("Greeting").fill("GLOBAL_CONCURRENT")
+                cfg_form.get_by_role("button", name="Save Config", exact=True).click()
+                cfg_form.get_by_text("Configuration saved").wait_for(timeout=5000)
+                assert api_req(base_url, "/api/core/plugins/e2e-ext-widget/config?scopeType=global", alice_token)["config"]["greeting"] == "GLOBAL_CONCURRENT"
+
+                # Return to Org, submit SECOND while FIRST is still pending -> MUST serialize strictly behind FIRST
+                cfg_form.get_by_label("Config scope for e2e-ext-widget").select_option("org")
+                page.wait_for_function(
+                    "() => document.querySelector('[data-testid=\"plugin-config-form-e2e-ext-widget\"] input[aria-label=\"Greeting\"]')?.disabled === false",
+                    timeout=5000,
+                )
+                cfg_form.get_by_label("Greeting").fill("SECOND_CONFIRMED")
+                cfg_form.get_by_role("button", name="Save Config", exact=True).click()
+                page.wait_for_timeout(150)
+                assert len(held_org_puts) == 1, f"PUT #2 raced PUT #1 on the wire! held={len(held_org_puts)}"
+
+                # Release PUT #1 -> PUT #2 is then dispatched -> release PUT #2 -> DB MUST equal SECOND_CONFIRMED
+                held_org_puts.pop(0).continue_()
+                deadline_put2 = time.time() + 5
+                while len(held_org_puts) == 0 and time.time() < deadline_put2:
+                    page.wait_for_timeout(50)
+                assert len(held_org_puts) == 1, "PUT #2 was not dispatched after PUT #1 settled!"
+                held_org_puts.pop(0).continue_()
+                cfg_form.get_by_text("Configuration saved").wait_for(timeout=5000)
+                assert cfg_form.get_by_label("Greeting").input_value() == "SECOND_CONFIRMED"
+                org_db_cfg = api_req(
+                    base_url,
+                    f"/api/core/plugins/e2e-ext-widget/config?scopeType=org&scopeId={captured_org_id}",
+                    alice_token,
+                )["config"]
+                assert org_db_cfg["greeting"] == "SECOND_CONFIRMED", (
+                    f"Late FIRST PUT overwrote SECOND in DB: {org_db_cfg}"
+                )
+            finally:
+                page.unroute("**/api/core/plugins/e2e-ext-widget/config*", hold_org_put)
+
+            # Restore Org greeting to "Hello Batch 8" for reload assertion below
+            cfg_form.get_by_label("Greeting").fill("Hello Batch 8")
+            cfg_form.get_by_role("button", name="Save Config", exact=True).click()
+            cfg_form.get_by_text("Configuration saved").wait_for(timeout=5000)
+
             page.reload(wait_until="networkidle")
             page.get_by_role("button", name="# Settings", exact=True).click()
             page.get_by_test_id("plugin-card-e2e-ext-widget").wait_for(timeout=5000)
@@ -4296,6 +4376,13 @@ def main() -> None:
             )
             page.get_by_role("button", name="Widget V2", exact=True).wait_for(timeout=8000)
             page.get_by_test_id("settings-section-ext-widget-section").wait_for(timeout=8000)
+
+            # 5a. R3 P2 #3: Online client stays WS-OPEN while out-of-band HTTP disable/enable runs with slow active listener -> Widget V2 automatically syncs without page reload
+            api_req(base_url, "/api/core/plugins/e2e-ext-widget/disable", alice_token, method="POST")
+            page.get_by_role("button", name="Widget V2", exact=True).wait_for(state="detached", timeout=5000)
+            api_req(base_url, "/api/core/plugins/e2e-ext-widget/enable", alice_token, method="POST")
+            page.get_by_role("button", name="Widget V2", exact=True).wait_for(timeout=8000)
+            assert page.evaluate("() => window.__testSockets.at(-1).readyState === 1"), "WS disconnected unexpectedly!"
 
             # 5b. R1 P2 #6: Disabling built-in Roadmap hides its nav immediately AND across page reload, then Enable restores it
             roadmap_card = page.get_by_test_id("plugin-card-roadmap")
