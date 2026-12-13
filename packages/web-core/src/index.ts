@@ -10,3 +10,4 @@ export * from "./stores/navStore.ts";
 export * from "./stores/sessionLifecycle.ts";
 export * from "./stores/slotStore.ts";
 export * from "./stores/streamStore.ts";
+export * from "./stores/webEventHub.ts";

@@ -7,6 +7,7 @@ import { useNavStore } from "../stores/navStore.ts";
 import { destroyClientSession } from "../stores/sessionLifecycle.ts";
 import { useSlotStore } from "../stores/slotStore.ts";
 import { useStreamStore } from "../stores/streamStore.ts";
+import { emitWebKernelEvent, emitWebSessionReset } from "../stores/webEventHub.ts";
 import { ChatView } from "./ChatView.tsx";
 import { SidebarPanels } from "./SidebarPanels.tsx";
 
@@ -91,6 +92,7 @@ export function AppShell() {
             conversationType: env.conversationType,
             conversationId: env.conversationId,
           });
+          emitWebKernelEvent(env);
           if (
             env.type === "message.created" ||
             env.type === "message.deleted" ||
@@ -134,6 +136,7 @@ export function AppShell() {
       disposed = true;
       if (retryTimer !== undefined) clearTimeout(retryTimer);
       ws?.close();
+      emitWebSessionReset();
     };
   }, [token, applyEvent, queryClient]);
 

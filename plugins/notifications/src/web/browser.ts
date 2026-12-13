@@ -116,3 +116,96 @@ export function showAgentInputRequestBrowserNotification(
   };
   return true;
 }
+
+const MAX_SEEN_BROWSER_TAGS = 512;
+
+function trackBoundedSet(set: Set<string>, value: string, maxSize: number): void {
+  if (set.size >= maxSize) {
+    const oldest = set.values().next().value;
+    if (oldest !== undefined) set.delete(oldest);
+  }
+  set.add(value);
+}
+
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+  if (value && typeof value === "object" && !Array.isArray(value)) {
+    return value as Record<string, unknown>;
+  }
+  return undefined;
+}
+
+export interface BrowserNotificationEventEnvelope {
+  type: string;
+  payload: unknown;
+}
+
+export interface BrowserNotificationController {
+  handleEvent(event: BrowserNotificationEventEnvelope): boolean;
+  reset(): void;
+}
+
+export function createBrowserNotificationController(
+  runtime: BrowserNotificationRuntime = {},
+): BrowserNotificationController {
+  const seenTags = new Set<string>();
+  const suppressedTriggerIds = new Set<string>();
+
+  return {
+    handleEvent(event) {
+      if (event.type === "message.created") {
+        const payloadRec = asRecord(event.payload);
+        const msgRec = asRecord(payloadRec?.message);
+        if (!msgRec) return false;
+        const id = typeof msgRec.id === "string" ? msgRec.id : "";
+        const senderType = typeof msgRec.senderType === "string" ? msgRec.senderType : "";
+        const body = typeof msgRec.body === "string" ? msgRec.body : "";
+        const replyToId = typeof msgRec.replyToId === "string" ? msgRec.replyToId : null;
+        const metadata = asRecord(msgRec.metadata) ?? {};
+        if (!id) return false;
+
+        if (senderType === "user") {
+          if (isNotificationSuppressed(metadata)) {
+            trackBoundedSet(suppressedTriggerIds, id, MAX_SEEN_BROWSER_TAGS);
+          }
+          return false;
+        }
+        if (senderType !== "agent") return false;
+        if (replyToId && suppressedTriggerIds.has(replyToId)) return false;
+
+        const tag = `agentx:${id}`;
+        if (seenTags.has(tag)) return false;
+        trackBoundedSet(seenTags, tag, MAX_SEEN_BROWSER_TAGS);
+
+        return showAgentMessageBrowserNotification(
+          { id, senderType: "agent", body, metadata },
+          undefined,
+          runtime,
+        );
+      }
+
+      if (event.type === "run.input_request") {
+        const rec = asRecord(event.payload);
+        const questionId = typeof rec?.questionId === "string" ? rec.questionId : "";
+        const question = typeof rec?.question === "string" ? rec.question : "";
+        if (!questionId) return false;
+
+        const tag = `agentx:input:${questionId}`;
+        if (seenTags.has(tag)) return false;
+        trackBoundedSet(seenTags, tag, MAX_SEEN_BROWSER_TAGS);
+
+        return showAgentInputRequestBrowserNotification(
+          { questionId, question },
+          undefined,
+          runtime,
+        );
+      }
+
+      return false;
+    },
+
+    reset() {
+      seenTags.clear();
+      suppressedTriggerIds.clear();
+    },
+  };
+}

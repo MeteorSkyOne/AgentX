@@ -2,6 +2,7 @@ import type { QueryClient } from "@tanstack/react-query";
 import { useAuthStore } from "./authStore.ts";
 import { useNavStore } from "./navStore.ts";
 import { useStreamStore } from "./streamStore.ts";
+import { emitWebSessionReset } from "./webEventHub.ts";
 
 /**
  * Clears all user-scoped client state and TanStack Query cache when switching accounts.
@@ -10,6 +11,7 @@ export function resetClientUserState(queryClient: QueryClient): void {
   queryClient.clear();
   useNavStore.getState().reset();
   useStreamStore.getState().reset();
+  emitWebSessionReset();
 }
 
 /**
@@ -22,4 +24,5 @@ export async function destroyClientSession(queryClient: QueryClient): Promise<vo
   useNavStore.getState().reset();
   useStreamStore.getState().reset();
   useAuthStore.getState().clearSession();
+  emitWebSessionReset();
 }

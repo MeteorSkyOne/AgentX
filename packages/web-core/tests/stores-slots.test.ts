@@ -14,6 +14,13 @@ import {
   useStreamStore,
 } from "../src/stores/streamStore.ts";
 
+import {
+  emitWebKernelEvent,
+  getWebEventHubListenerCount,
+  subscribeWebKernelEvent,
+  subscribeWebSessionReset,
+} from "../src/stores/webEventHub.ts";
+
 const DummyA = () => null;
 const DummyB = () => null;
 
@@ -786,5 +793,36 @@ describe("@agentx/web-core Zustand stores & UI Slot Registry (TDD)", () => {
     // Reset clears all background tasks cleanly
     store.reset();
     expect(useStreamStore.getState().backgroundTasks).toEqual({});
+  });
+
+  test("webEventHub dispatches kernel events, isolates listener errors, fires session reset on destroyClientSession, and unsubscribes cleanly", async () => {
+    const received: string[] = [];
+    let resets = 0;
+
+    const offBad = subscribeWebKernelEvent(() => {
+      throw new Error("boom");
+    });
+    const offGood = subscribeWebKernelEvent((ev) => {
+      received.push(ev.type);
+    });
+    const offReset = subscribeWebSessionReset(() => {
+      resets += 1;
+    });
+
+    expect(getWebEventHubListenerCount().events).toBe(2);
+    expect(getWebEventHubListenerCount().sessionResets).toBe(1);
+
+    emitWebKernelEvent({ type: "message.created", payload: { message: { id: "m1" } } });
+    emitWebKernelEvent({ type: "run.input_request", payload: { questionId: "q1" } });
+    expect(received).toEqual(["message.created", "run.input_request"]);
+
+    const qc = new QueryClient();
+    await destroyClientSession(qc);
+    expect(resets).toBe(1);
+
+    offBad();
+    offGood();
+    offReset();
+    expect(getWebEventHubListenerCount()).toEqual({ events: 0, sessionResets: 0 });
   });
 });
