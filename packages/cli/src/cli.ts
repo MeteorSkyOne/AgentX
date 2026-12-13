@@ -3,12 +3,14 @@ import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { type AgentXKernel, createKernel, migrateV1DatabaseFile } from "@agentx/kernel";
 import { getBuiltinPlugins, loadLocalDirectoryPlugins } from "./builtins.ts";
+import { runMcpCommand } from "./mcp-cmd.ts";
 import { createStaticWebHandler } from "./web-assets.ts";
 
 export const AGENTX_VERSION = "2.0.0";
 
 export interface AssembleOptions {
   dbPath: string;
+  dataDir?: string;
   setupToken?: string;
   pluginsDir?: string;
 }
@@ -23,7 +25,7 @@ export async function assembleAgentX(options: AssembleOptions): Promise<AgentXKe
     staticHandler: createStaticWebHandler(),
   });
 
-  for (const plugin of getBuiltinPlugins()) {
+  for (const plugin of getBuiltinPlugins({ dbPath: options.dbPath, dataDir: options.dataDir })) {
     kernel.engine.register(plugin);
   }
   if (options.pluginsDir) {
@@ -36,6 +38,8 @@ export async function assembleAgentX(options: AssembleOptions): Promise<AgentXKe
 }
 
 export interface CliIO {
+  input?: ReadableStream<Uint8Array>;
+  signal?: AbortSignal;
   writeOut?: (text: string) => void;
   writeErr?: (text: string) => void;
 }
@@ -47,7 +51,7 @@ export async function runCli(argv: string[], io: CliIO = {}): Promise<number> {
 
   if (!cmd || cmd === "--help" || cmd === "-h" || cmd === "help") {
     writeOut(
-      `AgentX v${AGENTX_VERSION}\n\nUsage:\n  agentx start [--port 3000] [--host 127.0.0.1] [--db <path>] [--plugins-dir <dir>]\n  agentx migrate-v1 <v1.db> --to <v2.db> [--dry-run]\n  agentx --version\n`,
+      `AgentX v${AGENTX_VERSION}\n\nUsage:\n  agentx start [--port 3000] [--host 127.0.0.1] [--db <path>] [--plugins-dir <dir>]\n  agentx mcp [--db <path>] [--data-dir <dir>] [--org <orgId>] [--project <projectId>] [--agent <agentId>] [--workspace <workspaceId>]\n  agentx migrate-v1 <v1.db> --to <v2.db> [--dry-run]\n  agentx --version\n`,
     );
     return 0;
   }
@@ -59,6 +63,10 @@ export async function runCli(argv: string[], io: CliIO = {}): Promise<number> {
 
   if (cmd === "migrate-v1") {
     return runMigrateV1(argv.slice(1), writeOut, writeErr);
+  }
+
+  if (cmd === "mcp") {
+    return runMcpCommand(argv.slice(1), io);
   }
 
   if (cmd === "start") {
@@ -127,7 +135,7 @@ async function runStart(
     }
   }
 
-  const kernel = await assembleAgentX({ dbPath, pluginsDir });
+  const kernel = await assembleAgentX({ dbPath, dataDir, pluginsDir });
   const startRes = await kernel.start();
   if (startRes.failed.length > 0) {
     writeErr(`Some plugins failed to start: ${JSON.stringify(startRes.failed)}\n`);

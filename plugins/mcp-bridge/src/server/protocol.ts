@@ -1,0 +1,446 @@
+import type {
+  McpRegistryContract,
+  McpToolExecutionContext,
+  McpToolRegistration,
+} from "@agentx/plugin-sdk";
+import type { McpToolDescriptor } from "@agentx/protocol";
+import {
+  DEFAULT_TOOL_CALL_TIMEOUT_MS,
+  MCP_LATEST_PROTOCOL_VERSION,
+  MCP_SUPPORTED_PROTOCOL_VERSIONS,
+  type McpPolicy,
+} from "../schema.ts";
+import { evaluateToolAccess } from "./policy.ts";
+import {
+  clampTimeout,
+  isPlainRecord,
+  JSONRPC_INVALID_PARAMS,
+  JSONRPC_INVALID_REQUEST,
+  JSONRPC_METHOD_NOT_FOUND,
+  JSONRPC_PARSE_ERROR,
+  JSONRPC_SERVER_ERROR,
+  type JsonRpcResponse,
+  MCP_SERVER_INSTRUCTIONS,
+  normalizeToolResult,
+  toMcpWireTool,
+} from "./protocol-wire.ts";
+
+export {
+  JSONRPC_INVALID_PARAMS,
+  JSONRPC_INVALID_REQUEST,
+  JSONRPC_METHOD_NOT_FOUND,
+  JSONRPC_PARSE_ERROR,
+  JSONRPC_SERVER_ERROR,
+  type JsonRpcError,
+  type JsonRpcResponse,
+} from "./protocol-wire.ts";
+
+export interface McpCallScope extends McpToolExecutionContext {
+  projectPolicy?: McpPolicy | null;
+  agentPolicy?: McpPolicy | null;
+  timeoutMs?: number;
+  /** Isolates `notifications/cancelled` requestId lookup per client session. */
+  sessionId?: string;
+}
+
+export interface McpProtocolServerOptions {
+  mcp: McpRegistryContract;
+  /** Optional provider for org/project-scoped tools (e.g. project-bound downstream MCP servers). */
+  resolveScopedTools?: (scope: McpCallScope) => McpToolRegistration[];
+  serverVersion?: string;
+  defaultTimeoutMs?: number;
+  maxConcurrentCalls?: number;
+}
+
+export class McpProtocolServer {
+  private readonly mcp: McpRegistryContract;
+  private readonly resolveScopedTools?: (scope: McpCallScope) => McpToolRegistration[];
+  private readonly serverVersion: string;
+  private readonly defaultTimeoutMs: number;
+  private readonly maxConcurrentCalls: number;
+  private readonly inFlightByKey = new Map<string, AbortController>();
+  private readonly inFlightPromises = new Set<Promise<void>>();
+  private accepting = true;
+  private anonymousCallSeq = 1;
+
+  constructor(options: McpProtocolServerOptions) {
+    this.mcp = options.mcp;
+    this.resolveScopedTools = options.resolveScopedTools;
+    this.serverVersion = options.serverVersion ?? "2.0.0";
+    this.defaultTimeoutMs = options.defaultTimeoutMs ?? DEFAULT_TOOL_CALL_TIMEOUT_MS;
+    this.maxConcurrentCalls = options.maxConcurrentCalls ?? 32;
+  }
+
+  get activeCallCount(): number {
+    return this.inFlightPromises.size;
+  }
+
+  quiesce(): void {
+    this.accepting = false;
+  }
+
+  cancelAll(reason = "Server shutting down"): void {
+    this.accepting = false;
+    for (const controller of this.inFlightByKey.values()) {
+      controller.abort(new Error(reason));
+    }
+    this.inFlightByKey.clear();
+  }
+
+  async drain(timeoutMs = 2_000): Promise<void> {
+    this.accepting = false;
+    if (this.inFlightPromises.size === 0) return;
+
+    const all = Promise.allSettled(Array.from(this.inFlightPromises));
+    if (timeoutMs <= 0) {
+      this.cancelAll("Drain timeout exceeded");
+      await Promise.race([all, new Promise<void>((r) => setTimeout(r, 25))]);
+      return;
+    }
+
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        all,
+        new Promise<void>((resolve) => {
+          timer = setTimeout(() => {
+            this.cancelAll("Drain timeout exceeded");
+            resolve();
+          }, timeoutMs);
+        }),
+      ]);
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
+    if (this.inFlightPromises.size > 0) {
+      await Promise.race([
+        Promise.allSettled(Array.from(this.inFlightPromises)),
+        new Promise<void>((r) => setTimeout(r, 50)),
+      ]);
+    }
+  }
+
+  async handleRawJson(raw: string, scope: McpCallScope = {}): Promise<JsonRpcResponse | null> {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      return {
+        jsonrpc: "2.0",
+        id: null,
+        error: { code: JSONRPC_PARSE_ERROR, message: "Parse error" },
+      };
+    }
+    return this.handleMessage(parsed, scope);
+  }
+
+  async handleMessage(msg: unknown, scope: McpCallScope = {}): Promise<JsonRpcResponse | null> {
+    if (!isPlainRecord(msg)) {
+      return {
+        jsonrpc: "2.0",
+        id: null,
+        error: { code: JSONRPC_INVALID_REQUEST, message: "Invalid Request" },
+      };
+    }
+
+    const hasId = Object.hasOwn(msg, "id") && msg.id !== undefined;
+    const rawId = msg.id;
+    const validId =
+      rawId === null ||
+      typeof rawId === "string" ||
+      (typeof rawId === "number" && Number.isFinite(rawId));
+
+    // Notifications carry no `id` and MUST NEVER receive a JSON-RPC response.
+    if (!hasId) {
+      if (msg.jsonrpc === "2.0" && msg.method === "notifications/cancelled") {
+        this.handleCancelledNotification(msg.params, scope.sessionId ?? "default");
+      }
+      return null;
+    }
+
+    const id = validId ? (rawId as string | number | null) : null;
+    if (!validId || msg.jsonrpc !== "2.0" || typeof msg.method !== "string" || !msg.method) {
+      return {
+        jsonrpc: "2.0",
+        id,
+        error: { code: JSONRPC_INVALID_REQUEST, message: "Invalid Request" },
+      };
+    }
+
+    if (msg.method === "initialize") {
+      return { jsonrpc: "2.0", id, result: this.handleInitialize(msg.params) };
+    }
+    if (msg.method === "ping") {
+      return { jsonrpc: "2.0", id, result: {} };
+    }
+    if (msg.method === "tools/list") {
+      return { jsonrpc: "2.0", id, result: this.handleToolsList(scope) };
+    }
+    if (msg.method === "tools/call") {
+      return this.handleToolsCall(id, msg.params, scope);
+    }
+
+    return {
+      jsonrpc: "2.0",
+      id,
+      error: { code: JSONRPC_METHOD_NOT_FOUND, message: `Method not found: ${msg.method}` },
+    };
+  }
+
+  private handleCancelledNotification(params: unknown, sessionId: string): void {
+    if (!isPlainRecord(params)) return;
+    const reqId = params.requestId;
+    if (typeof reqId !== "string" && typeof reqId !== "number") return;
+    const key = `${sessionId}:id:${String(reqId)}`;
+    const controller = this.inFlightByKey.get(key);
+    if (controller) {
+      const reason =
+        typeof params.reason === "string" && params.reason.trim()
+          ? params.reason.trim()
+          : "Cancelled by client";
+      controller.abort(new Error(reason));
+    }
+  }
+
+  private handleInitialize(params: unknown): Record<string, unknown> {
+    const requested =
+      isPlainRecord(params) && typeof params.protocolVersion === "string"
+        ? params.protocolVersion
+        : "";
+    const protocolVersion = (MCP_SUPPORTED_PROTOCOL_VERSIONS as readonly string[]).includes(
+      requested,
+    )
+      ? requested
+      : MCP_LATEST_PROTOCOL_VERSION;
+    return {
+      protocolVersion,
+      capabilities: { tools: { listChanged: true } },
+      serverInfo: { name: "agentx", version: this.serverVersion },
+      instructions: MCP_SERVER_INSTRUCTIONS,
+    };
+  }
+
+  private listScopedDescriptors(scope: McpCallScope): McpToolDescriptor[] {
+    const byName = new Map<string, McpToolDescriptor>();
+    for (const tool of this.mcp.list ? this.mcp.list() : []) {
+      byName.set(tool.name, tool);
+    }
+    for (const scoped of this.resolveScopedTools?.(scope) ?? []) {
+      if (!byName.has(scoped.name)) {
+        const { execute: _, ...descriptor } = scoped;
+        byName.set(scoped.name, descriptor);
+      }
+    }
+    return Array.from(byName.values()).sort((a, b) => a.name.localeCompare(b.name));
+  }
+
+  private findTool(name: string, scope: McpCallScope): McpToolRegistration | undefined {
+    const globalTool = this.mcp.get(name);
+    if (globalTool) return globalTool;
+    return this.resolveScopedTools?.(scope).find((t) => t.name === name);
+  }
+
+  private handleToolsList(scope: McpCallScope): { tools: Record<string, unknown>[] } {
+    const all = this.listScopedDescriptors(scope);
+    const allowed = all.filter(
+      (tool) =>
+        evaluateToolAccess(tool, {
+          projectPolicy: scope.projectPolicy,
+          agentPolicy: scope.agentPolicy,
+          userRole: scope.userRole,
+        }).allowed,
+    );
+    return { tools: allowed.map(toMcpWireTool) };
+  }
+
+  private async handleToolsCall(
+    id: string | number | null,
+    params: unknown,
+    scope: McpCallScope,
+  ): Promise<JsonRpcResponse> {
+    if (!this.accepting) {
+      return {
+        jsonrpc: "2.0",
+        id,
+        error: { code: JSONRPC_SERVER_ERROR, message: "MCP bridge is shutting down" },
+      };
+    }
+
+    if (!isPlainRecord(params) || typeof params.name !== "string" || !params.name.trim()) {
+      return {
+        jsonrpc: "2.0",
+        id,
+        error: { code: JSONRPC_INVALID_PARAMS, message: "Tool name is required" },
+      };
+    }
+
+    const rawArgs = params.arguments;
+    if (rawArgs !== undefined && !isPlainRecord(rawArgs)) {
+      return {
+        jsonrpc: "2.0",
+        id,
+        error: { code: JSONRPC_INVALID_PARAMS, message: "Tool arguments must be an object" },
+      };
+    }
+    const toolArgs = (rawArgs ?? {}) as Record<string, unknown>;
+    const toolName = params.name.trim();
+    const tool = this.findTool(toolName, scope);
+    if (!tool) {
+      return {
+        jsonrpc: "2.0",
+        id,
+        error: { code: JSONRPC_INVALID_PARAMS, message: `Unknown tool: ${toolName}` },
+      };
+    }
+
+    const decision = evaluateToolAccess(tool, {
+      projectPolicy: scope.projectPolicy,
+      agentPolicy: scope.agentPolicy,
+      userRole: scope.userRole,
+    });
+    if (!decision.allowed) {
+      return {
+        jsonrpc: "2.0",
+        id,
+        error: {
+          code: JSONRPC_INVALID_PARAMS,
+          message: `Tool "${toolName}" is not permitted (${decision.reason ?? "denied"})`,
+        },
+      };
+    }
+
+    if (this.inFlightPromises.size >= this.maxConcurrentCalls) {
+      return {
+        jsonrpc: "2.0",
+        id,
+        error: { code: JSONRPC_SERVER_ERROR, message: "Too many concurrent MCP tool calls" },
+      };
+    }
+
+    const timeoutMs = clampTimeout(scope.timeoutMs, this.defaultTimeoutMs);
+    const controller = new AbortController();
+    const sessionId = scope.sessionId ?? "default";
+    const callKey =
+      id !== null
+        ? `${sessionId}:id:${String(id)}`
+        : `${sessionId}:anon:${this.anonymousCallSeq++}`;
+    this.inFlightByKey.set(callKey, controller);
+
+    let timedOut = false;
+    const onParentAbort = () => {
+      controller.abort(scope.signal?.reason ?? new Error("Request cancelled"));
+    };
+    if (scope.signal) {
+      if (scope.signal.aborted) {
+        onParentAbort();
+      } else {
+        scope.signal.addEventListener("abort", onParentAbort, { once: true });
+      }
+    }
+
+    const timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort(new Error(`Tool "${toolName}" timed out after ${timeoutMs}ms`));
+    }, timeoutMs);
+
+    const execCtx: McpToolExecutionContext = {
+      orgId: scope.orgId,
+      projectId: scope.projectId,
+      agentId: scope.agentId,
+      userId: scope.userId,
+      userRole: scope.userRole,
+      workspaceId: scope.workspaceId,
+      workspacePath: scope.workspacePath,
+      signal: controller.signal,
+    };
+
+    let finishTrack!: () => void;
+    const trackPromise = new Promise<void>((resolve) => {
+      finishTrack = resolve;
+    });
+    this.inFlightPromises.add(trackPromise);
+
+    try {
+      if (controller.signal.aborted) {
+        return {
+          jsonrpc: "2.0",
+          id,
+          error: {
+            code: JSONRPC_SERVER_ERROR,
+            message: timedOut ? `Tool "${toolName}" timed out` : "Request cancelled",
+          },
+        };
+      }
+
+      const execution = Promise.resolve().then(() => tool.execute(toolArgs, execCtx));
+      const abortPromise = new Promise<never>((_, reject) => {
+        if (controller.signal.aborted) {
+          reject(controller.signal.reason ?? new Error("Request cancelled"));
+          return;
+        }
+        controller.signal.addEventListener(
+          "abort",
+          () => reject(controller.signal.reason ?? new Error("Request cancelled")),
+          { once: true },
+        );
+      });
+      execution.catch(() => {});
+
+      const rawResult = await Promise.race([execution, abortPromise]);
+      if (controller.signal.aborted) {
+        return {
+          jsonrpc: "2.0",
+          id,
+          error: {
+            code: JSONRPC_SERVER_ERROR,
+            message: timedOut ? `Tool "${toolName}" timed out` : "Request cancelled",
+          },
+        };
+      }
+      return {
+        jsonrpc: "2.0",
+        id,
+        result: normalizeToolResult(rawResult),
+      };
+    } catch (err) {
+      if (timedOut) {
+        return {
+          jsonrpc: "2.0",
+          id,
+          error: {
+            code: JSONRPC_SERVER_ERROR,
+            message: `Tool "${toolName}" timed out after ${timeoutMs}ms`,
+          },
+        };
+      }
+      if (controller.signal.aborted) {
+        return {
+          jsonrpc: "2.0",
+          id,
+          error: { code: JSONRPC_SERVER_ERROR, message: "Request cancelled" },
+        };
+      }
+      return {
+        jsonrpc: "2.0",
+        id,
+        result: {
+          content: [
+            {
+              type: "text",
+              text: `Tool "${toolName}" failed: ${err instanceof Error ? err.message : String(err)}`,
+            },
+          ],
+          isError: true,
+        },
+      };
+    } finally {
+      clearTimeout(timer);
+      scope.signal?.removeEventListener("abort", onParentAbort);
+      if (this.inFlightByKey.get(callKey) === controller) {
+        this.inFlightByKey.delete(callKey);
+      }
+      this.inFlightPromises.delete(trackPromise);
+      finishTrack();
+    }
+  }
+}

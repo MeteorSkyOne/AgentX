@@ -1,0 +1,380 @@
+import { describe, expect, test } from "bun:test";
+import type { McpRegistryContract, McpToolRegistration } from "@agentx/plugin-sdk";
+import { MCP_LATEST_PROTOCOL_VERSION, MCP_SUPPORTED_PROTOCOL_VERSIONS } from "../src/schema.ts";
+import { evaluateToolAccess } from "../src/server/policy.ts";
+import {
+  JSONRPC_INVALID_PARAMS,
+  JSONRPC_INVALID_REQUEST,
+  JSONRPC_METHOD_NOT_FOUND,
+  JSONRPC_PARSE_ERROR,
+  JSONRPC_SERVER_ERROR,
+  McpProtocolServer,
+} from "../src/server/protocol.ts";
+import { MAX_STDIO_LINE_BYTES, serveMcpStdio } from "../src/server/stdio.ts";
+
+function createFakeMcpRegistry(initial: McpToolRegistration[] = []): McpRegistryContract {
+  const map = new Map<string, McpToolRegistration>();
+  for (const t of initial) map.set(t.name, t);
+  return {
+    register(tool) {
+      map.set(tool.name, tool);
+      return () => {
+        if (map.get(tool.name) === tool) map.delete(tool.name);
+      };
+    },
+    get(name) {
+      return map.get(name);
+    },
+    list() {
+      return Array.from(map.values()).map(({ execute: _, ...d }) => d);
+    },
+  };
+}
+
+describe("MCP policy engine (Project + Agent + RBAC)", () => {
+  const sampleTool = { name: "get_post", pluginId: "mcp-bridge" };
+  const adminTool = { name: "admin_op", pluginId: "ops", requiredRole: "admin" as const };
+
+  test("default-open allows member tools and enforces requiredRole=admin", () => {
+    expect(evaluateToolAccess(sampleTool, { userRole: "member" })).toEqual({ allowed: true });
+    expect(evaluateToolAccess(adminTool, { userRole: "member" })).toEqual({
+      allowed: false,
+      reason: "admin_role_required",
+    });
+    expect(evaluateToolAccess(adminTool, { userRole: "admin" })).toEqual({ allowed: true });
+    expect(evaluateToolAccess(adminTool, { userRole: "owner" })).toEqual({ allowed: true });
+  });
+
+  test("agent policy can only narrow project policy, never widen or bypass", () => {
+    const projectDeny = { disabledTools: ["get_post"], disabledPlugins: [] };
+    const agentAllow = { disabledTools: [], disabledPlugins: [], allowlist: ["get_post"] };
+    expect(
+      evaluateToolAccess(sampleTool, { projectPolicy: projectDeny, agentPolicy: agentAllow }),
+    ).toEqual({
+      allowed: false,
+      reason: "disabled_by_project_policy",
+    });
+
+    const projectAllowlist = {
+      disabledTools: [],
+      disabledPlugins: [],
+      allowlist: ["get_post", "search_post"],
+    };
+    const agentAllowlist = {
+      disabledTools: [],
+      disabledPlugins: [],
+      allowlist: ["search_post"],
+    };
+    expect(
+      evaluateToolAccess(sampleTool, {
+        projectPolicy: projectAllowlist,
+        agentPolicy: agentAllowlist,
+      }),
+    ).toEqual({
+      allowed: false,
+      reason: "not_in_agent_allowlist",
+    });
+    expect(
+      evaluateToolAccess(
+        { name: "search_post", pluginId: "mcp-bridge" },
+        { projectPolicy: projectAllowlist, agentPolicy: agentAllowlist },
+      ),
+    ).toEqual({ allowed: true });
+
+    expect(
+      evaluateToolAccess(sampleTool, {
+        projectPolicy: { disabledTools: [], disabledPlugins: ["mcp-bridge"] },
+        agentPolicy: { disabledTools: [], disabledPlugins: [], allowlist: ["get_post"] },
+      }),
+    ).toEqual({
+      allowed: false,
+      reason: "disabled_by_project_policy",
+    });
+  });
+});
+
+describe("McpProtocolServer JSON-RPC 2.0 compliance & cancellation", () => {
+  test("validates JSON-RPC error codes, protocol version negotiation, and silent notifications", async () => {
+    const registry = createFakeMcpRegistry([
+      {
+        name: "echo",
+        description: "Echo input",
+        pluginId: "test-plugin",
+        inputJsonSchema: { type: "object", properties: { text: { type: "string" } } },
+        execute: async (args) => ({ content: [{ type: "text", text: String(args.text ?? "") }] }),
+      },
+      {
+        name: "secret_admin",
+        description: "Admin only",
+        pluginId: "test-plugin",
+        requiredRole: "admin",
+        inputJsonSchema: { type: "object", properties: {} },
+        execute: async () => "ok",
+      },
+    ]);
+    const server = new McpProtocolServer({ mcp: registry });
+
+    // Parse error
+    const parseErr = await server.handleRawJson("{bad json");
+    expect(parseErr?.error?.code).toBe(JSONRPC_PARSE_ERROR);
+    expect(parseErr?.id).toBeNull();
+
+    // Invalid request
+    const invalidReq = await server.handleMessage({ jsonrpc: "1.0", id: 1, method: "ping" });
+    expect(invalidReq?.error?.code).toBe(JSONRPC_INVALID_REQUEST);
+
+    // Notification must never produce a response
+    const notifResp = await server.handleMessage({
+      jsonrpc: "2.0",
+      method: "notifications/initialized",
+    });
+    expect(notifResp).toBeNull();
+
+    // Protocol version negotiation
+    for (const ver of MCP_SUPPORTED_PROTOCOL_VERSIONS) {
+      const init = await server.handleMessage({
+        jsonrpc: "2.0",
+        id: `init-${ver}`,
+        method: "initialize",
+        params: { protocolVersion: ver },
+      });
+      expect((init?.result as { protocolVersion?: string } | undefined)?.protocolVersion).toBe(ver);
+    }
+    const fallbackInit = await server.handleMessage({
+      jsonrpc: "2.0",
+      id: "init-unknown",
+      method: "initialize",
+      params: { protocolVersion: "2099-01-01" },
+    });
+    expect(
+      (fallbackInit?.result as { protocolVersion?: string } | undefined)?.protocolVersion,
+    ).toBe(MCP_LATEST_PROTOCOL_VERSION);
+
+    // Ping & unknown method
+    expect(await server.handleMessage({ jsonrpc: "2.0", id: 2, method: "ping" })).toEqual({
+      jsonrpc: "2.0",
+      id: 2,
+      result: {},
+    });
+    const notFound = await server.handleMessage({ jsonrpc: "2.0", id: 3, method: "unknown/x" });
+    expect(notFound?.error?.code).toBe(JSONRPC_METHOD_NOT_FOUND);
+
+    // Policy & RBAC enforced on BOTH tools/list and tools/call
+    const memberList = await server.handleMessage(
+      { jsonrpc: "2.0", id: 4, method: "tools/list" },
+      { userRole: "member" },
+    );
+    expect(
+      ((memberList?.result as { tools?: { name: string }[] } | undefined)?.tools ?? []).map(
+        (t) => t.name,
+      ),
+    ).toEqual(["echo"]);
+
+    const memberAdminCall = await server.handleMessage(
+      { jsonrpc: "2.0", id: 5, method: "tools/call", params: { name: "secret_admin" } },
+      { userRole: "member" },
+    );
+    expect(memberAdminCall?.error?.code).toBe(JSONRPC_INVALID_PARAMS);
+
+    const adminCall = await server.handleMessage(
+      { jsonrpc: "2.0", id: 6, method: "tools/call", params: { name: "secret_admin" } },
+      { userRole: "admin" },
+    );
+    expect(adminCall?.result).toEqual({ content: [{ type: "text", text: "ok" }] });
+
+    // Non-object arguments rejected
+    const badArgs = await server.handleMessage({
+      jsonrpc: "2.0",
+      id: 7,
+      method: "tools/call",
+      params: { name: "echo", arguments: ["bad"] },
+    });
+    expect(badArgs?.error?.code).toBe(JSONRPC_INVALID_PARAMS);
+  });
+
+  test("enforces timeout, AbortSignal, concurrency limit, session-isolated cancel, and quiesce/drain", async () => {
+    let abortedCount = 0;
+    const registry = createFakeMcpRegistry([
+      {
+        name: "slow",
+        description: "Waits until delay or abort",
+        pluginId: "test-plugin",
+        inputJsonSchema: { type: "object", properties: { ms: { type: "number" } } },
+        execute: async (args, ctx) => {
+          const ms = Number(args.ms ?? 2_000);
+          return new Promise<string>((resolve, reject) => {
+            const timer = setTimeout(() => resolve("finished"), ms);
+            ctx?.signal?.addEventListener(
+              "abort",
+              () => {
+                clearTimeout(timer);
+                abortedCount++;
+                reject(new Error("aborted"));
+              },
+              { once: true },
+            );
+          });
+        },
+      },
+      {
+        name: "thrower",
+        description: "Throws an error",
+        pluginId: "test-plugin",
+        inputJsonSchema: { type: "object", properties: {} },
+        execute: async () => {
+          throw new Error("boom");
+        },
+      },
+    ]);
+
+    const server = new McpProtocolServer({ mcp: registry, maxConcurrentCalls: 2 });
+
+    // Tool runtime failure becomes MCP isError: true result
+    const errRes = await server.handleMessage({
+      jsonrpc: "2.0",
+      id: "err",
+      method: "tools/call",
+      params: { name: "thrower", arguments: {} },
+    });
+    expect((errRes?.result as { isError?: boolean } | undefined)?.isError).toBe(true);
+
+    // Timeout
+    const timeoutRes = await server.handleMessage(
+      {
+        jsonrpc: "2.0",
+        id: "t1",
+        method: "tools/call",
+        params: { name: "slow", arguments: { ms: 5_000 } },
+      },
+      { timeoutMs: 120 },
+    );
+    expect(timeoutRes?.error?.code).toBe(JSONRPC_SERVER_ERROR);
+    expect(timeoutRes?.error?.message).toContain("timed out");
+
+    // Session-isolated notifications/cancelled: session A and session B both use id: 1
+    const callA = server.handleMessage(
+      {
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: { name: "slow", arguments: { ms: 250 } },
+      },
+      { sessionId: "session-A" },
+    );
+    const callB = server.handleMessage(
+      {
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: { name: "slow", arguments: { ms: 180 } },
+      },
+      { sessionId: "session-B" },
+    );
+
+    // Concurrency limit hit (maxConcurrentCalls=2)
+    await new Promise((r) => setTimeout(r, 20));
+    const overflow = await server.handleMessage(
+      {
+        jsonrpc: "2.0",
+        id: 99,
+        method: "tools/call",
+        params: { name: "slow", arguments: { ms: 50 } },
+      },
+      { sessionId: "session-C" },
+    );
+    expect(overflow?.error?.code).toBe(JSONRPC_SERVER_ERROR);
+    expect(overflow?.error?.message).toContain("Too many concurrent");
+
+    // Cancel ONLY session-A id:1
+    await server.handleMessage(
+      { jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: 1 } },
+      { sessionId: "session-A" },
+    );
+    const [resA, resB] = await Promise.all([callA, callB]);
+    expect(resA?.error?.code).toBe(JSONRPC_SERVER_ERROR);
+    expect(resA?.error?.message).toContain("cancelled");
+    expect(resB?.result).toEqual({ content: [{ type: "text", text: "finished" }] });
+    expect(abortedCount).toBeGreaterThanOrEqual(2);
+
+    // Quiesce rejects new calls, drain cancels active calls
+    const active = server.handleMessage({
+      jsonrpc: "2.0",
+      id: "drain-1",
+      method: "tools/call",
+      params: { name: "slow", arguments: { ms: 5_000 } },
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    server.quiesce();
+    const rejected = await server.handleMessage({
+      jsonrpc: "2.0",
+      id: "after-quiesce",
+      method: "tools/call",
+      params: { name: "slow", arguments: { ms: 10 } },
+    });
+    expect(rejected?.error?.code).toBe(JSONRPC_SERVER_ERROR);
+    await server.drain(60);
+    const drainedRes = await active;
+    expect(drainedRes?.error?.code).toBe(JSONRPC_SERVER_ERROR);
+    expect(server.activeCallCount).toBe(0);
+  });
+});
+
+describe("serveMcpStdio concurrent NDJSON transport", () => {
+  test("cancels in-flight request via live notifications/cancelled and survives oversized frames", async () => {
+    const registry = createFakeMcpRegistry([
+      {
+        name: "wait",
+        description: "Wait tool",
+        pluginId: "test-plugin",
+        inputJsonSchema: { type: "object", properties: { ms: { type: "number" } } },
+        execute: async (args, ctx) =>
+          new Promise<string>((resolve, reject) => {
+            const t = setTimeout(() => resolve("done"), Number(args.ms ?? 2_000));
+            ctx?.signal?.addEventListener(
+              "abort",
+              () => {
+                clearTimeout(t);
+                reject(new Error("aborted"));
+              },
+              { once: true },
+            );
+          }),
+      },
+    ]);
+    const server = new McpProtocolServer({ mcp: registry });
+
+    const encoder = new TextEncoder();
+    let pushChunk!: (s: string) => void;
+    let closeInput!: () => void;
+    const input = new ReadableStream<Uint8Array>({
+      start(controller) {
+        pushChunk = (s) => controller.enqueue(encoder.encode(s));
+        closeInput = () => controller.close();
+      },
+    });
+
+    const outputs: Record<string, unknown>[] = [];
+    const loop = serveMcpStdio(server, input, (line) => {
+      outputs.push(JSON.parse(line) as Record<string, unknown>);
+    });
+
+    pushChunk(
+      `${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "wait", arguments: { ms: 5_000 } } })}\n`,
+    );
+    await new Promise((r) => setTimeout(r, 30));
+    pushChunk(
+      `${JSON.stringify({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: 1 } })}\n`,
+    );
+
+    // Send oversized line (> 16 MiB) followed by valid ping
+    pushChunk(`${"x".repeat(MAX_STDIO_LINE_BYTES + 128)}\n`);
+    pushChunk(`${JSON.stringify({ jsonrpc: "2.0", id: 2, method: "ping" })}\n`);
+    closeInput();
+
+    await loop;
+    const byId = new Map(outputs.map((o) => [String(o.id), o]));
+    expect((byId.get("1")?.error as { code?: number })?.code).toBe(JSONRPC_SERVER_ERROR);
+    expect((byId.get("null")?.error as { code?: number })?.code).toBe(JSONRPC_PARSE_ERROR);
+    expect(byId.get("2")?.result).toEqual({});
+  });
+});

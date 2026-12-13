@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import diagramsPlugin from "@agentx/plugin-diagrams";
 import exampleNotesPlugin from "@agentx/plugin-example-notes";
+import { createMcpBridgePlugin } from "@agentx/plugin-mcp-bridge";
 import metricsPlugin from "@agentx/plugin-metrics";
 import notificationsPlugin from "@agentx/plugin-notifications";
 import roadmapPlugin from "@agentx/plugin-roadmap";
@@ -16,7 +17,14 @@ import type { PluginDefinition } from "@agentx/plugin-sdk";
 import terminalPlugin from "@agentx/plugin-terminal";
 import workspaceFilesPlugin from "@agentx/plugin-workspace-files";
 
-export function getBuiltinPlugins(): PluginDefinition<unknown>[] {
+export interface BuiltinPluginsOptions {
+  dbPath?: string;
+  dataDir?: string;
+}
+
+export function getBuiltinPlugins(
+  options: BuiltinPluginsOptions = {},
+): PluginDefinition<unknown>[] {
   return [
     fakeRuntimePlugin as PluginDefinition<unknown>,
     claudeRuntimePlugin as PluginDefinition<unknown>,
@@ -29,6 +37,10 @@ export function getBuiltinPlugins(): PluginDefinition<unknown>[] {
     metricsPlugin as PluginDefinition<unknown>,
     notificationsPlugin as PluginDefinition<unknown>,
     diagramsPlugin as PluginDefinition<unknown>,
+    createMcpBridgePlugin({
+      dbPath: options.dbPath,
+      dataDir: options.dataDir,
+    }) as PluginDefinition<unknown>,
     workspaceFilesPlugin as PluginDefinition<unknown>,
     terminalPlugin as PluginDefinition<unknown>,
   ];

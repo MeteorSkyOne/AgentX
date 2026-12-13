@@ -13,6 +13,7 @@
     "@agentx/kernel": "workspace:*",
     "@agentx/plugin-diagrams": "workspace:*",
     "@agentx/plugin-example-notes": "workspace:*",
+    "@agentx/plugin-mcp-bridge": "workspace:*",
     "@agentx/plugin-metrics": "workspace:*",
     "@agentx/plugin-notifications": "workspace:*",
     "@agentx/plugin-roadmap": "workspace:*",

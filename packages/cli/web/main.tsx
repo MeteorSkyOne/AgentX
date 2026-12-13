@@ -1,5 +1,6 @@
 import { registerDiagramsWebPlugin } from "@agentx/plugin-diagrams/web";
 import { registerExampleNotesWebPlugin } from "@agentx/plugin-example-notes/web";
+import { registerMcpBridgeWebPlugin } from "@agentx/plugin-mcp-bridge/web";
 import { registerMetricsWebPlugin } from "@agentx/plugin-metrics/web";
 import { registerNotificationsWebPlugin } from "@agentx/plugin-notifications/web";
 import { registerRoadmapWebPlugin } from "@agentx/plugin-roadmap/web";
@@ -16,6 +17,7 @@ if (el) {
     registerMetricsWebPlugin,
     registerNotificationsWebPlugin,
     registerDiagramsWebPlugin,
+    registerMcpBridgeWebPlugin,
     registerWorkspaceFilesWebPlugin,
     registerTerminalWebPlugin,
     registerExampleNotesWebPlugin,
