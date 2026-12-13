@@ -173,12 +173,18 @@ function inspectClassNode(
   state: ScanState,
   visited: Set<string>,
 ): StaticModuleIdResult {
+  if (ts.canHaveDecorators(cls) && ts.getDecorators(cls)?.length) {
+    return { kind: "dynamic" };
+  }
   if (cls.heritageClauses?.some((c) => c.token === ts.SyntaxKind.ExtendsKeyword)) {
     return { kind: "dynamic" };
   }
   let manifestResult: StaticModuleIdResult | null = null;
   let defaultResult: StaticModuleIdResult | null = null;
   for (const member of cls.members) {
+    if (ts.canHaveDecorators(member) && ts.getDecorators(member)?.length) {
+      return { kind: "dynamic" };
+    }
     if (ts.isClassStaticBlockDeclaration(member)) return { kind: "dynamic" };
     if (!hasModifier(member, ts.SyntaxKind.StaticKeyword)) continue;
     if (member.name && ts.isComputedPropertyName(member.name)) return { kind: "dynamic" };

@@ -95,17 +95,33 @@ export function isPureStaticInitializer(expr: ts.Expression): boolean {
   return false;
 }
 
+function isStrictIdentityOperator(kind: ts.SyntaxKind): boolean {
+  return (
+    kind === ts.SyntaxKind.EqualsEqualsEqualsToken ||
+    kind === ts.SyntaxKind.ExclamationEqualsEqualsToken
+  );
+}
+
 function isComparisonOperator(kind: ts.SyntaxKind): boolean {
   return (
+    isStrictIdentityOperator(kind) ||
     kind === ts.SyntaxKind.EqualsEqualsToken ||
-    kind === ts.SyntaxKind.EqualsEqualsEqualsToken ||
     kind === ts.SyntaxKind.ExclamationEqualsToken ||
-    kind === ts.SyntaxKind.ExclamationEqualsEqualsToken ||
     kind === ts.SyntaxKind.LessThanToken ||
     kind === ts.SyntaxKind.LessThanEqualsToken ||
     kind === ts.SyntaxKind.GreaterThanToken ||
     kind === ts.SyntaxKind.GreaterThanEqualsToken
   );
+}
+
+function isFreshObjectLiteral(expr: ts.Expression): boolean {
+  const e = unwrapExpr(expr);
+  if (!ts.isObjectLiteralExpression(e)) return false;
+  return e.properties.every((prop) => {
+    if (ts.isGetAccessorDeclaration(prop) || ts.isSetAccessorDeclaration(prop)) return false;
+    if (prop.name && getPropertyNameText(prop.name) === "__proto__") return false;
+    return true;
+  });
 }
 
 export function collectBindingNames(name: ts.BindingName, out: Set<string>): void {
@@ -115,15 +131,6 @@ export function collectBindingNames(name: ts.BindingName, out: Set<string>): voi
   }
   for (const el of name.elements) {
     if (ts.isBindingElement(el)) collectBindingNames(el.name, out);
-  }
-}
-
-function visitBindingInitializers(name: ts.BindingName, visit: (node: ts.Node) => void): void {
-  if (ts.isIdentifier(name)) return;
-  for (const el of name.elements) {
-    if (!ts.isBindingElement(el)) continue;
-    if (el.initializer) visit(el.initializer);
-    visitBindingInitializers(el.name, visit);
   }
 }
 
@@ -162,8 +169,7 @@ function collectNonFunctionFrame(node: ts.Node): ScopeFrame | null {
             isConst &&
             ts.isIdentifier(decl.name) &&
             decl.initializer &&
-            ts.isObjectLiteralExpression(unwrapExpr(decl.initializer)) &&
-            isPureStaticInitializer(decl.initializer)
+            isFreshObjectLiteral(decl.initializer)
           ) {
             frame.freshLocalObjects.add(decl.name.text);
           }
@@ -217,20 +223,27 @@ export function walkWithLexicalScopes(
       const stop = onNode(node, lookup);
       if (!stop) {
         const paramFrame = makeFrame();
-        scopes.push(paramFrame);
-        for (const param of node.parameters) {
-          if (param.initializer) visit(param.initializer);
-          visitBindingInitializers(param.name, visit);
-          collectBindingNames(param.name, paramFrame.names);
-        }
-        if ("body" in node && node.body) {
-          const bodyVarFrame = makeFrame();
-          collectHoistedVars(node.body, bodyVarFrame.names);
-          if (bodyVarFrame.names.size > 0) scopes.push(bodyVarFrame);
-          visit(node.body);
-          if (bodyVarFrame.names.size > 0) scopes.pop();
-        }
-        scopes.pop();
+        const paramSet = new Set<ts.Node>(node.parameters);
+        const bodyNode = "body" in node ? node.body : undefined;
+        ts.forEachChild(node, (child) => {
+          if (paramSet.has(child)) {
+            const param = child as ts.ParameterDeclaration;
+            scopes.push(paramFrame);
+            ts.forEachChild(param, visit);
+            collectBindingNames(param.name, paramFrame.names);
+            scopes.pop();
+          } else if (bodyNode && child === bodyNode) {
+            const bodyVarFrame = makeFrame();
+            collectHoistedVars(bodyNode, bodyVarFrame.names);
+            scopes.push(paramFrame);
+            if (bodyVarFrame.names.size > 0) scopes.push(bodyVarFrame);
+            visit(bodyNode);
+            if (bodyVarFrame.names.size > 0) scopes.pop();
+            scopes.pop();
+          } else {
+            visit(child);
+          }
+        });
       }
       if (fnNameFrame) scopes.pop();
       return;
@@ -318,12 +331,18 @@ export function isPureReadOnlyReference(
   }
   const parent = cur.parent;
   if (!parent) return false;
+
+  if (props.length === 0) {
+    return (
+      ts.isTypeOfExpression(parent) ||
+      (ts.isBinaryExpression(parent) && isStrictIdentityOperator(parent.operatorToken.kind))
+    );
+  }
   const isReadOnlyConsumer =
     ts.isTypeOfExpression(parent) ||
     (ts.isBinaryExpression(parent) && isComparisonOperator(parent.operatorToken.kind));
   if (!isReadOnlyConsumer) return false;
 
-  if (props.length === 0) return true;
   if (bindingRole === "plugin" && props.length === 2) {
     return props[0] === "manifest" && props[1] === "id";
   }
