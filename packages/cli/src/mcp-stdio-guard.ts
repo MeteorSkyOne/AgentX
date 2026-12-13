@@ -99,10 +99,11 @@ async function writeAllNonBlockingAsync(
   signal: AbortSignal | undefined,
   isClosed: () => boolean,
   onBrokenPipe?: () => void,
+  onProgress?: (bytesWritten: number) => void,
 ): Promise<void> {
   const buf = Buffer.from(text, "utf8");
   let offset = 0;
-  let backoffMs = 2;
+  let backoffMs = 1;
 
   while (offset < buf.length) {
     if (signal?.aborted || isClosed()) return;
@@ -110,7 +111,8 @@ async function writeAllNonBlockingAsync(
       const written = writeSync(fd, buf, offset, buf.length - offset);
       if (written <= 0) break;
       offset += written;
-      backoffMs = 2;
+      backoffMs = 1;
+      onProgress?.(written);
     } catch (err) {
       const code = (err as NodeJS.ErrnoException).code;
       if (code === "EINTR") continue;
@@ -127,10 +129,18 @@ async function writeAllNonBlockingAsync(
   }
 }
 
-async function writeProcessStdoutAsync(text: string, signal?: AbortSignal): Promise<void> {
+async function writeProcessStdoutAsync(
+  text: string,
+  signal?: AbortSignal,
+  onProgress?: (bytesWritten: number) => void,
+): Promise<void> {
   if (signal?.aborted) return;
+  const byteLength = Buffer.byteLength(text, "utf8");
   const ok = process.stdout.write(text);
-  if (ok || signal?.aborted) return;
+  if (ok || signal?.aborted) {
+    if (!signal?.aborted) onProgress?.(byteLength);
+    return;
+  }
   await new Promise<void>((resolve) => {
     const cleanup = () => {
       process.stdout.off("drain", onDone);
@@ -140,6 +150,7 @@ async function writeProcessStdoutAsync(text: string, signal?: AbortSignal): Prom
     };
     const onDone = () => {
       cleanup();
+      if (!signal?.aborted) onProgress?.(byteLength);
       resolve();
     };
     process.stdout.once("drain", onDone);
@@ -154,7 +165,11 @@ export interface IsolatedProtocolStdoutOptions {
 }
 
 export interface IsolatedProtocolStdout {
-  writeOut: (text: string, signal?: AbortSignal) => Promise<void>;
+  writeOut: (
+    text: string,
+    signal?: AbortSignal,
+    onProgress?: (bytesWritten: number) => void,
+  ) => Promise<void>;
   /** Closes the private protocol fd WITHOUT restoring fd 1 (for standalone CLI process exit). */
   close: () => void;
   /** Restores fd 1 and original fd flags, then closes private resources (for embedded calls). */
@@ -172,7 +187,7 @@ export function acquireIsolatedProtocolStdout(
 ): IsolatedProtocolStdout {
   if (process.platform === "win32") {
     return {
-      writeOut: (s, signal) => writeProcessStdoutAsync(s, signal),
+      writeOut: (s, signal, onProgress) => writeProcessStdoutAsync(s, signal, onProgress),
       close: () => {},
       restore: () => {},
     };
@@ -247,9 +262,16 @@ export function acquireIsolatedProtocolStdout(
     };
 
     return {
-      writeOut: (text, signal) => {
+      writeOut: (text, signal, onProgress) => {
         if (closed) return Promise.resolve();
-        return writeAllNonBlockingAsync(protoFd, text, signal, () => closed, options.onBrokenPipe);
+        return writeAllNonBlockingAsync(
+          protoFd,
+          text,
+          signal,
+          () => closed,
+          options.onBrokenPipe,
+          onProgress,
+        );
       },
       close: () => {
         if (closed) return;
@@ -273,7 +295,7 @@ export function acquireIsolatedProtocolStdout(
     };
   } catch {
     return {
-      writeOut: (s, signal) => writeProcessStdoutAsync(s, signal),
+      writeOut: (s, signal, onProgress) => writeProcessStdoutAsync(s, signal, onProgress),
       close: () => {},
       restore: () => {},
     };

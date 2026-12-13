@@ -2329,4 +2329,290 @@ print(json.dumps(results))
       if (existsSync(dir)) rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("R6 P1 & P2 #1: real POSIX pipe bounds backpressure executions, drains slow early-EOF multi-frame streams intact on 4KiB pipes, and exits non-zero on mid-frame stall truncation", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "agentx-mcp-r6-flow-"));
+    const dataDir = join(dir, "data");
+    const pluginsDir = join(dataDir, "plugins");
+    const bigPluginDir = join(pluginsDir, "big-echo");
+    const dbPath = join(dataDir, "agentx.db");
+    const wsDir = join(dir, "ws");
+    const callsLog = join(dir, "calls.log");
+    mkdirSync(join(dataDir, "attachments"), { recursive: true });
+    mkdirSync(join(dataDir, "empty-plugins"), { recursive: true });
+    mkdirSync(bigPluginDir, { recursive: true });
+    mkdirSync(wsDir, { recursive: true });
+
+    // Local declarative MCP plugin returning 512KiB per call to test real RSS/execution backpressure
+    writeFileSync(
+      join(bigPluginDir, "plugin.json"),
+      JSON.stringify({ id: "big-echo", contributes: { mcpTools: ["big_payload"] } }),
+    );
+    writeFileSync(
+      join(bigPluginDir, "index.mjs"),
+      `import { appendFileSync } from "node:fs";
+const CHUNK = "B".repeat(512 * 1024);
+export default {
+  manifest: {
+    id: "big-echo",
+    name: "Big Echo",
+    version: "1.0.0",
+    engineVersion: "^2.0.0",
+    mode: "in-process",
+    inject: { required: ["mcp"], optional: [] },
+    provides: [],
+    permissions: ["mcp:register"],
+    contributes: { mcpTools: ["big_payload"] },
+  },
+  async setup(ctx) {
+    await ctx.effect(() => ctx.service("mcp").register({
+      name: "big_payload",
+      description: "Returns 512KiB text",
+      pluginId: "big-echo",
+      inputJsonSchema: { type: "object", properties: {} },
+      execute: async () => {
+        appendFileSync(${JSON.stringify(callsLog)}, "x");
+        return CHUNK;
+      },
+    }));
+  },
+};
+`,
+    );
+
+    // Seed a real >106KB PNG attachment (>142KB base64 JSON-RPC response) for slow-reader & stall tests
+    const pngHeader = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    const pngBytes = Buffer.concat([pngHeader, Buffer.alloc(108_000, 0x43)]);
+    writeFileSync(join(dataDir, "attachments", "flow.png"), pngBytes);
+
+    const kernel = createKernel({ dbPath, setupToken: "setup-r6-flow" });
+    let thrId = "";
+    let orgId = "";
+    let projId = "";
+    const attId = newId(IdPrefix.attachment);
+    try {
+      await kernel.start();
+      const admin = await kernel.auth.setupAdmin({
+        setupToken: "setup-r6-flow",
+        username: "admin",
+        displayName: "Admin",
+        password: "password123",
+        orgName: "Org R6Flow",
+      });
+      orgId = admin.org.id;
+      const ws = kernel.chat.createWorkspace({
+        orgId,
+        name: "WS",
+        path: wsDir,
+        createdBy: admin.user.id,
+      });
+      const proj = kernel.chat.createProject({
+        orgId,
+        name: "Proj",
+        workspaceId: ws.id,
+        createdBy: admin.user.id,
+      });
+      projId = proj.id;
+      const ch = kernel.chat.createChannel({
+        orgId,
+        projectId: projId,
+        type: "forum",
+        name: "forum",
+      });
+      const thr = kernel.chat.createThread({
+        orgId,
+        projectId: projId,
+        channelId: ch.id,
+        title: "Flow Control Post",
+        createdBy: admin.user.id,
+      });
+      thrId = thr.id;
+      const msg = kernel.chat.createMessage({
+        orgId,
+        conversationType: "thread",
+        conversationId: thrId,
+        senderType: "user",
+        senderId: admin.user.id,
+        body: "Flow PNG",
+      });
+      kernel.db.sqlite
+        .query(
+          "INSERT INTO attachments (id, org_id, message_id, filename, content_type, kind, size_bytes, storage_path, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .run(
+          attId,
+          orgId,
+          msg.id,
+          "flow.png",
+          "image/png",
+          "image",
+          pngBytes.length,
+          "flow.png",
+          Date.now(),
+        );
+    } finally {
+      await kernel.shutdown();
+    }
+
+    try {
+      const bundledCliEntry = await getBundledCliEntry();
+      const driver = join(dir, "flow-driver.py");
+      writeFileSync(
+        driver,
+        `
+import base64, fcntl, json, os, select, subprocess, sys, time
+from pathlib import Path
+
+base_cmd = json.loads(sys.argv[1])
+db_path, data_dir, empty_plugins, org_id, proj_id, thr_id, att_id, calls_log, png_path = sys.argv[2:11]
+png = Path(png_path).read_bytes()
+results = {}
+
+# 1. Backpressure bound + resume: 48 x 512KiB calls while stdout is paused -> executions bounded, then all 48 drain intact
+Path(calls_log).write_bytes(b"")
+p1 = subprocess.Popen(
+    [*base_cmd, "--db", ":memory:", "--data-dir", data_dir],
+    stdin=subprocess.PIPE,
+    stdout=subprocess.PIPE,
+    stderr=subprocess.PIPE,
+)
+try:
+    p1.stdin.write(b'{"jsonrpc":"2.0","id":0,"method":"ping"}\\n')
+    p1.stdin.flush()
+    assert json.loads(p1.stdout.readline())["id"] == 0
+    for i in range(1, 49):
+        p1.stdin.write((json.dumps({"jsonrpc": "2.0", "id": i, "method": "tools/call", "params": {"name": "big_payload", "arguments": {}}}) + "\\n").encode())
+    p1.stdin.flush()
+    time.sleep(0.35)
+    executed_while_paused = Path(calls_log).stat().st_size
+    ids = set()
+    for _ in range(48):
+        msg = json.loads(p1.stdout.readline())
+        ids.add(msg["id"])
+        assert len(msg["result"]["content"][0]["text"]) == 512 * 1024
+    p1.stdin.close()
+    rc1 = p1.wait(timeout=4)
+    results["backpressure"] = {
+        "executedWhilePaused": executed_while_paused,
+        "drainedCount": len(ids),
+        "rc": rc1,
+    }
+finally:
+    if p1.poll() is None:
+        p1.kill()
+        p1.wait()
+
+# 2. Early EOF + continuous slow reading on 4KiB pipe -> ALL 12 frames (~1.7MB) complete with exit 0!
+p2 = subprocess.Popen(
+    [*base_cmd, "--db", db_path, "--data-dir", data_dir, "--plugins-dir", empty_plugins, "--org", org_id, "--project", proj_id],
+    stdin=subprocess.PIPE,
+    stdout=subprocess.PIPE,
+    stderr=subprocess.PIPE,
+)
+try:
+    fcntl.fcntl(p2.stdout, 1031, 4096)
+    req = {"jsonrpc": "2.0", "method": "tools/call", "params": {"name": "get_attachment", "arguments": {"post_id": thr_id, "attachment_id": att_id}}}
+    payload = b"".join((json.dumps(dict(req, id=i)) + "\\n").encode() for i in range(12))
+    p2.stdin.write(payload)
+    p2.stdin.flush()
+    p2.stdin.close()
+    buf = bytearray()
+    while buf.count(b"\\n") < 12:
+        chunk = os.read(p2.stdout.fileno(), 4096)
+        if not chunk:
+            break
+        buf.extend(chunk)
+        time.sleep(0.004)
+    valid = 0
+    for frame in buf.splitlines():
+        msg = json.loads(frame)
+        img = next(c["data"] for c in msg["result"]["content"] if c.get("type") == "image")
+        assert base64.b64decode(img) == png
+        valid += 1
+    rc2 = p2.wait(timeout=5)
+    results["slowEarlyEof"] = {"valid": valid, "rc": rc2}
+finally:
+    if p2.poll() is None:
+        p2.kill()
+        p2.wait()
+
+# 3. Early EOF + permanently stalled reader (NO SIGTERM) -> MUST report truncated frame & exit non-zero (1)!
+p3 = subprocess.Popen(
+    [*base_cmd, "--db", db_path, "--data-dir", data_dir, "--plugins-dir", empty_plugins, "--org", org_id, "--project", proj_id],
+    stdin=subprocess.PIPE,
+    stdout=subprocess.PIPE,
+    stderr=subprocess.PIPE,
+)
+try:
+    req = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "get_attachment", "arguments": {"post_id": thr_id, "attachment_id": att_id}}}
+    p3.stdin.write((json.dumps(req) + "\\n").encode())
+    p3.stdin.flush()
+    assert select.select([p3.stdout], [], [], 4)[0]
+    p3.stdin.close()
+    rc3 = p3.wait(timeout=5)
+    err3 = p3.stderr.read().decode("utf-8", "replace")
+    results["stallTruncated"] = {
+        "rc": rc3,
+        "hasTruncatedErr": "truncated JSON-RPC frame" in err3,
+        "hasStallErr": "stalled" in err3,
+    }
+finally:
+    if p3.poll() is None:
+        p3.kill()
+        p3.wait()
+
+print(json.dumps(results))
+`,
+      );
+
+      const py = Bun.spawn(
+        [
+          "python3",
+          "-u",
+          driver,
+          JSON.stringify([process.execPath, bundledCliEntry, "mcp"]),
+          dbPath,
+          dataDir,
+          join(dataDir, "empty-plugins"),
+          orgId,
+          projId,
+          thrId,
+          attId,
+          callsLog,
+          join(dataDir, "attachments", "flow.png"),
+        ],
+        { stdout: "pipe", stderr: "pipe" },
+      );
+      const [code, out, err] = await Promise.all([
+        py.exited,
+        new Response(py.stdout).text(),
+        new Response(py.stderr).text(),
+      ]);
+      expect(err).toBe("");
+      expect(code).toBe(0);
+
+      const res = JSON.parse(out) as {
+        backpressure: { executedWhilePaused: number; drainedCount: number; rc: number };
+        slowEarlyEof: { valid: number; rc: number };
+        stallTruncated: { rc: number; hasTruncatedErr: boolean; hasStallErr: boolean };
+      };
+
+      // While paused, at most maxInFlightRequests (8) executed — NOT all 48!
+      expect(res.backpressure.executedWhilePaused).toBeGreaterThan(0);
+      expect(res.backpressure.executedWhilePaused).toBeLessThanOrEqual(8);
+      expect(res.backpressure.drainedCount).toBe(48);
+      expect(res.backpressure.rc).toBe(0);
+
+      // Slow continuous reader on 4KiB pipe after early EOF completes all 12 frames cleanly
+      expect(res.slowEarlyEof.valid).toBe(12);
+      expect(res.slowEarlyEof.rc).toBe(0);
+
+      // Permanently stalled mid-frame write without SIGTERM reports truncation and exits 1
+      expect(res.stallTruncated.rc).toBe(1);
+      expect(res.stallTruncated.hasTruncatedErr).toBe(true);
+      expect(res.stallTruncated.hasStallErr).toBe(true);
+    } finally {
+      if (existsSync(dir)) rmSync(dir, { recursive: true, force: true });
+    }
+  }, 25_000);
 });

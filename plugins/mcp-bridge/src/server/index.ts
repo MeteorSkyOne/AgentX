@@ -19,7 +19,12 @@ export {
   type McpCallScope,
   McpProtocolServer,
 } from "./protocol.ts";
-export { MAX_STDIO_LINE_BYTES, type ServeMcpStdioOptions, serveMcpStdio } from "./stdio.ts";
+export {
+  MAX_STDIO_LINE_BYTES,
+  type ServeMcpStdioOptions,
+  type ServeMcpStdioResult,
+  serveMcpStdio,
+} from "./stdio.ts";
 export {
   buildTranscriptPost,
   renderTranscriptPage,

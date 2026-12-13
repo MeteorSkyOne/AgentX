@@ -647,4 +647,138 @@ describe("serveMcpStdio concurrent NDJSON transport", () => {
     expect(settled2).toBe("done");
     expect(Date.now() - t2).toBeLessThan(600);
   });
+
+  test("R6 P1 & P2 #1: bounds pending output bytes/in-flight requests under backpressure, supports progress-aware drain, and reports truncated frames", async () => {
+    const encoder = new TextEncoder();
+
+    // 1. Bounded output queue + backpressure admission + queued cancellation + ordered resume
+    let executed = 0;
+    const payloadText = "A".repeat(64 * 1024);
+    const bigTool: McpToolRegistration = {
+      name: "big_echo",
+      pluginId: "test",
+      description: "Returns 64KiB text",
+      inputJsonSchema: { type: "object", properties: { seq: { type: "number" } } },
+      execute: async (args) => {
+        executed++;
+        return `${String(args.seq ?? 0)}:${payloadText}`;
+      },
+    };
+    const server = new McpProtocolServer({ mcp: createFakeMcpRegistry([bigTool]) });
+
+    let pushLine!: (obj: unknown) => void;
+    let closeInput!: () => void;
+    const input = new ReadableStream<Uint8Array>({
+      start(c) {
+        pushLine = (o) => c.enqueue(encoder.encode(`${JSON.stringify(o)}\n`));
+        closeInput = () => c.close();
+      },
+    });
+
+    let writePaused = true;
+    const wakeRef: { fn: (() => void) | null } = { fn: null };
+    const receivedFrames: Array<Record<string, unknown>> = [];
+    const loop = serveMcpStdio(
+      server,
+      input,
+      async (line, writeSignal) => {
+        while (writePaused && !writeSignal?.aborted) {
+          await new Promise<void>((resolve) => {
+            wakeRef.fn = resolve;
+            writeSignal?.addEventListener("abort", () => resolve(), { once: true });
+          });
+        }
+        if (writeSignal?.aborted) return;
+        receivedFrames.push(JSON.parse(line) as Record<string, unknown>);
+      },
+      {
+        maxPendingOutputBytes: 128 * 1024,
+        maxPendingOutputMessages: 4,
+        maxInFlightRequests: 4,
+        drainTimeoutMs: 2_000,
+      },
+    );
+
+    // Push 20 requests while writer is paused
+    for (let i = 1; i <= 20; i++) {
+      pushLine({
+        jsonrpc: "2.0",
+        id: i,
+        method: "tools/call",
+        params: { name: "big_echo", arguments: { seq: i } },
+      });
+    }
+    await Bun.sleep(60);
+    // Bounded admission: MUST NOT have executed all 20 requests while stdout is stalled!
+    expect(executed).toBeLessThanOrEqual(4);
+
+    // Cancel queued request #19 while still paused -> MUST never execute #19!
+    pushLine({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: 19 } });
+    await Bun.sleep(30);
+    expect(executed).toBeLessThanOrEqual(4);
+
+    // Resume writer -> all 20 frames (19 successes + 1 cancellation error) drain cleanly!
+    writePaused = false;
+    wakeRef.fn?.();
+    closeInput();
+    const res1 = await loop;
+    expect(res1).toEqual({ complete: true, truncatedFrame: false });
+    expect(executed).toBe(19);
+    expect(receivedFrames).toHaveLength(20);
+    const canceledFrame = receivedFrames.find((f) => f.id === 19);
+    expect((canceledFrame?.error as { code?: number } | undefined)?.code).toBe(-32000);
+    const okIds = receivedFrames
+      .filter((f) => f.result !== undefined)
+      .map((f) => f.id as number)
+      .sort((a, b) => a - b);
+    expect(okIds).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 20]);
+
+    // 2. Progress-aware drain: slow continuous writes exceed drainTimeoutMs wall-clock (100ms)
+    //    but keep reporting progress every 25ms -> MUST finish completely without truncation!
+    const slowInput = new ReadableStream<Uint8Array>({
+      start(c) {
+        c.enqueue(encoder.encode(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" })}\n`));
+        c.enqueue(encoder.encode(`${JSON.stringify({ jsonrpc: "2.0", id: 2, method: "ping" })}\n`));
+        c.close();
+      },
+    });
+    const slowOut: string[] = [];
+    const slowRes = await serveMcpStdio(
+      server,
+      slowInput,
+      async (line, writeSignal, onProgress) => {
+        for (let step = 0; step < 5; step++) {
+          if (writeSignal?.aborted) return;
+          await Bun.sleep(25);
+          onProgress?.(Math.ceil(line.length / 5));
+        }
+        if (!writeSignal?.aborted) slowOut.push(line);
+      },
+      { drainTimeoutMs: 100, maxDrainTimeoutMs: 3_000 },
+    );
+    expect(slowRes).toEqual({ complete: true, truncatedFrame: false });
+    expect(slowOut).toHaveLength(2);
+
+    // 3. Stalled mid-frame write (partial progress then stall past drainTimeoutMs) -> reports truncatedFrame: true!
+    const stallInput = new ReadableStream<Uint8Array>({
+      start(c) {
+        c.enqueue(encoder.encode(`${JSON.stringify({ jsonrpc: "2.0", id: 9, method: "ping" })}\n`));
+        c.close();
+      },
+    });
+    const stallRes = await serveMcpStdio(
+      server,
+      stallInput,
+      async (_line, writeSignal, onProgress) => {
+        // Write partial bytes, then hang until aborted by stall timer
+        onProgress?.(5);
+        await new Promise<void>((resolve) => {
+          writeSignal?.addEventListener("abort", () => resolve(), { once: true });
+        });
+      },
+      { drainTimeoutMs: 80, maxDrainTimeoutMs: 1_000 },
+    );
+    expect(stallRes.complete).toBe(false);
+    expect(stallRes.truncatedFrame).toBe(true);
+  });
 });

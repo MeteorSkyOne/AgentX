@@ -14,7 +14,11 @@ type OrgRole = "owner" | "admin" | "member";
 
 export interface McpCommandIO {
   input?: ReadableStream<Uint8Array>;
-  writeOut?: (text: string, signal?: AbortSignal) => void | Promise<void>;
+  writeOut?: (
+    text: string,
+    signal?: AbortSignal,
+    onProgress?: (bytesWritten: number) => void,
+  ) => void | Promise<void>;
   writeErr?: (text: string) => void;
   signal?: AbortSignal;
   /**
@@ -32,7 +36,11 @@ export async function runMcpCommand(args: string[], io: McpCommandIO = {}): Prom
   const isolatedStdout = io.writeOut
     ? null
     : acquireIsolatedProtocolStdout({ onBrokenPipe: () => controller.abort() });
-  const writeOut: (text: string, signal?: AbortSignal) => void | Promise<void> =
+  const writeOut: (
+    text: string,
+    signal?: AbortSignal,
+    onProgress?: (bytesWritten: number) => void,
+  ) => void | Promise<void> =
     io.writeOut ??
     isolatedStdout?.writeOut ??
     ((s: string) => {
@@ -225,15 +233,23 @@ export async function runMcpCommand(args: string[], io: McpCommandIO = {}): Prom
 
       // Use native Bun.stdin.stream() so pre-buffered piped stdin + immediate EOF never misses "end".
       const inputStream = io.input ?? Bun.stdin.stream();
-      await serveMcpStdio(
+      const stdioRes = await serveMcpStdio(
         bridge.protocol,
         inputStream,
-        (line, writeSignal) => writeOut(line, writeSignal),
+        (line, writeSignal, onProgress) => writeOut(line, writeSignal, onProgress),
         {
           resolveScope,
           signal: controller.signal,
         },
       );
+      if (!stdioRes.complete && !controller.signal.aborted) {
+        writeErr(
+          `[agentx-mcp:error] MCP stdio transport ended with incomplete output${
+            stdioRes.truncatedFrame ? " (truncated JSON-RPC frame)" : ""
+          }: ${stdioRes.reason ?? "unknown"}\n`,
+        );
+        return 1;
+      }
 
       return 0;
     } finally {
