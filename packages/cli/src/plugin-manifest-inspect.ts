@@ -1,7 +1,12 @@
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { type PluginManifest, PluginManifestSchema } from "@agentx/plugin-sdk";
 import { PLUGIN_ID_RE } from "./plugin-installer-stage.ts";
+
+export {
+  extractStaticModuleManifestId,
+  type StaticModuleIdResult,
+} from "./plugin-static-scan.ts";
 
 export type ManifestFileInspection =
   | { state: "missing" }
@@ -14,13 +19,7 @@ export type DeclarationFileInspection =
   | { state: "hint"; id: string; mcpTools: string[]; serverEntry?: string }
   | { state: "corrupt"; reason: string };
 
-export type StaticModuleIdResult =
-  | { kind: "not-plugin" }
-  | { kind: "id"; id: string }
-  | { kind: "dynamic" };
-
 const ALLOWED_HINT_KEYS = new Set(["id", "name", "version", "description", "contributes", "entry"]);
-const MAX_STATIC_SCAN_BYTES = 2 * 1024 * 1024;
 
 export function inspectManifestJson(filePath: string): ManifestFileInspection {
   if (!existsSync(filePath)) return { state: "missing" };
@@ -247,173 +246,4 @@ export function findManifestMismatch(
     return `Plugin manifest entry.server mismatch between declared manifest and ${sourceLabel} for "${declared.id}"`;
   }
   return null;
-}
-
-function stripJsComments(source: string): string {
-  let out = "";
-  let i = 0;
-  const len = source.length;
-  while (i < len) {
-    const ch = source[i];
-    const next = source[i + 1];
-    if (ch === "'" || ch === '"' || ch === "`") {
-      const quote = ch;
-      out += ch;
-      i++;
-      while (i < len) {
-        const c = source[i];
-        out += c;
-        if (c === "\\" && i + 1 < len) {
-          out += source[i + 1];
-          i += 2;
-          continue;
-        }
-        i++;
-        if (c === quote) break;
-      }
-      continue;
-    }
-    if (ch === "/" && next === "/") {
-      i += 2;
-      while (i < len && source[i] !== "\n") i++;
-      out += " ";
-      continue;
-    }
-    if (ch === "/" && next === "*") {
-      i += 2;
-      while (i + 1 < len && !(source[i] === "*" && source[i + 1] === "/")) i++;
-      i += 2;
-      out += " ";
-      continue;
-    }
-    out += ch;
-    i++;
-  }
-  return out;
-}
-
-function readStaticStringAt(source: string, start: number): { value: string; end: number } | null {
-  const quote = source[start];
-  if (quote !== '"' && quote !== "'" && quote !== "`") return null;
-  let value = "";
-  let i = start + 1;
-  while (i < source.length) {
-    const ch = source[i];
-    if (ch === "\\" && i + 1 < source.length) {
-      value += source[i + 1];
-      i += 2;
-      continue;
-    }
-    if (quote === "`" && ch === "$" && source[i + 1] === "{") return null;
-    if (ch === quote) return { value, end: i + 1 };
-    value += ch;
-    i++;
-  }
-  return null;
-}
-
-function extractTopLevelIdFromObjectLiteral(source: string, openBraceIdx: number): string | null {
-  let depth = 0;
-  let i = openBraceIdx;
-  const len = source.length;
-
-  while (i < len) {
-    const ch = source[i];
-    if (ch === "'" || ch === '"' || ch === "`") {
-      const str = readStaticStringAt(source, i);
-      if (!str) return null;
-      if (depth === 1 && str.value === "id") {
-        let j = str.end;
-        while (j < len && /\s/.test(source[j] ?? "")) j++;
-        if (source[j] === ":") {
-          j++;
-          while (j < len && /\s/.test(source[j] ?? "")) j++;
-          const val = readStaticStringAt(source, j);
-          if (val && PLUGIN_ID_RE.test(val.value)) return val.value;
-          return null;
-        }
-      }
-      i = str.end;
-      continue;
-    }
-    if (ch === "{") {
-      depth++;
-      i++;
-      continue;
-    }
-    if (ch === "}") {
-      depth--;
-      if (depth === 0) break;
-      i++;
-      continue;
-    }
-    if (depth === 1 && ch === "i" && source[i + 1] === "d") {
-      const prev = source[i - 1] ?? "";
-      const next = source[i + 2] ?? "";
-      if (!/[A-Za-z0-9_$]/.test(prev) && !/[A-Za-z0-9_$]/.test(next)) {
-        let j = i + 2;
-        while (j < len && /\s/.test(source[j] ?? "")) j++;
-        if (source[j] === ":") {
-          j++;
-          while (j < len && /\s/.test(source[j] ?? "")) j++;
-          const val = readStaticStringAt(source, j);
-          if (val && PLUGIN_ID_RE.test(val.value)) return val.value;
-          return null;
-        }
-      }
-    }
-    i++;
-  }
-  return null;
-}
-
-/**
- * Statically extracts `manifest.id` from a JS/TS plugin entrypoint WITHOUT executing any code.
- */
-export function extractStaticModuleManifestId(entryPath: string): StaticModuleIdResult {
-  try {
-    const st = statSync(entryPath);
-    if (!st.isFile() || st.size > MAX_STATIC_SCAN_BYTES) return { kind: "dynamic" };
-  } catch {
-    return { kind: "not-plugin" };
-  }
-
-  let source: string;
-  try {
-    source = stripJsComments(readFileSync(entryPath, "utf8"));
-  } catch {
-    return { kind: "dynamic" };
-  }
-
-  if (!/\bexport\s+default\b/.test(source)) {
-    return { kind: "not-plugin" };
-  }
-
-  const foundIds = new Set<string>();
-  const inlineRe = /\bmanifest\b\s*[:=]\s*\{/g;
-  for (const match of source.matchAll(inlineRe)) {
-    const openIdx = (match.index ?? 0) + match[0].length - 1;
-    const id = extractTopLevelIdFromObjectLiteral(source, openIdx);
-    if (id) foundIds.add(id);
-  }
-
-  if (foundIds.size === 0) {
-    const refRe = /\bmanifest\b\s*:\s*([A-Za-z_$][A-Za-z0-9_$]*)\b/g;
-    for (const match of source.matchAll(refRe)) {
-      const varName = match[1];
-      if (!varName) continue;
-      const declRe = new RegExp(`\\b(?:const|let|var)\\s+${varName}\\s*(?::[^=]+)?=\\s*\\{`, "g");
-      for (const decl of source.matchAll(declRe)) {
-        const openIdx = (decl.index ?? 0) + decl[0].length - 1;
-        const id = extractTopLevelIdFromObjectLiteral(source, openIdx);
-        if (id) foundIds.add(id);
-      }
-    }
-  }
-
-  if (foundIds.size === 1) {
-    const [only] = foundIds;
-    if (only) return { kind: "id", id: only };
-  }
-  return { kind: "dynamic" };
 }

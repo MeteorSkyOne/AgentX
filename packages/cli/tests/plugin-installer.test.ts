@@ -2015,4 +2015,119 @@ export default {
       rmSync(dir, { recursive: true, force: true });
     }
   }, 45_000);
+
+  test("R5 P1 #1: static identity scanner catches all export forms, concat/spread/decoy without executing code, and ignores non-plugin helper files", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "agentx-cli-r5-static-"));
+    try {
+      const m = {
+        id: "probe",
+        name: "Probe",
+        version: "1.0.0",
+        engineVersion: "^2.0.0",
+        mode: "in-process",
+        provides: [] as string[],
+        inject: { required: ["mcp"], optional: [] as string[] },
+        permissions: ["mcp:register"],
+        contributes: { mcpTools: ["demo"] },
+      };
+
+      const modes = [
+        "inline",
+        "named",
+        "common",
+        "reexport",
+        "concat",
+        "spread",
+        "decoy",
+        "helper",
+        "dir-named",
+        "dir-concat",
+      ] as const;
+
+      for (const mode of modes) {
+        const sub = join(dir, mode);
+        const dataDir = join(sub, "data");
+        const dbPath = join(dataDir, "agentx.db");
+        const pluginsDir = join(dataDir, "plugins");
+        const src = join(sub, "src");
+        const mark = join(sub, "mark");
+        mkdirSync(pluginsDir, { recursive: true });
+        mkdirSync(src, { recursive: true });
+
+        const baseCode = `import { writeFileSync as w } from "node:fs";
+export default {
+  manifest: ${JSON.stringify(m)},
+  setup() { w(${JSON.stringify(mark)}, "ran"); }
+};\n`;
+        writeFileSync(join(src, "plugin.json"), JSON.stringify(m));
+        writeFileSync(join(src, "index.js"), baseCode);
+
+        const kind = mode.replace(/^dir-/, "");
+        let existing = baseCode;
+        if (kind === "named") {
+          existing = `${baseCode.replace("export default", "const plugin =")}\nexport { plugin as default };\n`;
+        } else if (kind === "common") {
+          existing = baseCode
+            .replace(
+              'import { writeFileSync as w } from "node:fs";',
+              'const { writeFileSync: w } = require("node:fs");',
+            )
+            .replace("export default", "module.exports =");
+        } else if (kind === "reexport") {
+          writeFileSync(join(sub, "actual.js"), baseCode);
+          existing = 'export { default } from "../../actual.js";\n';
+        } else if (kind === "concat") {
+          existing = baseCode.replace('"id":"probe"', '"id":"pro" + "be"');
+        } else if (kind === "spread") {
+          existing = baseCode.replace('"id":"probe"', 'id:"other", ...{ id: "probe" }');
+        } else if (kind === "decoy") {
+          existing = `import { writeFileSync as w } from "node:fs";
+const example = \`manifest: { id: "other" }\`;
+const cfg = ${JSON.stringify(m)};
+export default { manifest: cfg, setup() { w(${JSON.stringify(mark)}, "ran"); } };\n`;
+        } else if (kind === "helper") {
+          existing = "export default function helper() { return 123; }\n";
+        }
+
+        if (mode.startsWith("dir-")) {
+          mkdirSync(join(pluginsDir, "work"), { recursive: true });
+          writeFileSync(join(pluginsDir, "work/index.js"), existing);
+        } else {
+          writeFileSync(join(pluginsDir, "work.js"), existing);
+        }
+
+        const cliEntry = resolve(import.meta.dir, "../src/index.ts");
+        const proc = Bun.spawn(
+          [process.execPath, cliEntry, "plugin", "install", src, "--data-dir", dataDir],
+          { stdout: "pipe", stderr: "pipe" },
+        );
+        const [rc] = await Promise.all([
+          proc.exited,
+          new Response(proc.stdout).text(),
+          new Response(proc.stderr).text(),
+        ]);
+
+        // Zero execution of existing plugin during install
+        expect(existsSync(mark)).toBe(false);
+
+        if (mode === "helper") {
+          expect(rc).toBe(0);
+          expect(existsSync(join(pluginsDir, "probe"))).toBe(true);
+        } else {
+          expect(rc).toBe(1);
+          expect(existsSync(join(pluginsDir, "probe"))).toBe(false);
+        }
+
+        // Host must start cleanly after install (or rejected install)
+        const k = await assembleAgentX({ dbPath, dataDir, pluginsDir });
+        try {
+          expect((await k.start()).failed).toEqual([]);
+        } finally {
+          await k.shutdown();
+        }
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 30_000);
 });
