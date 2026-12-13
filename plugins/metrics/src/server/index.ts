@@ -20,6 +20,13 @@ export { MetricsCollector } from "./collector.ts";
 export { METRICS_MIGRATIONS } from "./migrations.ts";
 export { createMetricsRouter, MetricsError, type MetricsRoutes } from "./routes.ts";
 export { MetricsStore } from "./store.ts";
+export {
+  isSubagentOnlyProcess,
+  isTerminalToolProcessStatus,
+  MIN_STREAM_GENERATION_WINDOW_MS,
+  type TurnDeltaObservation,
+  TurnTimer,
+} from "./timer.ts";
 
 export interface MetricsPluginOptions {
   now?: () => number;

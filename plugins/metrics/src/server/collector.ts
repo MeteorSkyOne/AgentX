@@ -1,7 +1,8 @@
 import type { ChatServiceContract, Logger, PluginContext } from "@agentx/plugin-sdk";
-import type { ConversationType, Message, RuntimeUsage } from "@agentx/protocol";
+import type { ConversationType, Message, ProcessItem, RuntimeUsage } from "@agentx/protocol";
 import { buildRunMetricRecord, extractRuntimeUsage, normalizeProvider } from "./calculator.ts";
 import type { MetricsStore } from "./store.ts";
+import { TurnTimer } from "./timer.ts";
 
 const TRACKER_STALE_MS = 6 * 60 * 60 * 1000;
 const TRACKER_SWEEP_THRESHOLD = 512;
@@ -20,7 +21,7 @@ interface ActiveRunTracker {
   provider: string;
   agentModel: string;
   startedAt: number;
-  firstTokenAt: number | null;
+  timer: TurnTimer;
   lastEventAt: number;
   missedStart: boolean;
   persistedAtReply: boolean;
@@ -62,6 +63,12 @@ export class MetricsCollector {
     });
     ctx.events.on("run.delta", (payload) => {
       this.onRunDelta(payload);
+    });
+    ctx.events.on("run.progress", (payload) => {
+      this.onRunProgress(payload);
+    });
+    ctx.events.on("run.input_request", (payload) => {
+      this.onRunInputRequest(payload);
     });
     ctx.events.on("message.created", (payload) => {
       this.onMessageCreated(payload);
@@ -107,17 +114,44 @@ export class MetricsCollector {
     const runId = readString(rec, "runId");
     if (!runId) return;
     const tracker = this.activeTrackers.get(runId);
-    if (!tracker || tracker.firstTokenAt !== null) return;
+    if (!tracker) return;
 
+    const ts = this.now();
     const text = readString(rec, "text");
     const thinking = readString(rec, "thinking");
-    if (text.length > 0 || thinking.length > 0) {
+    const clearText = rec?.clearText === true;
+    const process = Array.isArray(rec?.process) ? (rec.process as ProcessItem[]) : [];
+
+    if (text.length > 0 || thinking.length > 0 || process.length > 0) {
+      tracker.lastEventAt = Math.max(tracker.lastEventAt, ts);
+    }
+    tracker.timer.observeDelta({ text, thinking, process, clearText }, ts);
+  }
+
+  private onRunProgress(payload: unknown): void {
+    if (this.stopped) return;
+    const rec = asRecord(payload);
+    const runId = readString(rec, "runId");
+    if (!runId) return;
+    const tracker = this.activeTrackers.get(runId);
+    if (!tracker) return;
+    if (rec?.plan !== undefined && rec.plan !== null) {
       const ts = this.now();
       tracker.lastEventAt = Math.max(tracker.lastEventAt, ts);
-      if (tracker.firstTokenAt === null) {
-        tracker.firstTokenAt = ts;
-      }
+      tracker.timer.observeOutputAt(ts);
     }
+  }
+
+  private onRunInputRequest(payload: unknown): void {
+    if (this.stopped) return;
+    const rec = asRecord(payload);
+    const runId = readString(rec, "runId");
+    if (!runId) return;
+    const tracker = this.activeTrackers.get(runId);
+    if (!tracker) return;
+    const ts = this.now();
+    tracker.lastEventAt = Math.max(tracker.lastEventAt, ts);
+    tracker.timer.inputWaitStartedAt(ts);
   }
 
   private onMessageCreated(payload: unknown): void {
@@ -155,8 +189,14 @@ export class MetricsCollector {
     }
 
     // Persist immediately once the agent reply lands so hot reloads between
-    // message.created and run.completed never lose usage, cost, or timing.
+    // message.created and run.completed never lose usage, cost, or timing,
+    // and slow post-reply listeners never inflate model generation duration.
     const completedAt = resolveReplyCompletedAt(tracker, message.createdAt, currentNow);
+    const hasPlan = meta?.plan !== undefined && meta.plan !== null;
+    const observedGenerationMs = tracker.missedStart
+      ? undefined
+      : tracker.timer.observeCompleted(message.body, hasPlan, completedAt);
+
     const record = buildRunMetricRecord({
       runId: tracker.runId,
       orgId: tracker.orgId,
@@ -173,9 +213,10 @@ export class MetricsCollector {
       agentModel: tracker.agentModel,
       status: "completed",
       startedAt: tracker.startedAt,
-      firstTokenAt: tracker.firstTokenAt,
+      firstTokenAt: tracker.timer.firstTokenAt,
       completedAt,
       createdAt: completedAt,
+      observedGenerationMs,
       usage: tracker.usage,
       missedStart: tracker.missedStart,
     });
@@ -231,6 +272,10 @@ export class MetricsCollector {
       }
     }
 
+    const observedGenerationMs = tracker.missedStart
+      ? undefined
+      : tracker.timer.finishAt(completedAt);
+
     const record = buildRunMetricRecord({
       runId: tracker.runId,
       orgId: tracker.orgId,
@@ -247,9 +292,10 @@ export class MetricsCollector {
       agentModel: tracker.agentModel,
       status,
       startedAt: tracker.startedAt,
-      firstTokenAt: tracker.firstTokenAt,
+      firstTokenAt: tracker.timer.firstTokenAt,
       completedAt,
       createdAt: completedAt,
+      observedGenerationMs,
       usage: tracker.usage,
       missedStart: tracker.missedStart,
     });
@@ -313,7 +359,7 @@ export class MetricsCollector {
       provider: normalizeProvider(agent?.kind ?? ""),
       agentModel: agent?.model ?? "",
       startedAt,
-      firstTokenAt: null,
+      timer: new TurnTimer(startedAt),
       lastEventAt: startedAt,
       missedStart,
       persistedAtReply: false,

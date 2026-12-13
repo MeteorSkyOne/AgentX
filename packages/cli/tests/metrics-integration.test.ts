@@ -541,4 +541,219 @@ describe("@agentx/plugin-metrics full Kernel + SQLite integration (M3 Batch 3)",
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("P1 #2: excludes tool execution, input waits, and slow message.created listeners from model TPS", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "agentx-metrics-timing-"));
+    const dbPath = join(dir, "agentx.db");
+
+    const kernel = createKernel({ dbPath, setupToken: "metrics-timing" });
+    for (const plugin of getBuiltinPlugins()) {
+      kernel.engine.register(plugin);
+    }
+
+    // Custom runtime emitting NO durationApiMs/generationDurationMs so TurnTimer drives TPS
+    kernel.runtimes.register({
+      kind: "timing-probe",
+      displayName: "Timing Probe",
+      async startSession(req) {
+        const queue: RuntimeEvent[] = [];
+        let waiter: (() => void) | null = null;
+        let done = false;
+        let answerResolve: ((ans: string) => void) | null = null;
+        const push = (ev: RuntimeEvent) => {
+          queue.push(ev);
+          if (ev.type === "completed" || ev.type === "failed" || ev.type === "canceled") {
+            done = true;
+          }
+          waiter?.();
+          waiter = null;
+        };
+
+        return {
+          async send(input: { prompt: string }) {
+            if (input.prompt.includes("[TOOL_AND_INPUT]")) {
+              // Step 1: stream ~280ms
+              await Bun.sleep(20);
+              push({ type: "delta", text: "Step 1 " });
+              await Bun.sleep(280);
+              // Pause for a 500ms local tool call
+              push({
+                type: "delta",
+                text: "",
+                process: [{ type: "tool_call", toolCallId: "tool_1", status: "running" }],
+              });
+              await Bun.sleep(500);
+              push({
+                type: "delta",
+                text: "",
+                process: [{ type: "tool_result", toolCallId: "tool_1" }],
+              });
+              // Pause for a 450ms user input wait
+              push({
+                type: "input_request",
+                request: { questionId: "q1", question: "Continue?", options: [{ label: "yes" }] },
+              });
+              await new Promise<string>((resolve) => {
+                answerResolve = resolve;
+              });
+              // Step 2: stream ~280ms
+              await Bun.sleep(20);
+              push({ type: "delta", text: "Step 2 done" });
+              await Bun.sleep(280);
+              push({
+                type: "completed",
+                text: "Step 1 Step 2 done",
+                usage: { inputTokens: 100, outputTokens: 100 },
+              });
+              return;
+            }
+
+            // Simple fast generation (~280ms) to verify 500ms message.created listener does not skew TPS
+            await Bun.sleep(20);
+            push({ type: "delta", text: "Quick " });
+            await Bun.sleep(280);
+            push({
+              type: "completed",
+              text: "Quick reply",
+              usage: { inputTokens: 50, outputTokens: 100 },
+            });
+          },
+          async *events() {
+            while (!done || queue.length > 0) {
+              if (queue.length === 0) {
+                await new Promise<void>((resolve) => {
+                  waiter = resolve;
+                });
+              }
+              while (queue.length > 0) {
+                const ev = queue.shift();
+                if (ev) yield ev;
+              }
+            }
+          },
+          currentSessionId: () => `timing:${req.sessionKey}`,
+          isAlive: () => true,
+          async close() {
+            done = true;
+            waiter?.();
+          },
+          async respondToInputRequest(_qid: string, ans: string) {
+            answerResolve?.(ans);
+          },
+        };
+      },
+    });
+
+    await kernel.start();
+    const server = kernel.listen(0, "127.0.0.1");
+
+    try {
+      const alice = await kernel.auth.setupAdmin({
+        setupToken: "metrics-timing",
+        username: "alice",
+        displayName: "Alice",
+        password: "password123",
+        orgName: "Org Timing",
+      });
+      const ws = kernel.chat.createWorkspace({
+        orgId: alice.org.id,
+        name: "WS",
+        path: dir,
+        createdBy: alice.user.id,
+      });
+      const project = kernel.chat.createProject({
+        orgId: alice.org.id,
+        name: "Timing Project",
+        workspaceId: ws.id,
+        createdBy: alice.user.id,
+      });
+      const channel = kernel.chat.createChannel({
+        orgId: alice.org.id,
+        projectId: project.id,
+        type: "text",
+        name: "timing-chan",
+      });
+      const agent = kernel.chat.createAgent({
+        orgId: alice.org.id,
+        kind: "timing-probe",
+        name: "Timer Bot",
+        handle: "timer",
+        configWorkspaceId: ws.id,
+        defaultWorkspaceId: ws.id,
+      });
+      kernel.chat.setConversationMembers("channel", channel.id, [{ agentId: agent.id }]);
+
+      // Auto-answer input_request after 450ms to simulate user wait
+      const disposeInput = kernel.engine.events.subscribe(
+        "run.input_request",
+        "roadmap",
+        (payload) => {
+          const rec = payload as { questionId?: string };
+          if (rec.questionId) {
+            const qid = rec.questionId;
+            setTimeout(() => {
+              void kernel.orchestrator.respondToInputRequest("channel", channel.id, qid, "yes");
+            }, 450);
+          }
+        },
+      );
+
+      // Slow 500ms message.created listener must NOT distort TPS
+      const disposeSlow = kernel.engine.events.subscribe(
+        "message.created",
+        "roadmap",
+        async (payload) => {
+          const rec = payload as { message?: { senderType?: string } };
+          if (rec.message?.senderType === "agent") {
+            await Bun.sleep(500);
+          }
+        },
+      );
+
+      const mTool = await kernel.orchestrator.sendMessage({
+        orgId: alice.org.id,
+        conversationType: "channel",
+        conversationId: channel.id,
+        senderId: alice.user.id,
+        body: "@timer [TOOL_AND_INPUT]",
+      });
+      await kernel.orchestrator.waitForIdle();
+
+      const mFast = await kernel.orchestrator.sendMessage({
+        orgId: alice.org.id,
+        conversationType: "channel",
+        conversationId: channel.id,
+        senderId: alice.user.id,
+        body: "@timer simple",
+      });
+      await kernel.orchestrator.waitForIdle();
+      disposeInput();
+      disposeSlow();
+
+      const client = hc<MetricsRoutes>(`http://127.0.0.1:${server.port ?? 0}/api/plugins/metrics`, {
+        headers: { authorization: `Bearer ${alice.token}` },
+      });
+      const res = await client.projects[":projectId"].$get({
+        param: { projectId: project.id },
+        query: {},
+      });
+      expect(res.status).toBe(200);
+      const { metrics } = await res.json();
+      expect(metrics).toHaveLength(2);
+
+      const toolRow = metrics.find((m) => m.messageId === mTool.id);
+      const fastRow = metrics.find((m) => m.messageId === mFast.id);
+      expect(toolRow).toBeDefined();
+      expect(fastRow).toBeDefined();
+
+      // Tool + input run: ~560ms active generation (~178 tok/s), NOT ~1550ms (~64 tok/s)
+      expect((toolRow?.tps ?? 0) > 120).toBe(true);
+      // Simple run with 500ms message.created listener: ~280ms generation (~357 tok/s), NOT ~780ms (~128 tok/s)
+      expect((fastRow?.tps ?? 0) > 220).toBe(true);
+    } finally {
+      server.stop(true);
+      await kernel.shutdown();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

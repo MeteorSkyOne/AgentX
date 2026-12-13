@@ -63,10 +63,11 @@ export function computeMetricGenerationSeconds(params: {
   startedAt: number;
   completedAt: number;
   firstTokenAt: number | null;
+  observedGenerationMs?: number;
   usage?: RuntimeUsage;
   missedStart?: boolean;
 }): number {
-  const { startedAt, completedAt, firstTokenAt, usage, missedStart } = params;
+  const { startedAt, completedAt, firstTokenAt, observedGenerationMs, usage, missedStart } = params;
   if (
     usage?.generationDurationMs !== undefined &&
     Number.isFinite(usage.generationDurationMs) &&
@@ -80,6 +81,14 @@ export function computeMetricGenerationSeconds(params: {
     usage.durationApiMs > 0
   ) {
     return usage.durationApiMs / 1000;
+  }
+  if (
+    !missedStart &&
+    observedGenerationMs !== undefined &&
+    Number.isFinite(observedGenerationMs) &&
+    observedGenerationMs > 0
+  ) {
+    return observedGenerationMs / 1000;
   }
   if (missedStart) {
     if (
@@ -192,6 +201,7 @@ export interface BuildRunMetricInput {
   firstTokenAt: number | null;
   completedAt: number;
   createdAt: number;
+  observedGenerationMs?: number;
   usage?: RuntimeUsage;
   missedStart?: boolean;
 }
@@ -230,6 +240,7 @@ export function buildRunMetricRecord(input: BuildRunMetricInput): AgentRunMetric
       startedAt: input.startedAt,
       completedAt: input.completedAt,
       firstTokenAt: effectiveFirstTokenAt,
+      observedGenerationMs: input.observedGenerationMs,
       usage,
       missedStart: input.missedStart,
     });
