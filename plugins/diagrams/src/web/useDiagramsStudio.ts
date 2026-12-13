@@ -5,7 +5,7 @@ import {
   type DiagramRecord,
   MAX_DIAGRAMS_LIMIT,
 } from "../schema.ts";
-import { createDiagramsClient } from "./client.ts";
+import { createDiagramsClient, DiagramsApiError } from "./client.ts";
 import {
   clearSelfSavedVersionTransitions,
   subscribeDiagramsMutationSettled,
@@ -35,7 +35,7 @@ export function useDiagramsStudio(token: string | null, projectId: string | null
   const [hasMore, setHasMore] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
   const [formatFilter, setFormatFilter] = useState<"" | DiagramFormat>("");
-  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [selectedRecord, setSelectedRecord] = useState<DiagramRecord | null>(null);
   const [draft, setDraft] = useState<DiagramDraftState>(EMPTY_DRAFT);
   const [dirty, setDirty] = useState(false);
   const [conflictRecord, setConflictRecord] = useState<DiagramRecord | null>(null);
@@ -57,12 +57,15 @@ export function useDiagramsStudio(token: string | null, projectId: string | null
   const editRevisionRef = useRef(0);
   const dirtyRef = useRef(false);
   const draftBaseVersionRef = useRef<number | null>(null);
-  const loadedCountRef = useRef(0);
+  const loadedLimitRef = useRef(DEFAULT_DIAGRAMS_LIMIT);
+  const selectedRecordRef = useRef<DiagramRecord | null>(null);
   const activeSelectionRef = useRef<{ ownerKey: string; diagramId: string | null; seq: number }>({
     ownerKey: "",
     diagramId: null,
     seq: 0,
   });
+
+  const selectedId = selectedRecord?.id ?? null;
 
   const client = useMemo(() => createDiagramsClient(() => token), [token]);
   const preview = useDiagramPreview({
@@ -83,6 +86,7 @@ export function useDiagramsStudio(token: string | null, projectId: string | null
   }, []);
 
   const applyDiagramToEditor = useCallback((record: DiagramRecord | null) => {
+    selectedRecordRef.current = record;
     activeSelectionRef.current = {
       ownerKey: ownerKeyRef.current,
       diagramId: record?.id ?? null,
@@ -91,7 +95,7 @@ export function useDiagramsStudio(token: string | null, projectId: string | null
     editRevisionRef.current += 1;
     draftBaseVersionRef.current = record?.version ?? null;
     dirtyRef.current = false;
-    setSelectedId(record?.id ?? null);
+    setSelectedRecord(record);
     setDraft(
       record
         ? {
@@ -108,6 +112,85 @@ export function useDiagramsStudio(token: string | null, projectId: string | null
     setErrorMessage(null);
   }, []);
 
+  const reconcileSelectionWithPage = useCallback(
+    async (
+      expectedOwner: string,
+      pageItems: DiagramRecord[],
+      pageHasMore: boolean,
+      filterChanged: boolean,
+    ) => {
+      const currentSel = selectedRecordRef.current;
+      if (!currentSel) {
+        applyDiagramToEditor(pageItems[0] ?? null);
+        return;
+      }
+
+      const matched = pageItems.find((d) => d.id === currentSel.id);
+      if (matched) {
+        selectedRecordRef.current = matched;
+        setSelectedRecord(matched);
+        if (!dirtyRef.current) {
+          draftBaseVersionRef.current = matched.version;
+          setDraft({
+            title: matched.title,
+            format: matched.format,
+            description: matched.description,
+            source: matched.source,
+          });
+        }
+        return;
+      }
+
+      // Decoupled editor ownership (P1 #1): never discard a dirty draft just because the
+      // selected diagram fell outside the current page window or active format filter.
+      if (dirtyRef.current) return;
+
+      if (filterChanged) {
+        applyDiagramToEditor(pageItems[0] ?? null);
+        return;
+      }
+
+      // Clean editor not present in current page: distinguish pagination-invisible from deleted.
+      if (pageHasMore) {
+        const checkSeq = activeSelectionRef.current.seq;
+        try {
+          const latest = await client.getDiagram(currentSel.id);
+          if (
+            ownerKeyRef.current === expectedOwner &&
+            activeSelectionRef.current.seq === checkSeq &&
+            activeSelectionRef.current.diagramId === currentSel.id
+          ) {
+            selectedRecordRef.current = latest;
+            setSelectedRecord(latest);
+            if (!dirtyRef.current) {
+              draftBaseVersionRef.current = latest.version;
+              setDraft({
+                title: latest.title,
+                format: latest.format,
+                description: latest.description,
+                source: latest.source,
+              });
+            }
+          }
+        } catch (err) {
+          if (
+            err instanceof DiagramsApiError &&
+            err.status === 404 &&
+            ownerKeyRef.current === expectedOwner &&
+            activeSelectionRef.current.seq === checkSeq &&
+            !dirtyRef.current
+          ) {
+            applyDiagramToEditor(pageItems[0] ?? null);
+          }
+        }
+        return;
+      }
+
+      applyDiagramToEditor(pageItems[0] ?? null);
+    },
+    [applyDiagramToEditor, client],
+  );
+
   const fetchDiagrams = useCallback(
     async (targetFilter?: "" | DiagramFormat): Promise<void> => {
       if (!token || !projectId) return;
@@ -115,13 +198,12 @@ export function useDiagramsStudio(token: string | null, projectId: string | null
       const expectedOwner = `${token}\0${projectId}`;
       const seq = ++listSeqRef.current;
       const startGen = mutationGenRef.current;
-      const limit =
-        targetFilter !== undefined
-          ? DEFAULT_DIAGRAMS_LIMIT
-          : Math.min(MAX_DIAGRAMS_LIMIT, Math.max(DEFAULT_DIAGRAMS_LIMIT, loadedCountRef.current));
+      if (targetFilter !== undefined) {
+        loadedLimitRef.current = DEFAULT_DIAGRAMS_LIMIT;
+      }
 
       const data = await client.listDiagrams(projectId, {
-        limit,
+        limit: loadedLimitRef.current,
         offset: 0,
         format: effectiveFilter || undefined,
       });
@@ -133,28 +215,17 @@ export function useDiagramsStudio(token: string | null, projectId: string | null
         return;
       }
 
-      loadedCountRef.current = data.diagrams.length;
       setDiagrams(data.diagrams);
       setTotalCount(data.totalCount);
       setHasMore(data.hasMore);
-
-      const currentSelId = activeSelectionRef.current.diagramId;
-      const matched = currentSelId ? data.diagrams.find((d) => d.id === currentSelId) : undefined;
-      if (matched) {
-        if (!dirtyRef.current) {
-          draftBaseVersionRef.current = matched.version;
-          setDraft({
-            title: matched.title,
-            format: matched.format,
-            description: matched.description,
-            source: matched.source,
-          });
-        }
-      } else {
-        applyDiagramToEditor(data.diagrams[0] ?? null);
-      }
+      await reconcileSelectionWithPage(
+        expectedOwner,
+        data.diagrams,
+        data.hasMore,
+        targetFilter !== undefined,
+      );
     },
-    [applyDiagramToEditor, client, projectId, token],
+    [client, projectId, reconcileSelectionWithPage, token],
   );
 
   const handleLoadMore = useCallback(async () => {
@@ -162,13 +233,15 @@ export function useDiagramsStudio(token: string | null, projectId: string | null
     const expectedOwner = `${token}\0${projectId}`;
     const seq = ++listSeqRef.current;
     const startGen = mutationGenRef.current;
-    const offset = loadedCountRef.current;
+    const nextLimit = Math.min(MAX_DIAGRAMS_LIMIT, loadedLimitRef.current + DEFAULT_DIAGRAMS_LIMIT);
     setLoadingMore(true);
     setErrorMessage(null);
     try {
+      // Re-fetch expanded prefix from offset=0 (P2 #2) so concurrent updates moving items
+      // across page boundaries never cause missed diagrams or premature pagination termination.
       const data = await client.listDiagrams(projectId, {
-        limit: DEFAULT_DIAGRAMS_LIMIT,
-        offset,
+        limit: nextLimit,
+        offset: 0,
         format: formatFilterRef.current || undefined,
       });
       if (
@@ -178,14 +251,11 @@ export function useDiagramsStudio(token: string | null, projectId: string | null
       ) {
         return;
       }
-      setDiagrams((prev) => {
-        const seen = new Set(prev.map((d) => d.id));
-        const merged = [...prev, ...data.diagrams.filter((d) => !seen.has(d.id))];
-        loadedCountRef.current = merged.length;
-        return merged;
-      });
+      loadedLimitRef.current = nextLimit;
+      setDiagrams(data.diagrams);
       setTotalCount(data.totalCount);
       setHasMore(data.hasMore);
+      await reconcileSelectionWithPage(expectedOwner, data.diagrams, data.hasMore, false);
     } catch (err) {
       if (ownerKeyRef.current === expectedOwner) {
         setErrorMessage(err instanceof Error ? err.message : "Failed to load more diagrams");
@@ -193,12 +263,13 @@ export function useDiagramsStudio(token: string | null, projectId: string | null
     } finally {
       if (ownerKeyRef.current === expectedOwner) setLoadingMore(false);
     }
-  }, [client, hasMore, loadingMore, projectId, token]);
+  }, [client, hasMore, loadingMore, projectId, reconcileSelectionWithPage, token]);
 
   useEffect(() => {
     syncDiagramsAuthScope(token);
     listSeqRef.current += 1;
-    loadedCountRef.current = 0;
+    loadedLimitRef.current = DEFAULT_DIAGRAMS_LIMIT;
+    selectedRecordRef.current = null;
     draftBaseVersionRef.current = null;
     dirtyRef.current = false;
     activeSelectionRef.current = {
@@ -210,7 +281,7 @@ export function useDiagramsStudio(token: string | null, projectId: string | null
     setTotalCount(0);
     setHasMore(false);
     setLoadingMore(false);
-    setSelectedId(null);
+    setSelectedRecord(null);
     setDraft(EMPTY_DRAFT);
     setDirty(false);
     setConflictRecord(null);
@@ -245,9 +316,10 @@ export function useDiagramsStudio(token: string | null, projectId: string | null
     editRevisionRef,
     dirtyRef,
     draftBaseVersionRef,
-    loadedCountRef,
+    selectedRecordRef,
     activeSelectionRef,
     setDiagrams,
+    setSelectedRecord,
     setTotalCount,
     setDirty,
     setConflictRecord,
@@ -286,7 +358,7 @@ export function useDiagramsStudio(token: string | null, projectId: string | null
     loadingMore,
     formatFilter,
     selectedId,
-    selected: diagrams.find((d) => d.id === selectedId) ?? null,
+    selected: selectedRecord,
     creating: mutations.creating,
     draft,
     dirty,

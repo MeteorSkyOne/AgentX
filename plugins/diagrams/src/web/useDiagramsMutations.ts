@@ -1,11 +1,6 @@
 import type { Dispatch, MutableRefObject, SetStateAction } from "react";
 import { useCallback, useState } from "react";
-import {
-  type CreateDiagramInput,
-  type DiagramFormat,
-  type DiagramRecord,
-  MAX_DIAGRAMS_LIMIT,
-} from "../schema.ts";
+import type { CreateDiagramInput, DiagramFormat, DiagramRecord } from "../schema.ts";
 import { DiagramsApiError, type DiagramsClient } from "./client.ts";
 import {
   clearSelfSavedVersionTransitions,
@@ -29,13 +24,14 @@ export interface DiagramsMutationDeps {
   editRevisionRef: MutableRefObject<number>;
   dirtyRef: MutableRefObject<boolean>;
   draftBaseVersionRef: MutableRefObject<number | null>;
-  loadedCountRef: MutableRefObject<number>;
+  selectedRecordRef: MutableRefObject<DiagramRecord | null>;
   activeSelectionRef: MutableRefObject<{
     ownerKey: string;
     diagramId: string | null;
     seq: number;
   }>;
   setDiagrams: Dispatch<SetStateAction<DiagramRecord[]>>;
+  setSelectedRecord: Dispatch<SetStateAction<DiagramRecord | null>>;
   setTotalCount: Dispatch<SetStateAction<number>>;
   setDirty: Dispatch<SetStateAction<boolean>>;
   setConflictRecord: Dispatch<SetStateAction<DiagramRecord | null>>;
@@ -62,9 +58,10 @@ export function useDiagramsMutations(deps: DiagramsMutationDeps) {
     editRevisionRef,
     dirtyRef,
     draftBaseVersionRef,
-    loadedCountRef,
+    selectedRecordRef,
     activeSelectionRef,
     setDiagrams,
+    setSelectedRecord,
     setTotalCount,
     setDirty,
     setConflictRecord,
@@ -108,11 +105,7 @@ export function useDiagramsMutations(deps: DiagramsMutationDeps) {
         const matchesFilter =
           !formatFilterRef.current || formatFilterRef.current === created.format;
         if (matchesFilter) {
-          setDiagrams((prev) => {
-            const next = [created, ...prev.filter((d) => d.id !== created.id)];
-            loadedCountRef.current = Math.min(MAX_DIAGRAMS_LIMIT, next.length);
-            return next;
-          });
+          setDiagrams((prev) => [created, ...prev.filter((d) => d.id !== created.id)]);
           setTotalCount((c) => c + 1);
           const canAutoSelect =
             activeSelectionRef.current.seq === submittedSelSeq &&
@@ -145,7 +138,6 @@ export function useDiagramsMutations(deps: DiagramsMutationDeps) {
       editRevisionRef,
       fetchDiagrams,
       formatFilterRef,
-      loadedCountRef,
       mountId,
       mutationGenRef,
       ownerKeyRef,
@@ -219,11 +211,19 @@ export function useDiagramsMutations(deps: DiagramsMutationDeps) {
 
     if (ownerKeyRef.current === expectedOwner) {
       setSavingCount((c) => Math.max(0, c - 1));
-      setDiagrams((prev) => prev.map((d) => (d.id === updated.id ? updated : d)));
+      setDiagrams((prev) => {
+        const exists = prev.some((d) => d.id === updated.id);
+        if (exists) return prev.map((d) => (d.id === updated.id ? updated : d));
+        const matchesFilter =
+          !formatFilterRef.current || formatFilterRef.current === updated.format;
+        return matchesFilter ? [updated, ...prev] : prev;
+      });
       if (
         activeSelectionRef.current.seq === submittedSelSeq &&
         activeSelectionRef.current.diagramId === targetId
       ) {
+        selectedRecordRef.current = updated;
+        setSelectedRecord(updated);
         draftBaseVersionRef.current = updated.version;
         if (editRevisionRef.current === submittedEditRev) {
           dirtyRef.current = false;
@@ -260,7 +260,6 @@ export function useDiagramsMutations(deps: DiagramsMutationDeps) {
     if (ownerKeyRef.current === expectedOwner) {
       setDiagrams((prev) => {
         const remaining = prev.filter((d) => d.id !== targetId);
-        loadedCountRef.current = remaining.length;
         if (activeSelectionRef.current.diagramId === targetId) {
           applyDiagramToEditor(remaining[0] ?? null);
         }

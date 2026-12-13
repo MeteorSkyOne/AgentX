@@ -2350,7 +2350,8 @@ def main() -> None:
             page.get_by_test_id("diagram-conflict-banner").wait_for(state="detached", timeout=5000)
             assert page.get_by_label("Edit diagram description").input_value() == "External concurrent edit"
 
-            # 5f) P2 #1 (Pagination > 100 diagrams with Load more button)
+            # 5f) R2 P1 #1 (Pagination-boundary dirty draft preservation on UI create & external create + save)
+            #     AND R2 P2 #2 (Concurrent sort drift on Load more does not miss updated #101 diagram)
             existing_count = api_req(
                 base_url,
                 f"/api/plugins/diagrams/projects/{project_id}/diagrams?limit=1",
@@ -2358,8 +2359,9 @@ def main() -> None:
             )["totalCount"]
             filler_ids: list[str] = []
             try:
-                needed = max(0, 101 - existing_count)
-                for idx in range(needed):
+                # Seed to exactly 100 total diagrams first for R2 P1 #1 Scenario A & B
+                needed_to_100 = max(0, 100 - existing_count)
+                for idx in range(needed_to_100):
                     created_filler = api_req(
                         base_url,
                         f"/api/plugins/diagrams/projects/{project_id}/diagrams",
@@ -2372,15 +2374,139 @@ def main() -> None:
                         },
                     )["diagram"]
                     filler_ids.append(created_filler["id"])
+
+                page.get_by_role("button", name="Refresh", exact=True).click()
+                page.wait_for_function(
+                    "() => document.querySelectorAll('[data-testid^=\"diagram-item-\"]').length === 100",
+                    timeout=5000,
+                )
+
+                # Select the very last diagram on page 1 (item #100)
+                last_item_btn = page.locator('[data-testid^="diagram-item-"]').last
+                last_item_testid = last_item_btn.get_attribute("data-testid") or ""
+                last_item_id = last_item_testid.removeprefix("diagram-item-")
+                last_item_btn.click()
+                last_item_title = page.get_by_test_id("diagram-editor-heading").inner_text()
+
+                # Scenario A: dirty draft on item #100 -> create #101 via UI -> draft preserved AND savable!
+                page.get_by_test_id("diagram-source-editor").fill("flowchart LR\n  Page1TailA --> Preserved")
+                page.get_by_label("New diagram title").fill("Boundary UI Created 101")
+                page.get_by_label("New diagram source").fill("flowchart TD\n  New101 --> Done")
+                page.get_by_role("button", name="Create Diagram", exact=True).click()
+                page.wait_for_function(
+                    "() => (document.querySelector('[data-testid=\"diagrams-list\"]')?.textContent || '').includes('Boundary UI Created 101')",
+                    timeout=5000,
+                )
+                page.wait_for_timeout(150)
+                assert page.get_by_test_id("diagram-editor-heading").inner_text() == last_item_title, (
+                    "R2 P1 #1 Scenario A: UI create at pagination boundary switched away from dirty #100!"
+                )
+                assert (
+                    page.get_by_test_id("diagram-source-editor").input_value()
+                    == "flowchart LR\n  Page1TailA --> Preserved"
+                )
+                page.get_by_test_id("diagram-save-btn").click()
+                page.wait_for_function(
+                    f"() => (document.querySelector('[data-testid=\"diagrams-status-banner\"]')?.textContent || '').includes('Saved \"{last_item_title}\"')",
+                    timeout=5000,
+                )
+                saved_tail_a = api_req(
+                    base_url,
+                    f"/api/plugins/diagrams/diagrams/{last_item_id}",
+                    alice_token,
+                )["diagram"]
+                assert "Page1TailA --> Preserved" in saved_tail_a["source"]
+
+                # Clean up the UI-created #101 so we record it for cleanup
+                ui_created_list = api_req(
+                    base_url,
+                    f"/api/plugins/diagrams/projects/{project_id}/diagrams?limit=5",
+                    alice_token,
+                )["diagrams"]
+                ui_created_101 = next(d for d in ui_created_list if d["title"] == "Boundary UI Created 101")
+                filler_ids.append(ui_created_101["id"])
+
+                # Scenario B: select new #100 (last on page 1) -> edit dirty draft -> external POST creates #102 -> Refresh -> draft preserved AND savable!
+                page.get_by_role("button", name="Refresh", exact=True).click()
+                page.wait_for_function(
+                    "() => document.querySelectorAll('[data-testid^=\"diagram-item-\"]').length === 100",
+                    timeout=5000,
+                )
+                tail_b_btn = page.locator('[data-testid^="diagram-item-"]').last
+                tail_b_id = (tail_b_btn.get_attribute("data-testid") or "").removeprefix("diagram-item-")
+                tail_b_btn.click()
+                tail_b_title = page.get_by_test_id("diagram-editor-heading").inner_text()
+                page.get_by_test_id("diagram-source-editor").fill("flowchart LR\n  Page1TailB --> Preserved")
+
+                ext_102 = api_req(
+                    base_url,
+                    f"/api/plugins/diagrams/projects/{project_id}/diagrams",
+                    alice_token,
+                    method="POST",
+                    body={
+                        "title": "Boundary External 102",
+                        "format": "mermaid",
+                        "source": "flowchart TD\n  Ext102 --> Done",
+                    },
+                )["diagram"]
+                filler_ids.append(ext_102["id"])
+
+                page.get_by_role("button", name="Refresh", exact=True).click()
+                page.wait_for_function(
+                    "() => (document.querySelector('[data-testid=\"diagrams-list\"]')?.textContent || '').includes('Boundary External 102')",
+                    timeout=5000,
+                )
+                assert page.get_by_test_id("diagram-editor-heading").inner_text() == tail_b_title, (
+                    "R2 P1 #1 Scenario B: external create + Refresh wiped dirty #100!"
+                )
+                assert (
+                    page.get_by_test_id("diagram-source-editor").input_value()
+                    == "flowchart LR\n  Page1TailB --> Preserved"
+                )
+                page.get_by_test_id("diagram-save-btn").click()
+                page.wait_for_function(
+                    f"() => (document.querySelector('[data-testid=\"diagrams-status-banner\"]')?.textContent || '').includes('Saved \"{tail_b_title}\"')",
+                    timeout=5000,
+                )
+                saved_tail_b = api_req(
+                    base_url,
+                    f"/api/plugins/diagrams/diagrams/{tail_b_id}",
+                    alice_token,
+                )["diagram"]
+                assert "Page1TailB --> Preserved" in saved_tail_b["source"]
+
+                # R2 P2 #2: Concurrent sort drift before Load more!
+                # Refresh so we have 100 items on page 1 and >= 102 total -> PATCH the last item on page 2 so it jumps to position #1 -> click Load more -> ALL items including moved item MUST appear!
                 page.get_by_role("button", name="Refresh", exact=True).click()
                 page.get_by_test_id("diagrams-load-more").wait_for(timeout=5000)
-                initial_item_count = page.locator('[data-testid^="diagram-item-"]').count()
-                assert initial_item_count == 100, f"Expected 100 initial items, got {initial_item_count}"
+                assert page.locator('[data-testid^="diagram-item-"]').count() == 100
+
+                all_server_dgms = api_req(
+                    base_url,
+                    f"/api/plugins/diagrams/projects/{project_id}/diagrams?limit=200&offset=0",
+                    alice_token,
+                )
+                total_now = all_server_dgms["totalCount"]
+                assert total_now >= 102
+                page2_target = all_server_dgms["diagrams"][-1]
+                api_req(
+                    base_url,
+                    f"/api/plugins/diagrams/diagrams/{page2_target['id']}",
+                    alice_token,
+                    method="PATCH",
+                    body={
+                        "title": "Promoted Page2 Target",
+                        "expectedVersion": page2_target["version"],
+                    },
+                )
                 page.get_by_test_id("diagrams-load-more").click()
                 page.get_by_test_id("diagrams-load-more").wait_for(state="detached", timeout=5000)
                 expanded_item_count = page.locator('[data-testid^="diagram-item-"]').count()
-                assert expanded_item_count == existing_count + needed, (
-                    f"Expected {existing_count + needed} items after Load more, got {expanded_item_count}"
+                assert expanded_item_count == total_now, (
+                    f"R2 P2 #2: Expected all {total_now} items after concurrent-sort Load more, got {expanded_item_count}"
+                )
+                assert "Promoted Page2 Target" in page.get_by_test_id("diagrams-list").inner_text(), (
+                    "R2 P2 #2: Externally promoted page-2 diagram was missed after Load more!"
                 )
             finally:
                 for fid in filler_ids:
@@ -2390,6 +2516,106 @@ def main() -> None:
                         alice_token,
                         method="DELETE",
                     )
+
+            # 5g) R2 P2 #1 (XML-illegal control char rejected + DiagramPreview onError decode fallback & recovery)
+            #     AND R2 P2 #4 (Nested loop/alt sequence SVG getBBox() non-overlapping header geometry)
+            page.get_by_role("button", name="Refresh", exact=True).click()
+            page.wait_for_function(
+                "() => document.querySelectorAll('[data-testid^=\"diagram-item-\"]').length < 20",
+                timeout=5000,
+            )
+            assert not console_errors, f"Unexpected console errors before R2 P2 #1 check: {console_errors}"
+            page.get_by_test_id("diagram-source-editor").fill('flowchart TD\n  A["bad\x07ctrl"] --> B')
+            page.get_by_test_id("diagram-studio-error").wait_for(timeout=5000)
+            assert "illegal XML" in page.get_by_test_id("diagram-studio-error").inner_text()
+            if expected_dgm_400 in console_errors:
+                console_errors.remove(expected_dgm_400)
+
+            # Also verify client-side <img> onError decode fallback when a malformed SVG payload arrives, then recover cleanly
+            page.evaluate(
+                """
+                () => {
+                  const origFetch = window.fetch.bind(window);
+                  window.__dgmInjectBrokenSvg = true;
+                  window.__restoreBrokenSvgFetch = () => { window.fetch = origFetch; };
+                  window.fetch = async (input, init) => {
+                    const url = typeof input === 'string' ? input : input.url;
+                    if (window.__dgmInjectBrokenSvg && url.includes('/api/plugins/diagrams/render')) {
+                      window.__dgmInjectBrokenSvg = false;
+                      return new Response(
+                        JSON.stringify({ format: 'mermaid', svg: '<svg xmlns="http://www.w3.org/2000/svg"><broken', cached: false }),
+                        { status: 200, headers: { 'content-type': 'application/json' } }
+                      );
+                    }
+                    return origFetch(input, init);
+                  };
+                }
+                """
+            )
+            page.get_by_test_id("diagram-source-editor").fill("flowchart TD\n  TriggerBroken --> Fallback")
+            page.wait_for_function(
+                "() => (document.querySelector('[data-testid=\"diagram-studio-error\"]')?.textContent || '').toLowerCase().includes('decode')",
+                timeout=5000,
+            )
+            assert "TriggerBroken --> Fallback" in page.get_by_test_id("diagram-studio-error").inner_text()
+            page.evaluate("() => { window.__restoreBrokenSvgFetch(); }")
+
+            # Recover cleanly with nested loop/alt sequence diagram and verify real Chromium SVG getBBox() non-overlap
+            nested_seq_src = "sequenceDiagram\n  loop retry\n    alt valid\n      A->>B: send\n    else invalid\n      B-->>A: reject\n    end\n  end"
+            page.get_by_test_id("diagram-source-editor").fill(nested_seq_src)
+            page.wait_for_function(
+                """
+                () => {
+                  const err = document.querySelector('[data-testid="diagram-studio-error"]');
+                  const img = document.querySelector('[data-testid="diagram-studio-image"]');
+                  return !err && Boolean(img && img.src.startsWith('blob:') && img.complete && img.naturalWidth > 0);
+                }
+                """,
+                timeout=8000,
+            )
+            nested_rendered = api_req(
+                base_url,
+                "/api/plugins/diagrams/render",
+                alice_token,
+                method="POST",
+                body={"format": "mermaid", "source": nested_seq_src},
+            )
+            bbox_check = page.evaluate(
+                """
+                (svgText) => {
+                  const host = document.createElement('div');
+                  host.style.position = 'fixed';
+                  host.style.left = '-9999px';
+                  host.innerHTML = svgText;
+                  document.body.appendChild(host);
+                  try {
+                    const texts = Array.from(host.querySelectorAll('svg text'));
+                    const boxOf = (label) => {
+                      const el = texts.find((t) => (t.textContent || '').trim() === label);
+                      if (!el) return null;
+                      const b = el.getBBox();
+                      return { x: b.x, y: b.y, w: b.width, h: b.height };
+                    };
+                    return {
+                      loop: boxOf('loop'),
+                      retry: boxOf('[retry]'),
+                      alt: boxOf('alt'),
+                      valid: boxOf('[valid]'),
+                    };
+                  } finally {
+                    host.remove();
+                  }
+                }
+                """,
+                nested_rendered["svg"],
+            )
+            assert bbox_check["loop"] and bbox_check["alt"] and bbox_check["retry"] and bbox_check["valid"]
+            assert bbox_check["alt"]["y"] >= bbox_check["loop"]["y"] + bbox_check["loop"]["h"], (
+                f"R2 P2 #4: Nested alt header overlaps loop header: {bbox_check}"
+            )
+            assert bbox_check["valid"]["y"] >= bbox_check["retry"]["y"] + bbox_check["retry"]["h"], (
+                f"R2 P2 #4: Nested [valid] overlaps [retry]: {bbox_check}"
+            )
 
             # 6. Cross-org isolation over real HTTP (Bob in Org B gets 404 on Alice's project & diagram)
             bob_login_req = urllib.request.Request(
@@ -2415,7 +2641,7 @@ def main() -> None:
                 except urllib.error.HTTPError as http_err:
                     assert http_err.code == 404, f"Expected 404 for Bob, got {http_err.code}"
 
-            # 7. Inline Chat markdown.codeBlocks rendering (mermaid, mmd + semicolon syntax, and CommonMark fence safety)
+            # 7. Inline Chat markdown.codeBlocks rendering (mermaid, mmd + semicolon syntax, and CommonMark container/fence safety)
             page.get_by_role("button", name="# alice-secret").click()
             page.get_by_test_id("diagrams-view").wait_for(state="detached", timeout=5000)
             alice_channels = api_req(base_url, f"/api/core/projects/{project_id}/channels", alice_token)
@@ -2435,7 +2661,13 @@ def main() -> None:
                 alice_token,
                 method="POST",
                 body={
-                    "body": "MMD alias check:\r\n```mmd\r\ngraph TD; A-->B\r\n```\r\n\t```d2\r\n\ta -> b\r\n\t```\r\n````markdown\r\n```d2\r\na -> b\r\n```"
+                    "body": (
+                        "MMD alias check:\r\n```mmd\r\ngraph TD; A-->B\r\n```\r\n"
+                        "\t```d2\r\n\ta -> b\r\n\t```\r\n"
+                        "- ~~~~md\r\n  ~~~d2\r\n  A -> B\r\n  ~~~\r\n  ~~~~\r\n"
+                        "1. ~~~~md\r\n   ~~~d2\r\n   A -> B\r\n   ~~~\r\n   ~~~~\r\n"
+                        "````markdown\r\n```d2\r\na -> b\r\n```"
+                    )
                 },
             )
             page.wait_for_function(
@@ -2448,9 +2680,9 @@ def main() -> None:
                 timeout=8000,
             )
             assert page.locator('[data-testid="chat-diagram-block-d2"]').count() == 0, (
-                "Tab-indented or unclosed outer fence D2 example was wrongly rendered as a diagram!"
+                "Tab-indented, list-contained, or unclosed outer fence D2 example was wrongly rendered as a diagram!"
             )
-            print("[e2e] M3 Batch 5 PASSED: Diagrams plugin SQLite persistence across reload, XSS sandboxing, syntax error fallback & recovery, zoom/modal preview, consecutive/remount/switch/create-dirty/external-409/stale-GET races, pagination Load more, org isolation, and inline Chat markdown.codeBlocks (mermaid/mmd/CommonMark fence safety)")
+            print("[e2e] M3 Batch 5 PASSED: Diagrams plugin SQLite persistence across reload, XSS sandboxing, XML/onError fallback & recovery, nested sequence getBBox non-overlap, zoom/modal preview, consecutive/remount/switch/create-dirty/pagination-boundary/external-409/stale-GET races, concurrent-sort Load more, org isolation, and inline Chat markdown.codeBlocks (mermaid/mmd/CommonMark list+fence safety)")
 
             browser.close()
 
