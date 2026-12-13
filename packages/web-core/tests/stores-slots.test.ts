@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { QueryClient } from "@tanstack/react-query";
 import { flattenMessagePages } from "../src/components/ChatView.tsx";
+import { parseMessageCodeBlocks } from "../src/components/MessageBody.tsx";
 import { useAuthStore } from "../src/stores/authStore.ts";
 import { useLayoutStore } from "../src/stores/layoutStore.ts";
 import { useNavStore } from "../src/stores/navStore.ts";
@@ -866,5 +867,43 @@ describe("@agentx/web-core Zustand stores & UI Slot Registry (TDD)", () => {
       process.off("unhandledRejection", onUnhandled);
     }
     expect(getWebEventHubListenerCount()).toEqual({ events: 0, sessionResets: 0 });
+  });
+
+  test("parseMessageCodeBlocks parses CommonMark fenced blocks and ignores unclosed or inline-backtick fences", () => {
+    expect(parseMessageCodeBlocks("plain text")).toEqual([{ kind: "text", text: "plain text" }]);
+
+    const parsed = parseMessageCodeBlocks(
+      [
+        "Before diagram",
+        "```mermaid",
+        "flowchart TD",
+        "  A --> B",
+        "```",
+        "Between",
+        "~~~~d2",
+        "x -> y",
+        "~~~~",
+        "```unclosed",
+        "still text",
+      ].join("\n"),
+    );
+
+    expect(parsed).toEqual([
+      { kind: "text", text: "Before diagram" },
+      {
+        kind: "code",
+        language: "mermaid",
+        source: "flowchart TD\n  A --> B",
+        raw: "```mermaid\nflowchart TD\n  A --> B\n```",
+      },
+      { kind: "text", text: "Between" },
+      {
+        kind: "code",
+        language: "d2",
+        source: "x -> y",
+        raw: "~~~~d2\nx -> y\n~~~~",
+      },
+      { kind: "text", text: "```unclosed\nstill text" },
+    ]);
   });
 });

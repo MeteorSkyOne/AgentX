@@ -11,6 +11,7 @@ import {
   useStreamStore,
 } from "../stores/streamStore.ts";
 import { BackgroundTasksPanel } from "./BackgroundTasksPanel.tsx";
+import { MessageBody } from "./MessageBody.tsx";
 
 const PAGE_SIZE = 100;
 
@@ -29,7 +30,9 @@ export function flattenMessagePages(pages: Message[][] | undefined): Message[] {
 
 export function ChatView() {
   const token = useAuthStore((s) => s.token);
+  const orgId = useAuthStore((s) => s.orgId);
   const userId = useAuthStore((s) => s.user?.id ?? null);
+  const projectId = useNavStore((s) => s.projectId);
   const channelId = useNavStore((s) => s.channelId);
   const threadId = useNavStore((s) => s.threadId);
   const allRuns = useStreamStore((s) => s.runs);
@@ -222,7 +225,7 @@ export function ChatView() {
                   </span>
                 )}
               </div>
-              <div style={{ whiteSpace: "pre-wrap" }}>{msg.body}</div>
+              <MessageBody body={msg.body} token={token} orgId={orgId} projectId={projectId} />
               {msg.attachments.length > 0 && (
                 <div style={{ display: "flex", gap: 6, marginTop: 6, flexWrap: "wrap" }}>
                   {msg.attachments.map((att) => (
