@@ -21,7 +21,9 @@ interface ActiveRunTracker {
   agentModel: string;
   startedAt: number;
   firstTokenAt: number | null;
+  lastEventAt: number;
   missedStart: boolean;
+  persistedAtReply: boolean;
   messageId: string;
   responseMessageId: string;
   usage?: RuntimeUsage;
@@ -110,12 +112,16 @@ export class MetricsCollector {
     const text = readString(rec, "text");
     const thinking = readString(rec, "thinking");
     if (text.length > 0 || thinking.length > 0) {
-      tracker.firstTokenAt = this.now();
+      const ts = this.now();
+      tracker.lastEventAt = Math.max(tracker.lastEventAt, ts);
+      if (tracker.firstTokenAt === null) {
+        tracker.firstTokenAt = ts;
+      }
     }
   }
 
   private onMessageCreated(payload: unknown): void {
-    if (this.stopped) return;
+    if (this.stopped || this.store.isClosed) return;
     const rec = asRecord(payload);
     const message = rec?.message as Message | undefined;
     if (message?.senderType !== "agent") return;
@@ -123,6 +129,7 @@ export class MetricsCollector {
     const runId = readString(meta, "runId");
     if (!runId) return;
 
+    const currentNow = this.now();
     let tracker = this.activeTrackers.get(runId);
     if (!tracker) {
       tracker = this.createTracker({
@@ -133,7 +140,7 @@ export class MetricsCollector {
           conversationType: message.conversationType,
           conversationId: message.conversationId,
         },
-        startedAt: message.createdAt || this.now(),
+        startedAt: message.createdAt || currentNow,
         missedStart: true,
       });
       this.activeTrackers.set(runId, tracker);
@@ -146,6 +153,36 @@ export class MetricsCollector {
     if (usage) {
       tracker.usage = usage;
     }
+
+    // Persist immediately once the agent reply lands so hot reloads between
+    // message.created and run.completed never lose usage, cost, or timing.
+    const completedAt = resolveReplyCompletedAt(tracker, message.createdAt, currentNow);
+    const record = buildRunMetricRecord({
+      runId: tracker.runId,
+      orgId: tracker.orgId,
+      projectId: tracker.projectId,
+      channelId: tracker.channelId,
+      threadId: tracker.threadId,
+      conversationType: tracker.conversationType,
+      conversationId: tracker.conversationId,
+      messageId: tracker.messageId,
+      responseMessageId: tracker.responseMessageId,
+      agentId: tracker.agentId,
+      agentName: tracker.agentName,
+      provider: tracker.provider,
+      agentModel: tracker.agentModel,
+      status: "completed",
+      startedAt: tracker.startedAt,
+      firstTokenAt: tracker.firstTokenAt,
+      completedAt,
+      createdAt: completedAt,
+      usage: tracker.usage,
+      missedStart: tracker.missedStart,
+    });
+
+    if (this.persistRecord(record)) {
+      tracker.persistedAtReply = true;
+    }
   }
 
   private onRunTerminal(status: "completed" | "failed" | "canceled", payload: unknown): void {
@@ -156,6 +193,22 @@ export class MetricsCollector {
 
     let tracker = this.activeTrackers.get(runId);
     this.activeTrackers.delete(runId);
+
+    if (status === "completed") {
+      const responseMessageId = readString(rec, "messageId");
+      if (tracker?.persistedAtReply) {
+        return;
+      }
+      if (!tracker) {
+        const existing = this.store.getByRunId(runId);
+        if (existing) {
+          if (responseMessageId && !existing.responseMessageId) {
+            this.persistRecord({ ...existing, responseMessageId });
+          }
+          return;
+        }
+      }
+    }
 
     const completedAt = this.now();
     if (!tracker) {
@@ -201,15 +254,21 @@ export class MetricsCollector {
       missedStart: tracker.missedStart,
     });
 
+    this.persistRecord(record);
+  }
+
+  private persistRecord(record: ReturnType<typeof buildRunMetricRecord>): boolean {
     try {
       this.store.recordRun(record);
+      return true;
     } catch (err) {
       this.logger.warn("Failed to persist agent run metric", {
-        runId,
-        agentId: tracker.agentId,
-        status,
+        runId: record.runId,
+        agentId: record.agentId,
+        status: record.status,
         error: err instanceof Error ? err.message : String(err),
       });
+      return false;
     }
   }
 
@@ -255,7 +314,9 @@ export class MetricsCollector {
       agentModel: agent?.model ?? "",
       startedAt,
       firstTokenAt: null,
+      lastEventAt: startedAt,
       missedStart,
+      persistedAtReply: false,
       messageId: "",
       responseMessageId: "",
     };
@@ -286,6 +347,21 @@ function readString(rec: Record<string, unknown> | null, key: string): string {
   if (!rec) return "";
   const val = rec[key];
   return typeof val === "string" ? val : "";
+}
+
+function resolveReplyCompletedAt(
+  tracker: ActiveRunTracker,
+  messageCreatedAt: number,
+  currentNow: number,
+): number {
+  if (
+    Number.isFinite(messageCreatedAt) &&
+    messageCreatedAt >= tracker.lastEventAt &&
+    messageCreatedAt <= currentNow
+  ) {
+    return messageCreatedAt;
+  }
+  return currentNow;
 }
 
 function extractScope(rec: Record<string, unknown> | null): ResolvedEventScope | null {

@@ -421,4 +421,124 @@ describe("@agentx/plugin-metrics full Kernel + SQLite integration (M3 Batch 3)",
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("P1 #1: preserves reply usage, cost, messageId, and timing when metrics plugin hot-reloads during message.created", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "agentx-metrics-reload-"));
+    const dbPath = join(dir, "agentx.db");
+
+    const kernel = createKernel({ dbPath, setupToken: "metrics-reload" });
+    for (const plugin of getBuiltinPlugins()) {
+      kernel.engine.register(plugin);
+    }
+    kernel.runtimes.register(createUsageTestRuntime());
+    await kernel.start();
+    const server = kernel.listen(0, "127.0.0.1");
+
+    try {
+      const alice = await kernel.auth.setupAdmin({
+        setupToken: "metrics-reload",
+        username: "alice",
+        displayName: "Alice",
+        password: "password123",
+        orgName: "Org Reload",
+      });
+      const ws = kernel.chat.createWorkspace({
+        orgId: alice.org.id,
+        name: "WS",
+        path: dir,
+        createdBy: alice.user.id,
+      });
+      const project = kernel.chat.createProject({
+        orgId: alice.org.id,
+        name: "Reload Project",
+        workspaceId: ws.id,
+        createdBy: alice.user.id,
+      });
+      const channel = kernel.chat.createChannel({
+        orgId: alice.org.id,
+        projectId: project.id,
+        type: "text",
+        name: "reload-chan",
+      });
+      const proAgent = kernel.chat.createAgent({
+        orgId: alice.org.id,
+        kind: "metrics-pro",
+        name: "Pro Reload",
+        handle: "pro",
+        model: "pro-model-v1",
+        configWorkspaceId: ws.id,
+        defaultWorkspaceId: ws.id,
+      });
+      kernel.chat.setConversationMembers("channel", channel.id, [{ agentId: proAgent.id }]);
+
+      // Trigger hot reload of metrics plugin right inside agent reply's message.created listener
+      let reloadsTriggered = 0;
+      const disposeListener = kernel.engine.events.subscribe(
+        "message.created",
+        "roadmap",
+        async (payload) => {
+          const rec = payload as { message?: { senderType?: string } };
+          if (rec.message?.senderType === "agent") {
+            reloadsTriggered += 1;
+            await kernel.engine.reloadPlugin("metrics", createMetricsPlugin());
+          }
+        },
+      );
+
+      // Run 1: reload listener was registered AFTER metrics
+      const msg1 = await kernel.orchestrator.sendMessage({
+        orgId: alice.org.id,
+        conversationType: "channel",
+        conversationId: channel.id,
+        senderId: alice.user.id,
+        body: "@pro first reload window",
+      });
+      await kernel.orchestrator.waitForIdle();
+
+      // Run 2: now the reloaded metrics listener is registered AFTER the reload listener!
+      const msg2 = await kernel.orchestrator.sendMessage({
+        orgId: alice.org.id,
+        conversationType: "channel",
+        conversationId: channel.id,
+        senderId: alice.user.id,
+        body: "@pro second reload window",
+      });
+      await kernel.orchestrator.waitForIdle();
+      disposeListener();
+
+      expect(reloadsTriggered).toBe(2);
+
+      const client = hc<MetricsRoutes>(`http://127.0.0.1:${server.port ?? 0}/api/plugins/metrics`, {
+        headers: { authorization: `Bearer ${alice.token}` },
+      });
+      const res = await client.projects[":projectId"].$get({
+        param: { projectId: project.id },
+        query: {},
+      });
+      expect(res.status).toBe(200);
+      const { metrics } = await res.json();
+      expect(metrics).toHaveLength(2);
+
+      const byMsgId = new Map(metrics.map((m) => [m.messageId, m]));
+      for (const expectedUserMsgId of [msg1.id, msg2.id]) {
+        const row = byMsgId.get(expectedUserMsgId);
+        expect(row).toBeDefined();
+        expect(row?.status).toBe("completed");
+        expect(row?.outputTokens).toBe(80);
+        expect(row?.inputTokens).toBe(200);
+        expect(row?.totalCostUsd).toBeCloseTo(0.008, 6);
+        expect(row?.cacheHitRate).toBeCloseTo(0.7, 5);
+        expect(row?.model).toBe("pro-model-v2");
+        expect(row?.responseMessageId).toBeTruthy();
+        expect(row?.durationMs).not.toBeNull();
+        expect((row?.durationMs ?? 0) > 0).toBe(true);
+        expect(row?.ttftMs).not.toBeNull();
+        expect(row?.tps).toBeCloseTo(200, 3);
+      }
+    } finally {
+      server.stop(true);
+      await kernel.shutdown();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

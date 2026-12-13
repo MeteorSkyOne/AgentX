@@ -148,6 +148,12 @@ export class MetricsStore {
     return this.sql.isClosed;
   }
 
+  getByRunId(runId: string): AgentRunMetric | null {
+    if (this.sql.isClosed) return null;
+    const row = this.sql.get<MetricRowDb>(`${RAW_SELECT} WHERE run_id = ?`, runId);
+    return row ? normalizeMetricRow(mapRow(row, "")) : null;
+  }
+
   recordRun(metric: AgentRunMetric): void {
     if (this.sql.isClosed) return;
     this.sql.run(
@@ -160,26 +166,31 @@ export class MetricsStore {
         raw_usage_json, created_at
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(run_id) DO UPDATE SET
-        response_message_id = excluded.response_message_id,
+        project_id = CASE WHEN excluded.project_id != '' THEN excluded.project_id ELSE p_metrics_runs.project_id END,
+        channel_id = CASE WHEN excluded.channel_id != '' THEN excluded.channel_id ELSE p_metrics_runs.channel_id END,
+        thread_id = CASE WHEN excluded.thread_id != '' THEN excluded.thread_id ELSE p_metrics_runs.thread_id END,
         message_id = CASE WHEN excluded.message_id != '' THEN excluded.message_id ELSE p_metrics_runs.message_id END,
+        response_message_id = CASE WHEN excluded.response_message_id != '' THEN excluded.response_message_id ELSE p_metrics_runs.response_message_id END,
+        agent_name = CASE WHEN excluded.agent_name != '' THEN excluded.agent_name ELSE p_metrics_runs.agent_name END,
         model = CASE WHEN excluded.model != '' THEN excluded.model ELSE p_metrics_runs.model END,
         status = excluded.status,
-        first_token_at = excluded.first_token_at,
-        completed_at = excluded.completed_at,
-        ttft_ms = excluded.ttft_ms,
-        duration_ms = excluded.duration_ms,
-        tps = excluded.tps,
-        input_tokens = excluded.input_tokens,
-        cached_input_tokens = excluded.cached_input_tokens,
-        cache_creation_input_tokens = excluded.cache_creation_input_tokens,
-        cache_read_input_tokens = excluded.cache_read_input_tokens,
-        output_tokens = excluded.output_tokens,
-        reasoning_output_tokens = excluded.reasoning_output_tokens,
-        total_tokens = excluded.total_tokens,
-        cache_hit_rate = excluded.cache_hit_rate,
-        total_cost_usd = excluded.total_cost_usd,
-        raw_usage_json = excluded.raw_usage_json,
-        created_at = excluded.created_at`,
+        started_at = CASE WHEN p_metrics_runs.duration_ms IS NOT NULL AND excluded.duration_ms IS NULL THEN p_metrics_runs.started_at ELSE excluded.started_at END,
+        first_token_at = COALESCE(excluded.first_token_at, p_metrics_runs.first_token_at),
+        completed_at = CASE WHEN p_metrics_runs.duration_ms IS NOT NULL AND excluded.duration_ms IS NULL THEN p_metrics_runs.completed_at ELSE COALESCE(excluded.completed_at, p_metrics_runs.completed_at) END,
+        ttft_ms = COALESCE(excluded.ttft_ms, p_metrics_runs.ttft_ms),
+        duration_ms = COALESCE(excluded.duration_ms, p_metrics_runs.duration_ms),
+        tps = COALESCE(excluded.tps, p_metrics_runs.tps),
+        input_tokens = COALESCE(excluded.input_tokens, p_metrics_runs.input_tokens),
+        cached_input_tokens = COALESCE(excluded.cached_input_tokens, p_metrics_runs.cached_input_tokens),
+        cache_creation_input_tokens = COALESCE(excluded.cache_creation_input_tokens, p_metrics_runs.cache_creation_input_tokens),
+        cache_read_input_tokens = COALESCE(excluded.cache_read_input_tokens, p_metrics_runs.cache_read_input_tokens),
+        output_tokens = COALESCE(excluded.output_tokens, p_metrics_runs.output_tokens),
+        reasoning_output_tokens = COALESCE(excluded.reasoning_output_tokens, p_metrics_runs.reasoning_output_tokens),
+        total_tokens = COALESCE(excluded.total_tokens, p_metrics_runs.total_tokens),
+        cache_hit_rate = COALESCE(excluded.cache_hit_rate, p_metrics_runs.cache_hit_rate),
+        total_cost_usd = COALESCE(excluded.total_cost_usd, p_metrics_runs.total_cost_usd),
+        raw_usage_json = CASE WHEN excluded.raw_usage_json != '' THEN excluded.raw_usage_json ELSE p_metrics_runs.raw_usage_json END,
+        created_at = p_metrics_runs.created_at`,
       metric.runId,
       metric.orgId,
       metric.projectId,
