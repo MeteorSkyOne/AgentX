@@ -704,4 +704,59 @@ describe("PluginEngine lifecycle & topology", () => {
     expect(engine.getSnapshot("dep2").state).toBe("active");
     await engine.shutdownAll();
   });
+
+  test("R3 P2 #1: blocks starting or activating a required dependent while provider is faulting or draining", async () => {
+    const engine = new PluginEngine({ logger: silentLogger });
+    let reportFault!: (err: string) => Promise<void>;
+    let enterDisposer!: () => void;
+    let releaseDisposer!: () => void;
+    const enteredDisposer = new Promise<void>((r) => {
+      enterDisposer = r;
+    });
+    const disposerGate = new Promise<void>((r) => {
+      releaseDisposer = r;
+    });
+    let depActivations = 0;
+
+    engine.register(
+      makePlugin({ id: "src", provides: ["svc"] }, async (ctx) => {
+        ctx.provide("svc", { v: 1 });
+        await ctx.effect(() => async () => {
+          enterDisposer();
+          await disposerGate;
+        });
+        reportFault = (err) => ctx.reportFault(err);
+      }),
+    );
+    engine.register(
+      makePlugin({ id: "dep", inject: { required: ["svc"], optional: [] } }, async (ctx) => {
+        depActivations++;
+        expect((ctx.service("svc") as { v: number }).v).toBe(1);
+      }),
+    );
+
+    await engine.startAll();
+    expect(depActivations).toBe(1);
+
+    const faultJob = reportFault("boom");
+    await enteredDisposer;
+    expect(engine.getSnapshot("dep").state).toBe("stopped");
+
+    // Provider is faulting/draining even though its service disposer hasn't run yet:
+    // restarting dep must be rejected instead of activating an orphaned dependent.
+    await expect(engine.startPlugin("dep")).rejects.toThrow(/requires service "svc"/);
+    releaseDisposer();
+    await faultJob;
+
+    expect(engine.getSnapshot("src").state).toBe("failed");
+    expect(engine.isAcceptingWork("dep")).toBe(false);
+    expect(depActivations).toBe(1);
+
+    // After reloading provider, dependent can start cleanly again.
+    await engine.reloadPlugin("src");
+    await engine.startPlugin("dep");
+    expect(engine.getSnapshot("dep").state).toBe("active");
+    expect(depActivations).toBe(2);
+    await engine.shutdownAll();
+  });
 });

@@ -1,6 +1,7 @@
 import { type PluginLifecycleState, PluginManifestSchema } from "@agentx/protocol";
 import { createPluginContext } from "./context.ts";
 import {
+  assertRequiredServicesAvailable,
   buildPluginSnapshot,
   DEFAULT_STATE_EVENT_TIMEOUT_MS,
   defaultLogger,
@@ -9,7 +10,7 @@ import {
   resolveDeadlineAt,
   resolveShutdownOrder,
 } from "./engine-helpers.ts";
-import { PluginDependencyError, PluginError, PluginLifecycleError } from "./errors.ts";
+import { PluginError, PluginLifecycleError } from "./errors.ts";
 import { EventBus } from "./events.ts";
 import { HookPipeline } from "./hooks.ts";
 import { PluginScope, runBounded } from "./scope.ts";
@@ -239,13 +240,18 @@ export class PluginEngine {
     const scope = new PluginScope(pluginId, this.logger);
     record.scope = scope;
     record.stopRequestedDuringStart = false;
+    record.stopAccepted = false;
+    record.pendingStopDeadlineAt = undefined;
 
-    for (const req of record.definition.manifest.inject.required) {
-      if (!this.services.has(req)) {
-        const err = new PluginDependencyError(pluginId, req);
-        await this.transitionState(record, "failed", err.message);
-        throw err;
-      }
+    try {
+      assertRequiredServicesAvailable(record, this.plugins, this.services);
+    } catch (err) {
+      await this.transitionState(
+        record,
+        "failed",
+        err instanceof Error ? err.message : String(err),
+      );
+      throw err;
     }
 
     await this.transitionState(record, "starting");
@@ -272,6 +278,7 @@ export class PluginEngine {
         await this.transitionState(record, "stopped");
         return;
       }
+      assertRequiredServicesAvailable(record, this.plugins, this.services);
       await this.transitionState(record, "active");
     } catch (err) {
       if (record.stopRequestedDuringStart && scope.isClosed) {
@@ -397,6 +404,8 @@ export class PluginEngine {
       );
     }
     await this.transitionState(record, "stopped");
+    record.stopAccepted = false;
+    record.pendingStopDeadlineAt = undefined;
   }
 
   private requirePlugin(pluginId: string): RegisteredPlugin {

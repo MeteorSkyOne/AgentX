@@ -1,4 +1,5 @@
 import type { Permission } from "@agentx/protocol";
+import { PluginDependencyError } from "./errors.ts";
 import type { PluginScope } from "./scope.ts";
 import { resolveStartOrder, type ServiceRegistry } from "./services.ts";
 import type { Logger, PluginDefinition, PluginSnapshot, StopPluginOptions } from "./types.ts";
@@ -70,6 +71,33 @@ export function findActiveDependents(
     }
   }
   return dependents;
+}
+
+export function isRequiredServiceAvailable(
+  serviceName: string,
+  plugins: ReadonlyMap<string, RegisteredPlugin>,
+  services: ServiceRegistry,
+): boolean {
+  if (!services.has(serviceName)) return false;
+  const ownerId = services.ownerOf(serviceName);
+  if (!ownerId) return false;
+  if (ownerId === "__host__") return true;
+  const owner = plugins.get(ownerId);
+  if (!owner) return false;
+  return owner.scope.getState() === "active" && !owner.activeFault && !owner.stopAccepted;
+}
+
+export function assertRequiredServicesAvailable(
+  record: RegisteredPlugin,
+  plugins: ReadonlyMap<string, RegisteredPlugin>,
+  services: ServiceRegistry,
+): void {
+  const pluginId = record.definition.manifest.id;
+  for (const req of record.definition.manifest.inject.required) {
+    if (!isRequiredServiceAvailable(req, plugins, services)) {
+      throw new PluginDependencyError(pluginId, req);
+    }
+  }
 }
 
 export function resolveShutdownOrder(
