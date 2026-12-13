@@ -39,24 +39,26 @@ export function collectDisabledFallbackStubs(
   persistedProvides?: ReadonlyMap<string, readonly string[]>,
 ): DisabledFallbackStub[] {
   if (!disabledIds || disabledIds.size === 0) return [];
-  const seen = new Set<string>();
-  const out: DisabledFallbackStub[] = [];
-  for (const manifest of decl.fallbackManifests ?? []) {
-    if (disabledIds.has(manifest.id) && !seen.has(manifest.id)) {
-      seen.add(manifest.id);
-      out.push({ manifest, isPlaceholderManifest: false });
+  const providesById = new Map<string, Set<string>>();
+  const addCandidate = (id: string, provides?: readonly string[]) => {
+    if (!disabledIds.has(id)) return;
+    let set = providesById.get(id);
+    if (!set) {
+      set = new Set(persistedProvides?.get(id) ?? []);
+      providesById.set(id, set);
     }
+    for (const svc of provides ?? []) set.add(svc);
+  };
+  for (const manifest of decl.fallbackManifests ?? []) {
+    addCandidate(manifest.id, manifest.provides);
   }
   for (const hint of decl.fallbackHints ?? []) {
-    if (disabledIds.has(hint.id) && !seen.has(hint.id)) {
-      seen.add(hint.id);
-      out.push({
-        manifest: createHintPlaceholderManifest(hint, persistedProvides?.get(hint.id)),
-        isPlaceholderManifest: true,
-      });
-    }
+    addCandidate(hint.id);
   }
-  return out;
+  return Array.from(providesById.entries()).map(([id, provides]) => ({
+    manifest: createHintPlaceholderManifest({ id, mcpTools: [] }, Array.from(provides)),
+    isPlaceholderManifest: true,
+  }));
 }
 
 export function validateExportedManifest(

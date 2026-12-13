@@ -19,6 +19,7 @@ import {
 } from "./local-plugins-helpers.ts";
 import {
   createHintPlaceholderManifest,
+  inspectDeclarationFile,
   inspectPluginDirDeclarations,
   inspectStandaloneSidecarManifest,
   readInstallMeta,
@@ -55,6 +56,8 @@ export async function loadLocalDirectoryPluginEntries(
   if (!existsSync(pluginsDir)) return [];
   const loaded: LoadedLocalPlugin[] = [];
   const deferredCorruptStubs: LoadedLocalPlugin[] = [];
+  const consumedSidecarPaths = new Set<string>();
+  const standaloneSidecarFiles: Array<{ name: string; path: string }> = [];
 
   for (const entry of readdirSync(pluginsDir, { withFileTypes: true })) {
     if (entry.name.startsWith(".")) continue;
@@ -147,17 +150,17 @@ export async function loadLocalDirectoryPluginEntries(
       }
       if (entryResolved.kind === "missing") {
         if (declaredId && options.disabledIds?.has(declaredId)) {
-          const stubManifest =
-            declaredManifest ??
-            (hintDecl
-              ? createHintPlaceholderManifest(hintDecl, options.persistedProvides?.get(hintDecl.id))
-              : undefined);
+          const persisted = options.persistedProvides?.get(declaredId);
+          const stubManifest = declaredManifest
+            ? {
+                ...declaredManifest,
+                provides: Array.from(new Set([...(persisted ?? []), ...declaredManifest.provides])),
+              }
+            : hintDecl
+              ? createHintPlaceholderManifest(hintDecl, persisted)
+              : undefined;
           if (stubManifest) {
-            pushDirStub(
-              stubManifest,
-              `Plugin "${declaredId}" entrypoint is missing`,
-              !declaredManifest,
-            );
+            pushDirStub(stubManifest, `Plugin "${declaredId}" entrypoint is missing`, true);
           }
         }
         continue;
@@ -235,12 +238,17 @@ export async function loadLocalDirectoryPluginEntries(
       continue;
     }
 
+    if (entry.name.endsWith(".plugin.json")) {
+      standaloneSidecarFiles.push({ name: entry.name, path: join(pluginsDir, entry.name) });
+      continue;
+    }
     if (!/\.(ts|js|mjs)$/.test(entry.name)) continue;
     const target = join(pluginsDir, entry.name);
     if (!existsSync(target)) continue;
 
     const sidecar = inspectStandaloneSidecarManifest(pluginsDir, entry.name, true);
     if (sidecar) {
+      consumedSidecarPaths.add(sidecar.path);
       if (sidecar.inspection.state === "corrupt") {
         throw new Error(
           `Failed to parse plugin manifest "${sidecar.path}": ${sidecar.inspection.reason}`,
@@ -308,6 +316,33 @@ export async function loadLocalDirectoryPluginEntries(
     };
     if (mod.default?.manifest && typeof mod.default.setup === "function") {
       loaded.push({ definition: mod.default, source: "local" });
+    }
+  }
+
+  for (const sidecarFile of standaloneSidecarFiles) {
+    if (consumedSidecarPaths.has(sidecarFile.path)) continue;
+    const inspection = inspectDeclarationFile(sidecarFile.path, true, sidecarFile.name);
+    if (
+      (inspection.state === "valid" || inspection.state === "hint") &&
+      options.disabledIds?.has(inspection.id)
+    ) {
+      const persisted = options.persistedProvides?.get(inspection.id);
+      const stubProvides =
+        inspection.state === "valid"
+          ? Array.from(new Set([...(persisted ?? []), ...inspection.manifest.provides]))
+          : persisted;
+      const stubManifest =
+        inspection.state === "valid"
+          ? { ...inspection.manifest, provides: [...(stubProvides ?? [])] }
+          : createHintPlaceholderManifest(inspection, stubProvides);
+      deferredCorruptStubs.push({
+        definition: createFailingPluginStub(
+          stubManifest,
+          `Plugin "${inspection.id}" entrypoint is missing`,
+        ),
+        source: "local",
+        isPlaceholderManifest: true,
+      });
     }
   }
 
