@@ -41,6 +41,8 @@ export interface McpBridgePluginOptions {
    * Defaults to `false` unless `AGENTX_MCP_EXTERNAL_SERVERS_ENABLED=1|true|yes`.
    */
   externalServersEnabled?: boolean;
+  /** Optional abort signal (e.g. CLI SIGTERM/SIGINT) to cancel startup handshakes cleanly. */
+  startupSignal?: AbortSignal;
   defaultCallTimeoutMs?: number;
   maxConcurrentCalls?: number;
   downstreamInitTimeoutMs?: number;
@@ -111,6 +113,7 @@ export function createMcpBridgePlugin(options: McpBridgePluginOptions = {}) {
         chat,
         enabled: externalServersEnabled,
         scopeFilter: options.scopeFilter,
+        startupSignal: options.startupSignal,
         initTimeoutMs: options.downstreamInitTimeoutMs,
         killGraceMs: options.downstreamKillGraceMs,
       });

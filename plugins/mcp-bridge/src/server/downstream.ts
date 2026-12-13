@@ -8,9 +8,14 @@ import { StdioMcpClient } from "./downstream-client.ts";
 import {
   type ActiveSyncEntry,
   buildDownstreamProxyTools,
+  collectScopedTools,
   computeServerConfigSignature,
+  createClientExitHandler,
+  type DownstreamScopeFilter,
   finalizeInactiveServerState,
   formatDownstreamPublicView,
+  isServerStateUpToDate,
+  matchesDownstreamScope,
   planScopeReconciliation,
   planStaleReapActions,
   type RuntimeServerState,
@@ -21,12 +26,8 @@ import { raceWithAbort } from "./protocol-wire.ts";
 import { createKeyedLock } from "./route-helpers.ts";
 import type { McpBridgeStore } from "./store.ts";
 
+export type { DownstreamScopeFilter } from "./downstream-proxy.ts";
 export { resolveValidatedWorkspaceDir } from "./downstream-security.ts";
-
-export interface DownstreamScopeFilter {
-  orgId?: string;
-  projectId?: string;
-}
 
 export interface DownstreamMcpManagerOptions {
   store: McpBridgeStore;
@@ -36,6 +37,8 @@ export interface DownstreamMcpManagerOptions {
   scopeFilter?: DownstreamScopeFilter;
   /** Background stale-server reaper interval in ms for scoped processes (default 500ms when scopeFilter is set). */
   reconcileIntervalMs?: number;
+  /** Optional abort signal (e.g. CLI SIGTERM/SIGINT) that cancels startup handshakes and reaps children immediately. */
+  startupSignal?: AbortSignal;
   initTimeoutMs?: number;
   killGraceMs?: number;
 }
@@ -49,20 +52,33 @@ export class DownstreamMcpManager {
   private reconcileTimer: ReturnType<typeof setInterval> | null = null;
   private reapInProgress = false;
   private stopped = false;
+  private readonly onStartupAbort = () => {
+    this.stopped = true;
+    if (this.reconcileTimer) {
+      clearInterval(this.reconcileTimer);
+      this.reconcileTimer = null;
+    }
+    for (const client of Array.from(this.liveClients)) {
+      void client.close();
+    }
+  };
 
-  constructor(private readonly options: DownstreamMcpManagerOptions) {}
+  constructor(private readonly options: DownstreamMcpManagerOptions) {
+    if (options.startupSignal) {
+      if (options.startupSignal.aborted) {
+        this.stopped = true;
+      } else {
+        options.startupSignal.addEventListener("abort", this.onStartupAbort, { once: true });
+      }
+    }
+  }
 
   get externalServersEnabled(): boolean {
     return this.options.enabled;
   }
 
   private matchesScopeFilter(orgId: string, projectId: string): boolean {
-    const filter = this.options.scopeFilter;
-    if (!filter) return true;
-    if (!filter.projectId) return false;
-    if (projectId !== filter.projectId) return false;
-    if (filter.orgId && orgId !== filter.orgId) return false;
-    return true;
+    return matchesDownstreamScope(this.options.scopeFilter, orgId, projectId);
   }
 
   async startAll(): Promise<void> {
@@ -202,19 +218,18 @@ export class DownstreamMcpManager {
       const target = persisted;
       const targetSig = computeServerConfigSignature(target);
       const existing = this.states.get(target.id);
-      if (!opts.force && existing && existing.configSignature === targetSig) {
-        if (!target.enabled && !existing.client && existing.status === "disabled") {
-          return this.toPublicView(existing);
-        }
-        if (
-          target.enabled &&
-          this.options.enabled &&
-          !this.stopped &&
-          existing.status === "connected" &&
-          existing.client?.isAlive
-        ) {
-          return this.toPublicView(existing);
-        }
+      if (
+        !opts.force &&
+        existing &&
+        isServerStateUpToDate({
+          existing,
+          target,
+          targetSig,
+          enabled: this.options.enabled,
+          stopped: this.stopped,
+        })
+      ) {
+        return this.toPublicView(existing);
       }
 
       await this.stopClientOnly(target.id);
@@ -269,23 +284,18 @@ export class DownstreamMcpManager {
       starting.client = client;
 
       try {
-        const discovered = await client.connect((reason, cleanupPromise) => {
-          const current = this.states.get(target.id);
-          if (current && current.client === client && !this.stopped) {
-            current.status = "error";
-            current.lastError = redactDiagnosticText(reason, target.env);
-            current.client = null;
-            current.tools = [];
-          }
-          const tracked = cleanupPromise
-            .catch(() => undefined)
-            .then(() => client.close().catch(() => undefined))
-            .finally(() => {
-              this.liveClients.delete(client);
-              this.pendingCleanups.delete(tracked);
-            });
-          this.pendingCleanups.add(tracked);
-        });
+        const discovered = await client.connect(
+          createClientExitHandler({
+            serverId: target.id,
+            serverEnv: target.env,
+            client,
+            states: this.states,
+            liveClients: this.liveClients,
+            pendingCleanups: this.pendingCleanups,
+            isStopped: () => this.stopped,
+          }),
+          this.options.startupSignal,
+        );
 
         const latestAfter = hasStoreLookup ? this.options.store.getServerById(target.id) : target;
         if (
@@ -366,29 +376,16 @@ export class DownstreamMcpManager {
     });
   }
 
-  /**
-   * Returns downstream proxy tools strictly belonging to `(scope.orgId, scope.projectId)`.
-   * Never exposes tools across organizations or unrelated projects.
-   */
   resolveToolsForScope(scope: McpCallScope): McpToolRegistration[] {
     if (!this.options.enabled || this.stopped || !scope.orgId || !scope.projectId) {
       return [];
     }
-    const result: McpToolRegistration[] = [];
-    for (const state of this.states.values()) {
-      if (
-        state.status === "connected" &&
-        state.record.orgId === scope.orgId &&
-        state.record.projectId === scope.projectId
-      ) {
-        result.push(...state.tools);
-      }
-    }
-    return result;
+    return collectScopedTools(this.states, scope.orgId, scope.projectId);
   }
 
   async shutdownAll(): Promise<void> {
     this.stopped = true;
+    this.options.startupSignal?.removeEventListener("abort", this.onStartupAbort);
     if (this.reconcileTimer) {
       clearInterval(this.reconcileTimer);
       this.reconcileTimer = null;
@@ -399,9 +396,8 @@ export class DownstreamMcpManager {
       ...activeClients.map((client) => client.close()),
       ...Array.from(this.pendingCleanups),
     ]);
-    const ids = Array.from(this.states.keys());
     await Promise.allSettled(
-      ids.map((id) =>
+      Array.from(this.states.keys()).map((id) =>
         this.withServerLock(id, async () => {
           await this.stopClientOnly(id);
           const st = this.states.get(id);
@@ -412,9 +408,7 @@ export class DownstreamMcpManager {
         }),
       ),
     );
-    if (this.pendingCleanups.size > 0) {
-      await Promise.allSettled(Array.from(this.pendingCleanups));
-    }
+    if (this.pendingCleanups.size > 0) await Promise.allSettled(Array.from(this.pendingCleanups));
     this.states.clear();
   }
 

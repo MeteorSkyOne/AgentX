@@ -67,7 +67,11 @@ export class StdioMcpClient {
 
   async connect(
     onExit?: (reason: string, cleanupPromise: Promise<void>) => void,
+    signal?: AbortSignal,
   ): Promise<DownstreamDiscoveredTool[]> {
+    if (this.closed || signal?.aborted) {
+      throw new Error("Downstream MCP connection cancelled");
+    }
     this.onUnexpectedExit = onExit;
     const childEnv = buildIsolatedChildEnv(this.options.env);
 
@@ -117,6 +121,7 @@ export class StdioMcpClient {
           clientInfo: { name: "agentx-mcp-bridge", version: "2.0.0" },
         },
         remainingInitMs(),
+        signal,
       );
       const negotiated = validateDownstreamInitializeResult(initRes);
       this.notify("notifications/initialized", {});
@@ -135,6 +140,7 @@ export class StdioMcpClient {
           "tools/list",
           cursor ? { cursor } : {},
           remainingInitMs(),
+          signal,
         );
         const parsed = parseDownstreamToolsPage(listRes);
         for (const tool of parsed.tools) {

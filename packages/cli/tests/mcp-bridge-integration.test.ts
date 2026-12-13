@@ -1330,4 +1330,170 @@ while (true) {
       if (existsSync(dir)) rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("R3 P1 #3: SIGTERM/AbortSignal during CLI startup handshake cancels cleanly and reaps child and stubborn grandchild", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "agentx-mcp-r3-p3-"));
+    const dataDir = join(dir, "data");
+    const dbPath = join(dataDir, "agentx.db");
+    const wsDir = join(dir, "ws");
+    const childPidFile = join(dir, "child.pid");
+    const gcPidFile = join(dir, "gc.pid");
+    const slowFlag = join(dir, "slow.flag");
+    mkdirSync(join(dataDir, "attachments"), { recursive: true });
+    mkdirSync(wsDir, { recursive: true });
+
+    const hangHandshakeScript = join(dir, "hang-handshake.ts");
+    writeFileSync(
+      hangHandshakeScript,
+      `
+import { existsSync, writeFileSync } from "node:fs";
+writeFileSync(${JSON.stringify(childPidFile)}, String(process.pid));
+if (existsSync(${JSON.stringify(slowFlag)})) {
+  const gc = Bun.spawn([process.execPath, "-e", "process.on('SIGTERM', () => {}); setInterval(() => {}, 1000);"], {
+    stdin: "ignore",
+    stdout: "ignore",
+    stderr: "ignore",
+  });
+  writeFileSync(${JSON.stringify(gcPidFile)}, String(gc.pid));
+  await Bun.sleep(10_000);
+}
+const decoder = new TextDecoder();
+let buf = "";
+const reader = Bun.stdin.stream().getReader();
+const write = (obj: unknown) => process.stdout.write(JSON.stringify(obj) + "\\n");
+while (true) {
+  const { value, done } = await reader.read();
+  if (done) break;
+  buf += decoder.decode(value, { stream: true });
+  let nl = buf.indexOf("\\n");
+  while (nl !== -1) {
+    const line = buf.slice(0, nl).trim();
+    buf = buf.slice(nl + 1);
+    nl = buf.indexOf("\\n");
+    if (!line) continue;
+    const msg = JSON.parse(line);
+    if (msg.method === "initialize") {
+      write({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "hang", version: "1.0.0" } } });
+    } else if (msg.method === "tools/list") {
+      write({ jsonrpc: "2.0", id: msg.id, result: { tools: [{ name: "ok", description: "OK", inputSchema: { type: "object", properties: {} } }] } });
+    }
+  }
+}
+`,
+    );
+
+    const prevExt = process.env.AGENTX_MCP_EXTERNAL_SERVERS_ENABLED;
+    process.env.AGENTX_MCP_EXTERNAL_SERVERS_ENABLED = "true";
+    const kernel = await assembleAgentX({ dbPath, dataDir, setupToken: "setup-r3-p3" });
+    let srv: ReturnType<typeof kernel.listen> | null = null;
+    let childPid = 0;
+    let gcPid = 0;
+    try {
+      await kernel.start();
+      srv = kernel.listen(0, "127.0.0.1");
+      const base = `http://127.0.0.1:${srv.port}/api/plugins/${MCP_BRIDGE_PLUGIN_ID}`;
+      const admin = await kernel.auth.setupAdmin({
+        setupToken: "setup-r3-p3",
+        username: "admin",
+        displayName: "Admin",
+        password: "password123",
+        orgName: "Org R3P3",
+      });
+      const headers = {
+        Authorization: `Bearer ${admin.token}`,
+        "Content-Type": "application/json",
+      };
+      const ws = kernel.chat.createWorkspace({
+        orgId: admin.org.id,
+        name: "WS",
+        path: wsDir,
+        createdBy: admin.user.id,
+      });
+      const proj = kernel.chat.createProject({
+        orgId: admin.org.id,
+        name: "Proj",
+        workspaceId: ws.id,
+        createdBy: admin.user.id,
+      });
+
+      const createRes = await fetch(`${base}/projects/${proj.id}/servers`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          name: "HangStart",
+          slug: "hangstart",
+          command: process.execPath,
+          args: [hangHandshakeScript],
+        }),
+      });
+      expect(createRes.status).toBe(201);
+
+      // Arm 10s slow handshake + stubborn grandchild for the spawned CLI process
+      writeFileSync(slowFlag, "1");
+      if (existsSync(childPidFile)) rmSync(childPidFile);
+      if (existsSync(gcPidFile)) rmSync(gcPidFile);
+
+      const cliEntry = join(import.meta.dir, "..", "src", "index.ts");
+      const cliProc = Bun.spawn(
+        [
+          process.execPath,
+          cliEntry,
+          "mcp",
+          "--db",
+          dbPath,
+          "--data-dir",
+          dataDir,
+          "--org",
+          admin.org.id,
+          "--project",
+          proj.id,
+        ],
+        {
+          stdin: "pipe",
+          stdout: "pipe",
+          stderr: "pipe",
+          env: { ...process.env, AGENTX_MCP_EXTERNAL_SERVERS_ENABLED: "true" },
+        },
+      );
+
+      for (let i = 0; i < 200 && (!existsSync(childPidFile) || !existsSync(gcPidFile)); i++) {
+        await Bun.sleep(15);
+      }
+      expect(existsSync(childPidFile)).toBe(true);
+      expect(existsSync(gcPidFile)).toBe(true);
+      childPid = Number(readFileSync(childPidFile, "utf8").trim());
+      gcPid = Number(readFileSync(gcPidFile, "utf8").trim());
+      expect(isPidAlive(childPid)).toBe(true);
+      expect(isPidAlive(gcPid)).toBe(true);
+
+      const t0 = Date.now();
+      cliProc.kill("SIGTERM");
+      const exitCode = await Promise.race([cliProc.exited, Bun.sleep(3_000).then(() => -999)]);
+      const elapsed = Date.now() - t0;
+      expect(exitCode).toBe(0);
+      expect(elapsed).toBeLessThan(2_500);
+
+      // Both child AND stubborn grandchild MUST be reaped (not alive / not orphaned)!
+      for (let i = 0; i < 30 && (isPidAlive(childPid) || isPidAlive(gcPid)); i++) {
+        await Bun.sleep(25);
+      }
+      expect(isPidAlive(childPid)).toBe(false);
+      expect(isPidAlive(gcPid)).toBe(false);
+    } finally {
+      for (const pid of [childPid, gcPid]) {
+        if (pid > 0 && isPidAlive(pid)) {
+          try {
+            process.kill(pid, "SIGKILL");
+          } catch {
+            // ignore
+          }
+        }
+      }
+      if (prevExt === undefined) delete process.env.AGENTX_MCP_EXTERNAL_SERVERS_ENABLED;
+      else process.env.AGENTX_MCP_EXTERNAL_SERVERS_ENABLED = prevExt;
+      srv?.stop(true);
+      await kernel.shutdown();
+      if (existsSync(dir)) rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

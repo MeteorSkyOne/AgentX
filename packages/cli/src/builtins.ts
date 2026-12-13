@@ -27,6 +27,7 @@ export interface McpCliBuiltinPluginsOptions extends BuiltinPluginsOptions {
     orgId?: string;
     projectId?: string;
   };
+  startupSignal?: AbortSignal;
 }
 
 export function getBuiltinPlugins(
@@ -67,6 +68,7 @@ export function getMcpCliBuiltinPlugins(
       dbPath: options.dbPath,
       dataDir: options.dataDir,
       scopeFilter: options.scopeFilter,
+      startupSignal: options.startupSignal,
     }) as PluginDefinition<unknown>,
   ];
 }

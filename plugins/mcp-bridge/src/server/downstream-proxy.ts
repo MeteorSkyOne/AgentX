@@ -12,6 +12,39 @@ import {
 } from "./downstream-security.ts";
 import type { McpBridgeStore } from "./store.ts";
 
+export interface DownstreamScopeFilter {
+  orgId?: string;
+  projectId?: string;
+}
+
+export function matchesDownstreamScope(
+  filter: DownstreamScopeFilter | undefined,
+  orgId: string,
+  projectId: string,
+): boolean {
+  if (!filter) return true;
+  if (!filter.projectId || projectId !== filter.projectId) return false;
+  return !filter.orgId || orgId === filter.orgId;
+}
+
+export function collectScopedTools(
+  states: Map<string, RuntimeServerState>,
+  orgId: string,
+  projectId: string,
+): McpToolRegistration[] {
+  const result: McpToolRegistration[] = [];
+  for (const state of states.values()) {
+    if (
+      state.status === "connected" &&
+      state.record.orgId === orgId &&
+      state.record.projectId === projectId
+    ) {
+      result.push(...state.tools);
+    }
+  }
+  return result;
+}
+
 export interface RuntimeServerState {
   record: DownstreamServerRecord;
   configSignature: string;
@@ -156,6 +189,54 @@ export function finalizeInactiveServerState(params: {
     lastError: starting.lastError,
     toolCount: 0,
   });
+}
+
+export function isServerStateUpToDate(params: {
+  existing: RuntimeServerState | undefined;
+  target: DownstreamServerRecord;
+  targetSig: string;
+  enabled: boolean;
+  stopped: boolean;
+}): boolean {
+  const { existing, target, targetSig, enabled, stopped } = params;
+  if (!existing || existing.configSignature !== targetSig) return false;
+  if (!target.enabled && !existing.client && existing.status === "disabled") return true;
+  return (
+    target.enabled &&
+    enabled &&
+    !stopped &&
+    existing.status === "connected" &&
+    existing.client?.isAlive === true
+  );
+}
+
+export function createClientExitHandler(params: {
+  serverId: string;
+  serverEnv: Record<string, string>;
+  client: StdioMcpClient;
+  states: Map<string, RuntimeServerState>;
+  liveClients: Set<StdioMcpClient>;
+  pendingCleanups: Set<Promise<void>>;
+  isStopped: () => boolean;
+}): (reason: string, cleanupPromise: Promise<void>) => void {
+  const { serverId, serverEnv, client, states, liveClients, pendingCleanups, isStopped } = params;
+  return (reason, cleanupPromise) => {
+    const current = states.get(serverId);
+    if (current && current.client === client && !isStopped()) {
+      current.status = "error";
+      current.lastError = redactDiagnosticText(reason, serverEnv);
+      current.client = null;
+      current.tools = [];
+    }
+    const tracked = cleanupPromise
+      .catch(() => undefined)
+      .then(() => client.close().catch(() => undefined))
+      .finally(() => {
+        liveClients.delete(client);
+        pendingCleanups.delete(tracked);
+      });
+    pendingCleanups.add(tracked);
+  };
 }
 
 export function computeServerConfigSignature(record: DownstreamServerRecord): string {

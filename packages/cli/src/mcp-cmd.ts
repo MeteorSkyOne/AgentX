@@ -154,10 +154,26 @@ export async function runMcpCommand(args: string[], io: McpCommandIO = {}): Prom
   console.warn = redirectConsole;
   console.debug = redirectConsole;
 
+  // Register shutdown signals BEFORE starting any plugin or spawning any downstream child
+  // so SIGTERM/SIGINT/AbortSignal during startup cleanly cancels handshakes and reaps process groups.
+  const controller = new AbortController();
+  const onExternalAbort = () => controller.abort();
+  const onSigInt = () => controller.abort();
+  const onSigTerm = () => controller.abort();
+
+  if (io.signal) {
+    if (io.signal.aborted) controller.abort();
+    else io.signal.addEventListener("abort", onExternalAbort, { once: true });
+  }
+  process.once("SIGINT", onSigInt);
+  process.once("SIGTERM", onSigTerm);
+
   // Open bare Kernel WITHOUT background workers (scheduled-tasks, notifications, metrics, runtimes).
-  const kernel = createKernel({ dbPath, logger: stderrLogger });
+  let kernel: ReturnType<typeof createKernel> | null = null;
 
   try {
+    if (controller.signal.aborted) return 0;
+    kernel = createKernel({ dbPath, logger: stderrLogger });
     // Validate requested scope flags BEFORE registering/starting MCP bridge & downstream processes
     if (projectId) {
       const project = kernel.chat.getProject(projectId);
@@ -213,15 +229,18 @@ export async function runMcpCommand(args: string[], io: McpCommandIO = {}): Prom
       dbPath,
       dataDir,
       scopeFilter: { orgId, projectId },
+      startupSignal: controller.signal,
     })) {
       kernel.engine.register(plugin);
     }
     const localMcpPlugins = await loadMcpToolLocalPlugins(pluginsDir);
+    if (controller.signal.aborted) return 0;
     for (const plugin of localMcpPlugins) {
       kernel.engine.register(plugin);
     }
 
     const startRes = await kernel.start();
+    if (controller.signal.aborted) return 0;
     if (startRes.failed.length > 0) {
       writeErr(`Some MCP plugins failed to start: ${JSON.stringify(startRes.failed)}\n`);
     }
@@ -232,22 +251,10 @@ export async function runMcpCommand(args: string[], io: McpCommandIO = {}): Prom
       return 1;
     }
 
-    const controller = new AbortController();
-    const onExternalAbort = () => controller.abort();
-    const onSigInt = () => controller.abort();
-    const onSigTerm = () => controller.abort();
-
-    if (io.signal) {
-      if (io.signal.aborted) controller.abort();
-      else io.signal.addEventListener("abort", onExternalAbort, { once: true });
-    }
-    process.once("SIGINT", onSigInt);
-    process.once("SIGTERM", onSigTerm);
-
     const resolveScope = (): McpCallScope => {
       const projectPolicy =
         orgId && projectId ? bridge.store.getProjectPolicy(orgId, projectId) : null;
-      const agentPolicy = agentId ? (kernel.chat.getAgent(agentId)?.mcpConfig ?? null) : null;
+      const agentPolicy = agentId ? (kernel?.chat.getAgent(agentId)?.mcpConfig ?? null) : null;
       return {
         orgId,
         projectId,
@@ -261,24 +268,24 @@ export async function runMcpCommand(args: string[], io: McpCommandIO = {}): Prom
       };
     };
 
-    try {
-      const inputStream = io.input ?? stdinToReadableStream();
-      await serveMcpStdio(bridge.protocol, inputStream, (line) => writeOut(line), {
-        resolveScope,
-        signal: controller.signal,
-      });
-    } finally {
-      process.off("SIGINT", onSigInt);
-      process.off("SIGTERM", onSigTerm);
-      io.signal?.removeEventListener("abort", onExternalAbort);
-    }
+    const inputStream = io.input ?? stdinToReadableStream();
+    await serveMcpStdio(bridge.protocol, inputStream, (line) => writeOut(line), {
+      resolveScope,
+      signal: controller.signal,
+    });
 
     return 0;
   } finally {
-    await kernel.shutdown();
-    console.log = origConsole.log;
-    console.info = origConsole.info;
-    console.warn = origConsole.warn;
-    console.debug = origConsole.debug;
+    process.off("SIGINT", onSigInt);
+    process.off("SIGTERM", onSigTerm);
+    io.signal?.removeEventListener("abort", onExternalAbort);
+    try {
+      if (kernel) await kernel.shutdown();
+    } finally {
+      console.log = origConsole.log;
+      console.info = origConsole.info;
+      console.warn = origConsole.warn;
+      console.debug = origConsole.debug;
+    }
   }
 }
