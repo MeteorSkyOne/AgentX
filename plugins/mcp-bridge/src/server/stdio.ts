@@ -18,21 +18,32 @@ export interface ServeMcpStdioOptions {
 export async function serveMcpStdio(
   server: McpProtocolServer,
   input: ReadableStream<Uint8Array>,
-  writeLine: (line: string) => void | Promise<void>,
+  writeLine: (line: string, signal?: AbortSignal) => void | Promise<void>,
   options: ServeMcpStdioOptions = {},
 ): Promise<void> {
   const sessionId = options.scope?.sessionId ?? `stdio:${crypto.randomUUID()}`;
   const drainTimeoutMs = options.drainTimeoutMs ?? 2_000;
   const reader = input.getReader();
   const decoder = new TextDecoder("utf-8");
+  const writeController = new AbortController();
 
   let writeChain: Promise<void> = Promise.resolve();
   const enqueueWrite = (payload: unknown): Promise<void> => {
+    if (writeController.signal.aborted) return Promise.resolve();
     const serialized = `${JSON.stringify(payload)}\n`;
     writeChain = writeChain
       .catch(() => undefined)
-      .then(() => Promise.resolve(writeLine(serialized)))
-      .catch(() => undefined);
+      .then(async () => {
+        if (writeController.signal.aborted) return;
+        try {
+          await writeLine(serialized, writeController.signal);
+        } catch {
+          // Transport write failure (e.g. EPIPE) -> abort remaining writes & close reader
+          writeController.abort();
+          server.cancelSession(sessionId, "Stdio write failed");
+          void reader.cancel().catch(() => undefined);
+        }
+      });
     return writeChain;
   };
 
@@ -55,6 +66,8 @@ export async function serveMcpStdio(
   };
 
   const onAbort = () => {
+    writeController.abort();
+    server.cancelSession(sessionId, "Stdio transport closed");
     void reader.cancel().catch(() => undefined);
   };
   if (options.signal) {
@@ -69,7 +82,7 @@ export async function serveMcpStdio(
   let droppingOversized = false;
 
   try {
-    while (!options.signal?.aborted) {
+    while (!options.signal?.aborted && !writeController.signal.aborted) {
       const { value, done } = await reader.read();
       if (done) break;
       buffer += decoder.decode(value, { stream: true });
@@ -111,7 +124,7 @@ export async function serveMcpStdio(
     }
 
     const tail = (buffer + decoder.decode()).trim();
-    if (!options.signal?.aborted && !droppingOversized && tail) {
+    if (!options.signal?.aborted && !writeController.signal.aborted && !droppingOversized && tail) {
       if (Buffer.byteLength(tail, "utf8") > MAX_STDIO_LINE_BYTES) {
         void enqueueWrite({
           jsonrpc: "2.0",
@@ -123,28 +136,43 @@ export async function serveMcpStdio(
       }
     }
   } finally {
-    options.signal?.removeEventListener("abort", onAbort);
     try {
       reader.releaseLock();
     } catch {
       // ignore
     }
     if (options.signal?.aborted) {
+      writeController.abort();
       server.cancelSession(sessionId, "Stdio transport closed");
     }
-    if (pendingTasks.size > 0) {
+    const waiters: Promise<unknown>[] = [...Array.from(pendingTasks), writeChain];
+    if (waiters.length > 0 && !writeController.signal.aborted) {
       let drainTimer: ReturnType<typeof setTimeout> | undefined;
+      let onDrainAbort: (() => void) | undefined;
       try {
         await Promise.race([
-          Promise.allSettled(Array.from(pendingTasks)),
-          new Promise<void>((r) => {
-            drainTimer = setTimeout(r, drainTimeoutMs);
+          Promise.allSettled(waiters),
+          new Promise<void>((resolve) => {
+            if (writeController.signal.aborted) {
+              resolve();
+              return;
+            }
+            onDrainAbort = () => resolve();
+            writeController.signal.addEventListener("abort", onDrainAbort, { once: true });
+            drainTimer = setTimeout(() => {
+              writeController.abort();
+              server.cancelSession(sessionId, "Stdio drain timed out");
+              resolve();
+            }, drainTimeoutMs);
           }),
         ]);
       } finally {
         if (drainTimer !== undefined) clearTimeout(drainTimer);
+        if (onDrainAbort) {
+          writeController.signal.removeEventListener("abort", onDrainAbort);
+        }
       }
     }
-    await writeChain;
+    options.signal?.removeEventListener("abort", onAbort);
   }
 }

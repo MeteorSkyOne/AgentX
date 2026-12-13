@@ -577,4 +577,74 @@ describe("serveMcpStdio concurrent NDJSON transport", () => {
     expect(r2?.error?.message).toContain("disabled_by_agent_policy");
     expect(executed).toBe(0);
   });
+
+  test("R5 P1: aborts stalled writeLine on post-EOF signal abort and bounds writeChain drain timeout", async () => {
+    const server = new McpProtocolServer({ mcp: createFakeMcpRegistry([]) });
+    const encoder = new TextEncoder();
+
+    // Case 1: EOF arrives while writeLine is blocked on backpressure, then signal aborts after 40ms
+    const ac1 = new AbortController();
+    let write1SignalAborted = false;
+    const input1 = new ReadableStream<Uint8Array>({
+      start(c) {
+        c.enqueue(encoder.encode(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" })}\n`));
+        c.close();
+      },
+    });
+    const t0 = Date.now();
+    const serve1 = serveMcpStdio(
+      server,
+      input1,
+      (_line, writeSignal) =>
+        new Promise<void>((resolve) => {
+          if (writeSignal?.aborted) {
+            write1SignalAborted = true;
+            resolve();
+            return;
+          }
+          writeSignal?.addEventListener(
+            "abort",
+            () => {
+              write1SignalAborted = true;
+              resolve();
+            },
+            { once: true },
+          );
+        }),
+      { signal: ac1.signal, drainTimeoutMs: 5_000 },
+    );
+    await Bun.sleep(40);
+    ac1.abort();
+    const settled1 = await Promise.race([
+      serve1.then(() => "done"),
+      Bun.sleep(800).then(() => "hang"),
+    ]);
+    expect(settled1).toBe("done");
+    expect(write1SignalAborted).toBe(true);
+    expect(Date.now() - t0).toBeLessThan(600);
+
+    // Case 2: Uncooperative writeLine that ignores signal -> MUST still exit within drainTimeoutMs
+    const input2 = new ReadableStream<Uint8Array>({
+      start(c) {
+        c.enqueue(encoder.encode(`${JSON.stringify({ jsonrpc: "2.0", id: 2, method: "ping" })}\n`));
+        c.close();
+      },
+    });
+    const t2 = Date.now();
+    const serve2 = serveMcpStdio(
+      server,
+      input2,
+      () =>
+        new Promise<void>(() => {
+          // intentionally never resolves
+        }),
+      { drainTimeoutMs: 120 },
+    );
+    const settled2 = await Promise.race([
+      serve2.then(() => "done"),
+      Bun.sleep(800).then(() => "hang"),
+    ]);
+    expect(settled2).toBe("done");
+    expect(Date.now() - t2).toBeLessThan(600);
+  });
 });

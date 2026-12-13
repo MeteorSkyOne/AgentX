@@ -1752,4 +1752,334 @@ if (isCliChild) {
       if (existsSync(dir)) rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("R5 P1: real 64KiB POSIX pipe backpressure on >140KB PNG get_attachment handles normal read, pause-resume, broken-pipe EPIPE, and EOF->SIGTERM without freezing or orphaning downstream child", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "agentx-mcp-r5-bp-"));
+    const dataDir = join(dir, "data");
+    const dbPath = join(dataDir, "agentx.db");
+    const wsDir = join(dir, "ws");
+    const startsLog = join(dir, "starts.log");
+    mkdirSync(join(dataDir, "attachments"), { recursive: true });
+    mkdirSync(join(dataDir, "empty-plugins"), { recursive: true });
+    mkdirSync(wsDir, { recursive: true });
+
+    // Create a genuine >106KB PNG (base64 JSON-RPC response >142KB, exceeding 64KiB Linux pipe capacity)
+    const pngHeader = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    const pngPayload = Buffer.alloc(108_000, 0x41);
+    const pngBytes = Buffer.concat([pngHeader, pngPayload]);
+    writeFileSync(join(dataDir, "attachments", "large.png"), pngBytes);
+
+    const downstreamScript = join(dir, "bp-child.ts");
+    writeFileSync(
+      downstreamScript,
+      `
+import { appendFileSync, writeFileSync } from "node:fs";
+process.on("SIGTERM", () => {});
+appendFileSync(${JSON.stringify(startsLog)}, String(process.pid) + "\\n");
+const decoder = new TextDecoder();
+let buf = "";
+const reader = Bun.stdin.stream().getReader();
+const write = (obj: unknown) => process.stdout.write(JSON.stringify(obj) + "\\n");
+while (true) {
+  const { value, done } = await reader.read();
+  if (done) break;
+  buf += decoder.decode(value, { stream: true });
+  let nl = buf.indexOf("\\n");
+  while (nl !== -1) {
+    const line = buf.slice(0, nl).trim();
+    buf = buf.slice(nl + 1);
+    nl = buf.indexOf("\\n");
+    if (!line) continue;
+    const msg = JSON.parse(line);
+    if (msg.method === "initialize") {
+      write({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: "2025-11-25", capabilities: { tools: {} }, serverInfo: { name: "bp-child", version: "1.0.0" } } });
+    } else if (msg.method === "tools/list") {
+      write({ jsonrpc: "2.0", id: msg.id, result: { tools: [{ name: "ping1", description: "Ping", inputSchema: { type: "object", properties: {} } }] } });
+    }
+  }
+}
+writeFileSync(${JSON.stringify(join(dir, "closing-"))} + String(process.pid), "eof");
+`,
+    );
+
+    const prevExt = process.env.AGENTX_MCP_EXTERNAL_SERVERS_ENABLED;
+    process.env.AGENTX_MCP_EXTERNAL_SERVERS_ENABLED = "true";
+    const kernel = await assembleAgentX({ dbPath, dataDir, setupToken: "setup-r5-bp" });
+    let srv: ReturnType<typeof kernel.listen> | null = null;
+
+    try {
+      await kernel.start();
+      srv = kernel.listen(0, "127.0.0.1");
+      const base = `http://127.0.0.1:${srv.port}/api/plugins/${MCP_BRIDGE_PLUGIN_ID}`;
+      const admin = await kernel.auth.setupAdmin({
+        setupToken: "setup-r5-bp",
+        username: "admin",
+        displayName: "Admin",
+        password: "password123",
+        orgName: "Org R5BP",
+      });
+      const headers = {
+        Authorization: `Bearer ${admin.token}`,
+        "Content-Type": "application/json",
+      };
+      const ws = kernel.chat.createWorkspace({
+        orgId: admin.org.id,
+        name: "WS",
+        path: wsDir,
+        createdBy: admin.user.id,
+      });
+      const proj = kernel.chat.createProject({
+        orgId: admin.org.id,
+        name: "Proj",
+        workspaceId: ws.id,
+        createdBy: admin.user.id,
+      });
+      const ch = kernel.chat.createChannel({
+        orgId: admin.org.id,
+        projectId: proj.id,
+        type: "forum",
+        name: "forum",
+      });
+      const thr = kernel.chat.createThread({
+        orgId: admin.org.id,
+        projectId: proj.id,
+        channelId: ch.id,
+        title: "Large Image Post",
+        createdBy: admin.user.id,
+      });
+      const msg = kernel.chat.createMessage({
+        orgId: admin.org.id,
+        conversationType: "thread",
+        conversationId: thr.id,
+        senderType: "user",
+        senderId: admin.user.id,
+        body: "See attached PNG",
+      });
+      const attId = newId(IdPrefix.attachment);
+      kernel.db.sqlite
+        .query(
+          "INSERT INTO attachments (id, org_id, message_id, filename, content_type, kind, size_bytes, storage_path, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .run(
+          attId,
+          admin.org.id,
+          msg.id,
+          "large.png",
+          "image/png",
+          "image",
+          pngBytes.length,
+          "large.png",
+          Date.now(),
+        );
+
+      const createRes = await fetch(`${base}/projects/${proj.id}/servers`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          name: "BPChild",
+          slug: "bpchild",
+          command: process.execPath,
+          args: [downstreamScript],
+        }),
+      });
+      expect(createRes.status).toBe(201);
+
+      // Stop main kernel before running CLI pipe scenarios so starts.log only reflects CLI spawns cleanly
+      srv.stop(true);
+      srv = null;
+      await kernel.shutdown();
+
+      // Use Python subprocess.Popen to guarantee a genuine 64KiB POSIX pipe(2) buffer
+      const driverScript = join(dir, "bp-driver.py");
+      writeFileSync(
+        driverScript,
+        `
+import json, os, select, subprocess, sys, time
+from pathlib import Path
+
+cmd = json.loads(sys.argv[1])
+starts_log = Path(sys.argv[2])
+closing_prefix = sys.argv[3]
+call_payload = (json.dumps({
+    "jsonrpc": "2.0",
+    "id": 2,
+    "method": "tools/call",
+    "params": {"name": "get_attachment", "arguments": {"post_id": sys.argv[4], "attachment_id": sys.argv[5]}},
+}) + "\\n").encode()
+ping_payload = b'{"jsonrpc":"2.0","id":1,"method":"ping"}\\n'
+
+env = dict(os.environ)
+env["AGENTX_MCP_EXTERNAL_SERVERS_ENABLED"] = "true"
+results = {}
+
+for mode in ["normal", "pause-resume", "pause-sigterm", "pause-epipe"]:
+    p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
+    child_pid = None
+    try:
+        p.stdin.write(ping_payload)
+        p.stdin.flush()
+        assert select.select([p.stdout], [], [], 5)[0], f"{mode}: ping timeout"
+        ping_line = p.stdout.readline()
+        assert json.loads(ping_line)["id"] == 1
+        child_pid = int(starts_log.read_text().splitlines()[-1])
+
+        p.stdin.write(call_payload)
+        p.stdin.flush()
+        assert select.select([p.stdout], [], [], 5)[0], f"{mode}: response start timeout"
+
+        if mode == "normal":
+            line = p.stdout.readline()
+            parsed = json.loads(line)
+            p.stdin.close()
+            rc = p.wait(timeout=3)
+            time.sleep(0.1)
+            results[mode] = {
+                "rc": rc,
+                "bytes": len(line),
+                "mime": next(c["mimeType"] for c in parsed["result"]["content"] if c.get("type") == "image"),
+                "childAlive": Path(f"/proc/{child_pid}").exists(),
+                "eofSeen": Path(f"{closing_prefix}{child_pid}").exists(),
+            }
+        elif mode == "pause-resume":
+            # Pause reading for 250ms while pipe buffer (64KiB) is saturated by >140KB response
+            time.sleep(0.25)
+            line = p.stdout.readline()
+            parsed = json.loads(line)
+            p.stdin.close()
+            rc = p.wait(timeout=3)
+            time.sleep(0.1)
+            results[mode] = {
+                "rc": rc,
+                "bytes": len(line),
+                "mime": next(c["mimeType"] for c in parsed["result"]["content"] if c.get("type") == "image"),
+                "childAlive": Path(f"/proc/{child_pid}").exists(),
+                "eofSeen": Path(f"{closing_prefix}{child_pid}").exists(),
+            }
+        elif mode == "pause-sigterm":
+            # Do NOT read stdout; close stdin, wait 250ms, send SIGTERM -> MUST exit 0 and reap child!
+            p.stdin.close()
+            time.sleep(0.25)
+            t0 = time.monotonic()
+            p.terminate()
+            rc = p.wait(timeout=2.5)
+            dt = round((time.monotonic() - t0) * 1000)
+            time.sleep(0.15)
+            results[mode] = {
+                "rc": rc,
+                "ms": dt,
+                "childAlive": Path(f"/proc/{child_pid}").exists(),
+                "eofSeen": Path(f"{closing_prefix}{child_pid}").exists(),
+            }
+        elif mode == "pause-epipe":
+            # Close read end of stdout while >140KB write is blocked -> MUST handle EPIPE & exit cleanly!
+            time.sleep(0.1)
+            t0 = time.monotonic()
+            p.stdout.close()
+            rc = p.wait(timeout=2.5)
+            dt = round((time.monotonic() - t0) * 1000)
+            time.sleep(0.15)
+            results[mode] = {
+                "rc": rc,
+                "ms": dt,
+                "childAlive": Path(f"/proc/{child_pid}").exists(),
+                "eofSeen": Path(f"{closing_prefix}{child_pid}").exists(),
+            }
+    finally:
+        if p.poll() is None:
+            p.kill()
+            p.wait()
+        if child_pid and Path(f"/proc/{child_pid}").exists():
+            try:
+                os.kill(child_pid, 9)
+            except ProcessLookupError:
+                pass
+
+print(json.dumps(results))
+`,
+      );
+
+      const cliCmd = [
+        process.execPath,
+        bundledCliEntry,
+        "mcp",
+        "--db",
+        dbPath,
+        "--data-dir",
+        dataDir,
+        "--plugins-dir",
+        join(dataDir, "empty-plugins"),
+        "--org",
+        admin.org.id,
+        "--project",
+        proj.id,
+      ];
+      const pyProc = Bun.spawn(
+        [
+          "python3",
+          "-u",
+          driverScript,
+          JSON.stringify(cliCmd),
+          startsLog,
+          join(dir, "closing-"),
+          thr.id,
+          attId,
+        ],
+        { stdout: "pipe", stderr: "pipe" },
+      );
+      const [pyCode, pyOut, pyErr] = await Promise.all([
+        pyProc.exited,
+        new Response(pyProc.stdout).text(),
+        new Response(pyProc.stderr).text(),
+      ]);
+      expect(pyErr).toBe("");
+      expect(pyCode).toBe(0);
+
+      const results = JSON.parse(pyOut) as {
+        normal: {
+          rc: number;
+          bytes: number;
+          mime: string;
+          childAlive: boolean;
+          eofSeen: boolean;
+        };
+        "pause-resume": {
+          rc: number;
+          bytes: number;
+          mime: string;
+          childAlive: boolean;
+          eofSeen: boolean;
+        };
+        "pause-sigterm": { rc: number; ms: number; childAlive: boolean; eofSeen: boolean };
+        "pause-epipe": { rc: number; ms: number; childAlive: boolean; eofSeen: boolean };
+      };
+
+      expect(results.normal.rc).toBe(0);
+      expect(results.normal.bytes).toBeGreaterThan(140_000);
+      expect(results.normal.mime).toBe("image/png");
+      expect(results.normal.childAlive).toBe(false);
+      expect(results.normal.eofSeen).toBe(true);
+
+      expect(results["pause-resume"].rc).toBe(0);
+      expect(results["pause-resume"].bytes).toBe(results.normal.bytes);
+      expect(results["pause-resume"].mime).toBe("image/png");
+      expect(results["pause-resume"].childAlive).toBe(false);
+      expect(results["pause-resume"].eofSeen).toBe(true);
+
+      expect(results["pause-sigterm"].rc).toBe(0);
+      expect(results["pause-sigterm"].ms).toBeLessThan(2_000);
+      expect(results["pause-sigterm"].childAlive).toBe(false);
+      expect(results["pause-sigterm"].eofSeen).toBe(true);
+
+      expect(results["pause-epipe"].rc).toBe(0);
+      expect(results["pause-epipe"].ms).toBeLessThan(2_000);
+      expect(results["pause-epipe"].childAlive).toBe(false);
+      expect(results["pause-epipe"].eofSeen).toBe(true);
+    } finally {
+      if (prevExt === undefined) delete process.env.AGENTX_MCP_EXTERNAL_SERVERS_ENABLED;
+      else process.env.AGENTX_MCP_EXTERNAL_SERVERS_ENABLED = prevExt;
+      srv?.stop(true);
+      await kernel.shutdown();
+      if (existsSync(dir)) rmSync(dir, { recursive: true, force: true });
+    }
+  }, 20_000);
 });

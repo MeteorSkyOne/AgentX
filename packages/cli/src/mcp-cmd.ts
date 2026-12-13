@@ -14,7 +14,7 @@ type OrgRole = "owner" | "admin" | "member";
 
 export interface McpCommandIO {
   input?: ReadableStream<Uint8Array>;
-  writeOut?: (text: string) => void;
+  writeOut?: (text: string, signal?: AbortSignal) => void | Promise<void>;
   writeErr?: (text: string) => void;
   signal?: AbortSignal;
 }
@@ -22,10 +22,17 @@ export interface McpCommandIO {
 const VALID_ROLES = new Set<OrgRole>(["owner", "admin", "member"]);
 
 export async function runMcpCommand(args: string[], io: McpCommandIO = {}): Promise<number> {
+  const controller = new AbortController();
   const writeErr = io.writeErr ?? ((s: string) => process.stderr.write(s));
-  const isolatedStdout = io.writeOut ? null : acquireIsolatedProtocolStdout();
-  const writeOut =
-    io.writeOut ?? isolatedStdout?.writeOut ?? ((s: string) => process.stdout.write(s));
+  const isolatedStdout = io.writeOut
+    ? null
+    : acquireIsolatedProtocolStdout({ onBrokenPipe: () => controller.abort() });
+  const writeOut: (text: string, signal?: AbortSignal) => void | Promise<void> =
+    io.writeOut ??
+    isolatedStdout?.writeOut ??
+    ((s: string) => {
+      process.stdout.write(s);
+    });
   const restoreConsole = installConsoleStderrGuard(writeErr);
 
   let dataDir = process.env.AGENTX_DATA_DIR ?? join(homedir(), ".agentx-v2");
@@ -99,7 +106,6 @@ export async function runMcpCommand(args: string[], io: McpCommandIO = {}): Prom
       error: (msg: string, meta?: Record<string, unknown>) => formatLog("error", msg, meta),
     };
 
-    const controller = new AbortController();
     const onExternalAbort = () => controller.abort();
     const onSigInt = () => controller.abort();
     const onSigTerm = () => controller.abort();
@@ -214,10 +220,15 @@ export async function runMcpCommand(args: string[], io: McpCommandIO = {}): Prom
 
       // Use native Bun.stdin.stream() so pre-buffered piped stdin + immediate EOF never misses "end".
       const inputStream = io.input ?? Bun.stdin.stream();
-      await serveMcpStdio(bridge.protocol, inputStream, (line) => writeOut(line), {
-        resolveScope,
-        signal: controller.signal,
-      });
+      await serveMcpStdio(
+        bridge.protocol,
+        inputStream,
+        (line, writeSignal) => writeOut(line, writeSignal),
+        {
+          resolveScope,
+          signal: controller.signal,
+        },
+      );
 
       return 0;
     } finally {

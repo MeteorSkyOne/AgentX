@@ -69,37 +69,111 @@ export function installConsoleStderrGuard(writeErr: (text: string) => void): () 
   };
 }
 
-function writeAllSync(fd: number, text: string): void {
+const F_SETFD = 2;
+const FD_CLOEXEC = 1;
+const F_GETFL = 3;
+const F_SETFL = 4;
+
+function getPosixNonBlockFlag(): number {
+  return process.platform === "darwin" ? 0x0004 : 0x0800;
+}
+
+function waitAbortable(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+async function writeAllNonBlockingAsync(
+  fd: number,
+  text: string,
+  signal: AbortSignal | undefined,
+  isClosed: () => boolean,
+  onBrokenPipe?: () => void,
+): Promise<void> {
   const buf = Buffer.from(text, "utf8");
   let offset = 0;
+  let backoffMs = 2;
+
   while (offset < buf.length) {
+    if (signal?.aborted || isClosed()) return;
     try {
       const written = writeSync(fd, buf, offset, buf.length - offset);
       if (written <= 0) break;
       offset += written;
+      backoffMs = 2;
     } catch (err) {
       const code = (err as NodeJS.ErrnoException).code;
-      if (code === "EINTR" || code === "EAGAIN") continue;
+      if (code === "EINTR") continue;
+      if (code === "EAGAIN" || code === "EWOULDBLOCK") {
+        await waitAbortable(backoffMs, signal);
+        backoffMs = Math.min(backoffMs * 2, 25);
+        continue;
+      }
+      if (code === "EPIPE" || code === "EBADF" || code === "ESPIPE" || code === "EINVAL") {
+        onBrokenPipe?.();
+      }
       throw err;
     }
   }
 }
 
-/**
- * Duplicates POSIX fd 1 (`stdout`) onto a private `FD_CLOEXEC` descriptor for exclusive
- * JSON-RPC 2.0 protocol frames, then redirects fd 1 -> fd 2 (`stderr`).
- * This guarantees even `import { log, dir, table } from "node:console"` or native writes
- * to fd 1 are routed to stderr and can NEVER corrupt the MCP stdio NDJSON stream.
- */
-export function acquireIsolatedProtocolStdout(): {
-  writeOut: (text: string) => void;
+async function writeProcessStdoutAsync(text: string, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) return;
+  const ok = process.stdout.write(text);
+  if (ok || signal?.aborted) return;
+  await new Promise<void>((resolve) => {
+    const cleanup = () => {
+      process.stdout.off("drain", onDone);
+      process.stdout.off("error", onDone);
+      process.stdout.off("close", onDone);
+      signal?.removeEventListener("abort", onDone);
+    };
+    const onDone = () => {
+      cleanup();
+      resolve();
+    };
+    process.stdout.once("drain", onDone);
+    process.stdout.once("error", onDone);
+    process.stdout.once("close", onDone);
+    signal?.addEventListener("abort", onDone, { once: true });
+  });
+}
+
+export interface IsolatedProtocolStdoutOptions {
+  onBrokenPipe?: () => void;
+}
+
+export interface IsolatedProtocolStdout {
+  writeOut: (text: string, signal?: AbortSignal) => Promise<void>;
+  /** Closes the private protocol fd WITHOUT restoring fd 1 (for standalone CLI process exit). */
+  close: () => void;
+  /** Restores fd 1 and original fd flags, then closes private resources (for embedded calls). */
   restore: () => void;
-} {
+}
+
+/**
+ * Duplicates POSIX fd 1 (`stdout`) onto a private non-blocking `FD_CLOEXEC` descriptor for
+ * exclusive JSON-RPC 2.0 protocol frames, then redirects fd 1 -> fd 2 (`stderr`).
+ * Uses `O_NONBLOCK` + abortable async backoff so stdout backpressure NEVER blocks the event loop,
+ * allowing SIGTERM/SIGINT/cancellation to execute immediately and reap downstream process groups.
+ */
+export function acquireIsolatedProtocolStdout(
+  options: IsolatedProtocolStdoutOptions = {},
+): IsolatedProtocolStdout {
   if (process.platform === "win32") {
     return {
-      writeOut: (s) => {
-        process.stdout.write(s);
-      },
+      writeOut: (s, signal) => writeProcessStdoutAsync(s, signal),
+      close: () => {},
       restore: () => {},
     };
   }
@@ -116,49 +190,68 @@ export function acquireIsolatedProtocolStdout(): {
       libc.close();
       throw new Error("dup(1) failed");
     }
-    // Set FD_CLOEXEC (F_SETFD=2, FD_CLOEXEC=1 on both Linux and macOS) so child processes
-    // spawned by plugins/downstream servers never inherit our private JSON-RPC stdout fd.
-    libc.symbols.fcntl(protoFd, 2, 1);
+    // Set FD_CLOEXEC so child processes spawned by plugins/downstream servers never inherit protoFd.
+    libc.symbols.fcntl(protoFd, F_SETFD, FD_CLOEXEC);
+    // Enable O_NONBLOCK so backpressure on a full 64 KiB pipe returns EAGAIN immediately instead of
+    // blocking the JS event loop inside kernel `pipe_write`.
+    const origFlags = libc.symbols.fcntl(protoFd, F_GETFL, 0);
+    const nonBlockFlag = getPosixNonBlockFlag();
+    if (origFlags >= 0 && (origFlags & nonBlockFlag) === 0) {
+      libc.symbols.fcntl(protoFd, F_SETFL, origFlags | nonBlockFlag);
+    }
     if (libc.symbols.dup2(2, 1) < 0) {
+      if (origFlags >= 0) libc.symbols.fcntl(protoFd, F_SETFL, origFlags);
       closeSync(protoFd);
       libc.close();
       throw new Error("dup2(2, 1) failed");
     }
 
-    let restored = false;
+    let closed = false;
+    const closePrivateResources = () => {
+      try {
+        closeSync(protoFd);
+      } catch {
+        // ignore
+      }
+      try {
+        libc.close();
+      } catch {
+        // ignore
+      }
+    };
+
     return {
-      writeOut: (text: string) => {
-        if (restored) {
-          process.stdout.write(text);
-          return;
-        }
-        writeAllSync(protoFd, text);
+      writeOut: (text, signal) => {
+        if (closed) return Promise.resolve();
+        return writeAllNonBlockingAsync(protoFd, text, signal, () => closed, options.onBrokenPipe);
+      },
+      close: () => {
+        if (closed) return;
+        closed = true;
+        closePrivateResources();
       },
       restore: () => {
-        if (restored) return;
-        restored = true;
+        if (closed) return;
+        closed = true;
+        try {
+          if (origFlags >= 0) {
+            libc.symbols.fcntl(protoFd, F_SETFL, origFlags);
+          }
+        } catch {
+          // ignore
+        }
         try {
           libc.symbols.dup2(protoFd, 1);
         } catch {
           // ignore restore failure on exit
         }
-        try {
-          closeSync(protoFd);
-        } catch {
-          // ignore
-        }
-        try {
-          libc.close();
-        } catch {
-          // ignore
-        }
+        closePrivateResources();
       },
     };
   } catch {
     return {
-      writeOut: (s) => {
-        process.stdout.write(s);
-      },
+      writeOut: (s, signal) => writeProcessStdoutAsync(s, signal),
+      close: () => {},
       restore: () => {},
     };
   }
