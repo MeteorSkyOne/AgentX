@@ -175,6 +175,13 @@ export function didFilterMembershipChange(
   return nowMatches !== previouslyMatched || (wasInList && !nowMatches);
 }
 
+export function pageHasFilterFormatMismatch(
+  records: DiagramRecord[],
+  formatFilter: "" | DiagramFormat,
+): boolean {
+  return Boolean(formatFilter) && records.some((d) => d.format !== formatFilter);
+}
+
 export function recordEntryVersionTransition(
   entry: DiagramEntryState,
   chainId: number,

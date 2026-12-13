@@ -181,13 +181,14 @@ export function useDiagramsStudio(token: string | null, projectId: string | null
       }
 
       if (event.kind === "save_succeeded") {
-        // R5 P2 #1: If the initial list GET has not settled yet, do NOT invalidate it or render a
-        // partial 1-item list with totalCount=0. The module entry already recorded event.updated
-        // and fetchDiagrams() will monotonically merge it with the full page snapshot.
+        // R5 P2 #1 + R8 P2: Before the initial list GET settles, never render a partial 1-item
+        // list with totalCount=0, BUT DO advance mutationGenRef so any in-flight initial or
+        // format-filtered GET captured before this confirmed write automatically re-fetches the
+        // fresh post-mutation window (handling both leaving and entering filter membership).
+        mutationGenRef.current += 1;
         if (!hasLoadedListRef.current) {
           return false;
         }
-        mutationGenRef.current += 1;
         const activeFilter = formatFilterRef.current;
         const membershipChanged = didFilterMembershipChange(
           diagramsRef.current,
@@ -221,18 +222,22 @@ export function useDiagramsStudio(token: string | null, projectId: string | null
 
       if (event.kind === "save_failed") {
         let membershipChanged = false;
-        if (hasLoadedListRef.current && event.failure.isConflict && event.failure.current) {
-          const current = event.failure.current;
-          const activeFilter = formatFilterRef.current;
-          membershipChanged = didFilterMembershipChange(
-            diagramsRef.current,
-            event.previousFormat,
-            current,
-            activeFilter,
-          );
-          setDiagrams((prev) => mergeDiagramListMonotonic(prev, current, activeFilter));
-          if (membershipChanged) {
-            setTotalCount((c) => (current.format === activeFilter ? c + 1 : Math.max(0, c - 1)));
+        if (event.failure.isConflict && event.failure.current) {
+          if (!hasLoadedListRef.current) {
+            mutationGenRef.current += 1;
+          } else {
+            const current = event.failure.current;
+            const activeFilter = formatFilterRef.current;
+            membershipChanged = didFilterMembershipChange(
+              diagramsRef.current,
+              event.previousFormat,
+              current,
+              activeFilter,
+            );
+            setDiagrams((prev) => mergeDiagramListMonotonic(prev, current, activeFilter));
+            if (membershipChanged) {
+              setTotalCount((c) => (current.format === activeFilter ? c + 1 : Math.max(0, c - 1)));
+            }
           }
         }
         const entry = getOrCreateDiagramEntry(token, projectId, event.diagramId);

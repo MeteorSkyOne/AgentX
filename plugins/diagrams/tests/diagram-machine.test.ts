@@ -8,6 +8,7 @@ import {
   mergeDiagramListMonotonic,
   mergeWithKnownServer,
   nextDiagramSaveOpId,
+  pageHasFilterFormatMismatch,
   reconcileServerRecordInEditor,
   reloadLatestInEditor,
   resolveEntryExpectedVersion,
@@ -744,5 +745,17 @@ describe("@agentx/plugin-diagrams pure editor state machine (R1-R5 invariants)",
     expect(op2.op.effectiveExpectedVersion).toBe(2);
     expect(op2.op.draft.title).toBe("Renamed");
     expect(op2.op.draft.source).toBe("graph TD\nSAVE --> THIS");
+  });
+
+  test("R8 P2 (initial-filter / initial-enter): pageHasFilterFormatMismatch detects stale filtered snapshots upgraded past active filter", () => {
+    const m1 = makeRecord({ id: "dgm_1", format: "mermaid", version: 1 });
+    const m2 = makeRecord({ id: "dgm_2", format: "mermaid", version: 1 });
+    const d1V2 = makeRecord({ id: "dgm_1", format: "d2", version: 2 });
+
+    expect(pageHasFilterFormatMismatch([m1, m2], "")).toBe(false);
+    expect(pageHasFilterFormatMismatch([m1, m2], "mermaid")).toBe(false);
+    expect(pageHasFilterFormatMismatch([d1V2, m2], "mermaid")).toBe(true);
+    expect(pageHasFilterFormatMismatch([d1V2, m2], "")).toBe(false);
+    expect(pageHasFilterFormatMismatch([d1V2], "d2")).toBe(false);
   });
 });

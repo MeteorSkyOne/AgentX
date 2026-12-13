@@ -3498,6 +3498,102 @@ def main() -> None:
             page.get_by_test_id("diagram-save-btn").click()
             page.get_by_test_id("diagrams-status-banner").wait_for(timeout=5000)
 
+            # 5f-xiv) R8 P2 (initial-filter & initial-enter): Cross-mount format-changing save settling
+            # during remount initial/filter GETs MUST invalidate stale GETs and converge for BOTH
+            # leaving (mermaid) and entering (d2) active filters!
+            for target_filter in ("mermaid", "d2"):
+                # Ensure Arch Diagram starts as mermaid before each sub-scenario
+                page.get_by_label("Filter diagram format").select_option("")
+                page.wait_for_function(
+                    "() => document.querySelectorAll('[data-testid^=\"diagram-item-\"]').length >= 2",
+                    timeout=5000,
+                )
+                r8p2_total = page.locator('[data-testid^="diagram-item-"]').count()
+                page.get_by_test_id("diagrams-list").get_by_text("Arch Diagram Twice Safe").click()
+                page.evaluate(
+                    """
+                    () => {
+                      const origFetch = window.fetch.bind(window);
+                      window.__r8fHoldPatch = true;
+                      window.__r8fReleasePatch = null;
+                      window.__r8fHoldGets = false;
+                      window.__r8fHeldGets = [];
+                      window.__r8fPatchDone = false;
+                      window.__restoreR8f = () => { window.fetch = origFetch; };
+                      window.fetch = async (input, init) => {
+                        const url = typeof input === 'string' ? input : input.url;
+                        const method = (init?.method || 'GET').toUpperCase();
+                        if (window.__r8fHoldPatch && method === 'PATCH' && url.includes('/api/plugins/diagrams/diagrams/')) {
+                          window.__r8fHoldPatch = false;
+                          await new Promise((resolve) => { window.__r8fReleasePatch = resolve; });
+                          const res = await origFetch(input, init);
+                          window.__r8fPatchDone = true;
+                          return res;
+                        }
+                        if (window.__r8fHoldGets && method === 'GET' && url.includes('/diagrams?')) {
+                          const res = await origFetch(input, init);
+                          await new Promise((resolve) => { window.__r8fHeldGets.push(resolve); });
+                          return res;
+                        }
+                        return origFetch(input, init);
+                      };
+                    }
+                    """
+                )
+                page.get_by_label("Edit diagram format").select_option("d2")
+                page.get_by_test_id("diagram-source-editor").fill("A -> B")
+                page.get_by_test_id("diagram-save-btn").click()
+                page.wait_for_function("() => window.__r8fReleasePatch !== null", timeout=5000)
+
+                # Unmount Diagrams -> Remount with initial + filter GETs held
+                page.get_by_role("button", name="# alice-secret").click()
+                page.get_by_test_id("diagrams-view").wait_for(state="detached", timeout=5000)
+                page.evaluate("() => { window.__r8fHoldGets = true; }")
+                page.get_by_role("button", name="Diagrams", exact=True).click()
+                page.wait_for_function("() => window.__r8fHeldGets.length >= 1", timeout=5000)
+                page.get_by_label("Filter diagram format").select_option(target_filter)
+                page.wait_for_function("() => window.__r8fHeldGets.length >= 2", timeout=5000)
+
+                # Release PATCH (format: mermaid -> d2), then stop holding future GETs and release the 2 stale GETs
+                page.evaluate("() => { window.__r8fReleasePatch(); }")
+                page.wait_for_function("() => window.__r8fPatchDone === true", timeout=5000)
+                page.evaluate(
+                    """
+                    () => {
+                      window.__r8fHoldGets = false;
+                      const pending = window.__r8fHeldGets.splice(0);
+                      window.__restoreR8f();
+                      for (const fn of pending) fn();
+                    }
+                    """
+                )
+                expected_count = (r8p2_total - 1) if target_filter == "mermaid" else 1
+                page.wait_for_function(
+                    f"() => document.querySelector('[data-testid=\"diagrams-count\"]')?.textContent === '{expected_count} diagram(s)' && document.querySelectorAll('[data-testid^=\"diagram-item-\"]').length === {expected_count}",
+                    timeout=5000,
+                )
+                if target_filter == "mermaid":
+                    assert "d2 ·" not in page.get_by_test_id("diagrams-list").inner_text(), (
+                        "R8 P2: D2 diagram leaked into Mermaid filtered list!"
+                    )
+                else:
+                    assert "Arch Diagram Twice Safe" in page.get_by_test_id("diagrams-list").inner_text(), (
+                        "R8 P2: Newly converted D2 diagram missing from D2 filtered list!"
+                    )
+
+                # Restore Arch Diagram back to mermaid for next sub-scenario / downstream checks
+                page.get_by_label("Filter diagram format").select_option("")
+                page.wait_for_function(
+                    f"() => document.querySelectorAll('[data-testid^=\"diagram-item-\"]').length === {r8p2_total}",
+                    timeout=5000,
+                )
+                page.get_by_test_id("diagrams-list").get_by_text("Arch Diagram Twice Safe").click()
+                page.get_by_label("Edit diagram format").select_option("mermaid")
+                page.get_by_test_id("diagram-source-editor").fill("flowchart LR\n  Restored --> R8P2")
+                page.get_by_test_id("diagram-save-btn").click()
+                page.get_by_test_id("diagrams-status-banner").wait_for(timeout=5000)
+                console_errors[:] = [e for e in console_errors if e != expected_dgm_503]
+
             # 5g) R2 P2 #1 (XML-illegal control char rejected + DiagramPreview onError decode fallback & recovery)
             #     AND R2 P2 #4 (Nested loop/alt sequence SVG getBBox() non-overlapping header geometry)
             page.get_by_role("button", name="Refresh", exact=True).click()

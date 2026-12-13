@@ -7,7 +7,11 @@ import {
   MAX_DIAGRAMS_LIMIT,
 } from "../schema.ts";
 import { DiagramsApiError, type DiagramsClient } from "./client.ts";
-import { type EditorSnapshot, reconcileServerRecordInEditor } from "./diagram-machine.ts";
+import {
+  type EditorSnapshot,
+  pageHasFilterFormatMismatch,
+  reconcileServerRecordInEditor,
+} from "./diagram-machine.ts";
 import { getOrCreateDiagramEntry, upgradeDiagramWithKnownServer } from "./queue.ts";
 
 export interface ApplyDiagramOptions {
@@ -154,7 +158,7 @@ export function useDiagramsList(deps: DiagramsListDeps) {
   );
 
   const fetchDiagrams = useCallback(
-    async (targetFilter?: "" | DiagramFormat): Promise<void> => {
+    async (targetFilter?: "" | DiagramFormat, retriedFormatMismatch = false): Promise<void> => {
       if (!token || !projectId) return;
       const effectiveFilter = targetFilter ?? formatFilterRef.current;
       const expectedOwner = `${token}\0${projectId}`;
@@ -177,23 +181,30 @@ export function useDiagramsList(deps: DiagramsListDeps) {
         return;
       }
       if (mutationGenRef.current !== startGen) {
-        // R6 P2 #3: A concurrent write invalidated this latest list request (e.g., format filter
-        // switch interleaved with PATCH). Re-fetch so the active filter/list never stalls stale.
+        // R6 P2 #3 + R8 P2: A concurrent write (same-mount or cross-mount) invalidated this
+        // latest list request. Re-fetch so the active filter/list never stalls on a stale GET.
         return fetchDiagrams();
       }
 
+      const upgraded = data.diagrams.map((d) => upgradeDiagramWithKnownServer(token, projectId, d));
+      if (pageHasFilterFormatMismatch(upgraded, effectiveFilter) && !retriedFormatMismatch) {
+        return fetchDiagrams(undefined, true);
+      }
+      const filteredUpgraded = effectiveFilter
+        ? upgraded.filter((d) => d.format === effectiveFilter)
+        : upgraded;
+
       const filterChanged = targetFilter !== undefined || pendingFilterChangeRef.current;
       pendingFilterChangeRef.current = false;
-      const upgraded = data.diagrams.map((d) => upgradeDiagramWithKnownServer(token, projectId, d));
       hasLoadedListRef.current = true;
-      setDiagrams(upgraded);
+      setDiagrams(filteredUpgraded);
       setTotalCount(data.totalCount);
       setHasMore(data.hasMore);
       await reconcileSelectionWithPage(
         expectedOwner,
         seq,
         startGen,
-        upgraded,
+        filteredUpgraded,
         data.hasMore,
         effectiveFilter,
         filterChanged,
@@ -247,6 +258,10 @@ export function useDiagramsList(deps: DiagramsListDeps) {
       }
       loadedLimitRef.current = nextLimit;
       const upgraded = data.diagrams.map((d) => upgradeDiagramWithKnownServer(token, projectId, d));
+      if (pageHasFilterFormatMismatch(upgraded, effectiveFilter)) {
+        await fetchDiagrams(undefined, true);
+        return;
+      }
       hasLoadedListRef.current = true;
       setDiagrams(upgraded);
       setTotalCount(data.totalCount);
