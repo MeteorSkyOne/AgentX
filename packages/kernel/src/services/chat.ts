@@ -27,6 +27,7 @@ import {
   createAgentRecord,
   createMessageRecord,
   getAgentSessionRecord,
+  getMessageRecord,
   type ListMessagesOptions,
   listDirectConversationMembers,
   listMessageRecords,
@@ -366,6 +367,10 @@ export class ChatService {
     replyToId?: string | null;
   }): Message {
     return createMessageRecord(this.kdb, input);
+  }
+
+  getMessage(id: string): Message | null {
+    return getMessageRecord(this.kdb, id);
   }
 
   listMessages(

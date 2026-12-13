@@ -606,4 +606,170 @@ describe("@agentx/plugin-notifications full Kernel + SQLite + HTTP webhook integ
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("R1 P1 #2: suppresses replies to silent user triggers (v2 & v1 flags without replyMetadata) created during reload drain or plugin stop gap", async () => {
+    const dir = createTempDir("agentx-notif-silent-reload-");
+    const dbPath = join(dir, "agentx.db");
+    const workspaceDir = join(dir, "ws");
+
+    let hitCount = 0;
+    const webhookServer = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      async fetch() {
+        hitCount += 1;
+        await Bun.sleep(160);
+        return new Response("ok", { status: 200 });
+      },
+    });
+
+    const kernel = createKernel({
+      dbPath,
+      setupToken: "setup-silent-reload",
+    });
+    kernel.engine.register(fakeRuntimePlugin as PluginDefinition<unknown>);
+    kernel.engine.register(
+      createNotificationsPlugin({
+        webhookTimeoutMs: 2_000,
+        drainGraceMs: 250,
+      }) as PluginDefinition<unknown>,
+    );
+    let server: ReturnType<typeof kernel.listen> | null = null;
+
+    try {
+      const startRes = await kernel.start();
+      expect(startRes.failed).toHaveLength(0);
+      server = kernel.listen(0);
+      const baseUrl = `http://127.0.0.1:${server.port}`;
+
+      const alice = await kernel.auth.setupAdmin({
+        setupToken: "setup-silent-reload",
+        username: "alice",
+        displayName: "Alice",
+        password: "password123",
+        orgName: "Org Silent Reload",
+      });
+      const ws = kernel.chat.createWorkspace({
+        orgId: alice.org.id,
+        type: "local",
+        name: "WS",
+        path: workspaceDir,
+        createdBy: alice.user.id,
+      });
+      const project = kernel.chat.createProject({
+        orgId: alice.org.id,
+        name: "Proj",
+        workspaceId: ws.id,
+        createdBy: alice.user.id,
+      });
+      const channel = kernel.chat.createChannel({
+        orgId: alice.org.id,
+        projectId: project.id,
+        type: "text",
+        name: "general",
+      });
+      const agent = kernel.chat.createAgent({
+        orgId: alice.org.id,
+        kind: "fake",
+        name: "Echo",
+        handle: "echo",
+        configWorkspaceId: ws.id,
+      });
+      kernel.chat.setConversationMembers("channel", channel.id, [{ agentId: agent.id }]);
+
+      const client = createNotificationsClient(
+        () => alice.token,
+        `${baseUrl}/api/plugins/notifications`,
+      );
+      await client.createChannel(alice.org.id, {
+        name: "Slow Hook",
+        url: `http://127.0.0.1:${webhookServer.port}/slow`,
+        events: ["agent.message.created"],
+      });
+
+      // 1. Trigger a normal message so webhook stays in flight, then reload notifications
+      await kernel.orchestrator.sendMessage({
+        orgId: alice.org.id,
+        conversationType: "channel",
+        conversationId: channel.id,
+        senderId: alice.user.id,
+        body: "hold",
+      });
+      await waitFor(() => hitCount === 1);
+
+      let reloadDone = false;
+      const reloadPromise = kernel.engine.reloadPlugin(NOTIFICATIONS_PLUGIN_ID).then(() => {
+        reloadDone = true;
+      });
+      await Bun.sleep(20); // plugin is now draining
+
+      // Hold agent reply until reload completes, while posting silent user messages WITHOUT replyMetadata
+      const offDelay = kernel.engine.hooks.register(
+        "run.beforeStart",
+        "__delay_reply__",
+        async (ctx) => {
+          while (!reloadDone) await Bun.sleep(10);
+          return ctx;
+        },
+      );
+
+      await kernel.orchestrator.sendMessage({
+        orgId: alice.org.id,
+        conversationType: "channel",
+        conversationId: channel.id,
+        senderId: alice.user.id,
+        body: "private-v2-drain",
+        metadata: { suppressNotifications: true },
+      });
+      await kernel.orchestrator.sendMessage({
+        orgId: alice.org.id,
+        conversationType: "channel",
+        conversationId: channel.id,
+        senderId: alice.user.id,
+        body: "private-v1-drain",
+        metadata: { suppress_notifications: true },
+      });
+
+      await reloadPromise;
+      offDelay();
+      await kernel.orchestrator.waitForIdle(3_000);
+      await Bun.sleep(200);
+
+      // 2. Also test completely stopped plugin listen gap (parent lookup via chat.getMessage)
+      await kernel.engine.stopPlugin(NOTIFICATIONS_PLUGIN_ID);
+      let restarted = false;
+      const offStopDelay = kernel.engine.hooks.register(
+        "run.beforeStart",
+        "__delay_stop_gap__",
+        async (ctx) => {
+          while (!restarted) await Bun.sleep(10);
+          return ctx;
+        },
+      );
+      await kernel.orchestrator.sendMessage({
+        orgId: alice.org.id,
+        conversationType: "channel",
+        conversationId: channel.id,
+        senderId: alice.user.id,
+        body: "private-stop-gap",
+        metadata: { suppressNotifications: true },
+      });
+      await kernel.engine.startPlugin(NOTIFICATIONS_PLUGIN_ID);
+      restarted = true;
+      offStopDelay();
+      await kernel.orchestrator.waitForIdle(3_000);
+      await Bun.sleep(200);
+
+      // Only the initial "hold" message may exist in inbox & webhooks
+      const inbox = await client.listInbox(alice.org.id);
+      expect(inbox.totalCount).toBe(1);
+      expect(inbox.items.map((i) => i.body)).toEqual(["Fake reply: hold"]);
+      expect(hitCount).toBe(1);
+    } finally {
+      server?.stop(true);
+      await kernel.shutdown();
+      webhookServer.stop(true);
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

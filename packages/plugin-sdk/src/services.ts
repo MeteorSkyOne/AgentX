@@ -129,6 +129,7 @@ export interface ChatServiceContract {
     providerSessionId: string;
     status: string;
   }): void;
+  getMessage?(id: string): Message | null;
   updateMessage?(id: string, patch: { body?: string; metadata?: Record<string, unknown> }): Message;
 }
 

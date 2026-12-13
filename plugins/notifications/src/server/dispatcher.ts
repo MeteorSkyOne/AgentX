@@ -33,7 +33,7 @@ function readString(rec: Record<string, unknown> | undefined, key: string): stri
 
 function readConversationType(rec: Record<string, unknown> | undefined): ConversationType | null {
   const value = rec?.conversationType;
-  return value === "channel" || value === "thread" ? value : null;
+  return value === "channel" || value === "thread" || value === "dm" ? value : null;
 }
 
 export interface NotificationsDispatcherOptions {
@@ -156,11 +156,12 @@ export class NotificationsDispatcher {
   }
 
   onMessageCreated(payload: unknown): void {
-    if (!this.accepting || this.disposed || this.store.isClosed) return;
+    if (this.disposed || this.store.isClosed) return;
     const rec = asRecord(payload);
     const message = rec?.message as Message | undefined;
     if (!message || typeof message.id !== "string" || !message.orgId) return;
 
+    // Record suppressed triggers even while draining so replies arriving after reload stay silent.
     if (message.senderType === "user") {
       if (isNotificationSuppressed(message.metadata)) {
         this.trackSuppressedTrigger(message.orgId, message.id);
@@ -168,14 +169,11 @@ export class NotificationsDispatcher {
       return;
     }
 
+    if (!this.accepting) return;
     if (message.senderType !== "agent") return;
     if (isTeamDiscussionMetadata(message.metadata)) return;
     if (isNotificationSuppressed(message.metadata)) return;
-    if (
-      message.replyToId &&
-      (this.suppressedTriggerIds.has(message.replyToId) ||
-        this.store.isSuppressedTrigger(message.orgId, message.replyToId))
-    ) {
+    if (message.replyToId && this.isParentMessageSuppressed(message.orgId, message.replyToId)) {
       return;
     }
 
@@ -363,13 +361,7 @@ export class NotificationsDispatcher {
   ): void {
     if (this.disposed || this.store.isClosed) return;
     try {
-      this.store.finishDelivery({
-        deliveryId,
-        status,
-        httpStatus,
-        error,
-        now: this.now(),
-      });
+      this.store.finishDelivery({ deliveryId, status, httpStatus, error, now: this.now() });
     } catch {
       // ignore closed DB during teardown
     }
@@ -377,14 +369,9 @@ export class NotificationsDispatcher {
 
   private markRemainingPendingAborted(): void {
     if (this.disposed || this.store.isClosed) return;
-    for (const deliveryId of Array.from(this.pendingDeliveryIds)) {
-      this.safeFinishDelivery(
-        deliveryId,
-        "failed",
-        null,
-        "aborted during plugin reload or shutdown",
-      );
-      this.pendingDeliveryIds.delete(deliveryId);
+    for (const id of Array.from(this.pendingDeliveryIds)) {
+      this.safeFinishDelivery(id, "failed", null, "aborted during plugin reload or shutdown");
+      this.pendingDeliveryIds.delete(id);
     }
   }
 
@@ -407,23 +394,37 @@ export class NotificationsDispatcher {
 
   private resolveAgentName(agentId: string, fallback: string): string {
     try {
-      const agent = this.chat.getAgent?.(agentId);
-      if (agent?.name.trim()) return agent.name.trim();
+      return this.chat.getAgent?.(agentId)?.name.trim() || fallback;
     } catch {
-      // ignore lookup failures
+      return fallback;
     }
-    return fallback;
   }
 
-  private resolveProjectId(
-    conversationType: ConversationType,
-    conversationId: string,
-  ): string | null {
+  private resolveProjectId(type: ConversationType, id: string): string | null {
     try {
-      return this.chat.resolveConversationProject(conversationType, conversationId)?.id ?? null;
+      return this.chat.resolveConversationProject(type, id)?.id ?? null;
     } catch {
       return null;
     }
+  }
+
+  private isParentMessageSuppressed(orgId: string, replyToId: string): boolean {
+    if (
+      this.suppressedTriggerIds.has(replyToId) ||
+      this.store.isSuppressedTrigger(orgId, replyToId)
+    ) {
+      return true;
+    }
+    try {
+      const parent = this.chat.getMessage?.(replyToId);
+      if (parent && parent.orgId === orgId && isNotificationSuppressed(parent.metadata)) {
+        this.trackSuppressedTrigger(orgId, replyToId);
+        return true;
+      }
+    } catch {
+      // ignore lookup errors during teardown
+    }
+    return false;
   }
 
   private trackSuppressedTrigger(orgId: string, messageId: string): void {

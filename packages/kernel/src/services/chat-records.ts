@@ -314,6 +314,11 @@ export function listMessageRecords(
   return rows.map((r) => mapMessageRow(r, attByMessage.get(r.id) ?? []));
 }
 
+export function getMessageRecord(kdb: KernelDatabase, id: string): Message | null {
+  const row = kdb.db.select().from(messages).where(eq(messages.id, id)).get();
+  return row ? mapMessageRow(row) : null;
+}
+
 export function updateMessageRecord(
   kdb: KernelDatabase,
   id: string,
