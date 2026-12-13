@@ -54,6 +54,32 @@ function createFailingPluginStub(manifest: PluginManifest, errorMessage: string)
   };
 }
 
+function collectDisabledFallbackManifests(
+  decl: {
+    fallbackManifests?: readonly PluginManifest[];
+    fallbackHints?: readonly MinimalHintDeclaration[];
+  },
+  disabledIds?: ReadonlySet<string>,
+  persistedProvides?: ReadonlyMap<string, readonly string[]>,
+): PluginManifest[] {
+  if (!disabledIds || disabledIds.size === 0) return [];
+  const seen = new Set<string>();
+  const out: PluginManifest[] = [];
+  for (const manifest of decl.fallbackManifests ?? []) {
+    if (disabledIds.has(manifest.id) && !seen.has(manifest.id)) {
+      seen.add(manifest.id);
+      out.push(manifest);
+    }
+  }
+  for (const hint of decl.fallbackHints ?? []) {
+    if (disabledIds.has(hint.id) && !seen.has(hint.id)) {
+      seen.add(hint.id);
+      out.push(createHintPlaceholderManifest(hint, persistedProvides?.get(hint.id)));
+    }
+  }
+  return out;
+}
+
 function validateExportedManifest(
   declared: PluginManifest | undefined,
   hint: MinimalHintDeclaration | undefined,
@@ -172,6 +198,17 @@ export async function loadLocalDirectoryPluginEntries(
           pushDirStub(installMeta.manifest, msg);
           continue;
         }
+        const disabledFallbacks = collectDisabledFallbackManifests(
+          decl,
+          options.disabledIds,
+          options.persistedProvides,
+        );
+        if (disabledFallbacks.length > 0) {
+          for (const fallback of disabledFallbacks) {
+            pushDirStub(fallback, msg);
+          }
+          continue;
+        }
         throw new Error(msg);
       }
 
@@ -217,7 +254,19 @@ export async function loadLocalDirectoryPluginEntries(
         }
         continue;
       }
-      if (entryResolved.kind === "missing") continue;
+      if (entryResolved.kind === "missing") {
+        if (declaredId && options.disabledIds?.has(declaredId)) {
+          const stubManifest =
+            declaredManifest ??
+            (hintDecl
+              ? createHintPlaceholderManifest(hintDecl, options.persistedProvides?.get(hintDecl.id))
+              : undefined);
+          if (stubManifest) {
+            pushDirStub(stubManifest, `Plugin "${declaredId}" entrypoint is missing`);
+          }
+        }
+        continue;
+      }
       const target = entryResolved.target;
 
       if (declaredId && options.disabledIds?.has(declaredId)) {

@@ -2,10 +2,12 @@ import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
 import { createHash, randomUUID } from "node:crypto";
 import {
+  cpSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  renameSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -4304,6 +4306,140 @@ module.exports = {
           expect((await k.start()).failed).toEqual([]);
         } finally {
           await k.shutdown();
+        }
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  test("R9 P1 #2: disabled plugin preserves failing stub and provides topology across corrupt secondary declarations and missing entries", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "agentx-cli-r9-p1-2-"));
+    try {
+      const makeManifest = (id: string) => ({
+        id,
+        name: id,
+        version: "1.0.0",
+        engineVersion: "^2.0.0",
+        mode: "in-process",
+        provides: [] as string[],
+        inject: { required: [] as string[], optional: [] as string[] },
+        permissions: [] as string[],
+      });
+
+      const modes = [
+        "ok",
+        "broken-pkg",
+        "broken-manifest",
+        "conflict",
+        "managed-conflict",
+        "managed-missing",
+        "missing",
+      ] as const;
+
+      for (const mode of modes) {
+        const sub = join(dir, mode);
+        const dataDir = join(sub, "data");
+        const dbPath = join(dataDir, "agentx.db");
+        const pluginsDir = join(dataDir, "plugins");
+        const log = join(sub, "entered.log");
+        const imported = join(sub, "imported.log");
+        mkdirSync(pluginsDir, { recursive: true });
+
+        const provider = {
+          ...makeManifest("provider"),
+          provides: ["svc"],
+          contributes: { mcpTools: ["demo"] },
+        };
+        const probe = {
+          ...makeManifest("probe"),
+          inject: { required: ["svc"], optional: [] as string[] },
+          contributes: { mcpTools: ["demo"] },
+          configJsonSchema: {
+            type: "object",
+            properties: { retries: { type: "integer", minimum: 0 } },
+          },
+        };
+
+        const providerDir = join(pluginsDir, "provider");
+        mkdirSync(providerDir, { recursive: true });
+        writeFileSync(join(providerDir, "plugin.json"), JSON.stringify(provider));
+        writeFileSync(
+          join(providerDir, "index.js"),
+          `export default { manifest: ${JSON.stringify(provider)}, setup(ctx) { ctx.provide("svc", 42); } };\n`,
+        );
+
+        writeFileSync(
+          join(pluginsDir, "work.js"),
+          `import { writeFileSync } from "node:fs";\nexport default { manifest: ${JSON.stringify(probe)}, setup(ctx) { writeFileSync(${JSON.stringify(log)}, ctx.manifest.version); } };\n`,
+        );
+        writeFileSync(
+          join(pluginsDir, "work.plugin.json"),
+          JSON.stringify({ id: "probe", contributes: { mcpTools: ["demo"] } }),
+        );
+
+        if (mode.startsWith("managed")) {
+          const src = join(sub, "src");
+          cpSync(providerDir, src, { recursive: true });
+          rmSync(providerDir, { recursive: true, force: true });
+          expect((await execCli(["plugin", "install", src, "--data-dir", dataDir])).code).toBe(0);
+        }
+
+        // Initial start succeeds and consumer runs
+        const k1 = await assembleAgentX({ dbPath, dataDir, pluginsDir });
+        try {
+          expect((await k1.start()).failed).toEqual([]);
+          expect(existsSync(log)).toBe(true);
+        } finally {
+          await k1.shutdown();
+        }
+
+        expect((await execCli(["plugin", "disable", "provider", "--data-dir", dataDir])).code).toBe(
+          0,
+        );
+        rmSync(log, { force: true });
+
+        if (mode === "broken-pkg") {
+          writeFileSync(join(providerDir, "package.json"), '{"name":');
+        } else if (mode === "broken-manifest") {
+          writeFileSync(join(providerDir, "package.json"), JSON.stringify({ agentx: provider }));
+          writeFileSync(join(providerDir, "plugin.json"), '{"id":');
+        } else if (mode.endsWith("conflict")) {
+          writeFileSync(
+            join(providerDir, "package.json"),
+            JSON.stringify({
+              agentx: { id: "other", contributes: { mcpTools: ["demo"] } },
+            }),
+          );
+        } else if (mode.endsWith("missing")) {
+          renameSync(join(providerDir, "index.js"), join(providerDir, "held.js"));
+        }
+
+        if (existsSync(join(providerDir, "index.js"))) {
+          const cur = readFileSync(join(providerDir, "index.js"), "utf8");
+          writeFileSync(
+            join(providerDir, "index.js"),
+            `import { writeFileSync as w } from "node:fs"; w(${JSON.stringify(imported)}, "1");\n${cur}`,
+          );
+        }
+
+        // Relaunch MUST succeed, keep provider registered & unimported, and prevent consumer from starting
+        const k2 = await assembleAgentX({ dbPath, dataDir, pluginsDir });
+        try {
+          const startRes = await k2.start();
+          expect(existsSync(log)).toBe(false);
+          expect(existsSync(imported)).toBe(false);
+          expect(startRes.failed.map((f) => f.id)).toContain("probe");
+          const provInfo = k2.pluginManager.getPlugin("provider");
+          expect(provInfo).not.toBeNull();
+          expect(provInfo?.enabled).toBe(false);
+          expect(provInfo?.provides).toEqual(["svc"]);
+          if (mode !== "ok") {
+            await expect(k2.pluginManager.enablePlugin("provider")).rejects.toThrow();
+            expect(existsSync(imported)).toBe(false);
+          }
+        } finally {
+          await k2.shutdown();
         }
       }
     } finally {

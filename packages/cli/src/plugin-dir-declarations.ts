@@ -100,7 +100,33 @@ export type PluginDirDeclarationResolution =
       effectiveWebEntry?: string;
     }
   | { kind: "ignore" }
-  | { kind: "corrupt"; path: string; reason: string };
+  | {
+      kind: "corrupt";
+      path: string;
+      reason: string;
+      fallbackManifests?: PluginManifest[];
+      fallbackHints?: MinimalHintDeclaration[];
+    };
+
+function makeCorruptResolution(
+  path: string,
+  reason: string,
+  checks: ReadonlyArray<ReturnType<typeof inspectDeclarationFile>>,
+): Extract<PluginDirDeclarationResolution, { kind: "corrupt" }> {
+  const fallbackManifests: PluginManifest[] = [];
+  const fallbackHints: MinimalHintDeclaration[] = [];
+  for (const check of checks) {
+    if (check.state === "valid") fallbackManifests.push(check.manifest);
+    else if (check.state === "hint") fallbackHints.push(check);
+  }
+  return {
+    kind: "corrupt",
+    path,
+    reason,
+    ...(fallbackManifests.length > 0 ? { fallbackManifests } : {}),
+    ...(fallbackHints.length > 0 ? { fallbackHints } : {}),
+  };
+}
 
 function sameOptionalDirEntry(dir: string, a?: string, b?: string): boolean {
   if (!a || !b) return true;
@@ -129,11 +155,11 @@ export function inspectPluginDirDeclarations(
     options.allowMinimalPluginJson,
     "plugin.json",
   );
+  const pkgCheck = inspectPackageJsonAgentx(pkgPath, true);
   if (manifestCheck.state === "corrupt") {
-    return { kind: "corrupt", path: manifestPath, reason: manifestCheck.reason };
+    return makeCorruptResolution(manifestPath, manifestCheck.reason, [pkgCheck]);
   }
 
-  const pkgCheck = inspectPackageJsonAgentx(pkgPath, true);
   if (pkgCheck.state === "corrupt") {
     const hasPluginArtifacts =
       Boolean(options.installMeta) ||
@@ -142,7 +168,7 @@ export function inspectPluginDirDeclarations(
     if (options.ignoreUnrelatedPackageJson && !hasPluginArtifacts) {
       return { kind: "ignore" };
     }
-    return { kind: "corrupt", path: pkgPath, reason: pkgCheck.reason };
+    return makeCorruptResolution(pkgPath, pkgCheck.reason, [manifestCheck]);
   }
 
   let fileManifest: PluginManifest | undefined;
@@ -154,11 +180,15 @@ export function inspectPluginDirDeclarations(
       pkgCheck.manifest,
       '"package.json#agentx"',
     );
-    if (mismatch) return { kind: "corrupt", path: pkgPath, reason: mismatch };
+    if (mismatch) {
+      return makeCorruptResolution(pkgPath, mismatch, [manifestCheck, pkgCheck]);
+    }
     fileManifest = manifestCheck.manifest;
   } else if (manifestCheck.state === "valid" && pkgCheck.state === "hint") {
     const mismatch = findHintMismatchInDir(pkgCheck, manifestCheck.manifest, dir, '"plugin.json"');
-    if (mismatch) return { kind: "corrupt", path: pkgPath, reason: mismatch };
+    if (mismatch) {
+      return makeCorruptResolution(pkgPath, mismatch, [manifestCheck, pkgCheck]);
+    }
     fileManifest = manifestCheck.manifest;
     hintDecl = pkgCheck;
   } else if (manifestCheck.state === "hint" && pkgCheck.state === "valid") {
@@ -168,41 +198,43 @@ export function inspectPluginDirDeclarations(
       dir,
       '"package.json#agentx"',
     );
-    if (mismatch) return { kind: "corrupt", path: pkgPath, reason: mismatch };
+    if (mismatch) {
+      return makeCorruptResolution(pkgPath, mismatch, [manifestCheck, pkgCheck]);
+    }
     fileManifest = pkgCheck.manifest;
     hintDecl = manifestCheck;
   } else if (manifestCheck.state === "hint" && pkgCheck.state === "hint") {
     if (manifestCheck.id !== pkgCheck.id) {
-      return {
-        kind: "corrupt",
-        path: pkgPath,
-        reason: `Plugin manifest ID mismatch: plugin.json declares "${manifestCheck.id}" but package.json#agentx declares "${pkgCheck.id}"`,
-      };
+      return makeCorruptResolution(
+        pkgPath,
+        `Plugin manifest ID mismatch: plugin.json declares "${manifestCheck.id}" but package.json#agentx declares "${pkgCheck.id}"`,
+        [manifestCheck, pkgCheck],
+      );
     }
     if (
       manifestCheck.version !== undefined &&
       pkgCheck.version !== undefined &&
       manifestCheck.version !== pkgCheck.version
     ) {
-      return {
-        kind: "corrupt",
-        path: pkgPath,
-        reason: `Plugin manifest version mismatch: plugin.json declares "${manifestCheck.version}" but package.json#agentx declares "${pkgCheck.version}"`,
-      };
+      return makeCorruptResolution(
+        pkgPath,
+        `Plugin manifest version mismatch: plugin.json declares "${manifestCheck.version}" but package.json#agentx declares "${pkgCheck.version}"`,
+        [manifestCheck, pkgCheck],
+      );
     }
     if (!sameOptionalDirEntry(dir, manifestCheck.serverEntry, pkgCheck.serverEntry)) {
-      return {
-        kind: "corrupt",
-        path: pkgPath,
-        reason: "Plugin entry.server conflict between plugin.json and package.json#agentx",
-      };
+      return makeCorruptResolution(
+        pkgPath,
+        "Plugin entry.server conflict between plugin.json and package.json#agentx",
+        [manifestCheck, pkgCheck],
+      );
     }
     if (!sameOptionalDirEntry(dir, manifestCheck.webEntry, pkgCheck.webEntry)) {
-      return {
-        kind: "corrupt",
-        path: pkgPath,
-        reason: "Plugin entry.web conflict between plugin.json and package.json#agentx",
-      };
+      return makeCorruptResolution(
+        pkgPath,
+        "Plugin entry.web conflict between plugin.json and package.json#agentx",
+        [manifestCheck, pkgCheck],
+      );
     }
     hintDecl = {
       id: manifestCheck.id,
@@ -227,18 +259,18 @@ export function inspectPluginDirDeclarations(
   }
 
   if (options.installMeta && fileManifest && options.installMeta.id !== fileManifest.id) {
-    return {
-      kind: "corrupt",
-      path: manifestPath,
-      reason: `Plugin manifest ID mismatch: install metadata declares "${options.installMeta.id}" but manifest declares "${fileManifest.id}"`,
-    };
+    return makeCorruptResolution(
+      manifestPath,
+      `Plugin manifest ID mismatch: install metadata declares "${options.installMeta.id}" but manifest declares "${fileManifest.id}"`,
+      [manifestCheck, pkgCheck],
+    );
   }
   if (options.installMeta && hintDecl && options.installMeta.id !== hintDecl.id) {
-    return {
-      kind: "corrupt",
-      path: pkgPath,
-      reason: `Plugin manifest ID mismatch: install metadata declares "${options.installMeta.id}" but hint declares "${hintDecl.id}"`,
-    };
+    return makeCorruptResolution(
+      pkgPath,
+      `Plugin manifest ID mismatch: install metadata declares "${options.installMeta.id}" but hint declares "${hintDecl.id}"`,
+      [manifestCheck, pkgCheck],
+    );
   }
 
   return {
