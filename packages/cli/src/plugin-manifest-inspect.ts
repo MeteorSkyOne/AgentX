@@ -243,10 +243,19 @@ export function findHintMismatch(
   return null;
 }
 
+export interface ManifestMismatchOptions {
+  compareEntry?: (
+    field: "server" | "web",
+    declaredEntry: string | undefined,
+    exportedEntry: string | undefined,
+  ) => boolean;
+}
+
 export function findManifestMismatch(
   declared: PluginManifest,
   exported: PluginManifest,
   sourceLabel = "entrypoint",
+  options: ManifestMismatchOptions = {},
 ): string | null {
   if (declared.id !== exported.id) {
     return `Plugin manifest ID mismatch: declared "${declared.id}" but ${sourceLabel} exports "${exported.id}"`;
@@ -293,10 +302,18 @@ export function findManifestMismatch(
   ) {
     return `Plugin manifest configJsonSchema mismatch between declared manifest and ${sourceLabel} for "${declared.id}"`;
   }
-  if ((declared.entry?.web ?? undefined) !== (exported.entry?.web ?? undefined)) {
+  if (
+    JSON.stringify(canonicalizeJson(declared.process)) !==
+    JSON.stringify(canonicalizeJson(exported.process))
+  ) {
+    return `Plugin manifest process config mismatch between declared manifest and ${sourceLabel} for "${declared.id}"`;
+  }
+  const compareEntry =
+    options.compareEntry ?? ((_field, a, b) => (a ?? undefined) === (b ?? undefined));
+  if (!compareEntry("web", declared.entry?.web, exported.entry?.web)) {
     return `Plugin manifest entry.web mismatch between declared manifest and ${sourceLabel} for "${declared.id}"`;
   }
-  if ((declared.entry?.server ?? undefined) !== (exported.entry?.server ?? undefined)) {
+  if (!compareEntry("server", declared.entry?.server, exported.entry?.server)) {
     return `Plugin manifest entry.server mismatch between declared manifest and ${sourceLabel} for "${declared.id}"`;
   }
   return null;

@@ -14,7 +14,7 @@ import {
 import {
   createHintPlaceholderManifest,
   findHintMismatchInDir,
-  findManifestMismatch,
+  findManifestMismatchInDir,
   inspectPluginDirDeclarations,
   inspectStandaloneSidecarManifest,
   type MinimalHintDeclaration,
@@ -87,7 +87,7 @@ function validateExportedManifest(
   pluginDir?: string,
 ): string | null {
   if (declared) {
-    const mismatch = findManifestMismatch(declared, parsed);
+    const mismatch = findManifestMismatchInDir(declared, parsed, pluginDir);
     if (mismatch) return mismatch;
   }
   if (hint) {

@@ -13,7 +13,7 @@ import {
 } from "@agentx/plugin-sdk";
 import {
   findHintMismatchInDir,
-  findManifestMismatch,
+  findManifestMismatchInDir,
   inspectPluginDirDeclarations,
   inspectStandaloneSidecarManifest,
   type MinimalHintDeclaration,
@@ -108,7 +108,12 @@ async function importValidatedMcpPlugin(
   ) {
     return null;
   }
-  if (expected.declared && findManifestMismatch(expected.declared, parsed.data)) return null;
+  if (
+    expected.declared &&
+    findManifestMismatchInDir(expected.declared, parsed.data, expected.dir)
+  ) {
+    return null;
+  }
   if (expected.hint && findHintMismatchInDir(expected.hint, parsed.data, expected.dir)) return null;
   return plugin;
 }

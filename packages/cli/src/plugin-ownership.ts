@@ -11,6 +11,7 @@ import {
 
 export {
   findHintMismatchInDir,
+  findManifestMismatchInDir,
   inspectPluginDirDeclarations,
   type PluginDirDeclarationResolution,
   resolveConfinedServerEntry,

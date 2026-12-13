@@ -135,6 +135,22 @@ function sameOptionalDirEntry(dir: string, a?: string, b?: string): boolean {
   return ra !== undefined && rb !== undefined ? ra === rb : a.trim() === b.trim();
 }
 
+export function findManifestMismatchInDir(
+  declared: PluginManifest,
+  exported: PluginManifest,
+  pluginDir?: string,
+  sourceLabel = "entrypoint",
+  options: { allowOneSidedEntry?: boolean } = {},
+): string | null {
+  return findManifestMismatch(declared, exported, sourceLabel, {
+    compareEntry: (_field, a, b) => {
+      if (a === undefined && b === undefined) return true;
+      if (a === undefined || b === undefined) return Boolean(options.allowOneSidedEntry);
+      return pluginDir ? sameOptionalDirEntry(pluginDir, a, b) : a.trim() === b.trim();
+    },
+  });
+}
+
 /**
  * Jointly inspects `plugin.json` and `package.json#agentx` in a plugin directory so
  * Installer, Host, and MCP always agree on effective `entry.server`, `entry.web`,
@@ -175,15 +191,28 @@ export function inspectPluginDirDeclarations(
   let hintDecl: MinimalHintDeclaration | undefined;
 
   if (manifestCheck.state === "valid" && pkgCheck.state === "valid") {
-    const mismatch = findManifestMismatch(
+    const mismatch = findManifestMismatchInDir(
       manifestCheck.manifest,
       pkgCheck.manifest,
+      dir,
       '"package.json#agentx"',
+      { allowOneSidedEntry: true },
     );
     if (mismatch) {
       return makeCorruptResolution(pkgPath, mismatch, [manifestCheck, pkgCheck]);
     }
-    fileManifest = manifestCheck.manifest;
+    const mergedServer = manifestCheck.manifest.entry?.server ?? pkgCheck.manifest.entry?.server;
+    const mergedWeb = manifestCheck.manifest.entry?.web ?? pkgCheck.manifest.entry?.web;
+    fileManifest =
+      mergedServer || mergedWeb
+        ? {
+            ...manifestCheck.manifest,
+            entry: {
+              ...(mergedServer ? { server: mergedServer } : {}),
+              ...(mergedWeb ? { web: mergedWeb } : {}),
+            },
+          }
+        : manifestCheck.manifest;
   } else if (manifestCheck.state === "valid" && pkgCheck.state === "hint") {
     const mismatch = findHintMismatchInDir(pkgCheck, manifestCheck.manifest, dir, '"plugin.json"');
     if (mismatch) {

@@ -21,7 +21,7 @@ import {
 } from "@agentx/plugin-sdk";
 import {
   findHintMismatchInDir,
-  findManifestMismatch,
+  findManifestMismatchInDir,
   inspectPluginDirDeclarations,
   type MinimalHintDeclaration,
 } from "./plugin-ownership.ts";
@@ -239,7 +239,7 @@ async function validateDeclaredInProcessEntry(
     serverRel,
     "entry.server",
   );
-  const mismatch = findManifestMismatch(manifest, moduleManifest, `"${serverRel}"`);
+  const mismatch = findManifestMismatchInDir(manifest, moduleManifest, stageDir, `"${serverRel}"`);
   if (mismatch) throw new Error(mismatch);
   if (hintDecl) {
     const hintMismatch = findHintMismatchInDir(
