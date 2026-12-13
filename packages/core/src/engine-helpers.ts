@@ -35,9 +35,30 @@ export interface ActiveStopEntry {
   /** Preceding stop in the same contiguous stop group (never crosses start/reload). */
   predecessor?: ActiveStopEntry;
   /** In-flight fault or canceled-start scope this stop group is waiting to finish unwinding. */
-  unwindingScope?: PluginScope;
+  unwindingScope?: Pick<PluginScope, "tightenShutdownDeadline">;
   /** Generation and dependency guard for cascade-initiated stops, re-verified at execution time. */
   readonly cascadeGuard?: CascadeStopGuard;
+}
+
+/** Binds a queued/running fault operation to its originating scope and defers deadline tightening across reloads. */
+export class FaultOperation {
+  private pendingDeadlineAt?: number;
+  private acceptedScope?: PluginScope;
+
+  constructor(
+    readonly promise: Promise<void>,
+    readonly queueTail: Promise<void>,
+  ) {}
+
+  tightenShutdownDeadline(deadlineAt?: number): void {
+    this.pendingDeadlineAt = resolveMinDeadline(this.pendingDeadlineAt, deadlineAt);
+    this.acceptedScope?.tightenShutdownDeadline(deadlineAt);
+  }
+
+  accept(scope: PluginScope): void {
+    this.acceptedScope = scope;
+    scope.tightenShutdownDeadline(this.pendingDeadlineAt);
+  }
 }
 
 export interface RegisteredPlugin {
@@ -52,14 +73,14 @@ export interface RegisteredPlugin {
   tailStop?: ActiveStopEntry;
   /** Stop entry currently executing inside doStopPlugin (including reloadPlugin's internal stop). */
   currentStop?: ActiveStopEntry;
-  /** Shared in-flight fault promise so concurrent faults coalesce and stop/shutdown can tighten its deadline. */
-  activeFault?: Promise<void>;
-  /** The opQueue tail immediately after activeFault was enqueued. */
-  activeFaultTail?: Promise<void>;
+  /** Fault operation bound to the current scope; cleared whenever a new scope is published. */
+  activeFault?: FaultOperation;
   /** Monotonic per-plugin operation sequence number for matching queued stops to earlier starts. */
   opSeq: number;
   /** Most recent reloadPlugin() opSeq so pre-queued reloads unblock gen-1 active notifications. */
   latestReloadSeq?: number;
+  /** Last activation opSeq used to detect reloads queued before an incoming fault. */
+  activeOpSeq?: number;
   /** Non-guarded stops currently queued in opQueue, ordered by opSeq. */
   queuedStops: Array<{ opSeq: number; entry: ActiveStopEntry }>;
   /** Head cursor for O(1) amortized FIFO consumption of queuedStops. */
@@ -232,6 +253,7 @@ export async function transitionPluginState(
   record.scope.setState(state, error);
   let activeDeadline: DeadlineTracker | undefined;
   if (state === "active") {
+    record.activeOpSeq = activeOpSeq;
     const pendingReload = (record.latestReloadSeq ?? 0) > (activeOpSeq ?? 0);
     activeDeadline = new DeadlineTracker(pendingReload ? Date.now() : undefined);
     record.activeNotificationDeadline = activeDeadline;
@@ -330,7 +352,7 @@ export function createStopEntry(
   options: StopPluginOptions,
   strength: { cascade: boolean; force: boolean },
   predecessor?: ActiveStopEntry,
-  unwindingScope?: PluginScope,
+  unwindingScope?: Pick<PluginScope, "tightenShutdownDeadline">,
   cascadeGuard?: CascadeStopGuard,
 ): ActiveStopEntry {
   return {

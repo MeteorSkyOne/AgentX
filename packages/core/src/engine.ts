@@ -8,6 +8,7 @@ import {
   type CascadeStopGuard,
   createStopEntry,
   defaultLogger,
+  FaultOperation,
   isCascadeGuardValid,
   isStopStronger,
   type RegisteredPlugin,
@@ -214,7 +215,7 @@ export class PluginEngine {
     stopOptions: StopPluginOptions,
     strength: { cascade: boolean; force: boolean },
     predecessor?: ActiveStopEntry,
-    unwindingScope?: PluginScope,
+    unwindingScope?: Pick<PluginScope, "tightenShutdownDeadline">,
     cascadeGuard?: CascadeStopGuard,
   ): { promise: Promise<void>; entry: ActiveStopEntry } {
     return enqueueStopOperation(record, {
@@ -242,10 +243,10 @@ export class PluginEngine {
     const stopDeadlineAt = stopOptions ? resolveDeadlineAt(stopOptions) : undefined;
     if (
       record.activeFault &&
-      record.activeFaultTail === record.opQueue &&
+      record.activeFault.queueTail === record.opQueue &&
       stopDeadlineAt !== undefined
     ) {
-      record.scope.tightenShutdownDeadline(stopDeadlineAt);
+      record.activeFault.tightenShutdownDeadline(stopDeadlineAt);
     }
     return this.enqueueOp(record, async () => {
       const reloadStopOpts = resolveReloadStopOptions(
@@ -326,6 +327,7 @@ export class PluginEngine {
 
     const previousScope = record.scope;
     const scope = new PluginScope(pluginId, this.logger);
+    record.activeFault = undefined;
     record.scope = scope;
     this.retiredScopes.notifyRetired(previousScope);
     record.stopRequestedDuringStart = false;
@@ -380,19 +382,18 @@ export class PluginEngine {
 
   private faultPlugin(record: RegisteredPlugin, scope: PluginScope, error: string): Promise<void> {
     if (record.scope !== scope) return Promise.resolve();
-    if (record.activeFault) return record.activeFault;
+    if (record.activeFault) return record.activeFault.promise;
     if (scope.getState() !== "active") return Promise.resolve();
     record.activeNotificationDeadline?.tighten(Date.now());
+    let fault!: FaultOperation;
     const faultPromise = this.enqueueOp(record, () =>
-      executePluginFault(record, scope, error, this.stopDeps()),
+      executePluginFault(record, scope, error, this.stopDeps(), fault),
     ).finally(() => {
-      if (record.activeFault === faultPromise) {
-        record.activeFault = undefined;
-        record.activeFaultTail = undefined;
-      }
+      if (record.activeFault === fault) record.activeFault = undefined;
     });
-    record.activeFault = faultPromise;
-    record.activeFaultTail = record.opQueue;
+    fault = new FaultOperation(faultPromise, record.opQueue);
+    record.activeFault = fault;
+    if ((record.latestReloadSeq ?? 0) <= (record.activeOpSeq ?? 0)) fault.accept(scope);
     return faultPromise;
   }
 

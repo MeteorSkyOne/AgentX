@@ -85,7 +85,7 @@ export function enqueueStopOperation(
     stopOptions: StopPluginOptions;
     strength: { cascade: boolean; force: boolean };
     predecessor?: ActiveStopEntry;
-    unwindingScope?: PluginScope;
+    unwindingScope?: Pick<PluginScope, "tightenShutdownDeadline">;
     cascadeGuard?: CascadeStopGuard;
     runStop: (entry: ActiveStopEntry) => Promise<void>;
     onFinish: (entry: ActiveStopEntry) => void;

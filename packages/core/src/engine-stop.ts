@@ -3,6 +3,7 @@ import {
   type ActiveStopEntry,
   type CascadeStopGuard,
   type CascadeTarget,
+  type FaultOperation,
   findActiveDependents,
   findCascadeDependents,
   isCascadeGuardValid,
@@ -108,8 +109,11 @@ export function acceptStopAndTighten(
 
 export function applyOrQueueStopDeadline(record: RegisteredPlugin, deadlineAt?: number): void {
   if (deadlineAt === undefined) return;
-  if (record.activeFault || record.stopRequestedDuringStart) {
+  if (record.stopRequestedDuringStart) {
     record.scope.tightenShutdownDeadline(deadlineAt);
+  }
+  if (record.activeFault) {
+    record.activeFault.tightenShutdownDeadline(deadlineAt);
   }
   if (record.currentStop) {
     applyDeadlineToStopEntry(record.currentStop, deadlineAt);
@@ -124,16 +128,19 @@ export function bindInFlightUnwindingScope(
   options: StopPluginOptions,
   deadlineAt: number | undefined,
   cascadeGuard?: CascadeStopGuard,
-): PluginScope | undefined {
+): Pick<PluginScope, "tightenShutdownDeadline"> | undefined {
   const canTouchRunningScope = !cascadeGuard || record.scope === cascadeGuard.expectedScope;
   if (!canTouchRunningScope) return undefined;
 
   record.activeNotificationDeadline?.tighten(Date.now());
 
-  let unwindingScope: PluginScope | undefined;
-  if (record.activeFault && (Boolean(cascadeGuard) || record.activeFaultTail === record.opQueue)) {
-    record.scope.tightenShutdownDeadline(deadlineAt);
-    unwindingScope = record.scope;
+  let unwindingScope: Pick<PluginScope, "tightenShutdownDeadline"> | undefined;
+  if (
+    record.activeFault &&
+    (Boolean(cascadeGuard) || record.activeFault.queueTail === record.opQueue)
+  ) {
+    record.activeFault.tightenShutdownDeadline(deadlineAt);
+    unwindingScope = record.activeFault;
   }
   if (
     record.currentStop?.phase === "accepted" &&
@@ -304,6 +311,7 @@ export async function executePluginFault(
   scope: PluginScope,
   error: string,
   deps: ExecutePluginStopDeps,
+  fault?: FaultOperation,
 ): Promise<void> {
   if (record.scope !== scope || scope.getState() !== "active") return;
   const pluginId = record.definition.manifest.id;
@@ -311,6 +319,7 @@ export async function executePluginFault(
     pluginId,
     error,
   });
+  (fault ?? record.activeFault)?.accept(scope);
   scope.setState("draining", error);
   await scope.quiesce({ timeoutMs: 250 });
   await cascadeFaultDependents(

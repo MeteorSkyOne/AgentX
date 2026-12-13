@@ -2641,4 +2641,139 @@ describe("PluginEngine lifecycle & topology", () => {
       await engine.shutdownAll({ force: true });
     }
   });
+
+  test("R13 P1 #1 & #2: isolates queued FaultOperation per generation and prevents pre-reload faults from tightening reload v1 stop deadlines", async () => {
+    const { existsSync, mkdtempSync, rmSync, unlinkSync, writeFileSync } = await import("node:fs");
+    const { tmpdir } = await import("node:os");
+    const { join } = await import("node:path");
+
+    // 1. P1 #1A: stale queued v1 fault must NOT swallow v2/v3 faults, must NOT reject healthy v2 dependents,
+    //    must preserve same-gen fault coalescing, and must not deadlock v2 active listener awaiting reportFault.
+    {
+      const engine = new PluginEngine({ logger: silentLogger });
+      const faults: Array<(err: string) => Promise<void>> = [];
+      const disposed: string[] = [];
+      let gen = 0;
+
+      const makeGenPlugin = (version: string) =>
+        makePlugin({ id: "p", version, provides: ["svc"] }, (ctx) => {
+          const id = `v${++gen}`;
+          faults.push((err) => ctx.reportFault(err));
+          ctx.provide("svc", { id });
+          ctx.effect(() => () => {
+            disposed.push(id);
+          });
+        });
+
+      engine.register(makeGenPlugin("1.0.0"));
+      engine.register(
+        makePlugin({ id: "dep", inject: { required: ["svc"], optional: [] } }, () => {}),
+      );
+
+      await engine.startPlugin("p");
+      const v2Active = Promise.withResolvers<void>();
+      let v2FaultPromise: Promise<void> | undefined;
+      let v2FaultDup: Promise<void> | undefined;
+      let depStartedWhileV2Active = false;
+
+      engine.events.subscribe("plugin.state_changed", "r13-v2-fault", async (ev) => {
+        const payload = ev as { pluginId?: string; state?: string };
+        if (payload.pluginId === "p" && payload.state === "active" && gen === 2) {
+          // Healthy v2 must allow dependent startup even though v1's fault is still queued behind reload
+          await engine.startPlugin("dep");
+          depStartedWhileV2Active = engine.getSnapshot("dep").state === "active";
+          const f2 = faults[1];
+          if (f2) {
+            v2FaultPromise = f2("v2 failure");
+            v2FaultDup = f2("v2 duplicate");
+            await v2FaultPromise;
+          }
+          v2Active.resolve();
+        }
+      });
+
+      const reload = engine.reloadPlugin("p", makeGenPlugin("2.0.0"));
+      const f1 = faults[0];
+      expect(f1).toBeDefined();
+      const oldFault = f1 ? f1("v1 failure") : Promise.resolve();
+
+      const outcome = await Promise.race([
+        Promise.all([reload, oldFault, v2Active.promise]).then(() => "done"),
+        Bun.sleep(300).then(() => "timeout"),
+      ]);
+
+      expect(outcome).toBe("done");
+      expect(depStartedWhileV2Active).toBe(true);
+      expect(v2FaultPromise).toBeDefined();
+      expect(v2FaultPromise).not.toBe(oldFault);
+      expect(v2FaultDup).toBe(v2FaultPromise);
+      expect(disposed).toEqual(["v1", "v2"]);
+      expect(engine.getSnapshot("p").state).toBe("failed");
+      expect(engine.getSnapshot("dep").state).toBe("stopped");
+      await engine.shutdownAll({ force: true });
+    }
+
+    // 2. P1 #2: queued v1 fault behind reloadV2 must NOT let subsequent reloadV3/stopPlugin
+    //    tighten v1's disposer deadline or cause exclusive-lock EEXIST / resource peak > 1.
+    for (const action of ["stop", "reload", "same-tick-reload"] as const) {
+      const dir = mkdtempSync(join(tmpdir(), `agentx-r13-lock-${action}-`));
+      const lockFile = join(dir, "exclusive.lock");
+      const engine = new PluginEngine({ logger: silentLogger });
+      const enteredV1Dispose = Promise.withResolvers<void>();
+      let faultV1: ((err: string) => Promise<void>) | undefined;
+      let activeResources = 0;
+      let peakResources = 0;
+      let remainingAfterFollowup: number | undefined;
+
+      const makeLockedPlugin = (version: string, disposeMs: number) =>
+        makePlugin({ id: "p", version }, (ctx) => {
+          writeFileSync(lockFile, version, { flag: "wx" });
+          activeResources++;
+          peakResources = Math.max(peakResources, activeResources);
+          if (version === "1.0.0") faultV1 = (err) => ctx.reportFault(err);
+          ctx.effect(() => async () => {
+            if (version === "1.0.0") enteredV1Dispose.resolve();
+            if (disposeMs > 0) await Bun.sleep(disposeMs);
+            if (existsSync(lockFile)) unlinkSync(lockFile);
+            activeResources--;
+          });
+        });
+
+      engine.register(makeLockedPlugin("1.0.0", 240));
+      try {
+        await engine.startPlugin("p");
+        const reloadV2 = engine.reloadPlugin("p", makeLockedPlugin("2.0.0", 0), {
+          totalTimeoutMs: 2_000,
+        });
+        const oldFault = faultV1 ? faultV1("old failure") : Promise.resolve();
+
+        let followup: Promise<void>;
+        if (action === "same-tick-reload") {
+          followup = engine.reloadPlugin("p", makeLockedPlugin("3.0.0", 0), {
+            totalTimeoutMs: 80,
+          });
+        } else {
+          await enteredV1Dispose.promise;
+          followup =
+            action === "stop"
+              ? engine.stopPlugin("p", { totalTimeoutMs: 80 })
+              : engine.reloadPlugin("p", makeLockedPlugin("3.0.0", 0), {
+                  totalTimeoutMs: 80,
+                });
+        }
+
+        const t0 = Date.now();
+        const settled = await Promise.allSettled([reloadV2, oldFault, followup]);
+        remainingAfterFollowup = Date.now() - t0;
+
+        expect(settled.every((r) => r.status === "fulfilled")).toBe(true);
+        expect(peakResources).toBe(1);
+        expect(remainingAfterFollowup).toBeGreaterThanOrEqual(200);
+        expect(engine.getSnapshot("p").state).toBe(action === "stop" ? "stopped" : "active");
+      } finally {
+        await engine.shutdownAll({ force: true });
+        rmSync(dir, { recursive: true, force: true });
+      }
+    }
+  });
 });

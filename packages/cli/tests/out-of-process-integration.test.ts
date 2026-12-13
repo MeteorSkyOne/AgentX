@@ -2985,4 +2985,82 @@ for line in sys.stdin:
       }
     }
   }, 20_000);
+
+  test("R13 P1 #1: queued v1 fault before hot-replace does not swallow official Python v2 unexpected exit or block healthy v2 dependent", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "agentx-r13-py-fault-"));
+    const pluginsDir = join(dir, "plugins");
+    mkdirSync(pluginsDir, { recursive: true });
+    cpSync(EXAMPLE_PY_DIR, join(pluginsDir, "example-python-hello"), { recursive: true });
+    const [pyReplacement] = await loadLocalDirectoryPlugins(pluginsDir);
+    expect(pyReplacement).toBeDefined();
+
+    const kernel = createKernel({
+      dbPath: join(dir, "store.db"),
+      shutdownPluginTimeoutMs: 500,
+    });
+    let faultV1!: (err: string) => Promise<void>;
+    kernel.engine.register({
+      manifest: {
+        id: "example-python-hello",
+        name: "In-process v1",
+        version: "0.1.0",
+        engineVersion: "^2.0.0",
+        mode: "in-process",
+        provides: [],
+        inject: { required: [], optional: [] },
+        permissions: [],
+      },
+      setup(ctx) {
+        faultV1 = (err) => ctx.reportFault(err);
+      },
+    });
+
+    const v2ActiveEntered = Promise.withResolvers<void>();
+    const releaseV2Active = Promise.withResolvers<void>();
+    let blockV2 = false;
+    kernel.engine.events.subscribe("plugin.state_changed", "r13-py-v2", async (ev) => {
+      const payload = ev as { pluginId?: string; state?: string };
+      if (blockV2 && payload.pluginId === "example-python-hello" && payload.state === "active") {
+        v2ActiveEntered.resolve();
+        await releaseV2Active.promise;
+      }
+    });
+
+    try {
+      expect((await kernel.start()).failed).toEqual([]);
+      const baseUrl = kernel.listen(0, "127.0.0.1").url.toString().replace(/\/$/, "");
+
+      blockV2 = true;
+      const reloading = kernel.engine.reloadPlugin("example-python-hello", pyReplacement);
+      const oldFault = faultV1("v1 failure");
+      await v2ActiveEntered.promise;
+
+      const healthBefore = await fetch(`${baseUrl}/api/plugins/example-python-hello/health`);
+      expect(healthBefore.status).toBe(200);
+      const { pid } = (await healthBefore.json()) as { pid: number };
+      expect(pid).toBeGreaterThan(0);
+
+      process.kill(pid, "SIGTERM");
+      for (
+        let i = 0;
+        i < 40 && kernel.engine.getSnapshot("example-python-hello").state !== "failed";
+        i++
+      ) {
+        await Bun.sleep(15);
+      }
+
+      releaseV2Active.resolve();
+      await Promise.allSettled([reloading, oldFault]);
+
+      expect(kernel.engine.getSnapshot("example-python-hello").state).toBe("failed");
+      expect(kernel.engine.isAcceptingWork("example-python-hello")).toBe(false);
+      expect(kernel.mcp.get("py_echo")).toBeUndefined();
+      const healthAfter = await fetch(`${baseUrl}/api/plugins/example-python-hello/health`);
+      expect(healthAfter.status).toBe(404);
+    } finally {
+      releaseV2Active.resolve();
+      await kernel.shutdown();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 20_000);
 });
