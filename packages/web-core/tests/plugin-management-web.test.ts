@@ -1,4 +1,16 @@
 import { describe, expect, test } from "bun:test";
+import { createApiClient } from "../src/api/client.ts";
+import {
+  applyConfigLoadFailure,
+  applyConfigLoadSuccess,
+  applyConfigSaveSuccess,
+  beginConfigSave,
+  beginConfigTargetLoad,
+  buildConfigTargetKey,
+  canSavePluginConfig,
+  createInitialPluginConfigFormState,
+  resolveTypedEnumValue,
+} from "../src/components/pluginConfigFormState.ts";
 import {
   ExternalPluginWebLoader,
   type ExternalWebPluginDescriptor,
@@ -139,5 +151,138 @@ describe("ExternalPluginWebLoader lifecycle, slot cleanup, and async race safety
 
     loader.reset();
     expect(useSlotStore.getState().getSlot("settings.sections")).toEqual([]);
+  });
+
+  test("R1 P2 #3: createApiClient URL-encodes scoped @scope/name plugin IDs across all management and config routes", async () => {
+    const seenRequests: Array<{ method: string; path: string }> = [];
+    const server = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch(req) {
+        const url = new URL(req.url);
+        seenRequests.push({ method: req.method, path: url.pathname });
+        if (url.pathname.includes("/@test/demo/")) {
+          return new Response("Not Found (unencoded slash)", { status: 404 });
+        }
+        return Response.json({
+          id: "@test/demo",
+          pluginId: "@test/demo",
+          scopeType: "global",
+          scopeId: "",
+          config: {},
+          effectiveConfig: {},
+          state: "active",
+          enabled: true,
+        });
+      },
+    });
+
+    try {
+      const api = createApiClient(() => "tok_scoped", server.url.toString().replace(/\/$/, ""));
+      await api.enablePlugin("@test/demo");
+      await api.disablePlugin("@test/demo");
+      await api.reloadPlugin("@test/demo");
+      await api.pluginConfig("@test/demo", "global", "");
+      await api.savePluginConfig("@test/demo", "global", "", { greeting: "hi" });
+
+      expect(seenRequests).toEqual([
+        { method: "POST", path: "/api/core/plugins/%40test%2Fdemo/enable" },
+        { method: "POST", path: "/api/core/plugins/%40test%2Fdemo/disable" },
+        { method: "POST", path: "/api/core/plugins/%40test%2Fdemo/reload" },
+        { method: "GET", path: "/api/core/plugins/%40test%2Fdemo/config" },
+        { method: "PUT", path: "/api/core/plugins/%40test%2Fdemo/config" },
+      ]);
+    } finally {
+      server.stop(true);
+    }
+  });
+
+  test("R1 P1 #6 & P2 #4: PluginConfigForm state binds drafts to scope/session target, blocks saving after GET failure, never locks Saving… on scope switch, and preserves typed enum values", () => {
+    const orgKey = buildConfigTargetKey("tok_a", "ext-widget", "org", "org_1");
+    const globalKey = buildConfigTargetKey("tok_a", "ext-widget", "global", "org_1");
+
+    // 1. Load Org config cleanly
+    let state = createInitialPluginConfigFormState(orgKey);
+    const orgLoad = beginConfigTargetLoad(state, orgKey);
+    state = orgLoad.state;
+    expect(canSavePluginConfig(state)).toBe(false);
+
+    state = applyConfigLoadSuccess(
+      state,
+      orgLoad.loadSeq,
+      orgKey,
+      { greeting: "ORG" },
+      { greeting: "ORG", retries: 5 },
+    );
+    expect(canSavePluginConfig(state)).toBe(true);
+    expect(state.draft).toEqual({ greeting: "ORG" });
+
+    // 2. Switch to Global and fail GET (503) -> Org draft MUST be cleared and saving blocked
+    const globalLoadFail = beginConfigTargetLoad(state, globalKey);
+    state = globalLoadFail.state;
+    expect(state.draft).toEqual({});
+    expect(canSavePluginConfig(state)).toBe(false);
+
+    state = applyConfigLoadFailure(state, globalLoadFail.loadSeq, globalKey, "HTTP 503");
+    expect(state.draft).toEqual({});
+    expect(state.error).toBe("HTTP 503");
+    expect(canSavePluginConfig(state)).toBe(false);
+    expect(beginConfigSave(state)).toBeNull();
+
+    // 3. Retry Global GET succeeds -> Global config loaded and saveable
+    const globalRetry = beginConfigTargetLoad(state, globalKey);
+    state = globalRetry.state;
+    state = applyConfigLoadSuccess(
+      state,
+      globalRetry.loadSeq,
+      globalKey,
+      { greeting: "GLOBAL", retries: 5 },
+      { greeting: "GLOBAL", retries: 5 },
+    );
+    expect(state.draft).toEqual({ greeting: "GLOBAL", retries: 5 });
+    expect(canSavePluginConfig(state)).toBe(true);
+
+    // 4. Slow PUT on Org, switch to Global mid-PUT, release Org PUT -> Global stays unlocked and clean
+    const backToOrg = beginConfigTargetLoad(state, orgKey);
+    state = applyConfigLoadSuccess(
+      backToOrg.state,
+      backToOrg.loadSeq,
+      orgKey,
+      { greeting: "ORG" },
+      { greeting: "ORG", retries: 5 },
+    );
+    const slowOrgSave = beginConfigSave(state);
+    if (!slowOrgSave) throw new Error("Expected slowOrgSave to begin");
+    state = slowOrgSave.state;
+    expect(state.saving).toBe(true);
+
+    const switchGlobal = beginConfigTargetLoad(state, globalKey);
+    state = switchGlobal.state;
+    expect(state.saving).toBe(false);
+    state = applyConfigLoadSuccess(
+      state,
+      switchGlobal.loadSeq,
+      globalKey,
+      { greeting: "GLOBAL", retries: 5 },
+      { greeting: "GLOBAL", retries: 5 },
+    );
+    // Late Org PUT resolves AFTER switching to Global -> MUST be ignored without locking saving
+    state = applyConfigSaveSuccess(
+      state,
+      slowOrgSave.saveSeq,
+      orgKey,
+      { greeting: "ORG-LATE" },
+      { greeting: "ORG-LATE" },
+    );
+    expect(state.saving).toBe(false);
+    expect(canSavePluginConfig(state)).toBe(true);
+    expect(state.draft).toEqual({ greeting: "GLOBAL", retries: 5 });
+
+    // 5. Typed enum resolution preserves integer / boolean / null / string JSON types
+    expect(resolveTypedEnumValue([1, 2, 3], 2, "2")).toBe(2);
+    expect(resolveTypedEnumValue([1, 2, 3], 0, "")).toBeUndefined();
+    expect(resolveTypedEnumValue([true, false], 1, "true")).toBe(true);
+    expect(resolveTypedEnumValue([true, false], 2, "false")).toBe(false);
+    expect(resolveTypedEnumValue(["fast", "safe"], 1, "fast")).toBe("fast");
   });
 });

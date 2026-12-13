@@ -214,15 +214,17 @@ export function createApiClient(
     commands: async () => unwrapJson(await core.commands.$get()),
     plugins: async () => unwrapJson(await core.plugins.$get()),
     enablePlugin: async (id: string) =>
-      unwrapJson(await core.plugins[":id"].enable.$post({ param: { id } })),
+      unwrapJson(await core.plugins[":id"].enable.$post({ param: { id: encodeURIComponent(id) } })),
     disablePlugin: async (id: string) =>
-      unwrapJson(await core.plugins[":id"].disable.$post({ param: { id } })),
+      unwrapJson(
+        await core.plugins[":id"].disable.$post({ param: { id: encodeURIComponent(id) } }),
+      ),
     reloadPlugin: async (id: string) =>
-      unwrapJson(await core.plugins[":id"].reload.$post({ param: { id } })),
+      unwrapJson(await core.plugins[":id"].reload.$post({ param: { id: encodeURIComponent(id) } })),
     pluginConfig: async (id: string, scopeType: PluginConfigScopeType, scopeId = "") =>
       unwrapJson(
         await core.plugins[":id"].config.$get({
-          param: { id },
+          param: { id: encodeURIComponent(id) },
           query: { scopeType, scopeId },
         }),
       ),
@@ -234,7 +236,7 @@ export function createApiClient(
     ) =>
       unwrapJson(
         await core.plugins[":id"].config.$put({
-          param: { id },
+          param: { id: encodeURIComponent(id) },
           json: { scopeType, scopeId, config },
         }),
       ),

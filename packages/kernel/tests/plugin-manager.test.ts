@@ -511,13 +511,37 @@ describe("PluginManagerService & /api/core/plugins management API (M3 Batch 8 TD
       expect(okRes.headers.get("cache-control")).toBe("no-store");
       expect(await okRes.text()).toContain("setupWeb");
 
-      // Scoped plugin ID works via encoded URL
-      const scopedUrl = `/api/plugins/${encodeURIComponent("@acme/scoped-widget")}/web/entry.js`;
+      // Scoped plugin ID works via encoded URL for web entry AND management/config endpoints
+      const encodedScopedId = encodeURIComponent("@acme/scoped-widget");
+      const scopedUrl = `/api/plugins/${encodedScopedId}/web/entry.js`;
       const scopedRes = await kernel.httpApp.request(scopedUrl, {
         headers: { authorization: `Bearer ${ownerToken}` },
       });
       expect(scopedRes.status).toBe(200);
       expect(await scopedRes.text()).toContain("setupWeb");
+
+      const scopedCfg = await kernel.httpApp.request(
+        `/api/core/plugins/${encodedScopedId}/config?scopeType=global`,
+        { headers: { authorization: `Bearer ${ownerToken}` } },
+      );
+      expect(scopedCfg.status).toBe(200);
+      expect(((await scopedCfg.json()) as { pluginId: string }).pluginId).toBe(
+        "@acme/scoped-widget",
+      );
+
+      const scopedDisable = await kernel.httpApp.request(
+        `/api/core/plugins/${encodedScopedId}/disable`,
+        { method: "POST", headers: { authorization: `Bearer ${ownerToken}` } },
+      );
+      expect(scopedDisable.status).toBe(200);
+      expect(((await scopedDisable.json()) as { state: string }).state).toBe("stopped");
+
+      const scopedEnable = await kernel.httpApp.request(
+        `/api/core/plugins/${encodedScopedId}/enable`,
+        { method: "POST", headers: { authorization: `Bearer ${ownerToken}` } },
+      );
+      expect(scopedEnable.status).toBe(200);
+      expect(((await scopedEnable.json()) as { state: string }).state).toBe("active");
 
       // Symlink-escaped plugin -> hasWebEntry=false and 404
       expect(kernel.pluginManager.getPlugin("escape-widget")?.hasWebEntry).toBe(false);
