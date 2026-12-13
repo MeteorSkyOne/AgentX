@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { PluginEngine } from "@agentx/core";
+import { type Logger, PluginEngine } from "@agentx/core";
 import { KernelEventMapSchema, type PluginManifest } from "@agentx/protocol";
 import { appendBoundedStderr, pumpBridgeStdout } from "../src/bridge/transport-io.ts";
 import {
@@ -35,8 +35,8 @@ function isPidAlive(pid: number): boolean {
   }
 }
 
-function createMemoryHostEngine() {
-  const engine = new PluginEngine();
+function createMemoryHostEngine(logger?: Logger) {
+  const engine = new PluginEngine(logger ? { logger } : undefined);
   const commandsMap = new Map<string, SlashCommandRegistration>();
   const mcpMap = new Map<string, McpToolRegistration>();
   const kvMap = new Map<string, unknown>();
@@ -1324,4 +1324,112 @@ for line in sys.stdin:
       rmSync(respDir, { recursive: true, force: true });
     }
   }, 20_000);
+
+  test("R2 P2 #1: host/log recursively redacts secrets and bounds depth/keys/size across both notification and RPC request paths", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "agentx-oop-log-redact-"));
+    try {
+      const secretVal = "dummy-1234567";
+      writeFileSync(
+        join(dir, "log_probe.py"),
+        `import json, os, sys
+def send(**m):
+    print(json.dumps({"jsonrpc": "2.0", **m}), flush=True)
+for line in sys.stdin:
+    m = json.loads(line)
+    meth = m.get("method")
+    if meth == "plugin/initialize":
+        send(id=m["id"], result={"protocolVersion": "2.0"})
+        secret = os.environ["TEST_VALUE"]
+        deep = {"leaf": secret}
+        for i in range(9):
+            deep = {"lvl": i, "child": deep}
+        huge = {f"k{i}": ("x" * 3000) + secret for i in range(40)}
+        meta = {
+            "config": {"value": secret},
+            "items": [f"prefix {secret}", {"nested": "Bearer topsecret123"}],
+            "authorization": "raw-auth-header",
+            "password": "my-password",
+            "safe": 42,
+            "deep": deep,
+            "huge": huge,
+        }
+        send(method="host/log", params={"level": "warn", "message": f"notify {secret}", "meta": meta})
+        send(id="log-rpc-1", method="host/log", params={"level": "warn", "message": f"rpc {secret}", "meta": meta})
+    elif meth == "plugin/drain":
+        send(id=m["id"], result={})
+    elif meth == "plugin/shutdown":
+        break
+`,
+      );
+      const captured: Array<{ level: string; msg: string; meta?: Record<string, unknown> }> = [];
+      const logger: Logger = {
+        debug: () => {},
+        info: (msg, meta) => captured.push({ level: "info", msg, meta }),
+        warn: (msg, meta) => captured.push({ level: "warn", msg, meta }),
+        error: (msg, meta) => captured.push({ level: "error", msg, meta }),
+      };
+      const host = createMemoryHostEngine(logger);
+      host.engine.register(
+        createOutOfProcessPlugin(
+          {
+            id: "log-probe",
+            name: "Log Probe",
+            version: "1.0.0",
+            engineVersion: "^2.0.0",
+            mode: "out-of-process",
+            process: {
+              command: "python3",
+              args: ["-u", "log_probe.py"],
+              env: { TEST_VALUE: secretVal },
+            },
+            inject: { required: [], optional: [] },
+            provides: [],
+            permissions: [],
+          },
+          { pluginDir: dir },
+        ),
+      );
+      expect((await host.engine.startAll()).failed).toEqual([]);
+      try {
+        for (let i = 0; i < 100 && captured.filter((c) => c.level === "warn").length < 2; i++) {
+          await Bun.sleep(10);
+        }
+        const warns = captured.filter((c) => c.level === "warn");
+        expect(warns.length).toBeGreaterThanOrEqual(2);
+        const notifyLog = warns.find((w) => w.msg.startsWith("notify "));
+        const rpcLog = warns.find((w) => w.msg.startsWith("rpc "));
+        expect(notifyLog).toBeDefined();
+        expect(rpcLog).toBeDefined();
+
+        for (const entry of [notifyLog, rpcLog]) {
+          expect(entry?.msg).toContain("[REDACTED]");
+          expect(entry?.msg).not.toContain(secretVal);
+          const serialized = JSON.stringify(entry?.meta ?? {});
+          expect(serialized).not.toContain(secretVal);
+          expect(serialized).not.toContain("topsecret123");
+          expect(serialized).not.toContain("raw-auth-header");
+          expect(serialized).not.toContain("my-password");
+          expect(Buffer.byteLength(serialized, "utf8")).toBeLessThanOrEqual(20_480);
+
+          const meta = entry?.meta as {
+            config?: { value?: string };
+            items?: [string, { nested?: string }];
+            authorization?: string;
+            password?: string;
+            safe?: number;
+          };
+          expect(meta.config?.value).toBe("[REDACTED]");
+          expect(meta.items?.[0]).toBe("prefix [REDACTED]");
+          expect(meta.items?.[1]?.nested).toBe("Bearer [REDACTED]");
+          expect(meta.authorization).toBe("[REDACTED]");
+          expect(meta.password).toBe("[REDACTED]");
+          expect(meta.safe).toBe(42);
+        }
+      } finally {
+        await host.engine.shutdownAll({ force: true });
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

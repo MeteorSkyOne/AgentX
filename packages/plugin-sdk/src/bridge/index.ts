@@ -31,6 +31,8 @@ export {
   MAX_BRIDGE_LINE_BYTES,
   MAX_BRIDGE_STDERR_BYTES,
   redactBridgeSecrets,
+  sanitizeBridgeLogMessage,
+  sanitizeBridgeLogMeta,
   sanitizeRequestHeadersForBridge,
   sanitizeResponseHeadersFromBridge,
 } from "./protocol.ts";

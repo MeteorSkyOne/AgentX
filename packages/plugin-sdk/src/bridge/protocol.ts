@@ -245,3 +245,117 @@ export function redactBridgeSecrets(text: string, secrets: readonly string[]): s
       "$1[REDACTED]",
     );
 }
+
+const MAX_BRIDGE_LOG_MESSAGE_BYTES = 4 * 1024;
+const MAX_BRIDGE_LOG_META_BYTES = 16 * 1024;
+const MAX_BRIDGE_LOG_META_STRING_BYTES = 2 * 1024;
+const MAX_BRIDGE_LOG_META_DEPTH = 6;
+const MAX_BRIDGE_LOG_META_ITEMS = 50;
+const SENSITIVE_LOG_KEY_RE =
+  /^(?:authorization|proxy_?authorization|cookie|set_?cookie|x_?api_?key|x_?auth_?token|x_?agentx_?setup_?token|api_?key|access_?token|auth_?token|refresh_?token|id_?token|client_?secret|private_?key|secret|password|passwd|token)$/i;
+
+function truncateUtf8(text: string, maxBytes: number): string {
+  const buf = Buffer.from(text, "utf8");
+  if (buf.byteLength <= maxBytes) return text;
+  let end = Math.max(0, maxBytes);
+  while (end > 0 && ((buf[end] ?? 0) & 0xc0) === 0x80) {
+    end--;
+  }
+  return `${buf.subarray(0, end).toString("utf8")}...[TRUNCATED]`;
+}
+
+export function sanitizeBridgeLogMessage(message: string, secrets: readonly string[]): string {
+  return truncateUtf8(redactBridgeSecrets(message, secrets), MAX_BRIDGE_LOG_MESSAGE_BYTES);
+}
+
+function sanitizeLogNode(
+  value: unknown,
+  secrets: readonly string[],
+  depth: number,
+  budget: { remainingBytes: number },
+  seen: WeakSet<object>,
+): unknown {
+  if (value === null || value === undefined) return value;
+  if (typeof value === "boolean") {
+    budget.remainingBytes -= 5;
+    return value;
+  }
+  if (typeof value === "number") {
+    budget.remainingBytes -= 12;
+    return Number.isFinite(value) ? value : String(value);
+  }
+  if (typeof value === "string") {
+    const clean = truncateUtf8(
+      redactBridgeSecrets(value, secrets),
+      Math.min(MAX_BRIDGE_LOG_META_STRING_BYTES, Math.max(64, budget.remainingBytes)),
+    );
+    budget.remainingBytes -= Buffer.byteLength(clean, "utf8") + 4;
+    return clean;
+  }
+  if (typeof value !== "object") {
+    const clean = truncateUtf8(redactBridgeSecrets(String(value), secrets), 256);
+    budget.remainingBytes -= Buffer.byteLength(clean, "utf8") + 4;
+    return clean;
+  }
+  if (seen.has(value)) return "[CIRCULAR]";
+  if (depth >= MAX_BRIDGE_LOG_META_DEPTH) return "[TRUNCATED_DEPTH]";
+
+  seen.add(value);
+  try {
+    if (Array.isArray(value)) {
+      const out: unknown[] = [];
+      const limit = Math.min(value.length, MAX_BRIDGE_LOG_META_ITEMS);
+      for (let i = 0; i < limit; i++) {
+        if (budget.remainingBytes <= 0) {
+          out.push("[TRUNCATED_SIZE]");
+          break;
+        }
+        out.push(sanitizeLogNode(value[i], secrets, depth + 1, budget, seen));
+      }
+      if (value.length > MAX_BRIDGE_LOG_META_ITEMS) {
+        out.push("[TRUNCATED_ITEMS]");
+      }
+      return out;
+    }
+
+    const out: Record<string, unknown> = {};
+    const entries = Object.entries(value as Record<string, unknown>);
+    let count = 0;
+    for (const [rawKey, rawVal] of entries) {
+      if (count >= MAX_BRIDGE_LOG_META_ITEMS) {
+        out._truncatedItems = entries.length - count;
+        break;
+      }
+      if (budget.remainingBytes <= 0) {
+        out._truncated = true;
+        break;
+      }
+      const key = truncateUtf8(redactBridgeSecrets(rawKey, secrets), 128);
+      budget.remainingBytes -= Buffer.byteLength(key, "utf8") + 6;
+      const normalizedKey = key.replace(/-/g, "_");
+      if (SENSITIVE_LOG_KEY_RE.test(normalizedKey)) {
+        out[key] = "[REDACTED]";
+        budget.remainingBytes -= 12;
+      } else {
+        out[key] = sanitizeLogNode(rawVal, secrets, depth + 1, budget, seen);
+      }
+      count++;
+    }
+    return out;
+  } finally {
+    seen.delete(value);
+  }
+}
+
+/**
+ * Recursively redacts declared env secrets, credential patterns, and sensitive keys from
+ * structured `host/log` metadata while bounding nesting depth, item count, and total byte size.
+ */
+export function sanitizeBridgeLogMeta(
+  meta: Record<string, unknown> | undefined,
+  secrets: readonly string[],
+): Record<string, unknown> | undefined {
+  if (!meta) return undefined;
+  const budget = { remainingBytes: MAX_BRIDGE_LOG_META_BYTES };
+  return sanitizeLogNode(meta, secrets, 0, budget, new WeakSet()) as Record<string, unknown>;
+}
