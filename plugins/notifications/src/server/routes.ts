@@ -135,7 +135,7 @@ export function createNotificationsRouter(
         }),
       ),
       (c) => {
-        const { user } = requireUserOrg(c, auth, c.req.param("orgId"));
+        const { user, org } = requireUserOrg(c, auth, c.req.param("orgId"));
         const q = c.req.valid("query");
         const unreadOnly = parseOptionalBoolean(q.unreadOnly, "unreadOnly");
         const eventType = parseOptionalEventType(q.eventType);
@@ -150,7 +150,10 @@ export function createNotificationsRouter(
           projectId,
           limit,
         });
-        return c.json(inbox);
+        return c.json({
+          ...inbox,
+          canManageChannels: org.role === "owner" || org.role === "admin",
+        });
       },
     )
     .post("/orgs/:orgId/inbox/read-all", async (c) => {
@@ -191,8 +194,9 @@ export function createNotificationsRouter(
       return c.json(result);
     })
     .get("/orgs/:orgId/channels", (c) => {
-      requireUserOrg(c, auth, c.req.param("orgId"));
-      const channels = store.listChannels(c.req.param("orgId"));
+      const { org } = requireUserOrg(c, auth, c.req.param("orgId"));
+      requireOrgAdmin(org);
+      const channels = store.listChannels(org.id);
       return c.json({ channels });
     })
     .post("/orgs/:orgId/channels", async (c) => {
@@ -270,6 +274,7 @@ export function createNotificationsRouter(
       ),
       (c) => {
         const { org } = requireUserOrg(c, auth, c.req.param("orgId"));
+        requireOrgAdmin(org);
         const q = c.req.valid("query");
         const channelId = q.channelId?.trim() || undefined;
         const limit = parseStrictLimit(q.limit, DEFAULT_DELIVERIES_LIMIT, MAX_DELIVERIES_LIMIT);

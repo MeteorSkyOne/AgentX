@@ -229,13 +229,29 @@ describe("@agentx/plugin-notifications (North Star #1 isolated TDD)", () => {
         },
       );
       expect(memberCreateRes.status).toBe(403);
+      expect((await req("/api/plugins/notifications/orgs/org_a/channels", "tok_bob")).status).toBe(
+        403,
+      );
+      expect(
+        (await req("/api/plugins/notifications/orgs/org_a/deliveries", "tok_bob")).status,
+      ).toBe(403);
 
-      // 2. Owner creates webhook channel with secret -> secret is redacted in response
+      // Inbox exposes role capability without leaking channel management
+      const aliceCapInbox = (await (
+        await req("/api/plugins/notifications/orgs/org_a/inbox", "tok_alice")
+      ).json()) as NotificationInboxResponse;
+      expect(aliceCapInbox.canManageChannels).toBe(true);
+      const bobCapInbox = (await (
+        await req("/api/plugins/notifications/orgs/org_a/inbox", "tok_bob")
+      ).json()) as NotificationInboxResponse;
+      expect(bobCapInbox.canManageChannels).toBe(false);
+
+      // 2. Owner creates webhook channel with secret & URL path/query token -> secret redacted, member blocked
       const createRes = await req("/api/plugins/notifications/orgs/org_a/channels", "tok_alice", {
         method: "POST",
         body: JSON.stringify({
           name: "Primary Webhook",
-          url: `https://hooks.example.com/a/${"$\u007btitle}"}/${"$\u007bbody}"}`,
+          url: `https://hooks.example.com/a/path-token-123/${"$\u007btitle}"}/${"$\u007bbody}"}?key=query-secret-456`,
           secret: "s3cr3t",
           events: ["agent.message.created", "agent.input.request"],
         }),
@@ -244,6 +260,43 @@ describe("@agentx/plugin-notifications (North Star #1 isolated TDD)", () => {
       const created = (await createRes.json()) as { channel: NotificationChannel };
       expect(created.channel.secretConfigured).toBe(true);
       expect("secret" in created.channel).toBe(false);
+
+      // P2 #1: Nested config.url / config.secret on POST & PATCH must enforce identical length & type validation
+      const nestedUrlTooLong = await req(
+        `/api/plugins/notifications/orgs/org_a/channels/${created.channel.id}`,
+        "tok_alice",
+        {
+          method: "PATCH",
+          body: JSON.stringify({
+            config: { url: `https://hooks.example.com/${"x".repeat(2100)}` },
+          }),
+        },
+      );
+      expect(nestedUrlTooLong.status).toBe(400);
+      const nestedSecretTooLong = await req(
+        `/api/plugins/notifications/orgs/org_a/channels/${created.channel.id}`,
+        "tok_alice",
+        {
+          method: "PATCH",
+          body: JSON.stringify({
+            config: { secret: "k".repeat(513) },
+          }),
+        },
+      );
+      expect(nestedSecretTooLong.status).toBe(400);
+      const nestedPostTooLong = await req(
+        "/api/plugins/notifications/orgs/org_a/channels",
+        "tok_alice",
+        {
+          method: "POST",
+          body: JSON.stringify({
+            name: "Bad Nested Create",
+            enabled: false,
+            config: { url: `https://hooks.example.com/${"y".repeat(2100)}` },
+          }),
+        },
+      );
+      expect(nestedPostTooLong.status).toBe(400);
 
       // Test channel endpoint works for owner, blocked for member & cross-org
       expect(

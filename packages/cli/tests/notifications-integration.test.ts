@@ -87,7 +87,10 @@ describe("@agentx/plugin-notifications full Kernel + SQLite + HTTP webhook integ
           rawBody,
           json: JSON.parse(rawBody) as Record<string, unknown>,
         });
-        return new Response(forceStatus === 204 ? null : "err", { status: forceStatus });
+        return new Response(forceStatus === 204 ? null : "err", {
+          status: forceStatus,
+          headers: forceStatus >= 300 && forceStatus < 400 ? { Location: req.url } : undefined,
+        });
       },
     });
 
@@ -268,21 +271,43 @@ describe("@agentx/plugin-notifications full Kernel + SQLite + HTTP webhook integ
       );
       expect(bobCreateResp.status).toBe(403);
 
+      const bobListChannelsResp = await fetch(
+        `${baseUrl1}/api/plugins/notifications/orgs/${alice.org.id}/channels`,
+        { headers: { Authorization: `Bearer ${bob.token}` } },
+      );
+      expect(bobListChannelsResp.status).toBe(403);
+
+      const bobDeliveriesResp = await fetch(
+        `${baseUrl1}/api/plugins/notifications/orgs/${alice.org.id}/deliveries`,
+        { headers: { Authorization: `Bearer ${bob.token}` } },
+      );
+      expect(bobDeliveriesResp.status).toBe(403);
+
       const charlieInboxResp = await fetch(
         `${baseUrl1}/api/plugins/notifications/orgs/${alice.org.id}/inbox`,
         { headers: { Authorization: `Bearer ${charlie.token}` } },
       );
       expect(charlieInboxResp.status).toBe(404);
 
-      // 2. Owner creates webhook channel & tests success (200) and failure (502)
+      // 2. Owner creates webhook channel with path & query credentials & tests success (200) and failure (502)
       const ch: NotificationChannel = await aliceNotif.createChannel(alice.org.id, {
         name: "Real Hook",
-        url: `${webhookBase}/hook/\${title}/\${body}`,
+        url: `${webhookBase}/hook/path-secret-xyz/\${title}/\${body}?api_key=query-secret-999`,
         secret,
         enabled: true,
         events: ["agent.message.created", "agent.input.request"],
       });
       expect(ch.secretConfigured).toBe(true);
+
+      // Confirm member STILL cannot read channel URL or query credentials after creation
+      const bobReadAfterCreate = await fetch(
+        `${baseUrl1}/api/plugins/notifications/orgs/${alice.org.id}/channels`,
+        { headers: { Authorization: `Bearer ${bob.token}` } },
+      );
+      expect(bobReadAfterCreate.status).toBe(403);
+      const bobReadText = await bobReadAfterCreate.text();
+      expect(bobReadText).not.toContain("path-secret-xyz");
+      expect(bobReadText).not.toContain("query-secret-999");
 
       const testOk = await aliceNotif.testChannel(alice.org.id, ch.id);
       expect(testOk.ok).toBe(true);
@@ -356,7 +381,7 @@ describe("@agentx/plugin-notifications full Kernel + SQLite + HTTP webhook integ
       const loudHook = webhooks[0];
       if (!loudHook) throw new Error("Expected loud cron webhook");
       expect(loudHook.event).toBe("agent.message.created");
-      expect(loudHook.pathname).toContain("/hook/Lead%20Bot/");
+      expect(loudHook.pathname).toContain("/hook/path-secret-xyz/Lead%20Bot/");
       expect(loudHook.signature).toBe(
         signWebhookPayload(secret, loudHook.timestamp, loudHook.rawBody),
       );
@@ -400,19 +425,46 @@ describe("@agentx/plugin-notifications full Kernel + SQLite + HTTP webhook integ
       expect(webhooks.length).toBe(beforeTeamCount + 1);
       expect(webhooks[beforeTeamCount]?.rawBody).toContain("Final team verdict");
 
+      // Verify only 1 request is made on HTTP 307 redirect, recorded as failed, and never retried after reload
+      forceStatus = 307;
+      webhooks.length = 0;
+      await kernel1.orchestrator.sendMessage({
+        orgId: alice.org.id,
+        conversationType: "channel",
+        conversationId: channel.id,
+        senderId: alice.user.id,
+        targetAgentIds: [lead.id],
+        body: "redirect check",
+      });
+      await kernel1.orchestrator.waitForIdle(3_000);
+      await waitFor(() => webhooks.length === 1);
+      await Bun.sleep(80);
+      expect(webhooks.length).toBe(1);
+      const deliveriesAfterRedir = await aliceNotif.listDeliveries(alice.org.id);
+      expect(deliveriesAfterRedir[0]?.status).toBe("failed");
+      expect(deliveriesAfterRedir[0]?.httpStatus).toBe(307);
+      expect(deliveriesAfterRedir[0]?.error).not.toContain("path-secret-xyz");
+      expect(deliveriesAfterRedir[0]?.error).not.toContain("query-secret-999");
+
+      // Reload plugin after failed redirect delivery -> must NOT re-deliver
+      await kernel1.engine.reloadPlugin(NOTIFICATIONS_PLUGIN_ID);
+      await Bun.sleep(80);
+      expect(webhooks.length).toBe(1);
+      forceStatus = 204;
+
       // Verify Alice vs Bob read isolation before restart
       const aliceBefore = await aliceNotif.listInbox(alice.org.id);
       const bobBefore = await bobNotif.listInbox(alice.org.id);
-      expect(aliceBefore.totalCount).toBe(4);
-      expect(aliceBefore.unreadCount).toBe(4);
-      expect(bobBefore.unreadCount).toBe(4);
+      expect(aliceBefore.totalCount).toBe(5);
+      expect(aliceBefore.unreadCount).toBe(5);
+      expect(bobBefore.unreadCount).toBe(5);
 
       const firstNotifId = aliceBefore.items[0]?.id;
       if (!firstNotifId) throw new Error("Expected first notification");
       const marked = await aliceNotif.markRead(alice.org.id, firstNotifId);
       expect(marked.item.read).toBe(true);
-      expect(marked.unreadCount).toBe(3);
-      expect((await bobNotif.listInbox(alice.org.id)).unreadCount).toBe(4);
+      expect(marked.unreadCount).toBe(4);
+      expect((await bobNotif.listInbox(alice.org.id)).unreadCount).toBe(5);
 
       // 6. Full server restart: read states, channels (with secret), and deliveries persist
       server1.stop(true);
@@ -446,10 +498,10 @@ describe("@agentx/plugin-notifications full Kernel + SQLite + HTTP webhook integ
         alice.org.id,
       );
       const bobAfterRestart: NotificationInboxResponse = await bobNotif2.listInbox(alice.org.id);
-      expect(aliceAfterRestart.totalCount).toBe(4);
-      expect(aliceAfterRestart.unreadCount).toBe(3);
+      expect(aliceAfterRestart.totalCount).toBe(5);
+      expect(aliceAfterRestart.unreadCount).toBe(4);
       expect(aliceAfterRestart.items.find((i) => i.id === firstNotifId)?.read).toBe(true);
-      expect(bobAfterRestart.unreadCount).toBe(4);
+      expect(bobAfterRestart.unreadCount).toBe(5);
 
       const channelsAfterRestart = await aliceNotif2.listChannels(alice.org.id);
       expect(channelsAfterRestart.length).toBe(1);
@@ -458,8 +510,9 @@ describe("@agentx/plugin-notifications full Kernel + SQLite + HTTP webhook integ
       const deliveriesAfterRestart: NotificationDelivery[] = await aliceNotif2.listDeliveries(
         alice.org.id,
       );
-      expect(deliveriesAfterRestart.length).toBe(4);
-      expect(deliveriesAfterRestart.every((d) => d.status === "delivered")).toBe(true);
+      expect(deliveriesAfterRestart.length).toBe(5);
+      expect(deliveriesAfterRestart.filter((d) => d.status === "delivered").length).toBe(4);
+      expect(deliveriesAfterRestart.filter((d) => d.status === "failed").length).toBe(1);
     } finally {
       server1?.stop(true);
       server2?.stop(true);

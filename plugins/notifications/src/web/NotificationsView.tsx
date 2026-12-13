@@ -31,6 +31,7 @@ export function NotificationsView({ token = null, orgId = null }: NotificationsV
   const [items, setItems] = useState<NotificationItem[]>([]);
   const [unreadCount, setUnreadCount] = useState(0);
   const [totalCount, setTotalCount] = useState(0);
+  const [canManageChannels, setCanManageChannels] = useState(false);
   const [channels, setChannels] = useState<NotificationChannel[]>([]);
   const [deliveries, setDeliveries] = useState<NotificationDelivery[]>([]);
   const [busy, setBusy] = useState(false);
@@ -55,8 +56,8 @@ export function NotificationsView({ token = null, orgId = null }: NotificationsV
   const client = useMemo(() => createNotificationsClient(() => token), [token]);
 
   const fetchInbox = useCallback(
-    async (targetUnreadOnly?: boolean): Promise<void> => {
-      if (!token || !orgId) return;
+    async (targetUnreadOnly?: boolean): Promise<boolean> => {
+      if (!token || !orgId) return false;
       const effectiveUnread = targetUnreadOnly ?? unreadOnlyRef.current;
       const expectedOwner = `${token}\0${orgId}`;
       const seq = ++inboxSeqRef.current;
@@ -67,11 +68,19 @@ export function NotificationsView({ token = null, orgId = null }: NotificationsV
         inboxSeqRef.current !== seq ||
         mutationGenRef.current !== startGen
       ) {
-        return;
+        return false;
       }
+      const manageable = data.canManageChannels === true;
       setItems(data.items);
       setUnreadCount(data.unreadCount);
       setTotalCount(data.totalCount);
+      setCanManageChannels(manageable);
+      if (!manageable) {
+        setTab("inbox");
+        setChannels([]);
+        setDeliveries([]);
+      }
+      return manageable;
     },
     [client, orgId, token],
   );
@@ -99,7 +108,10 @@ export function NotificationsView({ token = null, orgId = null }: NotificationsV
   const refreshAll = useCallback(async () => {
     setErrorMessage(null);
     try {
-      await Promise.all([fetchInbox(), fetchChannelsAndDeliveries()]);
+      const manageable = await fetchInbox();
+      if (manageable) {
+        await fetchChannelsAndDeliveries();
+      }
     } catch (err) {
       setErrorMessage(err instanceof Error ? err.message : "Failed to load notifications");
     }
@@ -109,6 +121,8 @@ export function NotificationsView({ token = null, orgId = null }: NotificationsV
     syncNotificationsAuthScope(token);
     inboxSeqRef.current += 1;
     channelsSeqRef.current += 1;
+    setTab("inbox");
+    setCanManageChannels(false);
     setItems([]);
     setUnreadCount(0);
     setTotalCount(0);
@@ -161,7 +175,10 @@ export function NotificationsView({ token = null, orgId = null }: NotificationsV
       }
 
       try {
-        await Promise.all([fetchInbox(), fetchChannelsAndDeliveries()]);
+        const manageable = await fetchInbox();
+        if (manageable) {
+          await fetchChannelsAndDeliveries();
+        }
       } catch (err) {
         if (ownerKeyRef.current === expectedOwner) {
           setErrorMessage(
@@ -202,14 +219,16 @@ export function NotificationsView({ token = null, orgId = null }: NotificationsV
           >
             Inbox ({unreadCount})
           </button>
-          <button
-            type="button"
-            onClick={() => setTab("channels")}
-            style={{ fontWeight: tab === "channels" ? 700 : 400 }}
-            data-testid="notifications-tab-channels"
-          >
-            Channels ({channels.length})
-          </button>
+          {canManageChannels ? (
+            <button
+              type="button"
+              onClick={() => setTab("channels")}
+              style={{ fontWeight: tab === "channels" ? 700 : 400 }}
+              data-testid="notifications-tab-channels"
+            >
+              Channels ({channels.length})
+            </button>
+          ) : null}
         </div>
       </div>
 

@@ -15,6 +15,8 @@ export const NotificationDeliveryStatusSchema = z.enum(NOTIFICATION_DELIVERY_STA
 export type NotificationDeliveryStatus = z.infer<typeof NotificationDeliveryStatusSchema>;
 
 export const MAX_CHANNELS_PER_ORG = 50;
+export const MAX_WEBHOOK_URL_LENGTH = 2048;
+export const MAX_WEBHOOK_SECRET_LENGTH = 512;
 export const DEFAULT_INBOX_LIMIT = 50;
 export const MAX_INBOX_LIMIT = 200;
 export const DEFAULT_DELIVERIES_LIMIT = 50;
@@ -39,8 +41,8 @@ export const CreateNotificationChannelInputSchema = z.object({
   type: z.string().trim().min(1).max(64).default("webhook"),
   name: z.string().trim().min(1).max(120),
   enabled: z.boolean().default(true),
-  url: z.string().trim().max(2048).default(""),
-  secret: z.string().max(512).optional().default(""),
+  url: z.string().trim().max(MAX_WEBHOOK_URL_LENGTH).optional(),
+  secret: z.string().max(MAX_WEBHOOK_SECRET_LENGTH).optional(),
   events: z
     .array(NotificationEventTypeSchema)
     .min(1)
@@ -52,8 +54,8 @@ export type CreateNotificationChannelInput = z.infer<typeof CreateNotificationCh
 export const UpdateNotificationChannelInputSchema = z.object({
   name: z.string().trim().min(1).max(120).optional(),
   enabled: z.boolean().optional(),
-  url: z.string().trim().max(2048).optional(),
-  secret: z.string().max(512).nullable().optional(),
+  url: z.string().trim().max(MAX_WEBHOOK_URL_LENGTH).optional(),
+  secret: z.string().max(MAX_WEBHOOK_SECRET_LENGTH).nullable().optional(),
   events: z.array(NotificationEventTypeSchema).min(1).optional(),
   config: z.record(z.unknown()).optional(),
 });
@@ -83,6 +85,7 @@ export const NotificationInboxResponseSchema = z.object({
   items: z.array(NotificationItemSchema),
   unreadCount: z.number().int().nonnegative(),
   totalCount: z.number().int().nonnegative(),
+  canManageChannels: z.boolean().optional(),
 });
 export type NotificationInboxResponse = z.infer<typeof NotificationInboxResponseSchema>;
 

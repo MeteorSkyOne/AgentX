@@ -1,6 +1,10 @@
 import { createHmac } from "node:crypto";
 import type { ConversationType, InputRequestOption, Message } from "@agentx/protocol";
-import type { NotificationEventType } from "../schema.ts";
+import {
+  MAX_WEBHOOK_SECRET_LENGTH,
+  MAX_WEBHOOK_URL_LENGTH,
+  type NotificationEventType,
+} from "../schema.ts";
 
 export const DEFAULT_WEBHOOK_TIMEOUT_MS = 5_000;
 export const WEBHOOK_URL_BODY_LIMIT = 50;
@@ -116,6 +120,11 @@ export function hasWebhookURLPlaceholder(value: string): boolean {
   return PLACEHOLDER_RE.test(value);
 }
 
+export function sanitizeDeliveryErrorMessage(raw: string): string {
+  const redacted = raw.replace(/https?:\/\/[^\s"'<>]+/gi, "[redacted-url]").trim();
+  return truncateCodePoints(redacted || "Webhook delivery failed", 240);
+}
+
 export function validateWebhookURL(rawValue: string, enabled: boolean): string {
   const value = rawValue.trim();
   if (!value) {
@@ -123,6 +132,11 @@ export function validateWebhookURL(rawValue: string, enabled: boolean): string {
       throw new NotificationValidationError("Webhook URL is required when channel is enabled");
     }
     return "";
+  }
+  if (value.length > MAX_WEBHOOK_URL_LENGTH) {
+    throw new NotificationValidationError(
+      `Webhook URL must be at most ${MAX_WEBHOOK_URL_LENGTH} characters`,
+    );
   }
   if (hasControlOrWhitespace(value)) {
     throw new NotificationValidationError(
@@ -263,8 +277,19 @@ export class WebhookNotifierProvider implements NotifierProvider {
   }
 
   validateConfig(config: Record<string, unknown>, enabled: boolean): Record<string, unknown> {
-    const rawUrl = typeof config.url === "string" ? config.url : "";
-    const rawSecret = typeof config.secret === "string" ? config.secret.trim() : "";
+    if (config.url !== undefined && typeof config.url !== "string") {
+      throw new NotificationValidationError("Webhook URL must be a string");
+    }
+    if (config.secret !== undefined && typeof config.secret !== "string") {
+      throw new NotificationValidationError("Webhook secret must be a string");
+    }
+    const rawUrl = config.url ?? "";
+    const rawSecret = (config.secret ?? "").trim();
+    if (rawSecret.length > MAX_WEBHOOK_SECRET_LENGTH) {
+      throw new NotificationValidationError(
+        `Webhook secret must be at most ${MAX_WEBHOOK_SECRET_LENGTH} characters`,
+      );
+    }
     const url = validateWebhookURL(rawUrl, enabled);
     return { url, secret: rawSecret };
   }
@@ -293,6 +318,7 @@ export class WebhookNotifierProvider implements NotifierProvider {
     try {
       const resp = await this.fetchImpl(targetUrl, {
         method: "POST",
+        redirect: "manual",
         headers: {
           "Content-Type": "application/json",
           "X-AgentX-Event": ctx.payload.event,
@@ -304,6 +330,13 @@ export class WebhookNotifierProvider implements NotifierProvider {
         signal: controller.signal,
       });
       await resp.body?.cancel().catch(() => {});
+      if (resp.type === "opaqueredirect" || (resp.status >= 300 && resp.status < 400)) {
+        const statusCode = resp.status >= 300 && resp.status < 400 ? resp.status : 302;
+        throw new WebhookDeliveryError(
+          `Webhook delivery rejected redirect status ${statusCode}`,
+          statusCode,
+        );
+      }
       if (resp.status < 200 || resp.status >= 300) {
         throw new WebhookDeliveryError(
           `Webhook delivery failed with status ${resp.status}`,
@@ -319,7 +352,10 @@ export class WebhookNotifierProvider implements NotifierProvider {
           : err instanceof Error
             ? err.message
             : String(err);
-      throw new WebhookDeliveryError(`Webhook delivery failed: ${reason}`, null);
+      throw new WebhookDeliveryError(
+        sanitizeDeliveryErrorMessage(`Webhook delivery failed: ${reason}`),
+        null,
+      );
     } finally {
       clearTimeout(timer);
       ctx.signal.removeEventListener("abort", onParentAbort);

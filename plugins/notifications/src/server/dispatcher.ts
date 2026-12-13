@@ -11,6 +11,7 @@ import {
   DEFAULT_WEBHOOK_TIMEOUT_MS,
   normalizeSnippet,
   type StoredNotificationChannel,
+  sanitizeDeliveryErrorMessage,
   WebhookDeliveryError,
   type WebhookNotificationPayload,
 } from "./webhook.ts";
@@ -334,7 +335,9 @@ export class NotificationsDispatcher {
         this.safeFinishDelivery(claimed.deliveryId, "delivered", result.statusCode, "");
       } catch (err) {
         const statusCode = err instanceof WebhookDeliveryError ? err.statusCode : null;
-        const message = err instanceof Error ? err.message : String(err);
+        const message = sanitizeDeliveryErrorMessage(
+          err instanceof Error ? err.message : String(err),
+        );
         this.logger.warn("notifications: outbound delivery failed", {
           deliveryId: claimed.deliveryId,
           channelId: claimed.channel.id,

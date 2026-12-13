@@ -41,6 +41,7 @@ export {
   normalizeSnippet,
   renderWebhookURL,
   type StoredNotificationChannel,
+  sanitizeDeliveryErrorMessage,
   serializeCompactWebhookPayload,
   signWebhookPayload,
   truncateCodePoints,

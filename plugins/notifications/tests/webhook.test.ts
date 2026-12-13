@@ -245,4 +245,104 @@ describe("@agentx/plugin-notifications webhook provider (TDD)", () => {
       expect(Date.now() - started).toBeLessThan(1_000);
     }
   });
+
+  test("R1 P1 #3 & P2 #1: rejects HTTP 301/302/307/308 redirects without retrying, redacts URLs in error messages, and validates nested config lengths/types", async () => {
+    // 1. Validate merged config types & length limits inside WebhookNotifierProvider
+    const provider = new WebhookNotifierProvider();
+    expect(() =>
+      provider.validateConfig({ url: `https://example.com/${"a".repeat(2040)}` }, true),
+    ).toThrow(NotificationValidationError);
+    expect(() =>
+      provider.validateConfig({ url: "https://example.com/ok", secret: "s".repeat(513) }, true),
+    ).toThrow(NotificationValidationError);
+    expect(() => provider.validateConfig({ url: 12345 }, true)).toThrow(
+      NotificationValidationError,
+    );
+    expect(() =>
+      provider.validateConfig({ url: "https://example.com/ok", secret: { bad: true } }, true),
+    ).toThrow(NotificationValidationError);
+
+    // 2. Real local HTTP server testing 301, 302, 307, 308 (including self-redirect 307 -> 204)
+    for (const redirectCode of [301, 302, 307, 308]) {
+      let hits = 0;
+      const srv = Bun.serve({
+        port: 0,
+        hostname: "127.0.0.1",
+        fetch(req) {
+          hits += 1;
+          if (hits === 1) {
+            return new Response(null, {
+              status: redirectCode,
+              headers: { Location: req.url },
+            });
+          }
+          return new Response(null, { status: 204 });
+        },
+      });
+      try {
+        const realProvider = new WebhookNotifierProvider();
+        const channel = {
+          id: "nch_redir",
+          orgId: "org_1",
+          type: "webhook",
+          name: "Redir Hook",
+          enabled: true,
+          events: ["agent.message.created" as const],
+          config: { url: `http://127.0.0.1:${srv.port}/hook?token=super-secret`, secret: "" },
+          createdBy: "usr_1",
+          createdAt: 1_700_000_000_000,
+          updatedAt: 1_700_000_000_000,
+        };
+        try {
+          await realProvider.deliver({
+            channel,
+            payload: makePayload(),
+            signal: new AbortController().signal,
+            timeoutMs: 2_000,
+          });
+          throw new Error(`Expected redirect ${redirectCode} to fail`);
+        } catch (err) {
+          expect(err).toBeInstanceOf(WebhookDeliveryError);
+          expect((err as WebhookDeliveryError).statusCode).toBe(redirectCode);
+          expect((err as WebhookDeliveryError).message).not.toContain("super-secret");
+        }
+        expect(hits).toBe(1);
+      } finally {
+        srv.stop(true);
+      }
+    }
+
+    // 3. Network error containing URL credentials is sanitized
+    const errProvider = new WebhookNotifierProvider({
+      fetchImpl: async (input) => {
+        throw new Error(`ECONNREFUSED connecting to ${String(input)}`);
+      },
+    });
+    try {
+      await errProvider.deliver({
+        channel: {
+          id: "nch_err",
+          orgId: "org_1",
+          type: "webhook",
+          name: "Err Hook",
+          enabled: true,
+          events: ["agent.message.created"],
+          config: { url: "https://hooks.example.com/secret-path?api_key=leak123", secret: "" },
+          createdBy: "usr_1",
+          createdAt: 1_700_000_000_000,
+          updatedAt: 1_700_000_000_000,
+        },
+        payload: makePayload(),
+        signal: new AbortController().signal,
+        timeoutMs: 1_000,
+      });
+      throw new Error("Expected network error");
+    } catch (err) {
+      expect(err).toBeInstanceOf(WebhookDeliveryError);
+      const msg = (err as WebhookDeliveryError).message;
+      expect(msg).not.toContain("secret-path");
+      expect(msg).not.toContain("leak123");
+      expect(msg).toContain("[redacted-url]");
+    }
+  });
 });

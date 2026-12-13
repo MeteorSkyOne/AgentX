@@ -19,8 +19,8 @@ export interface CreateChannelStoreInput {
   type: string;
   name: string;
   enabled: boolean;
-  url: string;
-  secret: string;
+  url?: string;
+  secret?: string;
   events: NotificationEventType[];
   config?: Record<string, unknown>;
   createdBy: string;
@@ -75,8 +75,11 @@ export function createNotificationChannel(
 
   const mergedConfig: Record<string, unknown> = {
     ...(input.config ?? {}),
-    ...(input.type === "webhook" ? { url: input.url, secret: input.secret } : {}),
   };
+  if (input.type === "webhook") {
+    if (input.url !== undefined) mergedConfig.url = input.url;
+    if (input.secret !== undefined) mergedConfig.secret = input.secret;
+  }
   const validatedConfig = provider.validateConfig(mergedConfig, input.enabled);
   const dedupedEvents = Array.from(new Set(input.events));
 
