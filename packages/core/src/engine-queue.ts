@@ -60,13 +60,21 @@ export function findCancelingQueuedStop(
   return undefined;
 }
 
-export function enqueuePluginOp<T>(record: RegisteredPlugin, fn: () => Promise<T>): Promise<T> {
+export function enqueuePluginOp<T>(
+  record: RegisteredPlugin,
+  fn: () => Promise<T>,
+  activationSeq?: number,
+): Promise<T> {
+  if (activationSeq !== undefined) record.pendingActivationSeq = activationSeq;
   let tail!: Promise<void>;
   const run = async (): Promise<T> => {
     record.runningOpTail = tail;
     try {
       return await fn();
     } finally {
+      if (activationSeq !== undefined && record.pendingActivationSeq === activationSeq) {
+        record.pendingActivationSeq = undefined;
+      }
       if (record.runningOpTail === tail) record.runningOpTail = undefined;
     }
   };

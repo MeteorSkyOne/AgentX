@@ -79,8 +79,8 @@ export interface RegisteredPlugin {
   opSeq: number;
   /** Most recent reloadPlugin() opSeq so pre-queued reloads unblock gen-1 active notifications. */
   latestReloadSeq?: number;
-  /** Last activation opSeq used to detect reloads queued before an incoming fault. */
-  activeOpSeq?: number;
+  /** Latest startPlugin() or reloadPlugin() opSeq still ahead of activation or settlement. */
+  pendingActivationSeq?: number;
   /** Non-guarded stops currently queued in opQueue, ordered by opSeq. */
   queuedStops: Array<{ opSeq: number; entry: ActiveStopEntry }>;
   /** Head cursor for O(1) amortized FIFO consumption of queuedStops. */
@@ -253,7 +253,7 @@ export async function transitionPluginState(
   record.scope.setState(state, error);
   let activeDeadline: DeadlineTracker | undefined;
   if (state === "active") {
-    record.activeOpSeq = activeOpSeq;
+    if (record.pendingActivationSeq === activeOpSeq) record.pendingActivationSeq = undefined;
     const pendingReload = (record.latestReloadSeq ?? 0) > (activeOpSeq ?? 0);
     activeDeadline = new DeadlineTracker(pendingReload ? Date.now() : undefined);
     record.activeNotificationDeadline = activeDeadline;

@@ -149,11 +149,8 @@ export class PluginEngine {
   startPlugin(pluginId: string): Promise<void> {
     const record = this.requirePlugin(pluginId);
     if (this.activeShutdowns > 0) return Promise.resolve();
-    const submittedShutdownGen = this.shutdownGeneration;
-    const opSeq = ++record.opSeq;
-    return this.enqueueOp(record, () =>
-      this.doStartPlugin(record, { submittedShutdownGen, opSeq }),
-    );
+    const meta = { submittedShutdownGen: this.shutdownGeneration, opSeq: ++record.opSeq };
+    return enqueuePluginOp(record, () => this.doStartPlugin(record, meta), meta.opSeq);
   }
 
   stopPlugin(pluginId: string, options: StopPluginOptions = {}): Promise<void> {
@@ -248,21 +245,25 @@ export class PluginEngine {
     ) {
       record.activeFault.tightenShutdownDeadline(stopDeadlineAt);
     }
-    return this.enqueueOp(record, async () => {
-      const reloadStopOpts = resolveReloadStopOptions(
-        stopOptions,
-        stopDeadlineAt,
-        this.activeShutdowns,
-        this.activeShutdownDeadlineAt,
-      );
-      const reloadStopEntry = createStopEntry(reloadStopOpts, {
-        cascade: Boolean(reloadStopOpts.cascade),
-        force: Boolean(reloadStopOpts.force),
-      });
-      await this.doStopPlugin(record, reloadStopEntry);
-      if (replacement) applyReloadReplacement(pluginId, record, replacement);
-      await this.doStartPlugin(record, { submittedShutdownGen, opSeq });
-    });
+    return enqueuePluginOp(
+      record,
+      async () => {
+        const reloadStopOpts = resolveReloadStopOptions(
+          stopOptions,
+          stopDeadlineAt,
+          this.activeShutdowns,
+          this.activeShutdownDeadlineAt,
+        );
+        const reloadStopEntry = createStopEntry(reloadStopOpts, {
+          cascade: Boolean(reloadStopOpts.cascade),
+          force: Boolean(reloadStopOpts.force),
+        });
+        await this.doStopPlugin(record, reloadStopEntry);
+        if (replacement) applyReloadReplacement(pluginId, record, replacement);
+        await this.doStartPlugin(record, { submittedShutdownGen, opSeq });
+      },
+      opSeq,
+    );
   }
 
   /**
@@ -304,10 +305,6 @@ export class PluginEngine {
 
   listPlugins(): PluginSnapshot[] {
     return Array.from(this.plugins.keys()).map((id) => this.getSnapshot(id));
-  }
-
-  private enqueueOp<T>(record: RegisteredPlugin, fn: () => Promise<T>): Promise<T> {
-    return enqueuePluginOp(record, fn);
   }
 
   private async doStartPlugin(
@@ -386,14 +383,14 @@ export class PluginEngine {
     if (scope.getState() !== "active") return Promise.resolve();
     record.activeNotificationDeadline?.tighten(Date.now());
     let fault!: FaultOperation;
-    const faultPromise = this.enqueueOp(record, () =>
+    const faultPromise = enqueuePluginOp(record, () =>
       executePluginFault(record, scope, error, this.stopDeps(), fault),
     ).finally(() => {
       if (record.activeFault === fault) record.activeFault = undefined;
     });
     fault = new FaultOperation(faultPromise, record.opQueue);
     record.activeFault = fault;
-    if ((record.latestReloadSeq ?? 0) <= (record.activeOpSeq ?? 0)) fault.accept(scope);
+    if (record.pendingActivationSeq === undefined) fault.accept(scope);
     return faultPromise;
   }
 

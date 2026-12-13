@@ -2776,4 +2776,125 @@ describe("PluginEngine lifecycle & topology", () => {
       }
     }
   });
+
+  test("R14 P1 & P2: isolates stop+start generation boundaries from queued faults and restores same-scope sync deadline after rejected reload", async () => {
+    const { mkdtempSync, rmSync, unlinkSync, writeFileSync } = await import("node:fs");
+    const { tmpdir } = await import("node:os");
+    const { join } = await import("node:path");
+
+    // 1. P1: stop(v1, 2000ms) -> start(v2) -> fault(v1) -> reload/stop/coalesce(80ms)
+    //    must keep v1's 2000ms cleanup budget intact (zero EEXIST, peak 1, sequential free order).
+    for (const mode of ["reload-lock", "reload-unlocked", "stop-coalesce"] as const) {
+      const withLock = mode === "reload-lock";
+      const dir = mkdtempSync(join(tmpdir(), `agentx-r14-${mode}-`));
+      const lockPath = join(dir, "resource.lock");
+      const engine = new PluginEngine({ logger: silentLogger });
+      const enteredV1Dispose = Promise.withResolvers<void>();
+      const events: string[] = [];
+      let gen = 0;
+      let live = 0;
+      let peak = 0;
+      let reportV1!: (err: string) => Promise<void>;
+      let deadlineV1!: () => number | undefined;
+
+      engine.register(
+        makePlugin({ id: "p" }, async (ctx) => {
+          const id = ++gen;
+          if (id === 1) {
+            reportV1 = (err) => ctx.reportFault(err);
+            deadlineV1 = () => ctx.getShutdownDeadlineAt?.();
+          }
+          await ctx.effect(() => {
+            if (withLock) writeFileSync(lockPath, String(id), { flag: "wx" });
+            events.push(`setup${id}`);
+            peak = Math.max(peak, ++live);
+            return async () => {
+              if (id === 1) {
+                enteredV1Dispose.resolve();
+                await Bun.sleep(220);
+              }
+              if (withLock) unlinkSync(lockPath);
+              live--;
+              events.push(`free${id}`);
+            };
+          });
+        }),
+      );
+
+      try {
+        await engine.startPlugin("p");
+        const firstStop = engine.stopPlugin("p", { totalTimeoutMs: 2_000 });
+        const restart = engine.startPlugin("p");
+        const oldFault = reportV1("v1 failure");
+        await enteredV1Dispose.promise;
+
+        const beforeDeadline = deadlineV1();
+        const t0 = Date.now();
+        const followups =
+          mode === "stop-coalesce"
+            ? [engine.stopPlugin("p"), engine.stopPlugin("p", { totalTimeoutMs: 80 })]
+            : [engine.reloadPlugin("p", undefined, { totalTimeoutMs: 80 })];
+        const afterDeadline = deadlineV1();
+
+        const settled = await Promise.allSettled([firstStop, restart, oldFault, ...followups]);
+        const elapsed = Date.now() - t0;
+
+        expect(settled.every((r) => r.status === "fulfilled")).toBe(true);
+        expect(afterDeadline).toBe(beforeDeadline);
+        expect(peak).toBe(1);
+        expect(elapsed).toBeGreaterThanOrEqual(190);
+        if (mode === "stop-coalesce") {
+          expect(events).toEqual(["setup1", "free1"]);
+          expect(engine.getSnapshot("p").state).toBe("stopped");
+        } else {
+          expect(events).toEqual(["setup1", "free1", "setup2", "free2", "setup3"]);
+          expect(engine.getSnapshot("p").state).toBe("active");
+        }
+      } finally {
+        await engine.shutdownAll({ force: true });
+        rmSync(dir, { recursive: true, force: true });
+      }
+    }
+
+    // 2. P2: rejected reloadPlugin() clears pendingActivationSeq so a later same-scope fault
+    //    synchronously receives stopPlugin() deadline tightening and notifies listeners.
+    {
+      const engine = new PluginEngine({ logger: silentLogger });
+      let reportFault!: (err: string) => Promise<void>;
+      let getDeadline!: () => number | undefined;
+      let notifyCount = 0;
+
+      engine.register(
+        makePlugin({ id: "p", provides: ["svc"] }, async (ctx) => {
+          reportFault = (err) => ctx.reportFault(err);
+          getDeadline = () => ctx.getShutdownDeadlineAt?.();
+          ctx.provide("svc", {});
+          await ctx.effect(
+            () =>
+              ctx.onShutdownDeadlineChange?.(() => {
+                notifyCount++;
+              }) ?? (() => {}),
+          );
+        }),
+      );
+      engine.register(
+        makePlugin({ id: "d", inject: { required: ["svc"], optional: [] } }, () => {}),
+      );
+
+      await engine.startAll();
+      await expect(engine.reloadPlugin("p")).rejects.toThrow("active dependents");
+      await engine.stopPlugin("d");
+      expect(getDeadline()).toBeUndefined();
+
+      const fault = reportFault("same-scope failure");
+      const targetDeadline = Date.now() + 100;
+      const stop = engine.stopPlugin("p", { deadlineAt: targetDeadline });
+      const syncSnapshot = [getDeadline(), notifyCount];
+      await Promise.all([fault, stop]);
+
+      expect(syncSnapshot).toEqual([targetDeadline, 1]);
+      expect(engine.getSnapshot("p").state).toBe("stopped");
+      await engine.shutdownAll({ force: true });
+    }
+  });
 });
