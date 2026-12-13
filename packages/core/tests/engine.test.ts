@@ -1938,4 +1938,75 @@ describe("PluginEngine lifecycle & topology", () => {
       expect(engine.getSnapshot("p").state).toBe("stopped");
     }
   });
+
+  test("R10 P1 #1: subsequent stopPlugin() never tightens an in-flight reloadPlugin() internal stop or causes resource overlap", async () => {
+    const { mkdtempSync, rmSync, unlinkSync, writeFileSync } = await import("node:fs");
+    const { tmpdir } = await import("node:os");
+    const { join } = await import("node:path");
+
+    for (const mode of ["immediate", "during", "coalesce", "force", "unlocked"] as const) {
+      const dir = mkdtempSync(join(tmpdir(), "agentx-r10-lock-"));
+      const lockFile = join(dir, "held");
+      const engine = new PluginEngine({ logger: silentLogger });
+      const enteredV1Dispose = Promise.withResolvers<void>();
+      const v1DisposeDone = Promise.withResolvers<void>();
+      let v1Ctx!: { getShutdownDeadlineAt?: () => number | undefined };
+      let live = 0;
+      let peak = 0;
+      const events: string[] = [];
+
+      const makeDef = (version: string) =>
+        makePlugin({ id: "p", version }, async (ctx) => {
+          if (version === "1.0.0") v1Ctx = ctx;
+          events.push(`setup${version}`);
+          await ctx.effect(() => {
+            if (mode !== "unlocked") writeFileSync(lockFile, version, { flag: "wx" });
+            peak = Math.max(++live, peak);
+            return async () => {
+              if (version === "1.0.0") {
+                enteredV1Dispose.resolve();
+                await Bun.sleep(240);
+              }
+              if (mode !== "unlocked") unlinkSync(lockFile);
+              live--;
+              events.push(`free${version}`);
+              if (version === "1.0.0") v1DisposeDone.resolve();
+            };
+          });
+        });
+
+      try {
+        engine.register(makeDef("1.0.0"));
+        await engine.startAll();
+
+        const startedAt = Date.now();
+        const reload = engine.reloadPlugin("p", makeDef("2.0.0"), { totalTimeoutMs: 2_000 });
+        if (mode !== "immediate") await enteredV1Dispose.promise;
+
+        const before = (v1Ctx.getShutdownDeadlineAt?.() ?? 0) - startedAt;
+        if (mode === "coalesce") void engine.stopPlugin("p");
+        const stop = engine.stopPlugin("p", { totalTimeoutMs: 100, force: mode === "force" });
+        const after = (v1Ctx.getShutdownDeadlineAt?.() ?? 0) - startedAt;
+
+        const settled = await Promise.allSettled([reload, stop]);
+        const elapsed = Date.now() - startedAt;
+        await v1DisposeDone.promise;
+
+        expect(settled.every((r) => r.status === "fulfilled")).toBe(true);
+        if (mode !== "immediate") {
+          expect(before).toBeGreaterThan(1_000);
+          expect(after).toBeGreaterThan(1_000);
+          expect(after).toBe(before);
+        }
+        expect(elapsed).toBeGreaterThanOrEqual(220);
+        expect(peak).toBe(1);
+        expect(events[0]).toBe("setup1.0.0");
+        expect(events[1]).toBe("free1.0.0");
+        expect(engine.getSnapshot("p").state).toBe("stopped");
+      } finally {
+        await engine.shutdownAll({ force: true });
+        rmSync(dir, { recursive: true, force: true });
+      }
+    }
+  });
 });

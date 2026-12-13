@@ -142,6 +142,7 @@ export function bindInFlightUnwindingScope(
   }
   if (
     record.currentStop?.phase === "accepted" &&
+    record.currentStop.cascadeGuard !== undefined &&
     record.currentStop.acceptedScope === record.scope &&
     (Boolean(cascadeGuard) ||
       (record.runningOpTail !== undefined && record.runningOpTail === record.opQueue))
