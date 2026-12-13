@@ -1400,4 +1400,106 @@ describe("PluginEngine lifecycle & topology", () => {
       }
     }
   });
+
+  test("R8 P1 #1 & P2: shutdownAll/stop cancels in-flight setup behind duplicate start/reload and tightens same-generation fault/rollback deadlines", async () => {
+    // 1. P1 #1: Abort-only cooperative plugin must receive abort during setup even if a duplicate
+    //    startPlugin() or reloadPlugin() was queued behind it before shutdownAll().
+    for (const mode of ["direct", "duplicate", "reload"] as const) {
+      const engine = new PluginEngine({ logger: silentLogger });
+      const entered = Promise.withResolvers<void>();
+      let signal!: AbortSignal;
+      let starts = 0;
+
+      engine.register(
+        makePlugin({ id: "p" }, async (ctx) => {
+          if (++starts === 1) {
+            signal = ctx.signal;
+            entered.resolve();
+            await new Promise<void>((resolve) => {
+              ctx.signal.addEventListener("abort", () => resolve(), { once: true });
+            });
+          }
+        }),
+      );
+
+      const first = engine.startPlugin("p");
+      await entered.promise;
+      const extra =
+        mode === "duplicate"
+          ? engine.startPlugin("p")
+          : mode === "reload"
+            ? engine.reloadPlugin("p")
+            : undefined;
+
+      const watchdog = Promise.withResolvers<string>();
+      const timer = setTimeout(() => watchdog.resolve("watchdog"), 800);
+      const outcome = await Promise.race([
+        Promise.allSettled([first, extra, engine.shutdownAll({ totalTimeoutMs: 100 })]).then(
+          () => "finished",
+        ),
+        watchdog.promise,
+      ]);
+      clearTimeout(timer);
+
+      expect(outcome).toBe("finished");
+      expect(signal.aborted).toBe(true);
+      expect(engine.getSnapshot("p").state).toBe("stopped");
+    }
+
+    // 2. P2: Consecutive coalesced or upgraded stops must tighten in-flight fault cleanup AND
+    //    canceled startup rollback disposer deadlines immediately.
+    for (const phase of ["active", "fault", "rollback"] as const) {
+      for (const kind of ["direct", "coalesce", "upgrade", "global"] as const) {
+        const engine = new PluginEngine({ logger: silentLogger });
+        const started = Promise.withResolvers<void>();
+        const disposing = Promise.withResolvers<void>();
+        let reportFault!: (err: string) => Promise<void>;
+        let getDeadline!: () => number | undefined;
+
+        engine.register(
+          makePlugin({ id: "p" }, async (ctx) => {
+            reportFault = (err) => ctx.reportFault(err);
+            getDeadline = () => ctx.getShutdownDeadlineAt?.();
+            await ctx.effect(() => async () => {
+              disposing.resolve();
+              await Bun.sleep(450);
+            });
+            started.resolve();
+            if (phase === "rollback") {
+              await new Promise<void>((resolve) => {
+                ctx.signal.addEventListener("abort", () => resolve(), { once: true });
+              });
+            }
+          }),
+        );
+
+        const p = engine.startPlugin("p");
+        await started.promise;
+        if (phase !== "rollback") await p;
+
+        const ops: Promise<unknown>[] = [p];
+        if (phase === "fault") ops.push(reportFault("test"));
+        if (kind !== "direct") {
+          ops.push(engine.stopPlugin("p", { totalTimeoutMs: 2_500 }));
+          await disposing.promise;
+        }
+
+        const t0 = Date.now();
+        const finalOp =
+          kind === "global"
+            ? engine.shutdownAll({ totalTimeoutMs: 100 })
+            : engine.stopPlugin("p", { totalTimeoutMs: 100, force: kind === "upgrade" });
+        const remaining = (getDeadline() ?? Number.POSITIVE_INFINITY) - t0;
+        await finalOp;
+        const elapsed = Date.now() - t0;
+
+        if (phase !== "active" || kind !== "direct") {
+          expect(remaining).toBeLessThanOrEqual(150);
+        }
+        expect(elapsed).toBeLessThan(280);
+        expect(engine.getSnapshot("p").state).toBe("stopped");
+        await Promise.allSettled(ops);
+      }
+    }
+  });
 });

@@ -1387,4 +1387,100 @@ for line in sys.stdin:
       }
     }
   }, 25_000);
+
+  test("R8 P1 #1: kernel.shutdown() cancels slow Python handshake promptly even when duplicate startPlugin/reloadPlugin is queued", async () => {
+    const py = `import json, os, sys, time
+def send(**m):
+    print(json.dumps({"jsonrpc": "2.0", **m}), flush=True)
+for line in sys.stdin:
+    m = json.loads(line)
+    name = m.get("method")
+    if name == "plugin/initialize":
+        first = not os.path.exists("pids")
+        with open("pids", "a") as f:
+            f.write(f"{os.getpid()}\\n")
+        if first:
+            time.sleep(1.0)
+        send(id=m["id"], result={"protocolVersion": "2.0", "mcpTools": [{"name": "echo", "description": "echo", "inputJsonSchema": {}}]})
+    elif name == "mcp/callTool":
+        send(id=m["id"], result="ok")
+    elif name == "plugin/drain":
+        send(id=m["id"], result={})
+    elif name == "plugin/shutdown":
+        break
+`;
+    const isNonZombieAlive = (pid: number): boolean => {
+      try {
+        return !readFileSync(`/proc/${pid}/stat`, "utf8").includes(") Z ");
+      } catch {
+        return false;
+      }
+    };
+
+    for (const mode of ["single", "duplicate", "reload"] as const) {
+      const dir = mkdtempSync(join(tmpdir(), `agentx-r8-startup-${mode}-`));
+      const kernel = createKernel({ dbPath: join(dir, "store.db"), shutdownPluginTimeoutMs: 200 });
+      const probe = createOutOfProcessPlugin(
+        {
+          id: "probe",
+          name: "Probe",
+          version: "2.0.0",
+          engineVersion: "^2.0.0",
+          mode: "out-of-process",
+          process: {
+            command: "python3",
+            args: ["-u", "-c", py],
+            startupTimeoutMs: 3_000,
+            requestTimeoutMs: 300,
+            gracefulKillTimeoutMs: 80,
+          },
+          inject: { required: ["mcp"], optional: [] },
+          provides: [],
+          permissions: ["mcp:register"],
+        },
+        { pluginDir: dir },
+      );
+      kernel.engine.register(probe);
+
+      try {
+        const first = kernel.start();
+        for (let i = 0; i < 200 && !existsSync(join(dir, "pids")); i++) {
+          await Bun.sleep(5);
+        }
+        expect(existsSync(join(dir, "pids"))).toBe(true);
+        const firstPid = Number(readFileSync(join(dir, "pids"), "utf8").trim());
+
+        const t0 = Date.now();
+        const extra =
+          mode === "duplicate"
+            ? kernel.engine.startPlugin("probe")
+            : mode === "reload"
+              ? kernel.engine.reloadPlugin("probe")
+              : undefined;
+        let shutdownMs: number | undefined;
+        const shutdown = kernel.shutdown().then(() => {
+          shutdownMs = Date.now() - t0;
+        });
+
+        await Bun.sleep(350);
+        expect(isNonZombieAlive(firstPid)).toBe(false);
+        expect(shutdownMs).toBeDefined();
+        expect(shutdownMs ?? Number.POSITIVE_INFINITY).toBeLessThan(350);
+
+        await Promise.allSettled([first, extra, shutdown].filter(Boolean));
+        expect(kernel.engine.getSnapshot("probe").state).toBe("stopped");
+        const pids = readFileSync(join(dir, "pids"), "utf8")
+          .trim()
+          .split("\n")
+          .filter(Boolean)
+          .map(Number);
+        expect(pids.filter((pid) => isNonZombieAlive(pid))).toEqual([]);
+        expect(kernel.mcp.get("echo")).toBeUndefined();
+      } finally {
+        await kernel.engine.stopPlugin("probe", { force: true, cascade: true });
+        await kernel.shutdown();
+        rmSync(dir, { recursive: true, force: true });
+      }
+    }
+  }, 20_000);
 });

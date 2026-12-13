@@ -38,6 +38,7 @@ export function createStopEntry(
   options: StopPluginOptions,
   strength: { cascade: boolean; force: boolean },
   predecessor?: ActiveStopEntry,
+  unwindingScope?: PluginScope,
 ): ActiveStopEntry {
   return {
     promise: Promise.resolve(),
@@ -46,6 +47,7 @@ export function createStopEntry(
     options,
     phase: "queued",
     predecessor,
+    unwindingScope,
   };
 }
 
@@ -63,6 +65,7 @@ export function getCoalescableTailStop(record: RegisteredPlugin): ActiveStopEntr
 export function finishStopEntry(record: RegisteredPlugin, entry: ActiveStopEntry): void {
   entry.phase = "done";
   entry.acceptedScope = undefined;
+  entry.unwindingScope = undefined;
   entry.onCascadeDeadlineTighten = undefined;
   entry.predecessor = undefined;
   if (record.currentStop === entry) {
@@ -75,6 +78,7 @@ export function finishStopEntry(record: RegisteredPlugin, entry: ActiveStopEntry
 
 export function applyDeadlineToStopEntry(entry: ActiveStopEntry, deadlineAt?: number): void {
   if (deadlineAt === undefined || entry.phase === "done") return;
+  entry.unwindingScope?.tightenShutdownDeadline(deadlineAt);
   if (entry.phase === "accepted") {
     entry.acceptedScope?.tightenShutdownDeadline(deadlineAt);
   } else if (entry.pendingDeadlineAt === undefined || deadlineAt < entry.pendingDeadlineAt) {
@@ -207,6 +211,7 @@ export async function executePluginStop(
   deps: ExecutePluginStopDeps,
 ): Promise<void> {
   record.currentStop = entry;
+  entry.unwindingScope = undefined;
   entry.phase = "checking";
   try {
     const options = entry.options;

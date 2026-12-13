@@ -142,29 +142,35 @@ export class PluginEngine {
           force: Boolean(tailStop.strength.force || options.force),
         },
         tailStop,
+        tailStop.unwindingScope,
       );
     }
 
-    // Tighten an in-flight fault or cooperatively cancel setup() only when no newer lifecycle op
-    // is already queued ahead of this stop.
+    // Bind in-flight fault or uncancelled setup() scope to this contiguous stop group so
+    // subsequent coalesced/upgraded stops tighten it without leaking across start/reload.
+    let unwindingScope: PluginScope | undefined;
     if (record.activeFault && record.activeFaultTail === record.opQueue) {
       record.scope.tightenShutdownDeadline(deadlineAt);
+      unwindingScope = record.scope;
     }
 
-    if (
-      record.scope.getState() === "starting" &&
-      record.runningOpTail !== undefined &&
-      record.runningOpTail === record.opQueue
-    ) {
+    if (record.scope.getState() === "starting" && !record.stopRequestedDuringStart) {
       record.stopRequestedDuringStart = true;
       record.scope.tightenShutdownDeadline(deadlineAt);
       void record.scope.quiesce({ timeoutMs: options.quiesceTimeoutMs, deadlineAt });
+      unwindingScope = record.scope;
     }
 
-    return this.enqueueStopOp(record, stopOptions, {
-      cascade: Boolean(options.cascade),
-      force: Boolean(options.force),
-    });
+    return this.enqueueStopOp(
+      record,
+      stopOptions,
+      {
+        cascade: Boolean(options.cascade),
+        force: Boolean(options.force),
+      },
+      undefined,
+      unwindingScope,
+    );
   }
 
   private enqueueStopOp(
@@ -172,8 +178,9 @@ export class PluginEngine {
     stopOptions: StopPluginOptions,
     strength: { cascade: boolean; force: boolean },
     predecessor?: ActiveStopEntry,
+    unwindingScope?: PluginScope,
   ): Promise<void> {
-    const entry = createStopEntry(stopOptions, strength, predecessor);
+    const entry = createStopEntry(stopOptions, strength, predecessor, unwindingScope);
     const stopPromise = this.enqueueOp(record, () => this.doStopPlugin(record, entry)).finally(
       () => {
         finishStopEntry(record, entry);
@@ -230,16 +237,19 @@ export class PluginEngine {
   async shutdownAll(options: StopPluginOptions = {}): Promise<void> {
     const orderedIds = resolveShutdownOrder(this.plugins, this.services);
     const deadlineAt = resolveDeadlineAt(options);
-    if (deadlineAt !== undefined) {
-      for (const record of this.plugins.values()) {
-        if (
-          record.activeFault ||
+    for (const record of this.plugins.values()) {
+      if (record.scope.getState() === "starting") {
+        record.stopRequestedDuringStart = true;
+        record.scope.tightenShutdownDeadline(deadlineAt);
+        void record.scope.quiesce({ timeoutMs: options.quiesceTimeoutMs, deadlineAt });
+      } else if (
+        deadlineAt !== undefined &&
+        (record.activeFault ||
           record.stopRequestedDuringStart ||
           record.currentStop?.phase === "accepted" ||
-          record.currentStop?.phase === "cascading"
-        ) {
-          applyOrQueueStopDeadline(record, deadlineAt);
-        }
+          record.currentStop?.phase === "cascading")
+      ) {
+        applyOrQueueStopDeadline(record, deadlineAt);
       }
     }
 

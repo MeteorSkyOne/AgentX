@@ -24,6 +24,8 @@ export interface ActiveStopEntry {
   onCascadeDeadlineTighten?: (deadlineAt: number) => void;
   /** Preceding stop in the same contiguous stop group (never crosses start/reload). */
   predecessor?: ActiveStopEntry;
+  /** In-flight fault or canceled-start scope this stop group is waiting to finish unwinding. */
+  unwindingScope?: PluginScope;
 }
 
 export interface RegisteredPlugin {
