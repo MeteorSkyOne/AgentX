@@ -1,8 +1,11 @@
 import type { PluginLifecycleState } from "@agentx/protocol";
 import {
   type ActiveStopEntry,
+  type CascadeStopGuard,
+  type CascadeTarget,
   findActiveDependents,
   findCascadeDependents,
+  isCascadeGuardValid,
   type RegisteredPlugin,
 } from "./engine-helpers.ts";
 import { PluginLifecycleError } from "./errors.ts";
@@ -39,6 +42,7 @@ export function createStopEntry(
   strength: { cascade: boolean; force: boolean },
   predecessor?: ActiveStopEntry,
   unwindingScope?: PluginScope,
+  cascadeGuard?: CascadeStopGuard,
 ): ActiveStopEntry {
   return {
     promise: Promise.resolve(),
@@ -48,6 +52,7 @@ export function createStopEntry(
     phase: "queued",
     predecessor,
     unwindingScope,
+    cascadeGuard,
   };
 }
 
@@ -55,7 +60,8 @@ export function getCoalescableTailStop(record: RegisteredPlugin): ActiveStopEntr
   if (
     record.tailStop &&
     record.tailStop.queueTail === record.opQueue &&
-    record.tailStop.phase !== "done"
+    record.tailStop.phase !== "done" &&
+    !record.tailStop.cascadeGuard
   ) {
     return record.tailStop;
   }
@@ -120,6 +126,55 @@ export function applyOrQueueStopDeadline(record: RegisteredPlugin, deadlineAt?: 
   }
 }
 
+export function bindInFlightUnwindingScope(
+  record: RegisteredPlugin,
+  options: StopPluginOptions,
+  deadlineAt: number | undefined,
+  cascadeGuard?: CascadeStopGuard,
+): PluginScope | undefined {
+  const canTouchRunningScope =
+    !cascadeGuard ||
+    (record.scope === cascadeGuard.expectedScope &&
+      record.runningOpTail !== undefined &&
+      record.runningOpTail === record.opQueue);
+  if (!canTouchRunningScope) return undefined;
+
+  let unwindingScope: PluginScope | undefined;
+  if (record.activeFault && record.activeFaultTail === record.opQueue) {
+    record.scope.tightenShutdownDeadline(deadlineAt);
+    unwindingScope = record.scope;
+  }
+  if (record.scope.getState() === "starting" && !record.stopRequestedDuringStart) {
+    record.stopRequestedDuringStart = true;
+    record.scope.tightenShutdownDeadline(deadlineAt);
+    void record.scope.quiesce({ timeoutMs: options.quiesceTimeoutMs, deadlineAt });
+    unwindingScope = record.scope;
+  }
+  return unwindingScope;
+}
+
+export function preparePluginsForShutdown(
+  plugins: ReadonlyMap<string, RegisteredPlugin>,
+  options: StopPluginOptions,
+  deadlineAt: number | undefined,
+): void {
+  for (const record of plugins.values()) {
+    if (record.scope.getState() === "starting") {
+      record.stopRequestedDuringStart = true;
+      record.scope.tightenShutdownDeadline(deadlineAt);
+      void record.scope.quiesce({ timeoutMs: options.quiesceTimeoutMs, deadlineAt });
+    } else if (
+      deadlineAt !== undefined &&
+      (record.activeFault ||
+        record.stopRequestedDuringStart ||
+        record.currentStop?.phase === "accepted" ||
+        record.currentStop?.phase === "cascading")
+    ) {
+      applyOrQueueStopDeadline(record, deadlineAt);
+    }
+  }
+}
+
 export function upgradePendingForceCascade(
   entry: ActiveStopEntry,
   options: StopPluginOptions,
@@ -130,25 +185,42 @@ export function upgradePendingForceCascade(
   }
 }
 
+export type StopCascadeDependentFn = (
+  depId: string,
+  options: StopPluginOptions,
+  guard: CascadeStopGuard,
+) => { promise: Promise<void>; entry?: ActiveStopEntry };
+
 export async function cascadeStopDependents(
+  rootPluginId: string,
   entry: ActiveStopEntry,
-  activeDependents: readonly string[],
+  targets: readonly CascadeTarget[],
   options: StopPluginOptions,
   requestedDeadlineAt: number | undefined,
   plugins: ReadonlyMap<string, RegisteredPlugin>,
-  stopPlugin: (depId: string, options: StopPluginOptions) => Promise<void>,
+  stopDependent: StopCascadeDependentFn,
 ): Promise<void> {
   entry.phase = "cascading";
   try {
-    for (const depId of activeDependents) {
+    for (const target of targets) {
+      const depRec = plugins.get(target.pluginId);
+      if (!depRec || depRec.scope !== target.expectedScope) continue;
+      const started = stopDependent(
+        target.pluginId,
+        {
+          ...options,
+          deadlineAt: resolveMinDeadline(requestedDeadlineAt, entry.pendingDeadlineAt),
+        },
+        { expectedScope: target.expectedScope, rootPluginId },
+      );
       entry.onCascadeDeadlineTighten = (tighterDeadlineAt) => {
-        const depRec = plugins.get(depId);
-        if (depRec) applyOrQueueStopDeadline(depRec, tighterDeadlineAt);
+        if (started.entry) {
+          applyDeadlineToStopEntry(started.entry, tighterDeadlineAt);
+        } else if (depRec.scope === target.expectedScope) {
+          applyOrQueueStopDeadline(depRec, tighterDeadlineAt);
+        }
       };
-      await stopPlugin(depId, {
-        ...options,
-        deadlineAt: resolveMinDeadline(requestedDeadlineAt, entry.pendingDeadlineAt),
-      });
+      await started.promise;
     }
   } catch (err) {
     entry.pendingDeadlineAt = undefined;
@@ -164,29 +236,44 @@ export async function cascadeFaultDependents(
   plugins: ReadonlyMap<string, RegisteredPlugin>,
   services: ServiceRegistry,
   logger: Logger,
-  stopPlugin: (depId: string, options: StopPluginOptions) => Promise<void>,
+  stopDependent: StopCascadeDependentFn,
 ): Promise<void> {
   const cascadeTargets = findCascadeDependents(pluginId, plugins, services);
-  for (const depId of cascadeTargets) {
+  for (const target of cascadeTargets) {
+    const depRec = plugins.get(target.pluginId);
+    if (!depRec || depRec.scope !== target.expectedScope) continue;
+    let activeChildEntry: ActiveStopEntry | undefined;
     const unsub = scope.shutdownDeadline.subscribe(() => {
-      const depRec = plugins.get(depId);
-      if (depRec) applyOrQueueStopDeadline(depRec, scope.shutdownDeadline.current);
+      if (activeChildEntry) {
+        applyDeadlineToStopEntry(activeChildEntry, scope.shutdownDeadline.current);
+      } else if (depRec.scope === target.expectedScope) {
+        applyOrQueueStopDeadline(depRec, scope.shutdownDeadline.current);
+      }
     });
     try {
       const depDeadlineAt = scope.shutdownDeadline.current ?? Date.now() + 2_000;
-      await stopPlugin(depId, {
-        cascade: true,
-        force: true,
-        drainTimeoutMs: 250,
-        disposeTimeoutMs: 2_000,
-        deadlineAt: depDeadlineAt,
-      });
+      const started = stopDependent(
+        target.pluginId,
+        {
+          cascade: true,
+          force: true,
+          drainTimeoutMs: 250,
+          disposeTimeoutMs: 2_000,
+          deadlineAt: depDeadlineAt,
+        },
+        { expectedScope: target.expectedScope, rootPluginId: pluginId },
+      );
+      activeChildEntry = started.entry;
+      await started.promise;
     } catch (depErr) {
-      logger.warn(`Failed to cascade-stop dependent "${depId}" after "${pluginId}" fault`, {
-        pluginId,
-        dependentId: depId,
-        error: depErr instanceof Error ? depErr.message : String(depErr),
-      });
+      logger.warn(
+        `Failed to cascade-stop dependent "${target.pluginId}" after "${pluginId}" fault`,
+        {
+          pluginId,
+          dependentId: target.pluginId,
+          error: depErr instanceof Error ? depErr.message : String(depErr),
+        },
+      );
     } finally {
       unsub();
     }
@@ -197,7 +284,7 @@ export interface ExecutePluginStopDeps {
   plugins: ReadonlyMap<string, RegisteredPlugin>;
   services: ServiceRegistry;
   logger: Logger;
-  stopPlugin: (depId: string, options: StopPluginOptions) => Promise<void>;
+  stopDependent: StopCascadeDependentFn;
   transitionState: (
     record: RegisteredPlugin,
     state: PluginLifecycleState,
@@ -210,10 +297,18 @@ export async function executePluginStop(
   entry: ActiveStopEntry,
   deps: ExecutePluginStopDeps,
 ): Promise<void> {
-  record.currentStop = entry;
-  entry.unwindingScope = undefined;
-  entry.phase = "checking";
   try {
+    if (
+      entry.cascadeGuard &&
+      !isCascadeGuardValid(record, entry.cascadeGuard, deps.plugins, deps.services)
+    ) {
+      return;
+    }
+
+    record.currentStop = entry;
+    entry.unwindingScope = undefined;
+    entry.phase = "checking";
+
     const options = entry.options;
     const pluginId = record.definition.manifest.id;
     const state = record.scope.getState();
@@ -226,12 +321,13 @@ export async function executePluginStop(
         const orphaned = findCascadeDependents(pluginId, deps.plugins, deps.services);
         if (orphaned.length > 0) {
           await cascadeStopDependents(
+            pluginId,
             entry,
             orphaned,
             options,
             requestedDeadlineAt,
             deps.plugins,
-            deps.stopPlugin,
+            deps.stopDependent,
           );
         }
       }
@@ -250,12 +346,13 @@ export async function executePluginStop(
       const cascadeTargets = findCascadeDependents(pluginId, deps.plugins, deps.services);
       if (cascadeTargets.length > 0) {
         await cascadeStopDependents(
+          pluginId,
           entry,
           cascadeTargets,
           options,
           requestedDeadlineAt,
           deps.plugins,
-          deps.stopPlugin,
+          deps.stopDependent,
         );
       }
     } else if (activeDependents.length > 0) {

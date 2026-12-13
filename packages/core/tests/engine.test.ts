@@ -1502,4 +1502,149 @@ describe("PluginEngine lifecycle & topology", () => {
       }
     }
   });
+
+  test("R8 P1 #2: cascade and fault cascade re-verify target generation and dependency ownership at execution time", async () => {
+    // 1. Hot-replacing probe v1 -> v2 (decoupled from src) while leaf is disposing, BOTH when reload
+    //    finishes before leaf ends AND when reload is still draining (queued behind reload in opQueue).
+    for (const mode of ["cascade", "fault", "cascade-queued", "fault-queued"] as const) {
+      const engine = new PluginEngine({ logger: silentLogger });
+      const leafEntered = Promise.withResolvers<void>();
+      const leafRelease = Promise.withResolvers<void>();
+      const probeV1Draining = Promise.withResolvers<void>();
+      let reportFault!: (err: string) => Promise<void>;
+      let v2Disposed = 0;
+
+      engine.register(
+        makePlugin({ id: "src", provides: ["svc"] }, (ctx) => {
+          reportFault = (err) => ctx.reportFault(err);
+          ctx.provide("svc", { v: 1 });
+        }),
+      );
+      engine.register(
+        makePlugin(
+          {
+            id: "probe",
+            version: "1.0.0",
+            provides: ["child"],
+            inject: { required: ["svc"], optional: [] },
+          },
+          async (ctx) => {
+            ctx.provide("child", { v: 1 });
+            await ctx.effect(() => async () => {
+              probeV1Draining.resolve();
+              if (mode.endsWith("-queued")) await Bun.sleep(40);
+            });
+          },
+        ),
+      );
+      engine.register(
+        makePlugin({ id: "leaf", inject: { required: ["child"], optional: [] } }, async (ctx) => {
+          await ctx.effect(() => async () => {
+            leafEntered.resolve();
+            await leafRelease.promise;
+          });
+        }),
+      );
+
+      const replacementV2 = makePlugin({ id: "probe", version: "2.0.0" }, async (ctx) => {
+        await ctx.effect(() => () => {
+          v2Disposed++;
+        });
+      });
+
+      await engine.startAll();
+      try {
+        const root = mode.startsWith("fault")
+          ? reportFault("src fault")
+          : engine.stopPlugin("src", { cascade: true });
+        await leafEntered.promise;
+
+        const reload = engine.reloadPlugin("probe", replacementV2);
+        if (mode.endsWith("-queued")) {
+          await probeV1Draining.promise;
+          leafRelease.resolve();
+        } else {
+          await reload;
+          leafRelease.resolve();
+        }
+
+        const settled = await Promise.allSettled([root, reload]);
+        expect(settled.map((r) => r.status)).toEqual(["fulfilled", "fulfilled"]);
+        expect(engine.getSnapshot("leaf").state).toBe("stopped");
+        expect(engine.getSnapshot("probe").version).toBe("2.0.0");
+        expect(engine.getSnapshot("probe").state).toBe("active");
+        expect(v2Disposed).toBe(0);
+      } finally {
+        leafRelease.resolve();
+        await engine.shutdownAll();
+      }
+    }
+
+    // 2. If mid is replaced with an independent mid v2 (same scope on probe v1, no longer depends on src),
+    //    execution-time dependency re-verification preserves probe v1 as active.
+    {
+      const engine = new PluginEngine({ logger: silentLogger });
+      const leafEntered = Promise.withResolvers<void>();
+      const leafRelease = Promise.withResolvers<void>();
+      let probeDisposed = 0;
+
+      engine.register(
+        makePlugin({ id: "src", provides: ["svc"] }, (ctx) => {
+          ctx.provide("svc", { v: 1 });
+        }),
+      );
+      engine.register(
+        makePlugin(
+          { id: "mid", provides: ["child"], inject: { required: ["svc"], optional: [] } },
+          (ctx) => {
+            ctx.provide("child", { owner: "mid-v1" });
+          },
+        ),
+      );
+      engine.register(
+        makePlugin(
+          { id: "probe", provides: ["sub"], inject: { required: ["child"], optional: [] } },
+          async (ctx) => {
+            ctx.provide("sub", { v: 1 });
+            await ctx.effect(() => () => {
+              probeDisposed++;
+            });
+          },
+        ),
+      );
+      engine.register(
+        makePlugin({ id: "leaf", inject: { required: ["sub"], optional: [] } }, async (ctx) => {
+          await ctx.effect(() => async () => {
+            leafEntered.resolve();
+            await leafRelease.promise;
+          });
+        }),
+      );
+
+      await engine.startAll();
+      try {
+        const root = engine.stopPlugin("src", { cascade: true });
+        await leafEntered.promise;
+        await engine.reloadPlugin(
+          "mid",
+          makePlugin({ id: "mid", version: "2.0.0", provides: ["child"] }, (ctx) => {
+            ctx.provide("child", { owner: "mid-v2" });
+          }),
+          { force: true },
+        );
+        leafRelease.resolve();
+        await root;
+
+        expect(engine.getSnapshot("src").state).toBe("stopped");
+        expect(engine.getSnapshot("leaf").state).toBe("stopped");
+        expect(engine.getSnapshot("mid").version).toBe("2.0.0");
+        expect(engine.getSnapshot("mid").state).toBe("active");
+        expect(engine.getSnapshot("probe").state).toBe("active");
+        expect(probeDisposed).toBe(0);
+      } finally {
+        leafRelease.resolve();
+        await engine.shutdownAll();
+      }
+    }
+  });
 });

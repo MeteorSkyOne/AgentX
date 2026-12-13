@@ -5,6 +5,16 @@ import { type PluginScope, runBounded } from "./scope.ts";
 import { resolveStartOrder, type ServiceRegistry } from "./services.ts";
 import type { Logger, PluginDefinition, PluginSnapshot, StopPluginOptions } from "./types.ts";
 
+export interface CascadeTarget {
+  readonly pluginId: string;
+  readonly expectedScope: PluginScope;
+}
+
+export interface CascadeStopGuard {
+  readonly expectedScope: PluginScope;
+  readonly rootPluginId: string;
+}
+
 export interface ActiveStopEntry {
   /** Shared promise of this stop operation in opQueue. */
   promise: Promise<void>;
@@ -26,6 +36,8 @@ export interface ActiveStopEntry {
   predecessor?: ActiveStopEntry;
   /** In-flight fault or canceled-start scope this stop group is waiting to finish unwinding. */
   unwindingScope?: PluginScope;
+  /** Generation and dependency guard for cascade-initiated stops, re-verified at execution time. */
+  readonly cascadeGuard?: CascadeStopGuard;
 }
 
 export interface RegisteredPlugin {
@@ -116,9 +128,9 @@ export function findCascadeDependents(
   pluginId: string,
   plugins: ReadonlyMap<string, RegisteredPlugin>,
   services: ServiceRegistry,
-): string[] {
+): CascadeTarget[] {
   const visited = new Set<string>([pluginId]);
-  const targets: string[] = [];
+  const targets: CascadeTarget[] = [];
 
   const visit = (providerId: string): void => {
     const provided = collectCascadeProvidedServices(providerId, plugins, services);
@@ -134,13 +146,26 @@ export function findCascadeDependents(
       visited.add(otherId);
       visit(otherId);
       if (otherState === "active" || otherState === "starting" || otherState === "draining") {
-        targets.push(otherId);
+        targets.push({ pluginId: otherId, expectedScope: other.scope });
       }
     }
   };
 
   visit(pluginId);
   return targets;
+}
+
+export function isCascadeGuardValid(
+  record: RegisteredPlugin,
+  guard: CascadeStopGuard,
+  plugins: ReadonlyMap<string, RegisteredPlugin>,
+  services: ServiceRegistry,
+): boolean {
+  if (record.scope !== guard.expectedScope) return false;
+  const currentTargets = findCascadeDependents(guard.rootPluginId, plugins, services);
+  return currentTargets.some(
+    (t) => t.pluginId === record.definition.manifest.id && t.expectedScope === guard.expectedScope,
+  );
 }
 
 export function isRequiredServiceAvailable(

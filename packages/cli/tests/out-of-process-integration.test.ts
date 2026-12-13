@@ -1483,4 +1483,146 @@ for line in sys.stdin:
       }
     }
   }, 20_000);
+
+  test("R8 P1 #2: hot-replacing probe with decoupled Python v2 during cascade/fault preserves live v2 process and MCP tool", async () => {
+    const py = `import json, os, sys
+def send(**m):
+    print(json.dumps({"jsonrpc": "2.0", **m}), flush=True)
+for line in sys.stdin:
+    m = json.loads(line)
+    name = m.get("method")
+    if name == "plugin/initialize":
+        with open("pids", "a") as f:
+            f.write(f"{os.getpid()}\\n")
+        send(id=m["id"], result={"protocolVersion": "2.0", "mcpTools": [{"name": "echo", "description": "echo", "inputJsonSchema": {}}]})
+    elif name == "mcp/callTool":
+        send(id=m["id"], result="ok")
+    elif name == "plugin/drain":
+        send(id=m["id"], result={})
+    elif name == "plugin/shutdown":
+        break
+`;
+    const isNonZombieAlive = (pid: number): boolean => {
+      try {
+        return !readFileSync(`/proc/${pid}/stat`, "utf8").includes(") Z ");
+      } catch {
+        return false;
+      }
+    };
+
+    for (const mode of ["serial", "cascade", "fault"] as const) {
+      const dir = mkdtempSync(join(tmpdir(), `agentx-r8-stale-${mode}-`));
+      const kernel = createKernel({ dbPath: join(dir, "store.db") });
+      const entered = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      let reportFault!: (err: string) => Promise<void>;
+
+      kernel.engine.register({
+        manifest: {
+          id: "src",
+          name: "source",
+          version: "1.0.0",
+          engineVersion: "^2.0.0",
+          mode: "in-process",
+          provides: ["svc"],
+          inject: { required: [], optional: [] },
+          permissions: [],
+        },
+        setup(ctx) {
+          reportFault = (err) => ctx.reportFault(err);
+          ctx.provide("svc", {});
+        },
+      });
+      kernel.engine.register({
+        manifest: {
+          id: "probe",
+          name: "probe",
+          version: "1.0.0",
+          engineVersion: "^2.0.0",
+          mode: "in-process",
+          provides: ["child"],
+          inject: { required: ["svc"], optional: [] },
+          permissions: [],
+        },
+        setup(ctx) {
+          ctx.provide("child", {});
+        },
+      });
+      kernel.engine.register({
+        manifest: {
+          id: "leaf",
+          name: "leaf",
+          version: "1.0.0",
+          engineVersion: "^2.0.0",
+          mode: "in-process",
+          provides: [],
+          inject: { required: ["child"], optional: [] },
+          permissions: [],
+        },
+        async setup(ctx) {
+          await ctx.effect(() => async () => {
+            entered.resolve();
+            await release.promise;
+          });
+        },
+      });
+
+      const replacementV2 = createOutOfProcessPlugin(
+        {
+          id: "probe",
+          name: "Probe",
+          version: "2.0.0",
+          engineVersion: "^2.0.0",
+          mode: "out-of-process",
+          process: {
+            command: "python3",
+            args: ["-u", "-c", py],
+            requestTimeoutMs: 500,
+            gracefulKillTimeoutMs: 100,
+          },
+          inject: { required: ["mcp"], optional: [] },
+          provides: [],
+          permissions: ["mcp:register"],
+        },
+        { pluginDir: dir },
+      );
+
+      try {
+        expect((await kernel.start()).failed).toEqual([]);
+        const root =
+          mode === "fault"
+            ? reportFault("src fault")
+            : kernel.engine.stopPlugin("src", { cascade: true });
+        await entered.promise;
+        if (mode === "serial") {
+          release.resolve();
+          await root;
+        }
+        const reload = kernel.engine.reloadPlugin("probe", replacementV2);
+        await reload;
+        expect(await kernel.mcp.get("echo")?.execute({})).toBe("ok");
+        release.resolve();
+
+        const settled = await Promise.allSettled([root, reload]);
+        expect(settled.map((r) => r.status)).toEqual(["fulfilled", "fulfilled"]);
+        expect(kernel.engine.getSnapshot("probe").version).toBe("2.0.0");
+        expect(kernel.engine.getSnapshot("probe").state).toBe("active");
+        const pids = readFileSync(join(dir, "pids"), "utf8")
+          .trim()
+          .split("\n")
+          .filter(Boolean)
+          .map(Number);
+        expect(pids.length).toBe(1);
+        expect(pids.filter((pid) => isNonZombieAlive(pid)).length).toBe(1);
+        const tool = kernel.mcp.get("echo");
+        expect(tool).toBeDefined();
+        expect(await tool?.execute({})).toBe("ok");
+      } finally {
+        release.resolve();
+        await kernel.engine.stopPlugin("probe", { force: true, cascade: true });
+        await kernel.shutdown();
+        rmSync(dir, { recursive: true, force: true });
+      }
+    }
+  }, 20_000);
 });
