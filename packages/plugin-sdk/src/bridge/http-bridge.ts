@@ -4,6 +4,7 @@ import {
   BridgeHttpResponseSchema,
   type BridgeHttpRouteDeclaration,
   MAX_BRIDGE_HTTP_BODY_BYTES,
+  redactBridgeSecrets,
   sanitizeRequestHeadersForBridge,
   sanitizeResponseHeadersFromBridge,
 } from "./protocol.ts";
@@ -85,6 +86,7 @@ export async function registerBridgedHttpRoutes(
   transport: OutOfProcessTransport,
   routes: BridgeHttpRouteDeclaration[],
   isAccepting: () => boolean,
+  secretsToRedact: readonly string[] = [],
 ): Promise<void> {
   ctx.assertPermission("http:routes");
   const hasPublic = routes.some((r) => r.public === true);
@@ -190,10 +192,16 @@ export async function registerBridgedHttpRoutes(
           headers: { "content-type": "application/json; charset=utf-8" },
         });
       }
+      const rawMsg = err instanceof Error ? err.message : String(err);
+      ctx.logger.warn("Out-of-process HTTP bridge request failed", {
+        pluginId: ctx.pluginId,
+        route: matched.route.path,
+        error: redactBridgeSecrets(rawMsg, secretsToRedact),
+      });
       return c.json(
         {
           error: "plugin_bridge_error",
-          message: err instanceof Error ? err.message : String(err),
+          message: "Out-of-process plugin request failed",
         },
         502,
       );

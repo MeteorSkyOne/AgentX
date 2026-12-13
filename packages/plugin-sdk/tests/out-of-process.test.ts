@@ -514,8 +514,8 @@ for line in sys.stdin:
       } catch (err) {
         crashErr = err instanceof Error ? err.message : String(err);
       }
-      expect(crashErr).toContain("exited with code 2");
-      expect(crashErr).toContain("[REDACTED]");
+      expect(crashErr).toContain("exited unexpectedly");
+      expect(crashErr).not.toContain("fatal token=");
       expect(crashErr).not.toContain("MY_DECLARED_SECRET_9999");
 
       await hostB.engine.shutdownAll({ force: true });
@@ -788,6 +788,183 @@ for line in sys.stdin:
         if (pid2 !== null) expect(isPidAlive(pid2)).toBe(false);
       } finally {
         rmSync(dir2, { recursive: true, force: true });
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("R1 P1 #3: isolates public/private HTTP, MCP tool, and command errors from declared env secrets and internal stderr", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "agentx-oop-err-"));
+    try {
+      const secretVal = "dummy-1234567";
+      const stderrMarker = "sample-internal-only";
+      writeFileSync(
+        join(dir, "err_probe.py"),
+        `import json, os, sys, time
+def send(m):
+    print(json.dumps({"jsonrpc": "2.0", **m}), flush=True)
+for line in sys.stdin:
+    m = json.loads(line)
+    meth = m.get("method")
+    p = m.get("params") or {}
+    if meth == "plugin/initialize":
+        send({
+            "id": m["id"],
+            "result": {
+                "protocolVersion": "2.0",
+                "commands": [{"name": "errcmd", "description": "err cmd"}],
+                "mcpTools": [{"name": "err_tool", "description": "err tool", "inputJsonSchema": {"type": "object"}}],
+                "httpRoutes": [
+                    {"method": "GET", "path": "/pub", "public": True},
+                    {"method": "GET", "path": "/priv", "public": False},
+                ],
+            },
+        })
+    elif meth == "http/handle":
+        case = (p.get("query") or {}).get("case")
+        if case == "error":
+            send({"id": m["id"], "error": {"code": -32000, "message": "Config error: " + os.environ["TEST_VALUE"]}})
+        elif case == "crash":
+            print("diag " + "${stderrMarker}" + " " + os.environ["TEST_VALUE"], file=sys.stderr, flush=True)
+            time.sleep(0.05)
+            sys.exit(2)
+    elif meth == "mcp/callTool":
+        mode = (p.get("arguments") or {}).get("mode")
+        if mode == "error":
+            send({"id": m["id"], "error": {"code": -32000, "message": "Tool fail " + os.environ["TEST_VALUE"] + " https://u:p@example.com"}})
+        elif mode == "crash":
+            print("tool stderr ${stderrMarker}", file=sys.stderr, flush=True)
+            time.sleep(0.05)
+            sys.exit(2)
+    elif meth == "command/execute":
+        raw = ((p.get("context") or {}).get("rawArgs") or "").strip()
+        if raw == "error":
+            send({"id": m["id"], "error": {"code": -32000, "message": "Cmd fail " + os.environ["TEST_VALUE"]}})
+        elif raw == "crash":
+            print("cmd stderr ${stderrMarker}", file=sys.stderr, flush=True)
+            time.sleep(0.05)
+            sys.exit(2)
+    elif meth == "plugin/drain":
+        send({"id": m["id"], "result": {}})
+    elif meth == "plugin/shutdown":
+        break
+`,
+      );
+
+      const makePlugin = () =>
+        createOutOfProcessPlugin(
+          {
+            id: "err-probe",
+            name: "Err Probe",
+            version: "1.0.0",
+            engineVersion: "^2.0.0",
+            mode: "out-of-process",
+            process: {
+              command: "python3",
+              args: ["-u", "err_probe.py"],
+              env: { TEST_VALUE: secretVal },
+              requestTimeoutMs: 2_000,
+              gracefulKillTimeoutMs: 200,
+            },
+            inject: {
+              required: ["commands", "mcp", "httpRouterRegistry"],
+              optional: ["auth"],
+            },
+            provides: [],
+            permissions: ["mcp:register", "http:routes", "http:public_webhook"],
+          },
+          { pluginDir: dir },
+        );
+
+      // 1. RPC errors across public HTTP, private HTTP, MCP tool, and Slash command
+      const host = createMemoryHostEngine();
+      host.engine.register(makePlugin());
+      expect((await host.engine.startAll()).failed).toEqual([]);
+      try {
+        const pubErr = await host.dispatcher.fetch(
+          new Request("http://local/api/plugins/err-probe/pub?case=error"),
+        );
+        expect(pubErr.status).toBe(502);
+        const pubBody = await pubErr.text();
+        expect(pubBody).toContain("Out-of-process plugin request failed");
+        expect(pubBody).not.toContain(secretVal);
+        expect(pubBody).not.toContain("Config error");
+
+        const privErr = await host.dispatcher.fetch(
+          new Request("http://local/api/plugins/err-probe/priv?case=error", {
+            headers: { Authorization: "Bearer valid-token" },
+          }),
+        );
+        expect(privErr.status).toBe(502);
+        const privBody = await privErr.text();
+        expect(privBody).toContain("Out-of-process plugin request failed");
+        expect(privBody).not.toContain(secretVal);
+
+        let toolErrMsg = "";
+        try {
+          await host.mcp.get("err_tool")?.execute({ mode: "error" });
+        } catch (err) {
+          toolErrMsg = err instanceof Error ? err.message : String(err);
+        }
+        expect(toolErrMsg).toContain("[REDACTED]");
+        expect(toolErrMsg).not.toContain(secretVal);
+        expect(toolErrMsg).not.toContain("u:p@");
+
+        let cmdErrMsg = "";
+        try {
+          await host.commands.get("errcmd")?.execute({
+            orgId: "org_1",
+            conversationType: "channel",
+            conversationId: "ch_1",
+            senderId: "usr_1",
+            rawArgs: "error",
+            targetHandles: [],
+          });
+        } catch (err) {
+          cmdErrMsg = err instanceof Error ? err.message : String(err);
+        }
+        expect(cmdErrMsg).toContain("[REDACTED]");
+        expect(cmdErrMsg).not.toContain(secretVal);
+
+        // 2. Crash stderr never leaks into HTTP response
+        const pubCrash = await host.dispatcher.fetch(
+          new Request("http://local/api/plugins/err-probe/pub?case=crash"),
+        );
+        expect(pubCrash.status).toBe(502);
+        const crashBody = await pubCrash.text();
+        expect(crashBody).not.toContain(stderrMarker);
+        expect(crashBody).not.toContain(secretVal);
+
+        // 3. Reload & verify crash stderr never leaks into MCP tool or Slash command
+        await host.engine.reloadPlugin("err-probe", makePlugin());
+        let toolCrashMsg = "";
+        try {
+          await host.mcp.get("err_tool")?.execute({ mode: "crash" });
+        } catch (err) {
+          toolCrashMsg = err instanceof Error ? err.message : String(err);
+        }
+        expect(toolCrashMsg).toContain("exited unexpectedly");
+        expect(toolCrashMsg).not.toContain(stderrMarker);
+
+        await host.engine.reloadPlugin("err-probe", makePlugin());
+        let cmdCrashMsg = "";
+        try {
+          await host.commands.get("errcmd")?.execute({
+            orgId: "org_1",
+            conversationType: "channel",
+            conversationId: "ch_1",
+            senderId: "usr_1",
+            rawArgs: "crash",
+            targetHandles: [],
+          });
+        } catch (err) {
+          cmdCrashMsg = err instanceof Error ? err.message : String(err);
+        }
+        expect(cmdCrashMsg).toContain("exited unexpectedly");
+        expect(cmdCrashMsg).not.toContain(stderrMarker);
+      } finally {
+        await host.engine.shutdownAll({ force: true });
       }
     } finally {
       rmSync(dir, { recursive: true, force: true });

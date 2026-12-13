@@ -154,10 +154,10 @@ export class OutOfProcessTransport {
     void proc.exited.then((code) => {
       this.exited = true;
       this.outbound.clear();
-      const diag = this.stderrTail ? ` (stderr: ${this.stderrTail})` : "";
       this.rejectAllPending(
-        new Error(
-          `Out-of-process plugin "${this.options.pluginId}" exited with code ${String(code)}${diag}`,
+        new BridgeRpcError(
+          BRIDGE_SERVER_ERROR,
+          `Out-of-process plugin "${this.options.pluginId}" exited unexpectedly`,
         ),
       );
       if (!this.closing) {
@@ -399,7 +399,8 @@ export class OutOfProcessTransport {
     clearTimeout(entry.timer);
     entry.cleanupAbort?.();
     if (frame.kind === "response_error") {
-      entry.reject(new BridgeRpcError(frame.code, frame.message, frame.data));
+      const safeMessage = redactBridgeSecrets(frame.message, this.options.secretsToRedact ?? []);
+      entry.reject(new BridgeRpcError(frame.code, safeMessage));
     } else {
       entry.resolve(frame.result);
     }

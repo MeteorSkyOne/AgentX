@@ -13,6 +13,7 @@ import {
   DEFAULT_BRIDGE_GRACEFUL_KILL_MS,
   DEFAULT_BRIDGE_REQUEST_TIMEOUT_MS,
   DEFAULT_BRIDGE_STARTUP_TIMEOUT_MS,
+  redactBridgeSecrets,
 } from "./protocol.ts";
 import { OutOfProcessTransport } from "./transport.ts";
 
@@ -131,9 +132,10 @@ export function createOutOfProcessPlugin(
         secretsToRedact,
         defaultRequestTimeoutMs: requestTimeoutMs,
         gracefulKillTimeoutMs,
-        onIncomingRequest: (method, params) => dispatchHostRpcCall(ctx, method, params),
+        onIncomingRequest: (method, params) =>
+          dispatchHostRpcCall(ctx, method, params, secretsToRedact),
         onIncomingNotification: (method, params) => {
-          if (method === "host/log") handleHostLogNotification(ctx, params);
+          if (method === "host/log") handleHostLogNotification(ctx, params, secretsToRedact);
         },
         onUnexpectedExit: (code, stderrTail) => {
           accepting = false;
@@ -280,7 +282,7 @@ export function createOutOfProcessPlugin(
                 );
                 const parsed = BridgeHookResultSchema.parse(raw);
                 if (parsed.action === "abort") {
-                  return control.abort(parsed.reason);
+                  return control.abort(redactBridgeSecrets(parsed.reason, secretsToRedact));
                 }
                 return parsed.payload as typeof payload;
               },
@@ -310,7 +312,13 @@ export function createOutOfProcessPlugin(
       }
 
       if (init.httpRoutes.length > 0) {
-        await registerBridgedHttpRoutes(ctx, transport, init.httpRoutes, () => accepting);
+        await registerBridgedHttpRoutes(
+          ctx,
+          transport,
+          init.httpRoutes,
+          () => accepting,
+          secretsToRedact,
+        );
       }
 
       if (!transport.isAlive) {

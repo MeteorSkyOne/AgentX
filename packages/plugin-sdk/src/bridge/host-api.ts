@@ -7,6 +7,7 @@ import {
   BRIDGE_PERMISSION_DENIED,
   BRIDGE_SERVER_ERROR,
   BridgeRpcError,
+  redactBridgeSecrets,
 } from "./protocol.ts";
 
 const LogParamsSchema = z.object({
@@ -95,10 +96,17 @@ function requireHostService<K extends "storage" | "chat" | "orchestrator">(
   return svc;
 }
 
-export function handleHostLogNotification(ctx: PluginContext, params: unknown): void {
+export function handleHostLogNotification(
+  ctx: PluginContext,
+  params: unknown,
+  secretsToRedact: readonly string[] = [],
+): void {
   const parsed = LogParamsSchema.safeParse(params);
   if (!parsed.success) return;
-  ctx.logger[parsed.data.level](parsed.data.message, parsed.data.meta);
+  ctx.logger[parsed.data.level](
+    redactBridgeSecrets(parsed.data.message, secretsToRedact),
+    parsed.data.meta,
+  );
 }
 
 /**
@@ -110,11 +118,12 @@ export async function dispatchHostRpcCall(
   ctx: PluginContext,
   method: string,
   params: unknown,
+  secretsToRedact: readonly string[] = [],
 ): Promise<unknown> {
   switch (method) {
     case "host/log": {
       const p = parseOrThrow(LogParamsSchema, params);
-      ctx.logger[p.level](p.message, p.meta);
+      ctx.logger[p.level](redactBridgeSecrets(p.message, secretsToRedact), p.meta);
       return { ok: true };
     }
 
