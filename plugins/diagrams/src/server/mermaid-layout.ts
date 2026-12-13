@@ -36,26 +36,31 @@ export interface SequenceParticipant {
   isActor: boolean;
 }
 
+export type SequenceArrowHead = "arrow" | "open" | "cross" | "async";
+
 export interface SequenceItem {
   kind: "message" | "note";
   from: string;
   to: string;
   label: string;
   dashed: boolean;
+  head?: SequenceArrowHead;
+  arrow?: string;
+  yOffset?: number;
   position?: "left" | "right" | "over";
 }
 
 export interface SequenceFrameDivider {
   kind: string;
   label: string;
-  row: number;
+  yOffset: number;
 }
 
 export interface SequenceFrame {
   kind: string;
   label: string;
-  startRow: number;
-  endRow: number;
+  topY: number;
+  bottomY: number;
   depth: number;
   dividers: SequenceFrameDivider[];
 }

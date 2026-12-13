@@ -77,7 +77,7 @@ describe("@agentx/plugin-diagrams Mermaid & D2 renderers (TDD)", () => {
     expect(() => renderMermaidSvg(tooManyNodes)).toThrow(DiagramRenderError);
   });
 
-  test("P1 #3 (R1): sequenceDiagram preserves exact participants/dashed arrows (including hyphenated IDs), renders alt/else/loop frames, and stateDiagram separates start/end", () => {
+  test("P1 #3 (R1) & P2 #4 (R2): sequenceDiagram preserves exact participants/arrows (all 8 heads), non-overlapping nested frames, and stateDiagram separates start/end", async () => {
     const seqBasic = renderMermaidSvg(`
       sequenceDiagram
         Alice->>Bob: request
@@ -136,6 +136,69 @@ describe("@agentx/plugin-diagrams Mermaid & D2 renderers (TDD)", () => {
     expect(stateSvg).toContain('data-node-id="__start__"');
     expect(stateSvg).toContain('data-node-id="__end__"');
     expect(stateSvg).not.toContain("__start_end__");
+
+    // P2 #4 (R2): All 8 sequence arrows produce 8 visually & structurally distinct sanitized SVGs
+    const allArrows = ["->>", "->", "-x", "-)", "-->>", "-->", "--x", "--)"] as const;
+    const arrowSvgs = allArrows.map((op) =>
+      sanitizeSvg(renderMermaidSvg(`sequenceDiagram\n  Alice${op}Bob: ping`)),
+    );
+    expect(new Set(arrowSvgs).size).toBe(allArrows.length);
+    expect(arrowSvgs[0]).toContain('marker-end="url(#dgm-seq-arrow)"');
+    expect(arrowSvgs[1]).not.toContain("marker-end=");
+    expect(arrowSvgs[2]).toContain('marker-end="url(#dgm-seq-cross)"');
+    expect(arrowSvgs[3]).toContain('marker-end="url(#dgm-seq-async)"');
+    expect(arrowSvgs[4]).toContain('stroke-dasharray="6 4"');
+    expect(arrowSvgs[5]).toContain('stroke-dasharray="6 4"');
+    expect(arrowSvgs[5]).not.toContain("marker-end=");
+    expect(arrowSvgs[6]).toContain('marker-end="url(#dgm-seq-cross)"');
+    expect(arrowSvgs[7]).toContain('marker-end="url(#dgm-seq-async)"');
+
+    // P2 #4 (R2): Nested control blocks (loop > alt/else) reserve distinct vertical rows without overlapping headers
+    const nestedSvg = sanitizeSvg(
+      renderMermaidSvg(`
+        sequenceDiagram
+          loop retry
+            alt valid
+              A->>B: send
+            else invalid
+              B-->>A: reject
+            end
+          end
+      `),
+    );
+    const extractTextY = (label: string): number => {
+      const escaped = label.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const m = new RegExp(`<text[^>]*\\by="([0-9.]+)"[^>]*>${escaped}</text>`).exec(nestedSvg);
+      expect(m?.[1]).toBeDefined();
+      return Number(m?.[1]);
+    };
+    const loopY = extractTextY("loop");
+    const retryY = extractTextY("[retry]");
+    const altY = extractTextY("alt");
+    const validY = extractTextY("[valid]");
+    const elseY = extractTextY("[else invalid]");
+    expect(loopY).toBe(retryY);
+    expect(altY).toBe(validY);
+    // Inner alt header must sit strictly below outer loop header (>= 20px badge height separation)
+    expect(altY - loopY).toBeGreaterThanOrEqual(24);
+    expect(elseY - altY).toBeGreaterThanOrEqual(40);
+
+    // P2 #1 (R2): Mermaid label with XML-illegal control char is rejected end-to-end by DiagramRenderService
+    const renderSvc = new DiagramRenderService();
+    const disposeSvc = renderSvc.arm();
+    try {
+      let caught: unknown;
+      try {
+        await renderSvc.render("mermaid", 'flowchart TD\n  A["bad\u0007bell"] --> B');
+      } catch (err) {
+        caught = err;
+      }
+      expect(caught).toBeInstanceOf(DiagramRenderError);
+      expect((caught as DiagramRenderError).status).toBe(400);
+      expect((caught as DiagramRenderError).code).toBe("invalid_svg_xml");
+    } finally {
+      disposeSvc();
+    }
   });
 
   test("P1 #4 & P2 #2 (R1): flowchart scanning stays O(n) without blocking event loop, enforces ID/label bounds, and supports semicolons & subgraphs", async () => {
