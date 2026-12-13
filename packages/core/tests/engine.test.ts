@@ -759,4 +759,103 @@ describe("PluginEngine lifecycle & topology", () => {
     expect(depActivations).toBe(2);
     await engine.shutdownAll();
   });
+
+  test("R4 P2 #1: blocks restarting a dependent during transitive fault cascade and direct cascade stop", async () => {
+    const engine = new PluginEngine({ logger: silentLogger });
+    let reportFault!: (err: string) => Promise<void>;
+    let enterSlow!: () => void;
+    let releaseSlow!: () => void;
+    const makeSlowGate = () => {
+      const entered = new Promise<void>((r) => {
+        enterSlow = r;
+      });
+      const gate = new Promise<void>((r) => {
+        releaseSlow = r;
+      });
+      return { entered, gate };
+    };
+    let slowGate = makeSlowGate();
+    let depActivations = 0;
+
+    engine.register(
+      makePlugin({ id: "src", provides: ["svc"] }, async (ctx) => {
+        ctx.provide("svc", { v: 1 });
+        reportFault = (err) => ctx.reportFault(err);
+      }),
+    );
+    engine.register(
+      makePlugin(
+        { id: "mid", provides: ["svc2"], inject: { required: ["svc"], optional: [] } },
+        async (ctx) => {
+          ctx.provide("svc2", { v: 2 });
+        },
+      ),
+    );
+    engine.register(
+      makePlugin({ id: "dep", inject: { required: ["svc2"], optional: [] } }, async (ctx) => {
+        depActivations++;
+        expect((ctx.service("svc2") as { v: number }).v).toBe(2);
+      }),
+    );
+    engine.register(
+      makePlugin({ id: "slow", inject: { required: ["svc2"], optional: [] } }, async (ctx) => {
+        await ctx.effect(() => async () => {
+          enterSlow();
+          await slowGate.gate;
+        });
+      }),
+    );
+
+    await engine.startAll();
+    expect(depActivations).toBe(1);
+
+    // 1. Transitive fault cascade: src faults -> mid cascade-stops dep then pauses in slow's disposer.
+    const faultJob = reportFault("root crashed");
+    await slowGate.entered;
+    expect(engine.getSnapshot("dep").state).toBe("stopped");
+
+    await expect(engine.startPlugin("dep")).rejects.toThrow(/requires service "svc2"/);
+    releaseSlow();
+    await faultJob;
+
+    expect(engine.getSnapshot("src").state).toBe("failed");
+    expect(engine.getSnapshot("mid").state).toBe("stopped");
+    expect(engine.getSnapshot("slow").state).toBe("stopped");
+    expect(engine.isAcceptingWork("dep")).toBe(false);
+    expect(depActivations).toBe(1);
+
+    // Reload root provider and restore full graph cleanly.
+    slowGate = makeSlowGate();
+    await engine.reloadPlugin("src");
+    const recovered = await engine.startAll();
+    expect(recovered.failed).toEqual([]);
+    expect(engine.getSnapshot("mid").state).toBe("active");
+    expect(engine.getSnapshot("slow").state).toBe("active");
+    await engine.startPlugin("dep");
+    expect(engine.getSnapshot("dep").state).toBe("active");
+    expect(depActivations).toBe(2);
+
+    // 2. Direct cascading stop of mid: dep stops first, slow pauses in disposer -> dep cannot restart.
+    const cascadeStop = engine.stopPlugin("mid", { cascade: true });
+    await slowGate.entered;
+    expect(engine.getSnapshot("dep").state).toBe("stopped");
+
+    await expect(engine.startPlugin("dep")).rejects.toThrow(/requires service "svc2"/);
+    releaseSlow();
+    await cascadeStop;
+
+    expect(engine.getSnapshot("mid").state).toBe("stopped");
+    expect(engine.getSnapshot("slow").state).toBe("stopped");
+    expect(engine.isAcceptingWork("dep")).toBe(false);
+    expect(depActivations).toBe(2);
+
+    // Restarting mid + dep after cascade stop completes still succeeds cleanly.
+    slowGate = makeSlowGate();
+    await engine.startPlugin("mid");
+    await engine.startPlugin("dep");
+    expect(engine.getSnapshot("dep").state).toBe("active");
+    expect(depActivations).toBe(3);
+    releaseSlow();
+    await engine.shutdownAll();
+  });
 });

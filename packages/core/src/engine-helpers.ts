@@ -73,10 +73,69 @@ export function findActiveDependents(
   return dependents;
 }
 
+export function acceptStopAndTighten(
+  record: RegisteredPlugin,
+  deadlineAt?: number,
+): number | undefined {
+  record.stopAccepted = true;
+  record.scope.tightenShutdownDeadline(deadlineAt);
+  record.scope.tightenShutdownDeadline(record.pendingStopDeadlineAt);
+  return record.scope.shutdownDeadline.current ?? deadlineAt;
+}
+
+export function applyOrQueueStopDeadline(record: RegisteredPlugin, deadlineAt?: number): void {
+  if (record.stopAccepted || record.activeFault) {
+    record.scope.tightenShutdownDeadline(deadlineAt);
+  } else if (
+    deadlineAt !== undefined &&
+    (record.pendingStopDeadlineAt === undefined || deadlineAt < record.pendingStopDeadlineAt)
+  ) {
+    record.pendingStopDeadlineAt = deadlineAt;
+  }
+}
+
+export async function cascadeFaultDependents(
+  pluginId: string,
+  scope: PluginScope,
+  plugins: ReadonlyMap<string, RegisteredPlugin>,
+  services: ServiceRegistry,
+  logger: Logger,
+  stopPlugin: (depId: string, options: StopPluginOptions) => Promise<void>,
+): Promise<void> {
+  const activeDependents = findActiveDependents(pluginId, plugins, services);
+  for (const depId of activeDependents) {
+    const unsub = scope.shutdownDeadline.subscribe(() => {
+      const depRec = plugins.get(depId);
+      if (depRec?.stopAccepted || depRec?.activeFault) {
+        depRec.scope.tightenShutdownDeadline(scope.shutdownDeadline.current);
+      }
+    });
+    try {
+      const depDeadlineAt = scope.shutdownDeadline.current ?? Date.now() + 2_000;
+      await stopPlugin(depId, {
+        cascade: true,
+        force: true,
+        drainTimeoutMs: 250,
+        disposeTimeoutMs: 2_000,
+        deadlineAt: depDeadlineAt,
+      });
+    } catch (depErr) {
+      logger.warn(`Failed to cascade-stop dependent "${depId}" after "${pluginId}" fault`, {
+        pluginId,
+        dependentId: depId,
+        error: depErr instanceof Error ? depErr.message : String(depErr),
+      });
+    } finally {
+      unsub();
+    }
+  }
+}
+
 export function isRequiredServiceAvailable(
   serviceName: string,
   plugins: ReadonlyMap<string, RegisteredPlugin>,
   services: ServiceRegistry,
+  visited: Set<string> = new Set(),
 ): boolean {
   if (!services.has(serviceName)) return false;
   const ownerId = services.ownerOf(serviceName);
@@ -84,7 +143,17 @@ export function isRequiredServiceAvailable(
   if (ownerId === "__host__") return true;
   const owner = plugins.get(ownerId);
   if (!owner) return false;
-  return owner.scope.getState() === "active" && !owner.activeFault && !owner.stopAccepted;
+  if (owner.scope.getState() !== "active" || owner.activeFault || owner.stopAccepted) {
+    return false;
+  }
+  if (visited.has(ownerId)) return true;
+  visited.add(ownerId);
+  for (const req of owner.definition.manifest.inject.required) {
+    if (!isRequiredServiceAvailable(req, plugins, services, visited)) {
+      return false;
+    }
+  }
+  return true;
 }
 
 export function assertRequiredServicesAvailable(

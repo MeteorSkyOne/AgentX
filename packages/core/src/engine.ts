@@ -1,8 +1,11 @@
 import { type PluginLifecycleState, PluginManifestSchema } from "@agentx/protocol";
 import { createPluginContext } from "./context.ts";
 import {
+  acceptStopAndTighten,
+  applyOrQueueStopDeadline,
   assertRequiredServicesAvailable,
   buildPluginSnapshot,
+  cascadeFaultDependents,
   DEFAULT_STATE_EVENT_TIMEOUT_MS,
   defaultLogger,
   findActiveDependents,
@@ -115,14 +118,7 @@ export class PluginEngine {
     const deadlineAt = resolveDeadlineAt(options);
 
     if (record.activeStop) {
-      if (record.stopAccepted || record.activeFault) {
-        record.scope.tightenShutdownDeadline(deadlineAt);
-      } else if (
-        deadlineAt !== undefined &&
-        (record.pendingStopDeadlineAt === undefined || deadlineAt < record.pendingStopDeadlineAt)
-      ) {
-        record.pendingStopDeadlineAt = deadlineAt;
-      }
+      applyOrQueueStopDeadline(record, deadlineAt);
       return record.activeStop;
     }
 
@@ -310,38 +306,14 @@ export class PluginEngine {
       });
       scope.setState("draining", error);
       await scope.quiesce({ timeoutMs: 250 });
-
-      const activeDependents = findActiveDependents(pluginId, this.plugins, this.services);
-      for (const depId of activeDependents) {
-        const unsub = scope.shutdownDeadline.subscribe(() => {
-          const depRec = this.plugins.get(depId);
-          if (depRec?.stopAccepted || depRec?.activeFault) {
-            depRec.scope.tightenShutdownDeadline(scope.shutdownDeadline.current);
-          }
-        });
-        try {
-          const depDeadlineAt = scope.shutdownDeadline.current ?? Date.now() + 2_000;
-          await this.stopPlugin(depId, {
-            cascade: true,
-            force: true,
-            drainTimeoutMs: 250,
-            disposeTimeoutMs: 2_000,
-            deadlineAt: depDeadlineAt,
-          });
-        } catch (depErr) {
-          this.logger.warn(
-            `Failed to cascade-stop dependent "${depId}" after "${pluginId}" fault`,
-            {
-              pluginId,
-              dependentId: depId,
-              error: depErr instanceof Error ? depErr.message : String(depErr),
-            },
-          );
-        } finally {
-          unsub();
-        }
-      }
-
+      await cascadeFaultDependents(
+        pluginId,
+        scope,
+        this.plugins,
+        this.services,
+        this.logger,
+        (id, opts) => this.stopPlugin(id, opts),
+      );
       await scope.disposeEffects({ timeoutMs: 2_000 });
       await this.transitionState(record, "failed", error);
     }).finally(() => {
@@ -358,19 +330,29 @@ export class PluginEngine {
     const state = record.scope.getState();
     if (state === "stopped" || state === "registered") return;
 
-    const deadlineAt = resolveDeadlineAt(options);
-
     const activeDependents = findActiveDependents(pluginId, this.plugins, this.services);
+    if (activeDependents.length > 0 && !options.cascade && !options.force) {
+      throw new PluginLifecycleError(
+        pluginId,
+        `Cannot stop plugin "${pluginId}" while active dependents require its services: ${activeDependents.join(", ")}`,
+      );
+    }
+
+    // Stop request passed dependency checks: mark unavailable and apply coalesced deadlines before cascading.
+    const deadlineAt = acceptStopAndTighten(record, resolveDeadlineAt(options));
     if (activeDependents.length > 0) {
       if (options.cascade) {
-        for (const depId of activeDependents) {
-          await this.stopPlugin(depId, { ...options, deadlineAt });
+        try {
+          for (const depId of activeDependents) {
+            await this.stopPlugin(depId, {
+              ...options,
+              deadlineAt: record.scope.shutdownDeadline.current ?? deadlineAt,
+            });
+          }
+        } catch (err) {
+          record.stopAccepted = false;
+          throw err;
         }
-      } else if (!options.force) {
-        throw new PluginLifecycleError(
-          pluginId,
-          `Cannot stop plugin "${pluginId}" while active dependents require its services: ${activeDependents.join(", ")}`,
-        );
       } else {
         this.logger.warn(`Force-stopping plugin "${pluginId}" despite active dependents`, {
           pluginId,
@@ -378,11 +360,6 @@ export class PluginEngine {
         });
       }
     }
-
-    // Stop request is now accepted: apply any own and coalesced deadlines to this scope.
-    record.stopAccepted = true;
-    record.scope.tightenShutdownDeadline(deadlineAt);
-    record.scope.tightenShutdownDeadline(record.pendingStopDeadlineAt);
 
     // Three-phase shutdown: Quiesce (reject new work) -> Drain (finish in-flight) -> Dispose (LIFO).
     await this.transitionState(record, "draining");
