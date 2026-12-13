@@ -4,6 +4,13 @@ import { createTestHost } from "@agentx/plugin-sdk/testing";
 import { Hono } from "hono";
 import { DIAGRAMS_PLUGIN_ID, type DiagramRecord, MAX_DIAGRAMS_PER_PROJECT } from "../src/schema.ts";
 import { createDiagramsPlugin } from "../src/server/index.ts";
+import {
+  clearSelfSavedVersionTransitions,
+  recordSelfSavedVersionTransition,
+  resetDiagramsWebState,
+  resolveExpectedVersionFromBase,
+  syncDiagramsAuthScope,
+} from "../src/web/queue.ts";
 
 function makeTestHarness() {
   const host = createTestHost();
@@ -249,6 +256,8 @@ describe("@agentx/plugin-diagrams isolated host tests (North Star #1 TDD)", () =
     await host.start();
 
     expect((await req("/projects/prj_a/diagrams?limit=0", {}, alice)).status).toBe(400);
+    expect((await req("/projects/prj_a/diagrams?offset=-1", {}, alice)).status).toBe(400);
+    expect((await req("/projects/prj_a/diagrams?offset=abc", {}, alice)).status).toBe(400);
     expect((await req("/projects/prj_a/diagrams?format=dot", {}, alice)).status).toBe(400);
 
     for (let i = 0; i < MAX_DIAGRAMS_PER_PROJECT; i++) {
@@ -283,15 +292,80 @@ describe("@agentx/plugin-diagrams isolated host tests (North Star #1 TDD)", () =
     );
     expect(overflow.status).toBe(409);
 
-    const onlyMermaid = await req("/projects/prj_a/diagrams?format=mermaid&limit=10", {}, alice);
+    // P2 #1: Pagination covers all 200 diagrams via limit + offset + hasMore
+    const page1Res = await req("/projects/prj_a/diagrams?limit=100&offset=0", {}, alice);
+    expect(page1Res.status).toBe(200);
+    const page1 = (await page1Res.json()) as {
+      diagrams: DiagramRecord[];
+      totalCount: number;
+      offset: number;
+      hasMore: boolean;
+    };
+    expect(page1.diagrams).toHaveLength(100);
+    expect(page1.totalCount).toBe(MAX_DIAGRAMS_PER_PROJECT);
+    expect(page1.offset).toBe(0);
+    expect(page1.hasMore).toBe(true);
+
+    const page2Res = await req("/projects/prj_a/diagrams?limit=100&offset=100", {}, alice);
+    expect(page2Res.status).toBe(200);
+    const page2 = (await page2Res.json()) as {
+      diagrams: DiagramRecord[];
+      totalCount: number;
+      offset: number;
+      hasMore: boolean;
+    };
+    expect(page2.diagrams).toHaveLength(100);
+    expect(page2.totalCount).toBe(MAX_DIAGRAMS_PER_PROJECT);
+    expect(page2.offset).toBe(100);
+    expect(page2.hasMore).toBe(false);
+
+    const allIds = new Set([...page1.diagrams, ...page2.diagrams].map((d) => d.id));
+    expect(allIds.size).toBe(MAX_DIAGRAMS_PER_PROJECT);
+
+    const onlyMermaid = await req(
+      "/projects/prj_a/diagrams?format=mermaid&limit=10&offset=95",
+      {},
+      alice,
+    );
     expect(onlyMermaid.status).toBe(200);
     const listData = (await onlyMermaid.json()) as {
       diagrams: DiagramRecord[];
       totalCount: number;
+      offset: number;
+      hasMore: boolean;
     };
-    expect(listData.diagrams).toHaveLength(10);
+    expect(listData.diagrams).toHaveLength(5);
     expect(listData.totalCount).toBe(MAX_DIAGRAMS_PER_PROJECT / 2);
+    expect(listData.offset).toBe(95);
+    expect(listData.hasMore).toBe(false);
 
     await host.close();
+  });
+
+  test("P1 #1 (R1): self-save transition chain only advances confirmed own saves and never masks external version bumps", () => {
+    resetDiagramsWebState();
+    syncDiagramsAuthScope("tok_a");
+
+    // No own saves yet -> baseVersion 1 stays 1 (external bump to v2 triggers 409!)
+    expect(resolveExpectedVersionFromBase("tok_a", "prj_a", "dgm_1", 1)).toBe(1);
+
+    // Confirm own consecutive saves 1 -> 2 -> 3
+    recordSelfSavedVersionTransition("tok_a", "prj_a", "dgm_1", 1, 2);
+    expect(resolveExpectedVersionFromBase("tok_a", "prj_a", "dgm_1", 1)).toBe(2);
+    recordSelfSavedVersionTransition("tok_a", "prj_a", "dgm_1", 2, 3);
+    expect(resolveExpectedVersionFromBase("tok_a", "prj_a", "dgm_1", 1)).toBe(3);
+
+    // If external client bumped 3 -> 4 (no transition from 3), expected version stays 3 -> 409!
+    expect(resolveExpectedVersionFromBase("tok_a", "prj_a", "dgm_1", 1)).toBe(3);
+
+    // Clear transitions on reload latest or delete
+    clearSelfSavedVersionTransitions("tok_a", "prj_a", "dgm_1");
+    expect(resolveExpectedVersionFromBase("tok_a", "prj_a", "dgm_1", 1)).toBe(1);
+
+    // Auth scope switch wipes transitions
+    recordSelfSavedVersionTransition("tok_a", "prj_a", "dgm_1", 1, 2);
+    syncDiagramsAuthScope("tok_b");
+    expect(resolveExpectedVersionFromBase("tok_a", "prj_a", "dgm_1", 1)).toBe(1);
+    resetDiagramsWebState();
   });
 });

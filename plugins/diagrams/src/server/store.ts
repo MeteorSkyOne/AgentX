@@ -78,12 +78,13 @@ export class DiagramsStore {
   listByProject(
     orgId: string,
     projectId: string,
-    options: { limit?: number; format?: DiagramFormat } = {},
+    options: { limit?: number; offset?: number; format?: DiagramFormat } = {},
   ): DiagramListResponse {
     const limit = Math.max(
       1,
       Math.min(MAX_DIAGRAMS_LIMIT, options.limit ?? DEFAULT_DIAGRAMS_LIMIT),
     );
+    const offset = Math.max(0, options.offset ?? 0);
     const format = options.format;
     const countRow =
       format !== undefined
@@ -109,26 +110,32 @@ export class DiagramsStore {
             `SELECT * FROM p_diagrams_items
              WHERE org_id = ? AND project_id = ? AND format = ?
              ORDER BY updated_at DESC, id ASC
-             LIMIT ?`,
+             LIMIT ? OFFSET ?`,
             orgId,
             projectId,
             format,
             limit,
+            offset,
           )
         : this.sql.all<DiagramRow>(
             `SELECT * FROM p_diagrams_items
              WHERE org_id = ? AND project_id = ?
              ORDER BY updated_at DESC, id ASC
-             LIMIT ?`,
+             LIMIT ? OFFSET ?`,
             orgId,
             projectId,
             limit,
+            offset,
           );
 
+    const totalCount = countRow?.total_count ?? 0;
+    const diagrams = rows.map(toDiagramRecord);
     return {
       projectId,
-      diagrams: rows.map(toDiagramRecord),
-      totalCount: countRow?.total_count ?? 0,
+      diagrams,
+      totalCount,
+      offset,
+      hasMore: offset + diagrams.length < totalCount,
     };
   }
 

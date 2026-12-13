@@ -37,9 +37,11 @@ export class DiagramsHttpError extends Error {
 
 function parseListQuery(
   rawLimit: string | undefined,
+  rawOffset: string | undefined,
   rawFormat: string | undefined,
 ): {
   limit: number;
+  offset: number;
   format?: DiagramFormat;
 } {
   let limit = DEFAULT_DIAGRAMS_LIMIT;
@@ -58,6 +60,18 @@ function parseListQuery(
     limit = parsed;
   }
 
+  let offset = 0;
+  if (rawOffset !== undefined && rawOffset !== "") {
+    if (!/^\d+$/.test(rawOffset)) {
+      throw new DiagramsHttpError(400, "validation_error", "offset must be a non-negative integer");
+    }
+    const parsed = Number.parseInt(rawOffset, 10);
+    if (!Number.isSafeInteger(parsed) || parsed < 0) {
+      throw new DiagramsHttpError(400, "validation_error", "offset must be a non-negative integer");
+    }
+    offset = parsed;
+  }
+
   let format: DiagramFormat | undefined;
   if (rawFormat !== undefined && rawFormat !== "") {
     const parsedFormat = DiagramFormatSchema.safeParse(rawFormat);
@@ -67,7 +81,7 @@ function parseListQuery(
     format = parsedFormat.data;
   }
 
-  return { limit, format };
+  return { limit, offset, format };
 }
 
 export function createDiagramsRouter(
@@ -135,12 +149,12 @@ export function createDiagramsRouter(
   return app
     .get(
       "/projects/:projectId/diagrams",
-      validator("query", (value) => value as { limit?: string; format?: string }),
+      validator("query", (value) => value as { limit?: string; offset?: string; format?: string }),
       (c) => {
         const { project } = resolveAuthorizedProject(c.env, c.req.param("projectId"));
         const q = c.req.valid("query");
-        const { limit, format } = parseListQuery(q.limit, q.format);
-        return c.json(store.listByProject(project.orgId, project.id, { limit, format }));
+        const { limit, offset, format } = parseListQuery(q.limit, q.offset, q.format);
+        return c.json(store.listByProject(project.orgId, project.id, { limit, offset, format }));
       },
     )
     .post(

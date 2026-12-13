@@ -49,6 +49,8 @@ export const DiagramListResponseSchema = z.object({
   projectId: NonEmptyIdSchema,
   diagrams: z.array(DiagramRecordSchema),
   totalCount: z.number().int().nonnegative(),
+  offset: z.number().int().nonnegative(),
+  hasMore: z.boolean(),
 });
 export type DiagramListResponse = z.infer<typeof DiagramListResponseSchema>;
 

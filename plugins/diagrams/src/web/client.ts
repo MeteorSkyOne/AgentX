@@ -59,10 +59,11 @@ export function createDiagramsClient(
   return {
     async listDiagrams(
       projectId: string,
-      options: { limit?: number; format?: DiagramFormat } = {},
+      options: { limit?: number; offset?: number; format?: DiagramFormat } = {},
     ): Promise<DiagramListResponse> {
       const query: Record<string, string> = {};
       if (options.limit !== undefined) query.limit = String(options.limit);
+      if (options.offset !== undefined) query.offset = String(options.offset);
       if (options.format !== undefined) query.format = options.format;
       const res = await rpc.projects[":projectId"].diagrams.$get({
         param: { projectId },

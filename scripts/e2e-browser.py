@@ -2245,7 +2245,7 @@ def main() -> None:
             assert page.get_by_test_id("diagram-editor-heading").inner_text() == "Arch Diagram"
             assert page.get_by_test_id("diagram-source-editor").input_value() == "flowchart LR\n  B_Draft --> Keep"
 
-            # 5c) Create form draft preservation across slow POST
+            # 5c) Create form draft preservation AND P1 #2 (pre-submit dirty existing diagram MUST NOT be wiped/switched!)
             page.evaluate("() => { window.__dgmHoldNextPost = true; window.__dgmReleaseNextPost = null; }")
             page.get_by_label("New diagram title").fill("Draft One")
             page.get_by_label("New diagram source").fill("flowchart TD\n  One --> Two")
@@ -2258,6 +2258,35 @@ def main() -> None:
                 timeout=5000,
             )
             assert page.get_by_label("New diagram title").input_value() == "Draft Two Pending"
+            assert page.get_by_test_id("diagram-editor-heading").inner_text() == "Arch Diagram", (
+                "Creating Draft One switched away from dirty Arch Diagram!"
+            )
+            assert page.get_by_test_id("diagram-source-editor").input_value() == "flowchart LR\n  B_Draft --> Keep"
+
+            # 5c-ii) P1 #2 (mid-POST edit on clean existing diagram MUST NOT be overwritten when POST resolves!)
+            page.get_by_test_id("diagrams-list").get_by_text("Draft One").click()
+            page.wait_for_function(
+                "() => document.querySelector('[data-testid=\"diagram-editor-heading\"]')?.textContent === 'Draft One'",
+                timeout=5000,
+            )
+            page.evaluate("() => { window.__dgmHoldNextPost = true; window.__dgmReleaseNextPost = null; }")
+            page.get_by_label("New diagram title").fill("Mid Post Created")
+            page.get_by_label("New diagram source").fill("flowchart TD\n  M1 --> M2")
+            page.get_by_role("button", name="Create Diagram", exact=True).click()
+            page.wait_for_function("() => window.__dgmReleaseNextPost !== null", timeout=5000)
+            page.get_by_test_id("diagram-source-editor").fill("flowchart TD\n  EditedMidPost --> Preserved")
+            page.evaluate("() => { window.__dgmReleaseNextPost(); }")
+            page.wait_for_function(
+                "() => (document.querySelector('[data-testid=\"diagrams-list\"]')?.textContent || '').includes('Mid Post Created')",
+                timeout=5000,
+            )
+            assert page.get_by_test_id("diagram-editor-heading").inner_text() == "Draft One", (
+                "Mid-POST creation switched away from newly edited Draft One!"
+            )
+            assert (
+                page.get_by_test_id("diagram-source-editor").input_value()
+                == "flowchart TD\n  EditedMidPost --> Preserved"
+            )
 
             # 5d) Stale initial list GET must not wipe newly created diagram
             page.get_by_role("button", name="# alice-secret").click()
@@ -2276,6 +2305,91 @@ def main() -> None:
             page.evaluate("() => { window.__dgmReleaseNextListGet(); window.__restoreDgmFetch(); }")
             page.wait_for_timeout(200)
             assert "Race Created" in page.get_by_test_id("diagrams-list").inner_text()
+
+            # 5e) P1 #1 (External edit + local dirty draft + Refresh MUST still trigger 409 version_conflict!)
+            page.get_by_test_id("diagrams-list").get_by_text("Arch Diagram").click()
+            page.wait_for_function(
+                "() => document.querySelector('[data-testid=\"diagram-editor-heading\"]')?.textContent === 'Arch Diagram'",
+                timeout=5000,
+            )
+            dgm_before_ext = api_req(
+                base_url,
+                f"/api/plugins/diagrams/projects/{project_id}/diagrams",
+                alice_token,
+            )["diagrams"]
+            arch_dgm = next(d for d in dgm_before_ext if d["title"] == "Arch Diagram")
+            page.get_by_label("Edit diagram description").fill("Local dirty draft description")
+            api_req(
+                base_url,
+                f"/api/plugins/diagrams/diagrams/{arch_dgm['id']}",
+                alice_token,
+                method="PATCH",
+                body={"description": "External concurrent edit", "expectedVersion": arch_dgm["version"]},
+            )
+            page.get_by_role("button", name="Refresh", exact=True).click()
+            page.wait_for_function(
+                f"() => (document.querySelector('[data-testid=\"diagram-item-{arch_dgm['id']}\"]')?.textContent || '').includes('v{arch_dgm['version'] + 1}')",
+                timeout=5000,
+            )
+            assert page.get_by_label("Edit diagram description").input_value() == "Local dirty draft description"
+            assert not console_errors, f"Unexpected console errors before intentional diagram 409: {console_errors}"
+            page.get_by_test_id("diagram-save-btn").click()
+            page.get_by_test_id("diagram-conflict-banner").wait_for(timeout=5000)
+            expected_dgm_409 = "Failed to load resource: the server responded with a status of 409 (Conflict)"
+            if expected_dgm_409 in console_errors:
+                console_errors.remove(expected_dgm_409)
+            arch_after_conflict = api_req(
+                base_url,
+                f"/api/plugins/diagrams/diagrams/{arch_dgm['id']}",
+                alice_token,
+            )["diagram"]
+            assert arch_after_conflict["description"] == "External concurrent edit", (
+                f"Dirty draft after Refresh overwrote external edit: {arch_after_conflict}"
+            )
+            page.get_by_role("button", name="Reload latest", exact=True).click()
+            page.get_by_test_id("diagram-conflict-banner").wait_for(state="detached", timeout=5000)
+            assert page.get_by_label("Edit diagram description").input_value() == "External concurrent edit"
+
+            # 5f) P2 #1 (Pagination > 100 diagrams with Load more button)
+            existing_count = api_req(
+                base_url,
+                f"/api/plugins/diagrams/projects/{project_id}/diagrams?limit=1",
+                alice_token,
+            )["totalCount"]
+            filler_ids: list[str] = []
+            try:
+                needed = max(0, 101 - existing_count)
+                for idx in range(needed):
+                    created_filler = api_req(
+                        base_url,
+                        f"/api/plugins/diagrams/projects/{project_id}/diagrams",
+                        alice_token,
+                        method="POST",
+                        body={
+                            "title": f"Paginate Filler {idx}",
+                            "format": "mermaid",
+                            "source": "flowchart LR\n  P1 --> P2",
+                        },
+                    )["diagram"]
+                    filler_ids.append(created_filler["id"])
+                page.get_by_role("button", name="Refresh", exact=True).click()
+                page.get_by_test_id("diagrams-load-more").wait_for(timeout=5000)
+                initial_item_count = page.locator('[data-testid^="diagram-item-"]').count()
+                assert initial_item_count == 100, f"Expected 100 initial items, got {initial_item_count}"
+                page.get_by_test_id("diagrams-load-more").click()
+                page.get_by_test_id("diagrams-load-more").wait_for(state="detached", timeout=5000)
+                expanded_item_count = page.locator('[data-testid^="diagram-item-"]').count()
+                assert expanded_item_count == existing_count + needed, (
+                    f"Expected {existing_count + needed} items after Load more, got {expanded_item_count}"
+                )
+            finally:
+                for fid in filler_ids:
+                    api_req(
+                        base_url,
+                        f"/api/plugins/diagrams/diagrams/{fid}",
+                        alice_token,
+                        method="DELETE",
+                    )
 
             # 6. Cross-org isolation over real HTTP (Bob in Org B gets 404 on Alice's project & diagram)
             bob_login_req = urllib.request.Request(
@@ -2301,7 +2415,7 @@ def main() -> None:
                 except urllib.error.HTTPError as http_err:
                     assert http_err.code == 404, f"Expected 404 for Bob, got {http_err.code}"
 
-            # 7. Inline Chat markdown.codeBlocks rendering for ```mermaid blocks
+            # 7. Inline Chat markdown.codeBlocks rendering (mermaid, mmd + semicolon syntax, and CommonMark fence safety)
             page.get_by_role("button", name="# alice-secret").click()
             page.get_by_test_id("diagrams-view").wait_for(state="detached", timeout=5000)
             alice_channels = api_req(base_url, f"/api/core/projects/{project_id}/channels", alice_token)
@@ -2315,16 +2429,28 @@ def main() -> None:
                     "body": "Inline diagram check:\n```mermaid\nflowchart LR\n  Chat[Chat] --> Slot[CodeBlock Slot]\n```"
                 },
             )
+            api_req(
+                base_url,
+                f"/api/core/conversations/channel/{alice_secret_ch['id']}/messages",
+                alice_token,
+                method="POST",
+                body={
+                    "body": "MMD alias check:\r\n```mmd\r\ngraph TD; A-->B\r\n```\r\n\t```d2\r\n\ta -> b\r\n\t```\r\n````markdown\r\n```d2\r\na -> b\r\n```"
+                },
+            )
             page.wait_for_function(
                 """
                 () => {
-                  const img = document.querySelector('[data-testid="chat-diagram-mermaid-image"]');
-                  return Boolean(img && img.src.startsWith('blob:') && img.complete && img.naturalWidth > 0);
+                  const imgs = Array.from(document.querySelectorAll('[data-testid="chat-diagram-mermaid-image"]'));
+                  return imgs.length >= 2 && imgs.every((img) => img.src.startsWith('blob:') && img.complete && img.naturalWidth > 0);
                 }
                 """,
                 timeout=8000,
             )
-            print("[e2e] M3 Batch 5 PASSED: Diagrams plugin SQLite persistence across reload, XSS sandboxing, syntax error fallback & recovery, zoom/modal preview, consecutive/remount/switch/create/stale-GET races, org isolation, and inline Chat markdown.codeBlocks rendering")
+            assert page.locator('[data-testid="chat-diagram-block-d2"]').count() == 0, (
+                "Tab-indented or unclosed outer fence D2 example was wrongly rendered as a diagram!"
+            )
+            print("[e2e] M3 Batch 5 PASSED: Diagrams plugin SQLite persistence across reload, XSS sandboxing, syntax error fallback & recovery, zoom/modal preview, consecutive/remount/switch/create-dirty/external-409/stale-GET races, pagination Load more, org isolation, and inline Chat markdown.codeBlocks (mermaid/mmd/CommonMark fence safety)")
 
             browser.close()
 

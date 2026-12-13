@@ -1,0 +1,308 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  DEFAULT_DIAGRAMS_LIMIT,
+  type DiagramFormat,
+  type DiagramRecord,
+  MAX_DIAGRAMS_LIMIT,
+} from "../schema.ts";
+import { createDiagramsClient } from "./client.ts";
+import {
+  clearSelfSavedVersionTransitions,
+  subscribeDiagramsMutationSettled,
+  syncDiagramsAuthScope,
+} from "./queue.ts";
+import { useDiagramPreview } from "./useDiagramPreview.ts";
+import { useDiagramsMutations } from "./useDiagramsMutations.ts";
+
+export interface DiagramDraftState {
+  title: string;
+  format: DiagramFormat;
+  description: string;
+  source: string;
+}
+
+const EMPTY_DRAFT: DiagramDraftState = {
+  title: "",
+  format: "mermaid",
+  description: "",
+  source: "",
+};
+let nextMountId = 1;
+
+export function useDiagramsStudio(token: string | null, projectId: string | null) {
+  const [diagrams, setDiagrams] = useState<DiagramRecord[]>([]);
+  const [totalCount, setTotalCount] = useState(0);
+  const [hasMore, setHasMore] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [formatFilter, setFormatFilter] = useState<"" | DiagramFormat>("");
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [draft, setDraft] = useState<DiagramDraftState>(EMPTY_DRAFT);
+  const [dirty, setDirty] = useState(false);
+  const [conflictRecord, setConflictRecord] = useState<DiagramRecord | null>(null);
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [statusMessage, setStatusMessage] = useState<string | null>(null);
+
+  const mountIdRef = useRef(0);
+  if (mountIdRef.current === 0) mountIdRef.current = nextMountId++;
+
+  const ownerKey = token && projectId ? `${token}\0${projectId}` : "";
+  const ownerKeyRef = useRef(ownerKey);
+  ownerKeyRef.current = ownerKey;
+
+  const formatFilterRef = useRef(formatFilter);
+  formatFilterRef.current = formatFilter;
+
+  const listSeqRef = useRef(0);
+  const mutationGenRef = useRef(0);
+  const editRevisionRef = useRef(0);
+  const dirtyRef = useRef(false);
+  const draftBaseVersionRef = useRef<number | null>(null);
+  const loadedCountRef = useRef(0);
+  const activeSelectionRef = useRef<{ ownerKey: string; diagramId: string | null; seq: number }>({
+    ownerKey: "",
+    diagramId: null,
+    seq: 0,
+  });
+
+  const client = useMemo(() => createDiagramsClient(() => token), [token]);
+  const preview = useDiagramPreview({
+    client,
+    token,
+    projectId,
+    selectedId,
+    format: draft.format,
+    source: draft.source,
+  });
+
+  const updateDraft = useCallback((patch: Partial<DiagramDraftState>) => {
+    editRevisionRef.current += 1;
+    dirtyRef.current = true;
+    setDraft((prev) => ({ ...prev, ...patch }));
+    setDirty(true);
+    setStatusMessage(null);
+  }, []);
+
+  const applyDiagramToEditor = useCallback((record: DiagramRecord | null) => {
+    activeSelectionRef.current = {
+      ownerKey: ownerKeyRef.current,
+      diagramId: record?.id ?? null,
+      seq: activeSelectionRef.current.seq + 1,
+    };
+    editRevisionRef.current += 1;
+    draftBaseVersionRef.current = record?.version ?? null;
+    dirtyRef.current = false;
+    setSelectedId(record?.id ?? null);
+    setDraft(
+      record
+        ? {
+            title: record.title,
+            format: record.format,
+            description: record.description,
+            source: record.source,
+          }
+        : EMPTY_DRAFT,
+    );
+    setDirty(false);
+    setConflictRecord(null);
+    setStatusMessage(null);
+    setErrorMessage(null);
+  }, []);
+
+  const fetchDiagrams = useCallback(
+    async (targetFilter?: "" | DiagramFormat): Promise<void> => {
+      if (!token || !projectId) return;
+      const effectiveFilter = targetFilter ?? formatFilterRef.current;
+      const expectedOwner = `${token}\0${projectId}`;
+      const seq = ++listSeqRef.current;
+      const startGen = mutationGenRef.current;
+      const limit =
+        targetFilter !== undefined
+          ? DEFAULT_DIAGRAMS_LIMIT
+          : Math.min(MAX_DIAGRAMS_LIMIT, Math.max(DEFAULT_DIAGRAMS_LIMIT, loadedCountRef.current));
+
+      const data = await client.listDiagrams(projectId, {
+        limit,
+        offset: 0,
+        format: effectiveFilter || undefined,
+      });
+      if (
+        ownerKeyRef.current !== expectedOwner ||
+        listSeqRef.current !== seq ||
+        mutationGenRef.current !== startGen
+      ) {
+        return;
+      }
+
+      loadedCountRef.current = data.diagrams.length;
+      setDiagrams(data.diagrams);
+      setTotalCount(data.totalCount);
+      setHasMore(data.hasMore);
+
+      const currentSelId = activeSelectionRef.current.diagramId;
+      const matched = currentSelId ? data.diagrams.find((d) => d.id === currentSelId) : undefined;
+      if (matched) {
+        if (!dirtyRef.current) {
+          draftBaseVersionRef.current = matched.version;
+          setDraft({
+            title: matched.title,
+            format: matched.format,
+            description: matched.description,
+            source: matched.source,
+          });
+        }
+      } else {
+        applyDiagramToEditor(data.diagrams[0] ?? null);
+      }
+    },
+    [applyDiagramToEditor, client, projectId, token],
+  );
+
+  const handleLoadMore = useCallback(async () => {
+    if (!token || !projectId || loadingMore || !hasMore) return;
+    const expectedOwner = `${token}\0${projectId}`;
+    const seq = ++listSeqRef.current;
+    const startGen = mutationGenRef.current;
+    const offset = loadedCountRef.current;
+    setLoadingMore(true);
+    setErrorMessage(null);
+    try {
+      const data = await client.listDiagrams(projectId, {
+        limit: DEFAULT_DIAGRAMS_LIMIT,
+        offset,
+        format: formatFilterRef.current || undefined,
+      });
+      if (
+        ownerKeyRef.current !== expectedOwner ||
+        listSeqRef.current !== seq ||
+        mutationGenRef.current !== startGen
+      ) {
+        return;
+      }
+      setDiagrams((prev) => {
+        const seen = new Set(prev.map((d) => d.id));
+        const merged = [...prev, ...data.diagrams.filter((d) => !seen.has(d.id))];
+        loadedCountRef.current = merged.length;
+        return merged;
+      });
+      setTotalCount(data.totalCount);
+      setHasMore(data.hasMore);
+    } catch (err) {
+      if (ownerKeyRef.current === expectedOwner) {
+        setErrorMessage(err instanceof Error ? err.message : "Failed to load more diagrams");
+      }
+    } finally {
+      if (ownerKeyRef.current === expectedOwner) setLoadingMore(false);
+    }
+  }, [client, hasMore, loadingMore, projectId, token]);
+
+  useEffect(() => {
+    syncDiagramsAuthScope(token);
+    listSeqRef.current += 1;
+    loadedCountRef.current = 0;
+    draftBaseVersionRef.current = null;
+    dirtyRef.current = false;
+    activeSelectionRef.current = {
+      ownerKey,
+      diagramId: null,
+      seq: activeSelectionRef.current.seq + 1,
+    };
+    setDiagrams([]);
+    setTotalCount(0);
+    setHasMore(false);
+    setLoadingMore(false);
+    setSelectedId(null);
+    setDraft(EMPTY_DRAFT);
+    setDirty(false);
+    setConflictRecord(null);
+    setErrorMessage(null);
+    setStatusMessage(null);
+
+    if (!token || !projectId) return;
+    const expectedOwner = `${token}\0${projectId}`;
+    void fetchDiagrams().catch((err) => {
+      if (ownerKeyRef.current === expectedOwner) {
+        setErrorMessage(err instanceof Error ? err.message : "Failed to load diagrams");
+      }
+    });
+
+    return subscribeDiagramsMutationSettled(token, projectId, (originMountId) => {
+      if (originMountId !== mountIdRef.current) {
+        void fetchDiagrams().catch(() => {});
+      }
+    });
+  }, [fetchDiagrams, ownerKey, projectId, token]);
+
+  const mutations = useDiagramsMutations({
+    token,
+    projectId,
+    selectedId,
+    draft,
+    client,
+    mountId: mountIdRef.current,
+    ownerKeyRef,
+    formatFilterRef,
+    mutationGenRef,
+    editRevisionRef,
+    dirtyRef,
+    draftBaseVersionRef,
+    loadedCountRef,
+    activeSelectionRef,
+    setDiagrams,
+    setTotalCount,
+    setDirty,
+    setConflictRecord,
+    setErrorMessage,
+    setStatusMessage,
+    applyDiagramToEditor,
+    fetchDiagrams,
+  });
+
+  const changeFilter = (next: "" | DiagramFormat) => {
+    formatFilterRef.current = next;
+    setFormatFilter(next);
+    void fetchDiagrams(next).catch((err) => {
+      setErrorMessage(err instanceof Error ? err.message : "Failed to filter diagrams");
+    });
+  };
+
+  const refresh = () => {
+    void fetchDiagrams().catch((err) => {
+      setErrorMessage(err instanceof Error ? err.message : "Failed to refresh diagrams");
+    });
+  };
+
+  const reloadLatest = (latest: DiagramRecord) => {
+    if (token && projectId) {
+      clearSelfSavedVersionTransitions(token, projectId, latest.id);
+    }
+    setDiagrams((prev) => prev.map((d) => (d.id === latest.id ? latest : d)));
+    applyDiagramToEditor(latest);
+  };
+
+  return {
+    diagrams,
+    totalCount,
+    hasMore,
+    loadingMore,
+    formatFilter,
+    selectedId,
+    selected: diagrams.find((d) => d.id === selectedId) ?? null,
+    creating: mutations.creating,
+    draft,
+    dirty,
+    saving: mutations.saving,
+    conflictRecord,
+    errorMessage,
+    statusMessage,
+    preview,
+    updateDraft,
+    applyDiagramToEditor,
+    handleCreate: mutations.handleCreate,
+    handleSaveSelected: mutations.handleSaveSelected,
+    handleDeleteSelected: mutations.handleDeleteSelected,
+    handleLoadMore,
+    changeFilter,
+    refresh,
+    reloadLatest,
+  };
+}

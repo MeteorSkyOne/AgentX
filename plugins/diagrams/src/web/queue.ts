@@ -1,8 +1,11 @@
 type SettlementListener = (originMountId: number, updatedDiagramId?: string) => void;
 
+const MAX_TRANSITIONS_PER_DIAGRAM = 64;
+const MAX_TRANSITION_HOPS = 64;
+
 const writeQueues = new Map<string, Promise<unknown>>();
 const settlementListeners = new Map<string, Set<SettlementListener>>();
-const knownDiagramVersions = new Map<string, number>();
+const selfSavedTransitions = new Map<string, Map<number, number>>();
 let activeAuthToken: string | null = null;
 
 function projectScopeKey(token: string, projectId: string): string {
@@ -18,52 +21,72 @@ export function syncDiagramsAuthScope(token: string | null): void {
   activeAuthToken = token;
   writeQueues.clear();
   settlementListeners.clear();
-  knownDiagramVersions.clear();
+  selfSavedTransitions.clear();
 }
 
 export function resetDiagramsWebState(): void {
   activeAuthToken = null;
   writeQueues.clear();
   settlementListeners.clear();
-  knownDiagramVersions.clear();
+  selfSavedTransitions.clear();
 }
 
-export function seedKnownDiagramVersion(
+/**
+ * Records a version transition confirmed by THIS client's own successful PATCH.
+ * List refreshes (GET) MUST NEVER call this, so external edits always trigger
+ * 409 version_conflict against a dirty local draft's base version.
+ */
+export function recordSelfSavedVersionTransition(
   token: string,
   projectId: string,
   diagramId: string,
-  version: number,
+  fromVersion: number,
+  toVersion: number,
 ): void {
+  if (toVersion <= fromVersion) return;
   const key = writeQueueKey(token, projectId, diagramId);
-  const existing = knownDiagramVersions.get(key) ?? 0;
-  if (version > existing) {
-    knownDiagramVersions.set(key, version);
+  let transitions = selfSavedTransitions.get(key);
+  if (!transitions) {
+    transitions = new Map();
+    selfSavedTransitions.set(key, transitions);
+  }
+  transitions.delete(fromVersion);
+  transitions.set(fromVersion, toVersion);
+  while (transitions.size > MAX_TRANSITIONS_PER_DIAGRAM) {
+    const oldest = transitions.keys().next().value;
+    if (oldest === undefined) break;
+    transitions.delete(oldest);
   }
 }
 
-export function setKnownDiagramVersion(
+/**
+ * Advances a draft's baseVersion ONLY along confirmed self-save transitions
+ * (e.g., queued consecutive saves or remounted edit queued behind our own
+ * in-flight save). Unconfirmed or external server bumps are never followed.
+ */
+export function resolveExpectedVersionFromBase(
   token: string,
   projectId: string,
   diagramId: string,
-  version: number,
-): void {
-  knownDiagramVersions.set(writeQueueKey(token, projectId, diagramId), version);
+  baseVersion: number,
+): number {
+  const transitions = selfSavedTransitions.get(writeQueueKey(token, projectId, diagramId));
+  if (!transitions) return baseVersion;
+  let current = baseVersion;
+  for (let hop = 0; hop < MAX_TRANSITION_HOPS; hop += 1) {
+    const next = transitions.get(current);
+    if (next === undefined || next <= current) break;
+    current = next;
+  }
+  return current;
 }
 
-export function getKnownDiagramVersion(
-  token: string,
-  projectId: string,
-  diagramId: string,
-): number | undefined {
-  return knownDiagramVersions.get(writeQueueKey(token, projectId, diagramId));
-}
-
-export function clearKnownDiagramVersion(
+export function clearSelfSavedVersionTransitions(
   token: string,
   projectId: string,
   diagramId: string,
 ): void {
-  knownDiagramVersions.delete(writeQueueKey(token, projectId, diagramId));
+  selfSavedTransitions.delete(writeQueueKey(token, projectId, diagramId));
 }
 
 export function enqueueDiagramWrite<T>(

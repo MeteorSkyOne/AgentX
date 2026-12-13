@@ -80,10 +80,20 @@ export function DiagramHeaderBar({
 export interface DiagramListPanelProps {
   diagrams: DiagramRecord[];
   selectedId: string | null;
+  hasMore?: boolean;
+  loadingMore?: boolean;
   onSelect: (diagram: DiagramRecord) => void;
+  onLoadMore?: () => void;
 }
 
-export function DiagramListPanel({ diagrams, selectedId, onSelect }: DiagramListPanelProps) {
+export function DiagramListPanel({
+  diagrams,
+  selectedId,
+  hasMore = false,
+  loadingMore = false,
+  onSelect,
+  onLoadMore,
+}: DiagramListPanelProps) {
   return (
     <div
       data-testid="diagrams-list"
@@ -99,27 +109,40 @@ export function DiagramListPanel({ diagrams, selectedId, onSelect }: DiagramList
       {diagrams.length === 0 ? (
         <div style={{ fontSize: 13, color: "#6b7280", padding: 6 }}>No diagrams yet.</div>
       ) : (
-        diagrams.map((d) => (
-          <button
-            key={d.id}
-            type="button"
-            data-testid={`diagram-item-${d.id}`}
-            onClick={() => onSelect(d)}
-            style={{
-              textAlign: "left",
-              padding: "8px 10px",
-              borderRadius: 4,
-              border: d.id === selectedId ? "1px solid #2563eb" : "1px solid #e5e7eb",
-              background: d.id === selectedId ? "#eff6ff" : "#ffffff",
-              cursor: "pointer",
-            }}
-          >
-            <div style={{ fontWeight: 600, fontSize: 13 }}>{d.title}</div>
-            <div style={{ fontSize: 11, color: "#6b7280" }}>
-              {d.format} · v{d.version}
-            </div>
-          </button>
-        ))
+        <>
+          {diagrams.map((d) => (
+            <button
+              key={d.id}
+              type="button"
+              data-testid={`diagram-item-${d.id}`}
+              onClick={() => onSelect(d)}
+              style={{
+                textAlign: "left",
+                padding: "8px 10px",
+                borderRadius: 4,
+                border: d.id === selectedId ? "1px solid #2563eb" : "1px solid #e5e7eb",
+                background: d.id === selectedId ? "#eff6ff" : "#ffffff",
+                cursor: "pointer",
+              }}
+            >
+              <div style={{ fontWeight: 600, fontSize: 13 }}>{d.title}</div>
+              <div style={{ fontSize: 11, color: "#6b7280" }}>
+                {d.format} · v{d.version}
+              </div>
+            </button>
+          ))}
+          {hasMore && onLoadMore ? (
+            <button
+              type="button"
+              data-testid="diagrams-load-more"
+              onClick={onLoadMore}
+              disabled={loadingMore}
+              style={{ padding: "6px 10px", fontSize: 12, cursor: "pointer" }}
+            >
+              {loadingMore ? "Loading..." : "Load more"}
+            </button>
+          ) : null}
+        </>
       )}
     </div>
   );
