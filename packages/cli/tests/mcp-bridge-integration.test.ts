@@ -2160,4 +2160,173 @@ print(json.dumps(results))
       if (existsSync(dir)) rmSync(dir, { recursive: true, force: true });
     }
   }, 20_000);
+
+  test("R6 P2 #2: standalone `agentx mcp` restores shared PTY O_NONBLOCK flags on --help and normal exit while preserving exit-hook stdout isolation", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "agentx-mcp-r6-pty-"));
+    const dataDir = join(dir, "data");
+    const pluginsDir = join(dataDir, "plugins");
+    const pluginDir = join(pluginsDir, "pty-exit-plugin");
+    mkdirSync(pluginDir, { recursive: true });
+    writeFileSync(
+      join(pluginDir, "plugin.json"),
+      JSON.stringify({ id: "pty-exit-plugin", contributes: { mcpTools: ["pty_ping"] } }),
+    );
+    writeFileSync(
+      join(pluginDir, "index.mjs"),
+      `import { log } from "node:console";
+process.once("exit", () => { log("PTY_EXIT_NAMED"); console.log("PTY_EXIT_CONSOLE"); });
+export default {
+  manifest: {
+    id: "pty-exit-plugin",
+    name: "PTY Exit Plugin",
+    version: "1.0.0",
+    engineVersion: "^2.0.0",
+    mode: "in-process",
+    inject: { required: ["mcp"], optional: [] },
+    provides: [],
+    permissions: ["mcp:register"],
+    contributes: { mcpTools: ["pty_ping"] },
+  },
+  async setup(ctx) {
+    await ctx.effect(() => ctx.service("mcp").register({
+      name: "pty_ping",
+      description: "PTY ping",
+      pluginId: "pty-exit-plugin",
+      inputJsonSchema: { type: "object", properties: {} },
+      execute: async () => "ok",
+    }));
+  },
+};
+`,
+    );
+
+    try {
+      const bundledCliEntry = await getBundledCliEntry();
+      const driver = join(dir, "pty-driver.py");
+      writeFileSync(
+        driver,
+        `
+import fcntl, json, os, select, subprocess, sys, tty
+
+base_cmd = json.loads(sys.argv[1])
+data_dir = sys.argv[2]
+results = {}
+
+# 1. --help with shared PTY on stdin+stdout, stderr separately piped
+m1, s1 = os.openpty()
+try:
+    tty.setraw(s1)
+    before1 = fcntl.fcntl(s1, fcntl.F_GETFL)
+    p1 = subprocess.run([*base_cmd, "--help"], stdin=s1, stdout=s1, stderr=subprocess.PIPE, timeout=5)
+    after1 = fcntl.fcntl(s1, fcntl.F_GETFL)
+    results["help"] = {
+        "rc": p1.returncode,
+        "before": before1,
+        "after": after1,
+        "blocking": os.get_blocking(s1),
+        "errHasUsage": "Usage: agentx mcp" in p1.stderr.decode("utf-8", "replace"),
+    }
+finally:
+    os.close(s1)
+    os.close(m1)
+
+# 2. Normal MCP ping + EOF with shared PTY on stdout, separate pipe on stdin & stderr
+m2, s2 = os.openpty()
+try:
+    tty.setraw(s2)
+    before2 = fcntl.fcntl(s2, fcntl.F_GETFL)
+    p2 = subprocess.Popen(
+        [*base_cmd, "--db", ":memory:", "--data-dir", data_dir],
+        stdin=subprocess.PIPE,
+        stdout=s2,
+        stderr=subprocess.PIPE,
+    )
+    p2.stdin.write(b'{"jsonrpc":"2.0","id":1,"method":"ping"}\\n')
+    p2.stdin.flush()
+    p2.stdin.close()
+    rc2 = p2.wait(timeout=5)
+    after2 = fcntl.fcntl(s2, fcntl.F_GETFL)
+    # Drain PTY master output
+    out_bytes = bytearray()
+    while select.select([m2], [], [], 0.1)[0]:
+        chunk = os.read(m2, 4096)
+        if not chunk:
+            break
+        out_bytes.extend(chunk)
+    err2 = p2.stderr.read().decode("utf-8", "replace")
+    out_lines = [ln.strip() for ln in out_bytes.decode("utf-8", "replace").splitlines() if ln.strip()]
+    results["mcp"] = {
+        "rc": rc2,
+        "before": before2,
+        "after": after2,
+        "blocking": os.get_blocking(s2),
+        "outLines": out_lines,
+        "errHasExitNamed": "PTY_EXIT_NAMED" in err2,
+        "errHasExitConsole": "PTY_EXIT_CONSOLE" in err2,
+    }
+finally:
+    os.close(s2)
+    os.close(m2)
+
+print(json.dumps(results))
+`,
+      );
+
+      const py = Bun.spawn(
+        [
+          "python3",
+          "-u",
+          driver,
+          JSON.stringify([process.execPath, bundledCliEntry, "mcp"]),
+          dataDir,
+        ],
+        { stdout: "pipe", stderr: "pipe" },
+      );
+      const [code, out, err] = await Promise.all([
+        py.exited,
+        new Response(py.stdout).text(),
+        new Response(py.stderr).text(),
+      ]);
+      expect(err).toBe("");
+      expect(code).toBe(0);
+
+      const res = JSON.parse(out) as {
+        help: {
+          rc: number;
+          before: number;
+          after: number;
+          blocking: boolean;
+          errHasUsage: boolean;
+        };
+        mcp: {
+          rc: number;
+          before: number;
+          after: number;
+          blocking: boolean;
+          outLines: string[];
+          errHasExitNamed: boolean;
+          errHasExitConsole: boolean;
+        };
+      };
+
+      expect(res.help.rc).toBe(0);
+      expect(res.help.after).toBe(res.help.before);
+      expect(res.help.blocking).toBe(true);
+      expect(res.help.errHasUsage).toBe(true);
+
+      expect(res.mcp.rc).toBe(0);
+      expect(res.mcp.after).toBe(res.mcp.before);
+      expect(res.mcp.blocking).toBe(true);
+      expect(res.mcp.outLines).toHaveLength(1);
+      expect(JSON.parse(res.mcp.outLines[0] ?? "{}")).toEqual({
+        jsonrpc: "2.0",
+        id: 1,
+        result: {},
+      });
+      expect(res.mcp.errHasExitNamed).toBe(true);
+      expect(res.mcp.errHasExitConsole).toBe(true);
+    } finally {
+      if (existsSync(dir)) rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

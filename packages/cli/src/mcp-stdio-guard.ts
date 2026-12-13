@@ -191,22 +191,48 @@ export function acquireIsolatedProtocolStdout(
       throw new Error("dup(1) failed");
     }
     // Set FD_CLOEXEC so child processes spawned by plugins/downstream servers never inherit protoFd.
-    libc.symbols.fcntl(protoFd, F_SETFD, FD_CLOEXEC);
+    if (libc.symbols.fcntl(protoFd, F_SETFD, FD_CLOEXEC) < 0) {
+      closeSync(protoFd);
+      libc.close();
+      throw new Error("fcntl(F_SETFD, FD_CLOEXEC) failed");
+    }
     // Enable O_NONBLOCK so backpressure on a full 64 KiB pipe returns EAGAIN immediately instead of
     // blocking the JS event loop inside kernel `pipe_write`.
     const origFlags = libc.symbols.fcntl(protoFd, F_GETFL, 0);
+    if (origFlags < 0) {
+      closeSync(protoFd);
+      libc.close();
+      throw new Error("fcntl(F_GETFL) failed");
+    }
     const nonBlockFlag = getPosixNonBlockFlag();
-    if (origFlags >= 0 && (origFlags & nonBlockFlag) === 0) {
-      libc.symbols.fcntl(protoFd, F_SETFL, origFlags | nonBlockFlag);
+    let changedNonBlock = false;
+    if ((origFlags & nonBlockFlag) === 0) {
+      if (libc.symbols.fcntl(protoFd, F_SETFL, origFlags | nonBlockFlag) < 0) {
+        closeSync(protoFd);
+        libc.close();
+        throw new Error("fcntl(F_SETFL, O_NONBLOCK) failed");
+      }
+      changedNonBlock = true;
     }
     if (libc.symbols.dup2(2, 1) < 0) {
-      if (origFlags >= 0) libc.symbols.fcntl(protoFd, F_SETFL, origFlags);
+      if (changedNonBlock) {
+        libc.symbols.fcntl(protoFd, F_SETFL, origFlags);
+      }
       closeSync(protoFd);
       libc.close();
       throw new Error("dup2(2, 1) failed");
     }
 
     let closed = false;
+    const restoreFileFlags = () => {
+      if (!changedNonBlock) return;
+      changedNonBlock = false;
+      try {
+        libc.symbols.fcntl(protoFd, F_SETFL, origFlags);
+      } catch {
+        // ignore restore failure on exit
+      }
+    };
     const closePrivateResources = () => {
       try {
         closeSync(protoFd);
@@ -228,18 +254,15 @@ export function acquireIsolatedProtocolStdout(
       close: () => {
         if (closed) return;
         closed = true;
+        // Restore shared open file description flags (e.g. parent PTY blocking mode) while
+        // deliberately NOT calling dup2(protoFd, 1) so fd 1 stays redirected to stderr through exit.
+        restoreFileFlags();
         closePrivateResources();
       },
       restore: () => {
         if (closed) return;
         closed = true;
-        try {
-          if (origFlags >= 0) {
-            libc.symbols.fcntl(protoFd, F_SETFL, origFlags);
-          }
-        } catch {
-          // ignore
-        }
+        restoreFileFlags();
         try {
           libc.symbols.dup2(protoFd, 1);
         } catch {
