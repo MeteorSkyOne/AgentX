@@ -413,7 +413,7 @@ export class PluginEngine {
   }
 
   private doStopPlugin(record: RegisteredPlugin, entry: ActiveStopEntry): Promise<void> {
-    return executePluginStop(record, entry, this.stopDeps());
+    return executePluginStop(record, entry, this.stopDeps(), this.activeShutdownDeadlineAt);
   }
 
   private stopDeps() {

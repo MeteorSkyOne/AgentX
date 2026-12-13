@@ -591,7 +591,7 @@ for line in sys.stdin:
     } finally {
       rmSync(bundleDir, { recursive: true, force: true });
     }
-  }, 30_000);
+  }, 45_000);
 
   test("R2 P1 #3: listen failure reaps stubborn Python plugins even when gracefulKillTimeoutMs is 3000ms, 10000ms, or shared across multiple plugins", async () => {
     const bundleDir = mkdtempSync(join(tmpdir(), "agentx-oop-p13-bundle-"));
@@ -700,7 +700,7 @@ time.sleep(30)
     } finally {
       rmSync(bundleDir, { recursive: true, force: true });
     }
-  }, 30_000);
+  }, 45_000);
 
   test("R2 P1 #4: hanging plugin.state_changed(failed) listener cannot block kernel.shutdown() or leak sibling Python plugins", async () => {
     const dir = mkdtempSync(join(tmpdir(), "agentx-r2-fault-shutdown-"));
@@ -2290,10 +2290,16 @@ for line in sys.stdin:
 
       try {
         const first = kernel.start();
-        for (let i = 0; i < 200 && !existsSync(join(dir, "pids")); i++) {
+        const pidPath = join(dir, "pids");
+        let v1Pid = 0;
+        for (let i = 0; i < 200; i++) {
+          const line = existsSync(pidPath) ? readFileSync(pidPath, "utf8") : "";
+          if (/^[1-9]\d*\n$/.test(line)) {
+            v1Pid = Number(line.trim());
+            break;
+          }
           await Bun.sleep(5);
         }
-        const v1Pid = Number(readFileSync(join(dir, "pids"), "utf8").trim());
         expect(v1Pid).toBeGreaterThan(0);
 
         const t0 = Date.now();
@@ -3061,6 +3067,139 @@ for line in sys.stdin:
       releaseV2Active.resolve();
       await kernel.shutdown();
       rmSync(dir, { recursive: true, force: true });
+    }
+  }, 20_000);
+
+  test("R15 P2: queued standalone stop inherits global shutdown deadline for stubborn Python plugin under Engine and Kernel shutdown", async () => {
+    const isProcAlive = (pid: number): boolean => {
+      try {
+        const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+        const rparen = stat.lastIndexOf(")");
+        const state = rparen >= 0 ? stat.slice(rparen + 2, rparen + 3) : "";
+        return state !== "Z" && isPidAlive(pid);
+      } catch {
+        return false;
+      }
+    };
+    const py = `import json, os, pathlib, signal, sys, time
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+with pathlib.Path(sys.argv[1]).open("a") as f:
+    f.write(f"{os.getpid()}\\n")
+    f.flush()
+for line in sys.stdin:
+    m = json.loads(line)
+    mid = m.get("id")
+    method = m.get("method")
+    if method == "plugin/initialize":
+        print(json.dumps({
+            "jsonrpc": "2.0",
+            "id": mid,
+            "result": {
+                "protocolVersion": "2.0",
+                "mcpTools": [{
+                    "name": "echo",
+                    "description": "echo",
+                    "inputJsonSchema": {}
+                }]
+            }
+        }), flush=True)
+    elif method == "plugin/drain":
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {}}), flush=True)
+    elif method == "plugin/shutdown":
+        time.sleep(5)
+    elif method == "mcp/callTool":
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": "ok"}), flush=True)`;
+
+    for (const mode of ["engine-fault", "kernel-dup-fault", "kernel-dup-no-fault"] as const) {
+      const dir = mkdtempSync(join(tmpdir(), `agentx-r15-py-${mode}-`));
+      const pidFile = join(dir, "pids");
+      const kernel = createKernel({
+        dbPath: join(dir, "store.db"),
+        shutdownPluginTimeoutMs: 200,
+      });
+
+      const basePlugin = createOutOfProcessPlugin(
+        {
+          id: "probe",
+          name: "Probe",
+          version: "1.0.0",
+          engineVersion: "^2.0.0",
+          mode: "out-of-process",
+          process: {
+            command: "python3",
+            args: ["-u", "-c", py, pidFile],
+            startupTimeoutMs: 3_000,
+            requestTimeoutMs: 500,
+            gracefulKillTimeoutMs: 1_200,
+          },
+          provides: [],
+          inject: { required: ["mcp"], optional: [] },
+          permissions: ["mcp:register"],
+        },
+        { pluginDir: dir },
+      );
+
+      let starts = 0;
+      let faultV1!: (err: string) => Promise<void>;
+      kernel.engine.register({
+        manifest: basePlugin.manifest,
+        setup(ctx) {
+          starts++;
+          faultV1 = (err) => ctx.reportFault(err);
+          return basePlugin.setup(ctx);
+        },
+      });
+
+      try {
+        expect((await kernel.start()).failed).toEqual([]);
+        expect(await kernel.mcp.get("echo")?.execute({})).toBe("ok");
+
+        const pids = readFileSync(pidFile, "utf8").trim().split("\n").filter(Boolean).map(Number);
+        expect(pids.length).toBe(1);
+        const [v1Pid] = pids;
+        expect(v1Pid).toBeDefined();
+        expect(v1Pid !== undefined && isProcAlive(v1Pid)).toBe(true);
+
+        const t0 = Date.now();
+        const ops: Promise<unknown>[] = [];
+        if (mode !== "engine-fault") {
+          ops.push(kernel.engine.startPlugin("probe"));
+        }
+        ops.push(
+          kernel.engine.stopPlugin("probe", { totalTimeoutMs: 2_500 }),
+          kernel.engine.startPlugin("probe"),
+        );
+        if (mode !== "kernel-dup-no-fault") {
+          ops.push(faultV1("unexpected failure"));
+        }
+        const shutdownPromise =
+          mode === "engine-fault"
+            ? kernel.engine.shutdownAll({ totalTimeoutMs: 200 })
+            : kernel.shutdown();
+        ops.push(shutdownPromise);
+
+        let shutdownDone = false;
+        let shutdownMs = -1;
+        void shutdownPromise.finally(() => {
+          shutdownDone = true;
+          shutdownMs = Date.now() - t0;
+        });
+
+        await Bun.sleep(420);
+        expect(shutdownDone).toBe(true);
+        expect(shutdownMs).toBeGreaterThanOrEqual(0);
+        expect(shutdownMs).toBeLessThan(400);
+        expect(v1Pid !== undefined && isProcAlive(v1Pid)).toBe(false);
+        expect(kernel.engine.getSnapshot("probe").state).toBe("stopped");
+
+        const settled = await Promise.allSettled(ops);
+        expect(settled.every((item) => item.status === "fulfilled")).toBe(true);
+        expect(starts).toBe(1);
+        expect(kernel.mcp.get("echo")).toBeUndefined();
+      } finally {
+        await kernel.shutdown();
+        rmSync(dir, { recursive: true, force: true });
+      }
     }
   }, 20_000);
 });

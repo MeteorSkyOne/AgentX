@@ -2898,3 +2898,52 @@ describe("PluginEngine lifecycle & topology", () => {
     }
   });
 });
+
+describe("R15 global shutdown of queued stops", () => {
+  for (const mode of [
+    "restart",
+    "restart-fault",
+    "duplicate-restart-fault",
+    "shorter-stop",
+  ] as const) {
+    test(`applies the earliest deadline to a queued stop across ${mode}`, async () => {
+      const engine = new PluginEngine({ logger: silentLogger });
+      const release = Promise.withResolvers<void>();
+      let observed: number | undefined;
+      let fault!: (error: string) => Promise<void>;
+      let starts = 0;
+      engine.register(
+        makePlugin({ id: "p" }, async (ctx) => {
+          starts++;
+          fault = ctx.reportFault;
+          await ctx.effect(() => async () => {
+            observed = ctx.getShutdownDeadlineAt?.();
+            await release.promise;
+          });
+        }),
+      );
+      await engine.startPlugin("p");
+      const now = Date.now();
+      const stopAt = now + (mode === "shorter-stop" ? 60 : 2000);
+      const shutdownAt = now + 100;
+      const operations: Promise<void>[] = [];
+      if (mode === "duplicate-restart-fault") operations.push(engine.startPlugin("p"));
+      operations.push(engine.stopPlugin("p", { deadlineAt: stopAt }), engine.startPlugin("p"));
+      if (mode !== "restart") operations.push(fault("fatal"));
+      operations.push(engine.shutdownAll({ deadlineAt: shutdownAt }));
+      const all = Promise.all(operations);
+      const timer = setTimeout(() => release.resolve(), 450);
+      try {
+        await all;
+        expect(observed).toBe(Math.min(stopAt, shutdownAt));
+        expect(Date.now() - now).toBeLessThan(300);
+        expect(starts).toBe(1);
+        expect(engine.getSnapshot("p").state).toBe("stopped");
+      } finally {
+        clearTimeout(timer);
+        release.resolve();
+        await Promise.allSettled(operations);
+      }
+    });
+  }
+});

@@ -338,7 +338,9 @@ export async function executePluginStop(
   record: RegisteredPlugin,
   entry: ActiveStopEntry,
   deps: ExecutePluginStopDeps,
+  activeShutdownDeadlineAt?: number,
 ): Promise<void> {
+  entry.pendingDeadlineAt = resolveMinDeadline(entry.pendingDeadlineAt, activeShutdownDeadlineAt);
   try {
     if (
       entry.cascadeGuard &&
