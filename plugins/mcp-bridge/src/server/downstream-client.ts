@@ -7,6 +7,7 @@ import {
   parseDownstreamToolsPage,
   redactDiagnosticText,
   signalGroup,
+  validateDownstreamInitializeResult,
 } from "./downstream-security.ts";
 
 export type { DownstreamDiscoveredTool } from "./downstream-security.ts";
@@ -108,7 +109,7 @@ export class StdioMcpClient {
         return left;
       };
 
-      await this.request(
+      const initRes = await this.request(
         "initialize",
         {
           protocolVersion: MCP_LATEST_PROTOCOL_VERSION,
@@ -117,7 +118,11 @@ export class StdioMcpClient {
         },
         remainingInitMs(),
       );
+      const negotiated = validateDownstreamInitializeResult(initRes);
       this.notify("notifications/initialized", {});
+      if (!negotiated.supportsTools) {
+        return [];
+      }
 
       // Fetch all paginated `tools/list` pages within the shared handshake budget
       const allTools: DownstreamDiscoveredTool[] = [];

@@ -317,7 +317,7 @@ export function createMcpBridgeRoutes(deps: McpBridgeRoutesDeps) {
       if (!downstream.externalServersEnabled) {
         return c.json({ error: "external_mcp_disabled" }, 403);
       }
-      const view = await downstream.syncServer(access.server);
+      const view = await downstream.syncServer(access.server, { force: true });
       return c.json({ server: view }, 200);
     })
     .delete("/servers/:serverId", async (c) => {

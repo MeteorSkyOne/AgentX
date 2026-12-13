@@ -756,4 +756,201 @@ while (true) {
       await h.host.close();
     }
   });
+
+  test("R2 P2 #1 & P2 #4: validates initialize protocolVersion/capabilities, reaps incompatible child, and deduplicates concurrent sync handshakes without Unknown tool", async () => {
+    const scriptDir = makeTempDir("agentx-mcp-r2-c3-");
+    const badPidFile = join(scriptDir, "bad-ver.pid");
+    const badVerScript = join(scriptDir, "bad-ver.ts");
+    writeFileSync(
+      badVerScript,
+      `
+import { writeFileSync } from "node:fs";
+writeFileSync(${JSON.stringify(badPidFile)}, String(process.pid));
+const decoder = new TextDecoder();
+let buf = "";
+const reader = Bun.stdin.stream().getReader();
+const write = (obj: unknown) => process.stdout.write(JSON.stringify(obj) + "\\n");
+while (true) {
+  const { value, done } = await reader.read();
+  if (done) break;
+  buf += decoder.decode(value, { stream: true });
+  let nl = buf.indexOf("\\n");
+  while (nl !== -1) {
+    const line = buf.slice(0, nl).trim();
+    buf = buf.slice(nl + 1);
+    nl = buf.indexOf("\\n");
+    if (!line) continue;
+    const msg = JSON.parse(line);
+    if (msg.method === "initialize") {
+      write({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: "2099-01-01", capabilities: { tools: {} }, serverInfo: { name: "bad", version: "1.0.0" } } });
+    }
+  }
+}
+`,
+    );
+
+    const noToolsScript = join(scriptDir, "no-tools-cap.ts");
+    writeFileSync(
+      noToolsScript,
+      `
+const decoder = new TextDecoder();
+let buf = "";
+const reader = Bun.stdin.stream().getReader();
+const write = (obj: unknown) => process.stdout.write(JSON.stringify(obj) + "\\n");
+while (true) {
+  const { value, done } = await reader.read();
+  if (done) break;
+  buf += decoder.decode(value, { stream: true });
+  let nl = buf.indexOf("\\n");
+  while (nl !== -1) {
+    const line = buf.slice(0, nl).trim();
+    buf = buf.slice(nl + 1);
+    nl = buf.indexOf("\\n");
+    if (!line) continue;
+    const msg = JSON.parse(line);
+    if (msg.method === "initialize") {
+      write({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: "2025-06-18", capabilities: {}, serverInfo: { name: "notools", version: "1.0.0" } } });
+    } else if (msg.method === "tools/list") {
+      write({ jsonrpc: "2.0", id: msg.id, error: { code: -32601, message: "Should not call tools/list" } });
+    }
+  }
+}
+`,
+    );
+
+    const startsLog = join(scriptDir, "slow-starts.log");
+    const slowSyncScript = join(scriptDir, "slow-sync.ts");
+    writeFileSync(
+      slowSyncScript,
+      `
+import { appendFileSync } from "node:fs";
+appendFileSync(${JSON.stringify(startsLog)}, String(process.pid) + "\\n");
+const delayMs = Number(process.argv[2] ?? "0");
+if (delayMs > 0) await Bun.sleep(delayMs);
+const decoder = new TextDecoder();
+let buf = "";
+const reader = Bun.stdin.stream().getReader();
+const write = (obj: unknown) => process.stdout.write(JSON.stringify(obj) + "\\n");
+while (true) {
+  const { value, done } = await reader.read();
+  if (done) break;
+  buf += decoder.decode(value, { stream: true });
+  let nl = buf.indexOf("\\n");
+  while (nl !== -1) {
+    const line = buf.slice(0, nl).trim();
+    buf = buf.slice(nl + 1);
+    nl = buf.indexOf("\\n");
+    if (!line) continue;
+    const msg = JSON.parse(line);
+    if (msg.method === "initialize") {
+      write({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "slow", version: "1.0.0" } } });
+    } else if (msg.method === "tools/list") {
+      write({ jsonrpc: "2.0", id: msg.id, result: { tools: [{ name: "echo1", description: "Echo", inputSchema: { type: "object", properties: {} } }] } });
+    } else if (msg.method === "tools/call") {
+      write({ jsonrpc: "2.0", id: msg.id, result: { content: [{ type: "text", text: "OK_CONCURRENT" }] } });
+    }
+  }
+}
+`,
+    );
+
+    const h = createDownstreamHarness(true);
+    await h.host.start();
+    let badPid = 0;
+    try {
+      // 1. Incompatible protocolVersion -> status: error, 0 tools, child process reaped
+      const badRes = await h.app.request("/api/plugins/mcp-bridge/projects/prj_a1/servers", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          name: "BadVer",
+          slug: "badver",
+          command: process.execPath,
+          args: [badVerScript],
+          timeoutMs: 2_000,
+        }),
+      });
+      expect(badRes.status).toBe(201);
+      const { server: badSrv } = (await badRes.json()) as { server: DownstreamServerPublicView };
+      expect(badSrv.status).toBe("error");
+      expect(badSrv.toolCount).toBe(0);
+      expect(badSrv.lastError ?? "").toContain("Unsupported downstream MCP protocol version");
+      if (existsSync(badPidFile)) {
+        badPid = Number(readFileSync(badPidFile, "utf8").trim());
+        for (let i = 0; i < 30 && isPidAlive(badPid); i++) {
+          await new Promise((r) => setTimeout(r, 20));
+        }
+        expect(isPidAlive(badPid)).toBe(false);
+      }
+
+      // 2. Valid protocolVersion without capabilities.tools -> connected with 0 tools (skips tools/list)
+      const noToolsRes = await h.app.request("/api/plugins/mcp-bridge/projects/prj_a1/servers", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          name: "NoTools",
+          slug: "notools",
+          command: process.execPath,
+          args: [noToolsScript],
+          timeoutMs: 2_000,
+        }),
+      });
+      expect(noToolsRes.status).toBe(201);
+      const { server: noToolsSrv } = (await noToolsRes.json()) as {
+        server: DownstreamServerPublicView;
+      };
+      expect(noToolsSrv.status).toBe("connected");
+      expect(noToolsSrv.toolCount).toBe(0);
+
+      // 3. Concurrent tools/call during config sync -> ONLY 1 child spawn, BOTH succeed (no Unknown tool)
+      const bridge = h.host.engine.getService("mcpBridge") as McpBridgeRuntimeService;
+      const slowCreate = await h.app.request("/api/plugins/mcp-bridge/projects/prj_a1/servers", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          name: "SlowSync",
+          slug: "slowsync",
+          command: process.execPath,
+          args: [slowSyncScript, "0"],
+          timeoutMs: 2_000,
+        }),
+      });
+      expect(slowCreate.status).toBe(201);
+      const { server: slowSrv } = (await slowCreate.json()) as {
+        server: DownstreamServerPublicView;
+      };
+
+      // Update DB directly to simulate cross-process PATCH (slow 250ms handshake)
+      bridge.store.updateServer("org_a", slowSrv.id, { args: [slowSyncScript, "250"] });
+      const startsBefore = readFileSync(startsLog, "utf8").trim().split("\n").length;
+
+      const makeCall = (id: number) =>
+        h.app.request("/api/plugins/mcp-bridge/projects/prj_a1/rpc", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id,
+            method: "tools/call",
+            params: { name: "mcp.slowsync.echo1", arguments: {} },
+          }),
+        });
+      const [c1, c2] = await Promise.all([makeCall(10), makeCall(11)]);
+      const b1 = (await c1.json()) as { result?: { content?: Array<{ text: string }> } };
+      const b2 = (await c2.json()) as { result?: { content?: Array<{ text: string }> } };
+      expect(b1.result?.content?.[0]?.text).toBe("OK_CONCURRENT");
+      expect(b2.result?.content?.[0]?.text).toBe("OK_CONCURRENT");
+      const startsAfter = readFileSync(startsLog, "utf8").trim().split("\n").length;
+      expect(startsAfter - startsBefore).toBe(1);
+    } finally {
+      if (badPid > 0 && isPidAlive(badPid)) {
+        try {
+          process.kill(badPid, "SIGKILL");
+        } catch {
+          // ignore
+        }
+      }
+      await h.host.close();
+    }
+  });
 });

@@ -4,26 +4,22 @@ import type {
   DownstreamServerRecord,
   DownstreamServerStatus,
 } from "../schema.ts";
-import { type DownstreamDiscoveredTool, StdioMcpClient } from "./downstream-client.ts";
+import { StdioMcpClient } from "./downstream-client.ts";
 import {
-  DownstreamPublicError,
-  redactDiagnosticText,
-  resolveValidatedWorkspaceDir,
-  sanitizeToolSegment,
-} from "./downstream-security.ts";
+  type ActiveSyncEntry,
+  buildDownstreamProxyTools,
+  computeServerConfigSignature,
+  formatDownstreamPublicView,
+  planScopeReconciliation,
+  type RuntimeServerState,
+} from "./downstream-proxy.ts";
+import { redactDiagnosticText, resolveValidatedWorkspaceDir } from "./downstream-security.ts";
 import type { McpCallScope } from "./protocol.ts";
 import { raceWithAbort } from "./protocol-wire.ts";
+import { createKeyedLock } from "./route-helpers.ts";
 import type { McpBridgeStore } from "./store.ts";
 
 export { resolveValidatedWorkspaceDir } from "./downstream-security.ts";
-
-interface RuntimeServerState {
-  record: DownstreamServerRecord;
-  status: DownstreamServerStatus;
-  lastError: string | null;
-  client: StdioMcpClient | null;
-  tools: McpToolRegistration[];
-}
 
 export interface DownstreamScopeFilter {
   orgId?: string;
@@ -36,15 +32,20 @@ export interface DownstreamMcpManagerOptions {
   enabled: boolean;
   /** Restricts startup & live reconciliation to a specific org/project scope (e.g. `agentx mcp`). */
   scopeFilter?: DownstreamScopeFilter;
+  /** Background stale-server reaper interval in ms for scoped processes (default 500ms when scopeFilter is set). */
+  reconcileIntervalMs?: number;
   initTimeoutMs?: number;
   killGraceMs?: number;
 }
 
 export class DownstreamMcpManager {
   private readonly states = new Map<string, RuntimeServerState>();
-  private readonly locks = new Map<string, Promise<unknown>>();
+  private readonly withServerLock = createKeyedLock();
+  private readonly activeSyncs = new Map<string, ActiveSyncEntry>();
   private readonly liveClients = new Set<StdioMcpClient>();
   private readonly pendingCleanups = new Set<Promise<void>>();
+  private reconcileTimer: ReturnType<typeof setInterval> | null = null;
+  private reapInProgress = false;
   private stopped = false;
 
   constructor(private readonly options: DownstreamMcpManagerOptions) {}
@@ -78,12 +79,73 @@ export class DownstreamMcpManager {
         .filter((r) => r.enabled && this.matchesScopeFilter(r.orgId, r.projectId))
         .map((r) => this.syncServer(r)),
     );
+    this.startBackgroundReaper();
+  }
+
+  private startBackgroundReaper(): void {
+    if (this.stopped || !this.options.enabled || this.reconcileTimer) return;
+    const filter = this.options.scopeFilter;
+    if (!filter?.projectId || !filter.orgId) return;
+    const intervalMs = this.options.reconcileIntervalMs ?? 500;
+    if (intervalMs <= 0) return;
+    const { orgId, projectId } = filter;
+    this.reconcileTimer = setInterval(() => {
+      void this.reapStaleScopedServers(orgId, projectId);
+    }, intervalMs);
+    this.reconcileTimer.unref?.();
+  }
+
+  /**
+   * Reaps deleted, disabled, or config-superseded downstream child processes even while a
+   * scoped CLI process is idle (never eagerly spawns replacements before an explicit RPC call).
+   */
+  private async reapStaleScopedServers(orgId: string, projectId: string): Promise<void> {
+    if (this.stopped || !this.options.enabled || this.reapInProgress) return;
+    if (typeof this.options.store?.listServersByProject !== "function") return;
+    this.reapInProgress = true;
+    try {
+      const latestRecords = this.options.store.listServersByProject(orgId, projectId);
+      const byId = new Map(latestRecords.map((r) => [r.id, r]));
+      const tasks: Promise<unknown>[] = [];
+
+      for (const [id, state] of this.states.entries()) {
+        if (state.record.orgId !== orgId || state.record.projectId !== projectId) continue;
+        const latest = byId.get(id);
+        if (!latest) {
+          tasks.push(this.removeServer(id));
+          continue;
+        }
+        if (!latest.enabled) {
+          if (state.client || state.status === "connected" || state.status === "starting") {
+            tasks.push(this.syncServer(latest));
+          }
+          continue;
+        }
+        const latestSig = computeServerConfigSignature(latest);
+        if (latestSig !== state.configSignature && state.client && !this.activeSyncs.has(id)) {
+          tasks.push(
+            this.withServerLock(id, async () => {
+              const cur = this.states.get(id);
+              if (!cur || cur.configSignature === latestSig) return;
+              await this.stopClientOnly(id);
+              cur.status = "stopped";
+            }),
+          );
+        }
+      }
+      if (tasks.length > 0) {
+        await Promise.allSettled(tasks);
+      }
+    } catch {
+      // ignore transient SQLite busy errors on background tick
+    } finally {
+      this.reapInProgress = false;
+    }
   }
 
   /**
    * Reconciles live SQLite server state for `(orgId, projectId)` against in-memory clients so
-   * cross-process disables, deletions, and edits (e.g. HTTP server -> connected `agentx mcp` CLI)
-   * take effect immediately and stale child processes are terminated.
+   * cross-process disables, deletions, and edits take effect immediately without duplicate spawns.
    */
   async reconcileScope(orgId: string, projectId: string, signal?: AbortSignal): Promise<void> {
     if (!this.options.enabled || this.stopped) return;
@@ -94,44 +156,22 @@ export class DownstreamMcpManager {
     }
 
     const latestRecords = this.options.store.listServersByProject(orgId, projectId);
-    const byId = new Map(latestRecords.map((r) => [r.id, r]));
-
-    const toRemove: string[] = [];
-    for (const [id, state] of this.states.entries()) {
-      if (state.record.orgId === orgId && state.record.projectId === projectId && !byId.has(id)) {
-        toRemove.push(id);
-      }
-    }
+    const { toRemove, toAwait, toSync } = planScopeReconciliation(
+      orgId,
+      projectId,
+      latestRecords,
+      this.states,
+      this.activeSyncs,
+    );
     if (toRemove.length > 0) {
       await raceWithAbort(Promise.allSettled(toRemove.map((id) => this.removeServer(id))), signal);
     }
-
-    const toSync: DownstreamServerRecord[] = [];
-    for (const rec of latestRecords) {
-      const state = this.states.get(rec.id);
-      if (!rec.enabled) {
-        if (
-          state &&
-          (state.client || state.status === "connected" || state.status === "starting")
-        ) {
-          toSync.push(rec);
-        } else if (state && state.record.updatedAt !== rec.updatedAt) {
-          state.record = rec;
-          state.status = "disabled";
-          state.tools = [];
-        }
-        continue;
-      }
-      if (!state || state.record.updatedAt !== rec.updatedAt) {
-        toSync.push(rec);
-        continue;
-      }
-      if (!state.client && state.status !== "error" && state.status !== "starting") {
-        toSync.push(rec);
-      }
-    }
-    if (toSync.length > 0) {
-      await raceWithAbort(Promise.allSettled(toSync.map((rec) => this.syncServer(rec))), signal);
+    const waitTasks: Promise<unknown>[] = [
+      ...toAwait,
+      ...toSync.map((rec) => this.syncServer(rec)),
+    ];
+    if (waitTasks.length > 0) {
+      await raceWithAbort(Promise.allSettled(waitTasks), signal);
     }
   }
 
@@ -146,14 +186,42 @@ export class DownstreamMcpManager {
     return this.resolveToolsForScope(scope);
   }
 
-  async syncServer(record: DownstreamServerRecord): Promise<DownstreamServerPublicView> {
-    return this.withServerLock(record.id, async () => {
+  async syncServer(
+    record: DownstreamServerRecord,
+    opts: { force?: boolean } = {},
+  ): Promise<DownstreamServerPublicView> {
+    const signature = computeServerConfigSignature(record);
+    if (!opts.force) {
+      const inFlight = this.activeSyncs.get(record.id);
+      if (inFlight && inFlight.signature === signature) {
+        return inFlight.promise;
+      }
+    }
+
+    const promise = this.withServerLock(record.id, async () => {
+      const existing = this.states.get(record.id);
+      if (!opts.force && existing && existing.configSignature === signature) {
+        if (!record.enabled && !existing.client && existing.status === "disabled") {
+          return this.toPublicView(existing);
+        }
+        if (
+          record.enabled &&
+          this.options.enabled &&
+          !this.stopped &&
+          existing.status === "connected" &&
+          existing.client?.isAlive
+        ) {
+          return this.toPublicView(existing);
+        }
+      }
+
       await this.stopClientOnly(record.id);
 
       if (!this.options.enabled || this.stopped || !record.enabled) {
         const status: DownstreamServerStatus = !record.enabled ? "disabled" : "stopped";
         const state: RuntimeServerState = {
           record,
+          configSignature: signature,
           status,
           lastError: null,
           client: null,
@@ -165,6 +233,7 @@ export class DownstreamMcpManager {
 
       const starting: RuntimeServerState = {
         record,
+        configSignature: signature,
         status: "starting",
         lastError: null,
         client: null,
@@ -224,7 +293,13 @@ export class DownstreamMcpManager {
           return this.toPublicView(starting);
         }
 
-        const tools = this.buildProxyTools(record, client, discovered);
+        const tools = buildDownstreamProxyTools({
+          record,
+          client,
+          discovered,
+          store: this.options.store,
+          reconcileScope: (o, p, s) => this.reconcileScope(o, p, s),
+        });
         starting.status = "connected";
         starting.lastError = null;
         starting.client = client;
@@ -242,6 +317,16 @@ export class DownstreamMcpManager {
         return this.toPublicView(starting);
       }
     });
+
+    this.activeSyncs.set(record.id, { signature, promise });
+    void promise
+      .catch(() => undefined)
+      .finally(() => {
+        if (this.activeSyncs.get(record.id)?.promise === promise) {
+          this.activeSyncs.delete(record.id);
+        }
+      });
+    return promise;
   }
 
   async removeServer(serverId: string): Promise<void> {
@@ -256,24 +341,12 @@ export class DownstreamMcpManager {
     if (state) {
       return this.toPublicView({ ...state, record });
     }
-    return {
-      id: record.id,
-      orgId: record.orgId,
-      projectId: record.projectId,
-      name: record.name,
-      slug: record.slug,
-      command: record.command,
-      args: record.args,
-      envKeys: Object.keys(record.env).sort(),
-      workspaceId: record.workspaceId,
-      enabled: record.enabled,
-      timeoutMs: record.timeoutMs,
+    return formatDownstreamPublicView({
+      record,
       status: record.enabled ? (this.options.enabled ? "stopped" : "disabled") : "disabled",
       lastError: null,
       toolCount: 0,
-      createdAt: record.createdAt,
-      updatedAt: record.updatedAt,
-    };
+    });
   }
 
   /**
@@ -299,6 +372,10 @@ export class DownstreamMcpManager {
 
   async shutdownAll(): Promise<void> {
     this.stopped = true;
+    if (this.reconcileTimer) {
+      clearInterval(this.reconcileTimer);
+      this.reconcileTimer = null;
+    }
     const activeClients = Array.from(this.liveClients);
     this.liveClients.clear();
     await Promise.allSettled([
@@ -324,62 +401,6 @@ export class DownstreamMcpManager {
     this.states.clear();
   }
 
-  private buildProxyTools(
-    record: DownstreamServerRecord,
-    client: StdioMcpClient,
-    discovered: DownstreamDiscoveredTool[],
-  ): McpToolRegistration[] {
-    const seen = new Set<string>();
-    const tools: McpToolRegistration[] = [];
-    for (const item of discovered) {
-      const namespaced = `mcp.${record.slug}.${sanitizeToolSegment(item.rawName)}`;
-      if (seen.has(namespaced)) continue;
-      seen.add(namespaced);
-      tools.push({
-        name: namespaced,
-        title: item.title,
-        description: item.description || `Proxied MCP tool "${item.rawName}" from ${record.name}`,
-        inputJsonSchema: item.inputJsonSchema,
-        pluginId: `mcp-bridge:${record.slug}`,
-        annotations: item.annotations,
-        requiredRole: "member",
-        execute: async (args, context) => {
-          if (context?.orgId && context.orgId !== record.orgId) {
-            throw new Error("Cross-organization tool access denied");
-          }
-          if (context?.projectId && context.projectId !== record.projectId) {
-            throw new Error("Cross-project tool access denied");
-          }
-          if (typeof this.options.store?.getServerById === "function") {
-            const latest = this.options.store.getServerById(record.id);
-            if (
-              !latest?.enabled ||
-              latest.orgId !== record.orgId ||
-              latest.projectId !== record.projectId ||
-              latest.updatedAt !== record.updatedAt
-            ) {
-              await this.reconcileScope(record.orgId, record.projectId);
-              throw new Error(`Downstream MCP server "${record.slug}" is disabled or outdated`);
-            }
-          }
-          try {
-            return await client.callTool(item.rawName, args, record.timeoutMs, context?.signal);
-          } catch (err) {
-            if (err instanceof DownstreamPublicError) throw err;
-            const rawMsg = err instanceof Error ? err.message : String(err);
-            if (/timed out|cancelled|canceled/i.test(rawMsg)) {
-              throw new DownstreamPublicError(redactDiagnosticText(rawMsg, record.env));
-            }
-            throw new DownstreamPublicError(
-              `Downstream MCP tool "${item.rawName}" on server "${record.slug}" failed`,
-            );
-          }
-        },
-      });
-    }
-    return tools;
-  }
-
   private async stopClientOnly(serverId: string): Promise<void> {
     const existing = this.states.get(serverId);
     if (!existing) return;
@@ -393,37 +414,11 @@ export class DownstreamMcpManager {
   }
 
   private toPublicView(state: RuntimeServerState): DownstreamServerPublicView {
-    return {
-      id: state.record.id,
-      orgId: state.record.orgId,
-      projectId: state.record.projectId,
-      name: state.record.name,
-      slug: state.record.slug,
-      command: state.record.command,
-      args: state.record.args,
-      envKeys: Object.keys(state.record.env).sort(),
-      workspaceId: state.record.workspaceId,
-      enabled: state.record.enabled,
-      timeoutMs: state.record.timeoutMs,
+    return formatDownstreamPublicView({
+      record: state.record,
       status: state.status,
       lastError: state.lastError,
       toolCount: state.tools.length,
-      createdAt: state.record.createdAt,
-      updatedAt: state.record.updatedAt,
-    };
-  }
-
-  private async withServerLock<T>(serverId: string, fn: () => Promise<T>): Promise<T> {
-    const prev = this.locks.get(serverId) ?? Promise.resolve();
-    const next = prev.catch(() => undefined).then(() => fn());
-    this.locks.set(serverId, next);
-    void next
-      .catch(() => undefined)
-      .finally(() => {
-        if (this.locks.get(serverId) === next) {
-          this.locks.delete(serverId);
-        }
-      });
-    return next;
+    });
   }
 }

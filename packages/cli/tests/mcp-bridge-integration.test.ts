@@ -439,6 +439,7 @@ while (true) {
     const dbPath = join(dataDir, "agentx.db");
     const wsDir = join(dir, "ws-multi");
     const startsLog = join(dir, "starts.log");
+    const pidsLog = join(dir, "pids.log");
     mkdirSync(join(dataDir, "attachments"), { recursive: true });
     mkdirSync(wsDir, { recursive: true });
 
@@ -448,6 +449,7 @@ while (true) {
       `
 import { appendFileSync } from "node:fs";
 appendFileSync(${JSON.stringify(startsLog)}, (process.argv[2] ?? "?") + "\\n");
+appendFileSync(${JSON.stringify(pidsLog)}, String(process.pid) + "\\n");
 const decoder = new TextDecoder();
 let buf = "";
 const reader = Bun.stdin.stream().getReader();
@@ -725,6 +727,18 @@ while (true) {
         body: JSON.stringify({ enabled: false }),
       });
       expect(disableRes.status).toBe(200);
+
+      // R2 P2 #2: Even while idle (receiving only `ping`, NO tools/list or tools/call),
+      // the background reaper terminates the disabled CLI downstream process cleanly!
+      const cliChildPid = Number(readFileSync(pidsLog, "utf8").trim().split("\n").at(-1));
+      expect(cliChildPid).toBeGreaterThan(0);
+      for (let i = 0; i < 60 && isPidAlive(cliChildPid); i++) {
+        await Bun.sleep(50);
+      }
+      pushCliLine({ jsonrpc: "2.0", id: 30, method: "ping" });
+      const pingWhileIdle = await waitResponse(30);
+      expect(pingWhileIdle.result).toEqual({});
+      expect(isPidAlive(cliChildPid)).toBe(false);
 
       // Connected CLI immediately drops disabled tool from tools/list AND rejects tools/call!
       pushCliLine({ jsonrpc: "2.0", id: 3, method: "tools/list" });

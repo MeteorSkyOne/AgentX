@@ -1,6 +1,7 @@
 import { existsSync, realpathSync, statSync } from "node:fs";
 import type { ChatServiceContract } from "@agentx/plugin-sdk";
 import type { McpToolAnnotations } from "@agentx/protocol";
+import { MCP_SUPPORTED_PROTOCOL_VERSIONS } from "../schema.ts";
 
 export interface DownstreamDiscoveredTool {
   rawName: string;
@@ -200,4 +201,28 @@ export class DownstreamPublicError extends Error {
     super(message);
     this.name = "DownstreamPublicError";
   }
+}
+
+export function validateDownstreamInitializeResult(raw: unknown): {
+  protocolVersion: string;
+  supportsTools: boolean;
+} {
+  if (!isPlainObject(raw)) {
+    throw new Error("Downstream MCP initialize response must be an object");
+  }
+  const protocolVersion = typeof raw.protocolVersion === "string" ? raw.protocolVersion.trim() : "";
+  if (
+    !protocolVersion ||
+    !(MCP_SUPPORTED_PROTOCOL_VERSIONS as readonly string[]).includes(protocolVersion)
+  ) {
+    throw new Error(`Unsupported downstream MCP protocol version: ${protocolVersion || "missing"}`);
+  }
+  const capabilities = isPlainObject(raw.capabilities) ? raw.capabilities : null;
+  const supportsTools =
+    capabilities !== null &&
+    Object.hasOwn(capabilities, "tools") &&
+    capabilities.tools !== null &&
+    capabilities.tools !== undefined &&
+    capabilities.tools !== false;
+  return { protocolVersion, supportsTools };
 }
