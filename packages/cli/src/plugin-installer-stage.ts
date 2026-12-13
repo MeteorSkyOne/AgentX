@@ -19,7 +19,11 @@ import {
   PluginManifestSchema,
   type PluginSource,
 } from "@agentx/plugin-sdk";
-import { findManifestMismatch, inspectPackageJsonAgentx } from "./plugin-ownership.ts";
+import {
+  findHintMismatchInDir,
+  findManifestMismatch,
+  inspectPackageJsonAgentx,
+} from "./plugin-ownership.ts";
 
 export const PLUGIN_INSTALL_META_FILE = ".agentx-install.json";
 export const PLUGIN_ID_RE = /^(@[a-z0-9-]+\/)?[a-z0-9-]+$/;
@@ -264,25 +268,14 @@ export async function discoverAndValidateManifest(stageDir: string): Promise<Plu
       }
       const imported = await importStageModuleManifest(stageDir, entryFile, "entrypoint");
       manifest = imported.manifest;
-      if (pkgCheck.state === "hint" && manifest.id !== pkgCheck.id) {
-        throw new Error(
-          `Plugin manifest ID mismatch: package.json#agentx declares "${pkgCheck.id}" but "${entryFile}" exports "${manifest.id}"`,
-        );
+      if (pkgCheck.state === "hint") {
+        const hintMismatch = findHintMismatchInDir(pkgCheck, manifest, stageDir, `"${entryFile}"`);
+        if (hintMismatch) throw new Error(hintMismatch);
       }
       if (manifest.mode === "in-process" && manifest.entry?.server) {
         const finalEntryAbs = assertConfinedFile(stageDir, manifest.entry.server, "entry.server");
         if (finalEntryAbs !== imported.entryAbs) {
-          const { manifest: finalManifest } = await importStageModuleManifest(
-            stageDir,
-            manifest.entry.server,
-            "entry.server",
-          );
-          const mismatch = findManifestMismatch(
-            manifest,
-            finalManifest,
-            `"${manifest.entry.server}"`,
-          );
-          if (mismatch) throw new Error(mismatch);
+          await validateDeclaredInProcessEntry(stageDir, manifest);
         }
       }
     }

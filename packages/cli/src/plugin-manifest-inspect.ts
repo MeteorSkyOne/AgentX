@@ -13,10 +13,18 @@ export type ManifestFileInspection =
   | { state: "valid"; id: string; manifest: PluginManifest }
   | { state: "corrupt"; reason: string };
 
+export interface MinimalHintDeclaration {
+  id: string;
+  mcpTools: string[];
+  version?: string;
+  serverEntry?: string;
+  webEntry?: string;
+}
+
 export type DeclarationFileInspection =
   | { state: "missing" }
   | { state: "valid"; id: string; manifest: PluginManifest }
-  | { state: "hint"; id: string; mcpTools: string[]; serverEntry?: string }
+  | ({ state: "hint" } & MinimalHintDeclaration)
   | { state: "corrupt"; reason: string };
 
 const ALLOWED_HINT_KEYS = new Set(["id", "name", "version", "description", "contributes", "entry"]);
@@ -34,15 +42,20 @@ export function inspectManifestJson(filePath: string): ManifestFileInspection {
   }
 }
 
-function tryParseMinimalMcpHint(
-  raw: unknown,
-): { id: string; mcpTools: string[]; serverEntry?: string } | null {
+function tryParseMinimalMcpHint(raw: unknown): MinimalHintDeclaration | null {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const rec = raw as Record<string, unknown>;
   for (const key of Object.keys(rec)) {
     if (!ALLOWED_HINT_KEYS.has(key)) return null;
   }
   if (typeof rec.id !== "string" || !PLUGIN_ID_RE.test(rec.id)) return null;
+  if (rec.name !== undefined && (typeof rec.name !== "string" || !rec.name.trim())) return null;
+  if (rec.description !== undefined && typeof rec.description !== "string") return null;
+  let version: string | undefined;
+  if (rec.version !== undefined) {
+    if (typeof rec.version !== "string" || !rec.version.trim()) return null;
+    version = rec.version.trim();
+  }
   const contributes = rec.contributes;
   if (!contributes || typeof contributes !== "object" || Array.isArray(contributes)) return null;
   const tools = (contributes as Record<string, unknown>).mcpTools;
@@ -51,15 +64,20 @@ function tryParseMinimalMcpHint(
   if (validTools.length === 0) return null;
 
   let serverEntry: string | undefined;
+  let webEntry: string | undefined;
   if (rec.entry !== undefined) {
     if (!rec.entry || typeof rec.entry !== "object" || Array.isArray(rec.entry)) return null;
     const entryRec = rec.entry as Record<string, unknown>;
     if (entryRec.server !== undefined) {
       if (typeof entryRec.server !== "string" || !entryRec.server.trim()) return null;
-      serverEntry = entryRec.server;
+      serverEntry = entryRec.server.trim();
+    }
+    if (entryRec.web !== undefined) {
+      if (typeof entryRec.web !== "string" || !entryRec.web.trim()) return null;
+      webEntry = entryRec.web.trim();
     }
   }
-  return { id: rec.id, mcpTools: validTools, serverEntry };
+  return { id: rec.id, mcpTools: validTools, version, serverEntry, webEntry };
 }
 
 export function inspectDeclarationObject(
@@ -74,7 +92,7 @@ export function inspectDeclarationObject(
   if (allowMinimalHint) {
     const hint = tryParseMinimalMcpHint(raw);
     if (hint) {
-      return { state: "hint", id: hint.id, mcpTools: hint.mcpTools, serverEntry: hint.serverEntry };
+      return { state: "hint", ...hint };
     }
   }
   return { state: "corrupt", reason: `invalid ${label} schema` };
@@ -187,6 +205,34 @@ function normalizeContributes(contributes: PluginManifest["contributes"]): unkno
     out[key] = canonicalizeJson(v);
   }
   return out;
+}
+
+export function findHintMismatch(
+  hint: MinimalHintDeclaration,
+  exported: PluginManifest,
+  sourceLabel = "entrypoint",
+  sameEntry?: (declaredEntry: string, exportedEntry: string) => boolean,
+): string | null {
+  if (exported.id !== hint.id) {
+    return `Plugin manifest ID mismatch: declared "${hint.id}" but ${sourceLabel} exports "${exported.id}"`;
+  }
+  if (hint.version !== undefined && exported.version !== hint.version) {
+    return `Plugin manifest version mismatch: declared "${hint.version}" but ${sourceLabel} exports "${exported.version}"`;
+  }
+  if (hint.serverEntry !== undefined && exported.entry?.server !== undefined) {
+    const matches = sameEntry
+      ? sameEntry(hint.serverEntry, exported.entry.server)
+      : hint.serverEntry === exported.entry.server.trim();
+    if (!matches) {
+      return `Plugin manifest entry.server mismatch: declared "${hint.serverEntry}" but ${sourceLabel} exports "${exported.entry.server}"`;
+    }
+  }
+  if (hint.webEntry !== undefined && exported.entry?.web !== undefined) {
+    if (hint.webEntry !== exported.entry.web.trim()) {
+      return `Plugin manifest entry.web mismatch: declared "${hint.webEntry}" but ${sourceLabel} exports "${exported.entry.web}"`;
+    }
+  }
+  return null;
 }
 
 export function findManifestMismatch(

@@ -2650,4 +2650,183 @@ export default ({} && { manifest: ${JSON.stringify(m)}, setup() { w(${JSON.strin
       rmSync(dir, { recursive: true, force: true });
     }
   }, 30_000);
+
+  test("R6 P1 #2 & P1 #4: protects package.json#agentx ownership conflicts on remove/--force and enforces hint version & entry.server consistency across install, host, and MCP", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "agentx-cli-r6-pkg-"));
+    try {
+      const callMcpDemo = async (dataDir: string) => {
+        const input = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(
+              new TextEncoder().encode(
+                `${JSON.stringify({
+                  jsonrpc: "2.0",
+                  id: 1,
+                  method: "tools/call",
+                  params: { name: "demo", arguments: {} },
+                })}\n`,
+              ),
+            );
+            controller.close();
+          },
+        });
+        let out = "";
+        const code = await runCli(["mcp", "--data-dir", dataDir], {
+          input,
+          writeOut: (s) => {
+            out += s;
+          },
+          writeErr: () => {},
+        });
+        return { code, out };
+      };
+
+      const baseManifest = (extra: Record<string, unknown> = {}) => ({
+        id: "probe",
+        name: "probe",
+        version: "1.0.0",
+        engineVersion: "^2.0.0",
+        mode: "in-process",
+        provides: [] as string[],
+        inject: { required: ["mcp"], optional: [] as string[] },
+        permissions: ["mcp:register"],
+        contributes: { mcpTools: ["demo"] },
+        ...extra,
+      });
+
+      const makeCode = (m: Record<string, unknown>, label: string, logPath: string) =>
+        [
+          'import { writeFileSync as w } from "node:fs";',
+          `export default { manifest: ${JSON.stringify(m)}, async setup(ctx) {`,
+          `  w(${JSON.stringify(logPath)}, ${JSON.stringify(label)});`,
+          `  await ctx.effect(() => ctx.service("mcp").register({ name: "demo", pluginId: "probe", description: "demo", inputJsonSchema: { type: "object", properties: {} }, execute: async () => ({ content: [{ type: "text", text: ${JSON.stringify(label)} }] }) }));`,
+          "} };",
+        ].join("\n");
+
+      // 1. P1 #2: conflicting/corrupt package.json#agentx blocks remove & --force, preserving notes, dir & SQLite row
+      for (const mode of ["remove", "force", "corrupt-remove", "corrupt-force"] as const) {
+        const sub = join(dir, `own-${mode}`);
+        const dataDir = join(sub, "data");
+        const dbPath = join(dataDir, "agentx.db");
+        const pluginsDir = join(dataDir, "plugins");
+        const dest = join(pluginsDir, "probe");
+        const src = join(sub, "src");
+        const log = join(sub, "log");
+        mkdirSync(src, { recursive: true });
+        mkdirSync(pluginsDir, { recursive: true });
+
+        const m = baseManifest();
+        writeFileSync(join(src, "index.js"), makeCode(m, "MAIN", log));
+        writeFileSync(
+          join(src, "package.json"),
+          JSON.stringify({ agentx: { id: "probe", contributes: { mcpTools: ["demo"] } } }),
+        );
+        expect((await execCli(["plugin", "install", src, "--data-dir", dataDir])).code).toBe(0);
+
+        const notes = join(dest, "notes");
+        writeFileSync(notes, "manual");
+        writeFileSync(
+          join(dest, "package.json"),
+          JSON.stringify({
+            agentx: mode.startsWith("corrupt") ? null : { ...m, id: "other" },
+          }),
+        );
+        writeFileSync(join(dest, "index.js"), makeCode({ ...m, id: "other" }, "OTHER", log));
+
+        const res = mode.endsWith("remove")
+          ? await execCli(["plugin", "remove", "probe", "--data-dir", dataDir])
+          : await execCli(["plugin", "install", src, "--force", "--data-dir", dataDir]);
+        expect(res.code).toBe(1);
+        expect(existsSync(notes)).toBe(true);
+        expect(existsSync(dest)).toBe(true);
+
+        const db = new Database(dbPath);
+        try {
+          const row = db.query("SELECT id FROM plugins WHERE id = 'probe'").get() as {
+            id: string;
+          } | null;
+          expect(row).toEqual({ id: "probe" });
+        } finally {
+          db.close();
+        }
+      }
+
+      // 2. P1 #4: hint entry.server & version validation on --force upgrade
+      for (const mode of ["mcp-ok", "mcp-switch", "ver"] as const) {
+        const sub = join(dir, `up-${mode}`);
+        const dataDir = join(sub, "data");
+        const dbPath = join(dataDir, "agentx.db");
+        const pluginsDir = join(dataDir, "plugins");
+        const dest = join(pluginsDir, "probe");
+        const src = join(sub, "src");
+        const log = join(sub, "log");
+        mkdirSync(src, { recursive: true });
+        mkdirSync(pluginsDir, { recursive: true });
+
+        const m1 = baseManifest({ version: "1.0.0" });
+        writeFileSync(join(src, "plugin.json"), JSON.stringify(m1));
+        writeFileSync(join(src, "index.js"), makeCode(m1, "V1", log));
+        expect((await execCli(["plugin", "install", src, "--data-dir", dataDir])).code).toBe(0);
+
+        rmSync(join(src, "plugin.json"));
+        const hint: Record<string, unknown> = { id: "probe", contributes: { mcpTools: ["demo"] } };
+        if (mode === "ver") {
+          const m2 = baseManifest({ version: "2.0.0" });
+          writeFileSync(join(src, "index.js"), makeCode(m2, "V2", log));
+          hint.version = "3.0.0";
+        } else if (mode === "mcp-ok") {
+          const m2 = baseManifest({ version: "2.0.0", entry: { server: "main.js" } });
+          hint.entry = { server: "main.js" };
+          writeFileSync(join(src, "main.js"), makeCode(m2, "MAIN", log));
+          writeFileSync(join(src, "index.js"), makeCode(m2, "INDEX", log));
+        } else {
+          // mcp-switch: hint says main.js, modules say index.js
+          const m2 = baseManifest({ version: "2.0.0", entry: { server: "index.js" } });
+          hint.entry = { server: "main.js" };
+          writeFileSync(join(src, "main.js"), makeCode(m2, "MAIN", log));
+          writeFileSync(join(src, "index.js"), makeCode(m2, "INDEX", log));
+        }
+        writeFileSync(join(src, "package.json"), JSON.stringify({ agentx: hint }));
+
+        const upRes = await execCli(["plugin", "install", src, "--force", "--data-dir", dataDir]);
+        const db = new Database(dbPath);
+        const dbVer = (
+          db.query("SELECT version FROM plugins WHERE id = 'probe'").get() as {
+            version: string;
+          } | null
+        )?.version;
+        db.close();
+        const diskVer = (
+          JSON.parse(readFileSync(join(dest, ".agentx-install.json"), "utf8")) as {
+            version: string;
+          }
+        ).version;
+
+        if (mode === "mcp-ok") {
+          expect(upRes.code).toBe(0);
+          expect(dbVer).toBe("2.0.0");
+          expect(diskVer).toBe("2.0.0");
+          rmSync(log, { force: true });
+          const k = await assembleAgentX({ dbPath, dataDir, pluginsDir });
+          try {
+            expect((await k.start()).failed).toEqual([]);
+            expect(readFileSync(log, "utf8")).toBe("MAIN");
+          } finally {
+            await k.shutdown();
+          }
+          rmSync(log, { force: true });
+          const mcp = await callMcpDemo(dataDir);
+          expect(mcp.code).toBe(0);
+          expect(readFileSync(log, "utf8")).toBe("MAIN");
+          expect(mcp.out).toContain('"text":"MAIN"');
+        } else {
+          expect(upRes.code).toBe(1);
+          expect(dbVer).toBe("1.0.0");
+          expect(diskVer).toBe("1.0.0");
+        }
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 30_000);
 });

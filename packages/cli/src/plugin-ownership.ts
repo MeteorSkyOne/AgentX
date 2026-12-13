@@ -4,22 +4,25 @@ import { type PluginManifest, PluginManifestSchema, type PluginSource } from "@a
 import { PLUGIN_ID_RE, PLUGIN_INSTALL_META_FILE } from "./plugin-installer-stage.ts";
 import {
   extractStaticModuleManifestId,
+  findHintMismatch,
   inspectDeclarationFile,
-  inspectManifestJson,
   inspectPackageJsonAgentx,
   inspectStandaloneSidecarManifest,
+  type MinimalHintDeclaration,
 } from "./plugin-manifest-inspect.ts";
 
 export {
   createHintPlaceholderManifest,
   type DeclarationFileInspection,
   extractStaticModuleManifestId,
+  findHintMismatch,
   findManifestMismatch,
   inspectDeclarationFile,
   inspectManifestJson,
   inspectPackageJsonAgentx,
   inspectStandaloneSidecarManifest,
   type ManifestFileInspection,
+  type MinimalHintDeclaration,
 } from "./plugin-manifest-inspect.ts";
 
 export interface PluginInstallMeta {
@@ -73,7 +76,8 @@ export function inspectPluginDirectoryOwnership(dir: string): DirectoryOwnership
   }
 
   const metaPath = join(dir, PLUGIN_INSTALL_META_FILE);
-  const manifestCheck = inspectManifestJson(join(dir, "plugin.json"));
+  const manifestCheck = inspectDeclarationFile(join(dir, "plugin.json"), true, "plugin.json");
+  const pkgCheck = inspectPackageJsonAgentx(join(dir, "package.json"), true);
 
   if (existsSync(metaPath)) {
     const meta = readInstallMeta(dir);
@@ -86,10 +90,22 @@ export function inspectPluginDirectoryOwnership(dir: string): DirectoryOwnership
     if (manifestCheck.state === "corrupt") {
       return { kind: "ambiguous", reason: manifestCheck.reason };
     }
-    if (manifestCheck.state === "valid" && manifestCheck.id !== meta.id) {
+    if (pkgCheck.state === "corrupt") {
+      return { kind: "ambiguous", reason: pkgCheck.reason };
+    }
+    if (
+      (manifestCheck.state === "valid" || manifestCheck.state === "hint") &&
+      manifestCheck.id !== meta.id
+    ) {
       return {
         kind: "ambiguous",
         reason: `${PLUGIN_INSTALL_META_FILE} declares "${meta.id}" but plugin.json declares "${manifestCheck.id}"`,
+      };
+    }
+    if ((pkgCheck.state === "valid" || pkgCheck.state === "hint") && pkgCheck.id !== meta.id) {
+      return {
+        kind: "ambiguous",
+        reason: `${PLUGIN_INSTALL_META_FILE} declares "${meta.id}" but package.json#agentx declares "${pkgCheck.id}"`,
       };
     }
     return { kind: "managed", id: meta.id };
@@ -98,9 +114,22 @@ export function inspectPluginDirectoryOwnership(dir: string): DirectoryOwnership
   if (manifestCheck.state === "corrupt") {
     return { kind: "ambiguous", reason: manifestCheck.reason };
   }
-  if (manifestCheck.state === "valid") {
-    return { kind: "manual", id: manifestCheck.id };
+  if (pkgCheck.state === "corrupt") {
+    return { kind: "ambiguous", reason: pkgCheck.reason };
   }
+  const manifestId =
+    manifestCheck.state === "valid" || manifestCheck.state === "hint"
+      ? manifestCheck.id
+      : undefined;
+  const pkgId = pkgCheck.state === "valid" || pkgCheck.state === "hint" ? pkgCheck.id : undefined;
+  if (manifestId && pkgId && manifestId !== pkgId) {
+    return {
+      kind: "ambiguous",
+      reason: `plugin.json declares "${manifestId}" but package.json#agentx declares "${pkgId}"`,
+    };
+  }
+  if (manifestId) return { kind: "manual", id: manifestId };
+  if (pkgId) return { kind: "manual", id: pkgId };
   return { kind: "unmanaged", reason: "directory is not a CLI-managed plugin installation" };
 }
 
@@ -132,10 +161,10 @@ export async function assertNoForeignPluginIdConflict(
       const installMeta = readInstallMeta(candidate);
       const manifestCheck = inspectDeclarationFile(
         join(candidate, "plugin.json"),
-        !installMeta,
+        true,
         "plugin.json",
       );
-      const pkgCheck = inspectPackageJsonAgentx(join(candidate, "package.json"), !installMeta);
+      const pkgCheck = inspectPackageJsonAgentx(join(candidate, "package.json"), true);
 
       // Jointly check ALL declared identities so relocated directories with conflicting
       // `.agentx-install.json` and `plugin.json` never slip past conflict detection.
@@ -227,4 +256,58 @@ export function resolveConfinedServerEntry(
   const rel = relative(rootReal, targetReal);
   if (!rel || rel.startsWith("..") || isAbsolute(rel)) return undefined;
   return targetReal;
+}
+
+export type UnifiedServerEntryResult =
+  | { kind: "ok"; target: string }
+  | { kind: "missing" }
+  | { kind: "conflict"; reason: string };
+
+/**
+ * Resolves a plugin directory's server entrypoint consistently across Install, Host, and MCP.
+ * Fails closed (`conflict`) if both a manifest and a hint declare `entry.server` pointing to
+ * different files.
+ */
+export function resolveUnifiedDirServerEntry(
+  pluginDir: string,
+  declaredServerEntry?: string,
+  hintServerEntry?: string,
+): UnifiedServerEntryResult {
+  if (declaredServerEntry && hintServerEntry) {
+    const declaredPath = resolveConfinedServerEntry(pluginDir, declaredServerEntry);
+    const hintPath = resolveConfinedServerEntry(pluginDir, hintServerEntry);
+    if (!declaredPath || !hintPath || declaredPath !== hintPath) {
+      return {
+        kind: "conflict",
+        reason: `Plugin entry.server conflict: manifest declares "${declaredServerEntry}" but hint declares "${hintServerEntry}"`,
+      };
+    }
+    return { kind: "ok", target: declaredPath };
+  }
+  const chosen = declaredServerEntry ?? hintServerEntry;
+  if (chosen) {
+    const resolved = resolveConfinedServerEntry(pluginDir, chosen);
+    return resolved ? { kind: "ok", target: resolved } : { kind: "missing" };
+  }
+  const fallback = ["index.ts", "index.mjs", "index.js"]
+    .map((f) => join(pluginDir, f))
+    .find((p) => existsSync(p));
+  return fallback ? { kind: "ok", target: fallback } : { kind: "missing" };
+}
+
+export function findHintMismatchInDir(
+  hint: MinimalHintDeclaration,
+  exported: PluginManifest,
+  pluginDir?: string,
+  sourceLabel = "entrypoint",
+): string | null {
+  return findHintMismatch(
+    hint,
+    exported,
+    sourceLabel,
+    pluginDir
+      ? (decl, exp) =>
+          resolveConfinedServerEntry(pluginDir, decl) === resolveConfinedServerEntry(pluginDir, exp)
+      : undefined,
+  );
 }
