@@ -1035,4 +1035,120 @@ describe("PluginEngine lifecycle & topology", () => {
       }
     }
   });
+
+  test("R6 P1 #2 & P2: stronger concurrent stop preserves FIFO opQueue order ahead of start/reload and honors cascade after force", async () => {
+    // 1. R6 P1 #2: stopPlugin(weak) -> stopPlugin(force/cascade) -> startPlugin/reloadPlugin
+    // must NEVER let the stronger stop jump behind start/reload and stop generation 2.
+    for (const mode of ["weak", "strong", "cascade", "reload", "serial"] as const) {
+      const engine = new PluginEngine({ logger: silentLogger });
+      const trace: string[] = [];
+      let gen = 0;
+      engine.register(
+        makePlugin({ id: "p" }, async (ctx) => {
+          const i = ++gen;
+          trace.push(`setup${i}`);
+          ctx.onQuiesce(() => {
+            trace.push(`quiesce${i}`);
+          });
+          ctx.onDrain(({ force }) => {
+            trace.push(`drain${i}:${force}`);
+          });
+          await ctx.effect(() => () => {
+            trace.push(`dispose${i}`);
+          });
+          await Bun.sleep(10);
+          trace.push(`finish${i}:${ctx.signal.aborted}`);
+        }),
+      );
+      await engine.startAll();
+      try {
+        const a = engine.stopPlugin("p");
+        const b = engine.stopPlugin(
+          "p",
+          mode === "weak" ? {} : mode === "cascade" ? { cascade: true } : { force: true },
+        );
+        if (mode === "serial") await Promise.all([a, b]);
+        const c = mode === "reload" ? engine.reloadPlugin("p") : engine.startPlugin("p");
+        const ops = await Promise.allSettled([a, b, c]);
+        expect(ops.map((x) => x.status)).toEqual(["fulfilled", "fulfilled", "fulfilled"]);
+        expect(engine.getSnapshot("p").state).toBe("active");
+        expect(gen).toBe(2);
+        expect(trace.includes("dispose2")).toBe(false);
+      } finally {
+        await engine.shutdownAll();
+      }
+    }
+
+    // 2. R6 P1 #2 + P2: force-first vs cascade-first, fault+force, parallel cascade+force, and rejected->strong->reload
+    for (const mode of [
+      "cascade-first",
+      "force-first",
+      "fault",
+      "parallel",
+      "strong-reload",
+    ] as const) {
+      const engine = new PluginEngine({ logger: silentLogger });
+      let reportFault!: (err: string) => Promise<void>;
+      let midVersion = 0;
+      let depDisposed = 0;
+
+      engine.register(
+        makePlugin({ id: "src", provides: ["svc"] }, async (ctx) => {
+          ctx.provide("svc", { v: 1 });
+          reportFault = (err) => ctx.reportFault(err);
+        }),
+      );
+      engine.register(
+        makePlugin(
+          { id: "mid", provides: ["child"], inject: { required: ["svc"], optional: [] } },
+          async (ctx) => {
+            midVersion++;
+            ctx.provide("child", { v: 2 });
+          },
+        ),
+      );
+      engine.register(
+        makePlugin({ id: "dep", inject: { required: ["child"], optional: [] } }, async (ctx) => {
+          await ctx.effect(() => () => {
+            depDisposed++;
+          });
+        }),
+      );
+
+      await engine.startAll();
+      try {
+        const strong = { cascade: true, force: true };
+        const ops =
+          mode === "fault"
+            ? [reportFault("test"), engine.stopPlugin("mid", { force: true })]
+            : mode === "parallel"
+              ? [engine.stopPlugin("src", strong), engine.stopPlugin("mid", { force: true })]
+              : mode === "strong-reload"
+                ? [
+                    engine.stopPlugin("mid"),
+                    engine.stopPlugin("mid", strong),
+                    engine.reloadPlugin("mid", undefined, { cascade: true }),
+                  ]
+                : [
+                    engine.stopPlugin("mid", mode === "cascade-first" ? strong : { force: true }),
+                    engine.stopPlugin("mid", mode === "cascade-first" ? { force: true } : strong),
+                  ];
+
+        const results = await Promise.allSettled(ops);
+        if (mode === "strong-reload") {
+          expect(results.map((r) => r.status)).toEqual(["rejected", "fulfilled", "fulfilled"]);
+          expect(engine.getSnapshot("mid").state).toBe("active");
+          expect(midVersion).toBe(2);
+        } else {
+          expect(results.map((r) => r.status)).toEqual(["fulfilled", "fulfilled"]);
+          expect(engine.getSnapshot("mid").state).toBe("stopped");
+        }
+        expect(engine.getSnapshot("dep").state).toBe("stopped");
+        expect(engine.isAcceptingWork("dep")).toBe(false);
+        expect(depDisposed).toBe(1);
+      } finally {
+        await engine.shutdownAll();
+      }
+    }
+  });
 });

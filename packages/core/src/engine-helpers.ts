@@ -1,6 +1,7 @@
-import type { Permission } from "@agentx/protocol";
+import type { Permission, PluginLifecycleState } from "@agentx/protocol";
 import { PluginDependencyError } from "./errors.ts";
-import type { PluginScope } from "./scope.ts";
+import type { EventBus } from "./events.ts";
+import { type PluginScope, runBounded } from "./scope.ts";
 import { resolveStartOrder, type ServiceRegistry } from "./services.ts";
 import type { Logger, PluginDefinition, PluginSnapshot, StopPluginOptions } from "./types.ts";
 
@@ -14,6 +15,8 @@ export interface RegisteredPlugin {
   activeStop?: Promise<void>;
   /** Semantic strength of activeStop so stronger cascade/force stops are not silently downgraded. */
   activeStopOptions?: { cascade: boolean; force: boolean };
+  /** Mutable options of the currently queued stop so a concurrent cascade can upgrade an unstarted force stop. */
+  activeStopMutableOptions?: StopPluginOptions;
   /** Shared in-flight fault promise so concurrent faults coalesce and stop/shutdown can tighten its deadline. */
   activeFault?: Promise<void>;
   /** True once an active stop request has passed dependency checks (and cascade) and entered teardown. */
@@ -66,6 +69,36 @@ export function findActiveDependents(
   services: ServiceRegistry,
 ): string[] {
   const provided = new Set(services.list().filter((name) => services.ownerOf(name) === pluginId));
+  if (provided.size === 0) return [];
+
+  const dependents: string[] = [];
+  for (const [otherId, other] of plugins.entries()) {
+    const otherState = other.scope.getState();
+    if (otherId === pluginId || (otherState !== "active" && otherState !== "starting")) continue;
+    if (other.definition.manifest.inject.required.some((req) => provided.has(req))) {
+      dependents.push(otherId);
+    }
+  }
+  return dependents;
+}
+
+/**
+ * Finds active/starting dependents of a provider's live OR manifest-declared services (when no other
+ * active plugin owns the service), so a cascade stop still cleans up dependents orphaned by a force stop.
+ */
+export function findCascadeDependents(
+  pluginId: string,
+  plugins: ReadonlyMap<string, RegisteredPlugin>,
+  services: ServiceRegistry,
+): string[] {
+  const provided = new Set(services.list().filter((name) => services.ownerOf(name) === pluginId));
+  const record = plugins.get(pluginId);
+  if (record) {
+    for (const svc of record.definition.manifest.provides) {
+      const owner = services.ownerOf(svc);
+      if (!owner || owner === pluginId) provided.add(svc);
+    }
+  }
   if (provided.size === 0) return [];
 
   const dependents: string[] = [];
@@ -163,7 +196,23 @@ export async function cascadeFaultDependents(
   logger: Logger,
   stopPlugin: (depId: string, options: StopPluginOptions) => Promise<void>,
 ): Promise<void> {
-  const activeDependents = findActiveDependents(pluginId, plugins, services);
+  const provided = new Set(services.list().filter((name) => services.ownerOf(name) === pluginId));
+  const activeDependents: string[] = [];
+  if (provided.size > 0) {
+    for (const [otherId, other] of plugins.entries()) {
+      if (otherId === pluginId) continue;
+      if (!other.definition.manifest.inject.required.some((req) => provided.has(req))) continue;
+      const otherState = other.scope.getState();
+      if (
+        otherState === "active" ||
+        otherState === "starting" ||
+        otherState === "draining" ||
+        findCascadeDependents(otherId, plugins, services).length > 0
+      ) {
+        activeDependents.push(otherId);
+      }
+    }
+  }
   for (const depId of activeDependents) {
     const unsub = scope.shutdownDeadline.subscribe(() => {
       const depRec = plugins.get(depId);
@@ -234,6 +283,54 @@ export function assertRequiredServicesAvailable(
     if (!isRequiredServiceAvailable(req, plugins, services)) {
       throw new PluginDependencyError(pluginId, req);
     }
+  }
+}
+
+export function upgradePendingForceCascade(
+  record: RegisteredPlugin,
+  options: StopPluginOptions,
+): void {
+  if (
+    options.cascade &&
+    record.activeStopOptions?.force &&
+    !record.stopAccepted &&
+    record.activeStopMutableOptions
+  ) {
+    record.activeStopMutableOptions.cascade = true;
+    record.activeStopOptions.cascade = true;
+  }
+}
+
+export async function transitionPluginState(
+  record: RegisteredPlugin,
+  state: PluginLifecycleState,
+  events: EventBus,
+  logger: Logger,
+  error?: string,
+): Promise<void> {
+  record.scope.setState(state, error);
+  const baseTimeoutMs =
+    state === "draining" || state === "stopped" || state === "failed"
+      ? DEFAULT_STATE_EVENT_TIMEOUT_MS
+      : 0;
+  try {
+    await runBounded(
+      () =>
+        events.emit("plugin.state_changed", {
+          pluginId: record.definition.manifest.id,
+          state,
+          error,
+        }),
+      baseTimeoutMs,
+      record.scope.shutdownDeadline,
+      `Plugin state_changed (${state}) event`,
+    );
+  } catch (err) {
+    logger.warn(`Plugin state_changed (${state}) listeners timed out`, {
+      pluginId: record.definition.manifest.id,
+      state,
+      error: err instanceof Error ? err.message : String(err),
+    });
   }
 }
 

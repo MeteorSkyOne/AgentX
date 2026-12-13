@@ -1028,4 +1028,131 @@ for line in sys.stdin:
       rmSync(dir, { recursive: true, force: true });
     }
   }, 15_000);
+
+  test("R6 P1 #2: stronger concurrent stop never outruns subsequent Python startPlugin or version-replacement reloadPlugin", async () => {
+    const py = `import json, os, sys
+def send(**m):
+    print(json.dumps({"jsonrpc": "2.0", **m}), flush=True)
+for line in sys.stdin:
+    m = json.loads(line)
+    name = m.get("method")
+    if name == "plugin/initialize":
+        with open("pids", "a") as f:
+            f.write(f"{os.getpid()}\\n")
+        send(id=m["id"], result={"protocolVersion": "2.0", "mcpTools": [{"name": "echo", "description": "echo", "inputJsonSchema": {}}]})
+    elif name == "mcp/callTool":
+        send(id=m["id"], result="ok")
+    elif name == "plugin/drain":
+        send(id=m["id"], result={})
+    elif name == "plugin/shutdown":
+        break
+`;
+    const isNonZombieAlive = (pid: number): boolean => {
+      try {
+        return !readFileSync(`/proc/${pid}/stat`, "utf8").includes(") Z ");
+      } catch {
+        return false;
+      }
+    };
+
+    for (const mode of ["force", "cascade", "rejected"] as const) {
+      const dir = mkdtempSync(join(tmpdir(), `agentx-r6-pyorder-${mode}-`));
+      const kernel = createKernel({ dbPath: join(dir, "store.db") });
+      const pythonV2 = createOutOfProcessPlugin(
+        {
+          id: "probe",
+          name: "Probe",
+          version: "2.0.0",
+          engineVersion: "^2.0.0",
+          mode: "out-of-process",
+          process: {
+            command: "python3",
+            args: ["-u", "-c", py],
+            requestTimeoutMs: 500,
+            gracefulKillTimeoutMs: 100,
+          },
+          inject: { required: ["mcp"], optional: [] },
+          provides: [],
+          permissions: ["mcp:register"],
+        },
+        { pluginDir: dir },
+      );
+
+      if (mode === "rejected") {
+        kernel.engine.register({
+          manifest: {
+            id: "probe",
+            name: "Probe",
+            version: "1.0.0",
+            engineVersion: "^2.0.0",
+            mode: "in-process",
+            provides: ["svc"],
+            inject: { required: [], optional: [] },
+            permissions: [],
+          },
+          setup(ctx) {
+            ctx.provide("svc", { v: 1 });
+          },
+        });
+        kernel.engine.register({
+          manifest: {
+            id: "dep",
+            name: "Consumer",
+            version: "1.0.0",
+            engineVersion: "^2.0.0",
+            mode: "in-process",
+            provides: [],
+            inject: { required: ["svc"], optional: [] },
+            permissions: [],
+          },
+          setup() {},
+        });
+      } else {
+        kernel.engine.register(pythonV2);
+      }
+
+      try {
+        expect((await kernel.start()).failed).toEqual([]);
+        const first = kernel.engine.stopPlugin("probe");
+        const second = kernel.engine.stopPlugin(
+          "probe",
+          mode === "cascade"
+            ? { cascade: true }
+            : mode === "rejected"
+              ? { cascade: true, force: true }
+              : { force: true },
+        );
+        const third =
+          mode === "rejected"
+            ? kernel.engine.reloadPlugin("probe", pythonV2, { cascade: true })
+            : kernel.engine.startPlugin("probe");
+        const settled = await Promise.allSettled([first, second, third]);
+
+        if (mode === "rejected") {
+          expect(settled.map((r) => r.status)).toEqual(["rejected", "fulfilled", "fulfilled"]);
+          expect(kernel.engine.getSnapshot("dep").state).toBe("stopped");
+        } else {
+          expect(settled.map((r) => r.status)).toEqual(["fulfilled", "fulfilled", "fulfilled"]);
+        }
+        await Bun.sleep(50);
+
+        expect(kernel.engine.getSnapshot("probe").version).toBe("2.0.0");
+        expect(kernel.engine.getSnapshot("probe").state).toBe("active");
+        const pids = readFileSync(join(dir, "pids"), "utf8")
+          .trim()
+          .split("\n")
+          .filter(Boolean)
+          .map(Number);
+        expect(pids.length).toBe(mode === "rejected" ? 1 : 2);
+        const alivePids = pids.filter((pid) => isNonZombieAlive(pid));
+        expect(alivePids.length).toBe(1);
+        const tool = kernel.mcp.get("echo");
+        expect(tool).toBeDefined();
+        expect(await tool?.execute({})).toBe("ok");
+      } finally {
+        await kernel.shutdown();
+        rmSync(dir, { recursive: true, force: true });
+      }
+    }
+  }, 20_000);
 });
