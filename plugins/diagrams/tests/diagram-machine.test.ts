@@ -758,4 +758,59 @@ describe("@agentx/plugin-diagrams pure editor state machine (R1-R5 invariants)",
     expect(pageHasFilterFormatMismatch([d1V2, m2], "")).toBe(false);
     expect(pageHasFilterFormatMismatch([d1V2], "d2")).toBe(false);
   });
+
+  test("R9 P2 (two-ack / two-extra-edit): remounted editor clears dirty when op2 settles its exact draftRevision, while preserving newer edits", () => {
+    for (const extraEditAfterRemount of [false, true]) {
+      const entryA = createEmptyDiagramEntry();
+      const recA1 = makeRecord({ id: "dgm_a", version: 1, source: "graph TD\nA --> B" });
+      const recA2 = makeRecord({ id: "dgm_a", version: 2, source: "graph TD\nFirst --> Body" });
+      const recA3 = makeRecord({ id: "dgm_a", version: 3, source: "graph TD\nSecond --> Body" });
+
+      // Mount 1 submits op1 (First) and op2 (Second)
+      let m1 = selectDiagramInEditor(entryA, recA1);
+      m1 = editEditorDraft(m1, { source: "graph TD\nFirst --> Body" }, entryA);
+      const op1 = submitEditorSave(entryA, m1, nextDiagramSaveOpId(), m1.draft);
+      m1 = op1.nextEditor;
+      m1 = editEditorDraft(m1, { source: "graph TD\nSecond --> Body" }, entryA);
+      const op2 = submitEditorSave(entryA, m1, nextDiagramSaveOpId(), m1.draft);
+
+      // op1 settles (v2); op2 already wrote v3 on server but PATCH response is held
+      settleSaveSuccess(
+        entryA,
+        op2.nextEditor,
+        op1.op.opId,
+        op1.op.chainId,
+        1,
+        recA2,
+        op1.op.draftRevision,
+      );
+
+      // Mount 2 mounts and initial GET returns v3 while op2 PATCH response is still held
+      let m2 = selectDiagramInEditor(entryA, recA3);
+      expect(m2.draft.source).toBe("graph TD\nSecond --> Body");
+
+      if (extraEditAfterRemount) {
+        m2 = editEditorDraft(m2, { source: "graph TD\nThird --> Body" }, entryA);
+      }
+
+      // Now op2 PATCH response arrives
+      m2 = requireEditor(
+        settleSaveSuccess(entryA, m2, op2.op.opId, op2.op.chainId, 2, recA3, op2.op.draftRevision)
+          .nextEditor,
+      );
+
+      if (extraEditAfterRemount) {
+        expect(m2.draft.source).toBe("graph TD\nThird --> Body");
+        expect(m2.dirty).toBe(true);
+        expect(m2.draftBaseVersion).toBe(3);
+      } else {
+        expect(m2.draft.source).toBe("graph TD\nSecond --> Body");
+        expect(m2.dirty).toBe(false);
+        expect(m2.statusMessage).toContain("v3");
+        // Subsequent Refresh keeps dirty=false
+        m2 = requireEditor(reconcileServerRecordInEditor(entryA, m2, recA3));
+        expect(m2.dirty).toBe(false);
+      }
+    }
+  });
 });

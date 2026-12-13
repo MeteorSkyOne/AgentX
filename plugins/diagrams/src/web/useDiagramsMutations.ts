@@ -293,6 +293,7 @@ export function useDiagramsMutations(deps: DiagramsMutationDeps) {
         op.chainId,
         sentExpectedVersion,
         updated,
+        op.draftRevision,
       );
       if (res.nextEditor !== editorRef.current) {
         commitEditor(res.nextEditor);
@@ -305,6 +306,7 @@ export function useDiagramsMutations(deps: DiagramsMutationDeps) {
       diagramId: targetId,
       chainId: op.chainId,
       opId: op.opId,
+      draftRevision: op.draftRevision,
       sentExpectedVersion,
       previousFormat: previousServerFormat,
       updated,

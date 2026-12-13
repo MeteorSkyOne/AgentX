@@ -210,6 +210,7 @@ export function useDiagramsStudio(token: string | null, projectId: string | null
           event.chainId,
           event.sentExpectedVersion,
           event.updated,
+          event.draftRevision,
         );
         if (res.nextEditor !== editorRef.current) {
           commitEditor(res.nextEditor);

@@ -37,6 +37,7 @@ export type DiagramsMutationEvent =
       diagramId: string;
       chainId: number;
       opId: number;
+      draftRevision: number;
       sentExpectedVersion: number;
       previousFormat: DiagramFormat | null;
       updated: DiagramRecord;

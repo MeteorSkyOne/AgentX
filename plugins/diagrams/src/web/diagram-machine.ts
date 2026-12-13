@@ -293,6 +293,7 @@ export function projectSaveSuccessToEditor(
   chainId: number,
   sentExpectedVersion: number,
   updated: DiagramRecord,
+  opDraftRevision?: number,
 ): { nextEditor: EditorSnapshot | null; handled: boolean } {
   if (!editor || editor.diagramId !== updated.id) {
     return { nextEditor: editor, handled: false };
@@ -323,7 +324,13 @@ export function projectSaveSuccessToEditor(
     const nextErrorMessage = supersedesError ? null : editor.errorMessage;
     const nextErrorOpId = supersedesError ? null : editor.errorOpId;
 
-    if (editor.awaitingOpId === opId) {
+    const confirmsCurrentDraft =
+      editor.awaitingOpId === opId ||
+      (opDraftRevision !== undefined &&
+        editor.draftRevision <= opDraftRevision &&
+        entry.pendingOps.length === 0);
+
+    if (confirmsCurrentDraft) {
       return {
         nextEditor: {
           ...editor,
@@ -402,7 +409,15 @@ export function settleSaveSuccess(
   opDraftRevision?: number,
 ): { nextEditor: EditorSnapshot | null; handled: boolean } {
   commitSaveSuccessToEntry(entry, opId, chainId, sentExpectedVersion, updated, opDraftRevision);
-  return projectSaveSuccessToEditor(entry, editor, opId, chainId, sentExpectedVersion, updated);
+  return projectSaveSuccessToEditor(
+    entry,
+    editor,
+    opId,
+    chainId,
+    sentExpectedVersion,
+    updated,
+    opDraftRevision,
+  );
 }
 
 export function projectSaveFailureToEditor(
