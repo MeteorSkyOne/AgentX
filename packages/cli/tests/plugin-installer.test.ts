@@ -5573,4 +5573,133 @@ module.exports = {
       rmSync(dir, { recursive: true, force: true });
     }
   }, 30_000);
+
+  test("R11 P1 #3: local plugins carrying SDK lazy resolvers keep their inner resolver across disabled online enable and compat loadLocalDirectoryPlugins", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "agentx-cli-r11-p1-3-"));
+    try {
+      const sdkEntry = resolve(REPO_ROOT, "packages/plugin-sdk/src/index.ts");
+      const { loadLocalDirectoryPlugins } = await import("../src/local-plugins.ts");
+      const { getLazyPluginMetadata } = await import("@agentx/plugin-sdk");
+
+      const modes = [
+        "eager",
+        "lazy",
+        "lazy-hint",
+        "eager-missing",
+        "lazy-missing",
+        "file",
+        "file-lazy",
+      ] as const;
+
+      for (const mode of modes) {
+        const sub = join(dir, mode);
+        const dataDir = join(sub, "data");
+        const dbPath = join(dataDir, "agentx.db");
+        const pluginsDir = join(dataDir, "plugins");
+        const log = join(sub, "entered.log");
+        mkdirSync(pluginsDir, { recursive: true });
+
+        const m = {
+          id: "probe",
+          name: "probe",
+          version: "1.0.0",
+          engineVersion: "^2.0.0",
+          mode: "in-process",
+          provides: [] as string[],
+          inject: { required: [] as string[], optional: [] as string[] },
+          permissions: [] as string[],
+          contributes: { mcpTools: ["demo"] },
+        };
+        const isMissing = mode.includes("missing");
+        const v2 = {
+          ...m,
+          version: "2.0.0",
+          inject: { required: isMissing ? ["absent"] : [], optional: [] as string[] },
+          configJsonSchema: {
+            type: "object",
+            properties: { retries: { type: "integer", minimum: 0 } },
+          },
+        };
+
+        const jsPath = mode.startsWith("file")
+          ? join(pluginsDir, "work.ts")
+          : join(pluginsDir, "probe", "index.ts");
+        const declPath = mode.startsWith("file")
+          ? join(pluginsDir, "work.plugin.json")
+          : join(pluginsDir, "probe", "plugin.json");
+        mkdirSync(resolve(jsPath, ".."), { recursive: true });
+        writeFileSync(
+          declPath,
+          JSON.stringify(mode.includes("hint") ? { id: m.id, contributes: m.contributes } : m),
+        );
+        writeFileSync(
+          jsPath,
+          [
+            `import { attachLazyPluginResolver as lazy } from ${JSON.stringify(sdkEntry)};`,
+            'import { appendFileSync as w } from "node:fs";',
+            `const log = ${JSON.stringify(log)};`,
+            `export default lazy({ manifest: ${JSON.stringify(m)}, setup() { w(log, "STUB "); } }, async () => { w(log, "resolve "); return { manifest: ${JSON.stringify(v2)}, setup() { w(log, "real "); } }; });`,
+          ].join("\n"),
+        );
+
+        // Verify loadLocalDirectoryPlugins compat preserves inner resolver even when eager
+        if (mode === "eager") {
+          const compatDefs = await loadLocalDirectoryPlugins(pluginsDir);
+          expect(compatDefs).toHaveLength(1);
+          expect(
+            compatDefs[0] && getLazyPluginMetadata(compatDefs[0])?.resolveDefinition,
+          ).toBeFunction();
+        }
+
+        const k1 = await assembleAgentX({ dbPath, dataDir, pluginsDir });
+        try {
+          await k1.start();
+          expect(readFileSync(log, "utf8").trim()).toBe(isMissing ? "resolve" : "resolve real");
+        } finally {
+          await k1.shutdown();
+        }
+
+        if (!mode.includes("lazy")) continue;
+
+        expect((await execCli(["plugin", "disable", "probe", "--data-dir", dataDir])).code).toBe(0);
+        rmSync(log, { force: true });
+
+        const k2 = await assembleAgentX({ dbPath, dataDir, pluginsDir });
+        try {
+          expect((await k2.start()).failed).toEqual([]);
+          expect(existsSync(log)).toBe(false);
+
+          if (isMissing) {
+            await expect(k2.pluginManager.enablePlugin("probe")).rejects.toThrow(/absent/);
+            expect(readFileSync(log, "utf8").trim()).toBe("resolve");
+          } else {
+            const info = await k2.pluginManager.enablePlugin("probe");
+            expect(info.state).toBe("active");
+            expect(info.enabled).toBe(true);
+            expect(readFileSync(log, "utf8").trim()).toBe("resolve real");
+          }
+
+          expect(() =>
+            k2.pluginManager.setConfig("probe", "global", "", { retries: -1 }),
+          ).toThrow();
+        } finally {
+          await k2.shutdown();
+        }
+
+        const db = new Database(dbPath, { readonly: true });
+        const row = db.query("SELECT version, enabled FROM plugins WHERE id = 'probe'").get() as {
+          version: string;
+          enabled: number;
+        } | null;
+        const cfgs = db
+          .query("SELECT config_json FROM plugin_configs WHERE plugin_id = 'probe'")
+          .all();
+        db.close();
+        expect(row).toEqual({ version: "2.0.0", enabled: isMissing ? 0 : 1 });
+        expect(cfgs).toEqual([]);
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 30_000);
 });

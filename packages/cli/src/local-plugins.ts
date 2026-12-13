@@ -6,6 +6,8 @@ import {
   attachLazyPluginMetadata,
   type BridgeProcessTracker,
   createOutOfProcessPlugin,
+  getLazyPluginMetadata,
+  type LazyPluginMetadata,
   type PluginDefinition,
   type PluginManifest,
   PluginManifestSchema,
@@ -365,17 +367,25 @@ export async function loadLocalDirectoryPlugins(
   options: LocalPluginsLoadOptions = {},
 ): Promise<PluginDefinition<unknown>[]> {
   const entries = await loadLocalDirectoryPluginEntries(pluginsDir, options);
-  return entries.map((e) =>
-    e.resolveDefinition || e.isPlaceholderManifest || e.pluginDir || e.webEntryPath
+  return entries.map((e) => {
+    const existingMeta = getLazyPluginMetadata(e.definition);
+    const merged: LazyPluginMetadata = {
+      ...existingMeta,
+      ...(e.resolveDefinition ? { resolveDefinition: e.resolveDefinition } : {}),
+      ...(e.isPlaceholderManifest !== undefined
+        ? { isPlaceholderManifest: e.isPlaceholderManifest }
+        : {}),
+      ...(e.pluginDir !== undefined ? { pluginDir: e.pluginDir } : {}),
+      ...(e.webEntryPath !== undefined ? { webEntryPath: e.webEntryPath } : {}),
+    };
+    return merged.resolveDefinition ||
+      merged.isPlaceholderManifest ||
+      merged.pluginDir ||
+      merged.webEntryPath
       ? attachLazyPluginMetadata(
           { manifest: e.definition.manifest, setup: e.definition.setup },
-          {
-            resolveDefinition: e.resolveDefinition,
-            isPlaceholderManifest: e.isPlaceholderManifest,
-            pluginDir: e.pluginDir,
-            webEntryPath: e.webEntryPath,
-          },
+          merged,
         )
-      : e.definition,
-  );
+      : e.definition;
+  });
 }
