@@ -17,7 +17,12 @@ import {
   settleCanceledOrFailedSetup,
   transitionPluginState,
 } from "./engine-helpers.ts";
-import { enqueuePluginOp, registerQueuedStop, trySkipQueuedStart } from "./engine-queue.ts";
+import {
+  enqueuePluginOp,
+  enqueueStopOperation,
+  resolveReloadStopOptions,
+  trySkipQueuedStart,
+} from "./engine-queue.ts";
 import {
   applyDeadlineToStopEntry,
   bindInFlightUnwindingScope,
@@ -212,19 +217,15 @@ export class PluginEngine {
     unwindingScope?: PluginScope,
     cascadeGuard?: CascadeStopGuard,
   ): { promise: Promise<void>; entry: ActiveStopEntry } {
-    const entry = createStopEntry(stopOptions, strength, predecessor, unwindingScope, cascadeGuard);
-    const stopPromise = this.enqueueOp(record, () => this.doStopPlugin(record, entry)).finally(
-      () => {
-        finishStopEntry(record, entry);
-      },
-    );
-    entry.promise = stopPromise;
-    entry.queueTail = record.opQueue;
-    if (!cascadeGuard) {
-      record.tailStop = entry;
-      registerQueuedStop(record, entry);
-    }
-    return { promise: stopPromise, entry };
+    return enqueueStopOperation(record, {
+      stopOptions,
+      strength,
+      predecessor,
+      unwindingScope,
+      cascadeGuard,
+      runStop: (entry) => this.doStopPlugin(record, entry),
+      onFinish: (entry) => finishStopEntry(record, entry),
+    });
   }
 
   reloadPlugin<TConfig = Record<string, unknown>>(
@@ -237,6 +238,7 @@ export class PluginEngine {
     record.activeNotificationDeadline?.tighten(Date.now());
     const submittedShutdownGen = this.shutdownGeneration;
     const opSeq = ++record.opSeq;
+    record.latestReloadSeq = opSeq;
     const stopDeadlineAt = stopOptions ? resolveDeadlineAt(stopOptions) : undefined;
     if (
       record.activeFault &&
@@ -246,16 +248,12 @@ export class PluginEngine {
       record.scope.tightenShutdownDeadline(stopDeadlineAt);
     }
     return this.enqueueOp(record, async () => {
-      const reloadStopOpts: StopPluginOptions = stopOptions ? { ...stopOptions } : {};
-      if (this.activeShutdowns > 0) {
-        const effectiveDeadlineAt = resolveMinDeadline(
-          stopDeadlineAt,
-          this.activeShutdownDeadlineAt,
-        );
-        if (effectiveDeadlineAt !== undefined) {
-          reloadStopOpts.deadlineAt = effectiveDeadlineAt;
-        }
-      }
+      const reloadStopOpts = resolveReloadStopOptions(
+        stopOptions,
+        stopDeadlineAt,
+        this.activeShutdowns,
+        this.activeShutdownDeadlineAt,
+      );
       const reloadStopEntry = createStopEntry(reloadStopOpts, {
         cascade: Boolean(reloadStopOpts.cascade),
         force: Boolean(reloadStopOpts.force),
@@ -372,7 +370,7 @@ export class PluginEngine {
         return;
       }
       assertRequiredServicesAvailable(record, this.plugins, this.services);
-      await this.transitionState(record, "active");
+      await this.transitionState(record, "active", undefined, meta.opSeq);
     } catch (err) {
       await settleCanceledOrFailedSetup(record, scope, err, this.logger, (rec, state, error) =>
         this.transitionState(rec, state, error),
@@ -384,6 +382,7 @@ export class PluginEngine {
     if (record.scope !== scope) return Promise.resolve();
     if (record.activeFault) return record.activeFault;
     if (scope.getState() !== "active") return Promise.resolve();
+    record.activeNotificationDeadline?.tighten(Date.now());
     const faultPromise = this.enqueueOp(record, () =>
       executePluginFault(record, scope, error, this.stopDeps()),
     ).finally(() => {
@@ -442,7 +441,8 @@ export class PluginEngine {
     record: RegisteredPlugin,
     state: PluginLifecycleState,
     error?: string,
+    activeOpSeq?: number,
   ): Promise<void> {
-    return transitionPluginState(record, state, this.events, this.logger, error);
+    return transitionPluginState(record, state, this.events, this.logger, error, activeOpSeq);
   }
 }

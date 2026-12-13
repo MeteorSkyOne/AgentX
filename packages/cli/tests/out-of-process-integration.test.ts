@@ -2697,4 +2697,292 @@ for line in sys.stdin:
       rmSync(dir, { recursive: true, force: true });
     }
   }, 20_000);
+
+  test("R12 P1 & P2: active notification hangs do not block Python unexpected-exit fault, upstream fault cascade, or pre-queued reload", async () => {
+    const isNonZombieAlive = (pid: number): boolean => {
+      try {
+        return !readFileSync(`/proc/${pid}/stat`, "utf8").includes(") Z ");
+      } catch {
+        return false;
+      }
+    };
+
+    // 1. P1A: official example-python-hello unexpected exit during blocked active notification
+    {
+      const dir = mkdtempSync(join(tmpdir(), "agentx-r12-py-exit-"));
+      const kernel = createKernel({
+        dbPath: join(dir, "store.db"),
+        shutdownPluginTimeoutMs: 500,
+      });
+      const pluginsDir = join(dir, "plugins");
+      mkdirSync(pluginsDir, { recursive: true });
+      cpSync(EXAMPLE_PY_DIR, join(pluginsDir, "example-python-hello"), { recursive: true });
+      const loaded = await loadLocalDirectoryPlugins(pluginsDir);
+      expect(loaded.length).toBe(1);
+      for (const p of loaded) kernel.engine.register(p);
+
+      const activeEntered = Promise.withResolvers<void>();
+      const releaseActive = Promise.withResolvers<void>();
+      let blockActive = false;
+      kernel.engine.events.subscribe("plugin.state_changed", "r12-py-exit", async (ev) => {
+        const payload = ev as { pluginId?: string; state?: string };
+        if (
+          blockActive &&
+          payload.pluginId === "example-python-hello" &&
+          payload.state === "active"
+        ) {
+          activeEntered.resolve();
+          await releaseActive.promise;
+        }
+      });
+
+      try {
+        expect((await kernel.start()).failed).toEqual([]);
+        const baseUrl = kernel.listen(0, "127.0.0.1").url.toString().replace(/\/$/, "");
+        blockActive = true;
+        const reloading = kernel.engine.reloadPlugin("example-python-hello");
+        await activeEntered.promise;
+
+        const healthBefore = await fetch(`${baseUrl}/api/plugins/example-python-hello/health`);
+        expect(healthBefore.status).toBe(200);
+        const { pid } = (await healthBefore.json()) as { pid: number };
+        expect(pid).toBeGreaterThan(0);
+
+        process.kill(pid, "SIGTERM");
+        for (
+          let i = 0;
+          i < 40 && kernel.engine.getSnapshot("example-python-hello").state !== "failed";
+          i++
+        ) {
+          await Bun.sleep(15);
+        }
+
+        expect(kernel.engine.getSnapshot("example-python-hello").state).toBe("failed");
+        expect(kernel.engine.isAcceptingWork("example-python-hello")).toBe(false);
+        expect(kernel.mcp.get("py_echo")).toBeUndefined();
+        const healthAfter = await fetch(`${baseUrl}/api/plugins/example-python-hello/health`);
+        expect(healthAfter.status).toBe(404);
+
+        releaseActive.resolve();
+        await Promise.allSettled([reloading]);
+      } finally {
+        releaseActive.resolve();
+        await kernel.shutdown();
+        rmSync(dir, { recursive: true, force: true });
+      }
+    }
+
+    // 2. P1B: upstream fault during blocked active notification cascades required Python dependent
+    {
+      const py = `import json, os, sys
+def send(**m):
+    print(json.dumps({"jsonrpc": "2.0", **m}), flush=True)
+for line in sys.stdin:
+    msg = json.loads(line)
+    method = msg.get("method")
+    if method == "plugin/initialize":
+        with open("pids", "a") as f:
+            f.write(str(os.getpid()) + "\\n")
+        send(id=msg["id"], result={"protocolVersion": "2.0", "mcpTools": [{"name": "echo", "description": "echo", "inputJsonSchema": {}}]})
+    elif method == "mcp/callTool":
+        send(id=msg["id"], result="ok")
+    elif method == "plugin/drain":
+        send(id=msg["id"], result={})
+    elif method == "plugin/shutdown":
+        break
+`;
+      const dir = mkdtempSync(join(tmpdir(), "agentx-r12-fault-cascade-"));
+      const kernel = createKernel({
+        dbPath: join(dir, "store.db"),
+        shutdownPluginTimeoutMs: 500,
+      });
+      const activeEntered = Promise.withResolvers<void>();
+      const releaseActive = Promise.withResolvers<void>();
+      let faultSrc!: (err: string) => Promise<void>;
+
+      kernel.engine.register({
+        manifest: {
+          id: "src",
+          name: "Source",
+          version: "1.0.0",
+          engineVersion: "^2.0.0",
+          mode: "in-process",
+          provides: ["svc"],
+          inject: { required: [], optional: [] },
+          permissions: [],
+        },
+        setup(ctx) {
+          faultSrc = (err) => ctx.reportFault(err);
+          ctx.provide("svc", {});
+        },
+      });
+      kernel.engine.register(
+        createOutOfProcessPlugin(
+          {
+            id: "probe",
+            name: "Probe",
+            version: "1.0.0",
+            engineVersion: "^2.0.0",
+            mode: "out-of-process",
+            process: {
+              command: "python3",
+              args: ["-u", "-c", py],
+              startupTimeoutMs: 3_000,
+              requestTimeoutMs: 300,
+              gracefulKillTimeoutMs: 80,
+            },
+            provides: [],
+            inject: { required: ["svc", "mcp"], optional: [] },
+            permissions: ["mcp:register"],
+          },
+          { pluginDir: dir },
+        ),
+      );
+      kernel.engine.events.subscribe("plugin.state_changed", "r12-src-active", async (ev) => {
+        const payload = ev as { pluginId?: string; state?: string };
+        if (payload.pluginId === "src" && payload.state === "active") {
+          activeEntered.resolve();
+          await releaseActive.promise;
+        }
+      });
+
+      try {
+        const startSrc = kernel.engine.startPlugin("src");
+        await activeEntered.promise;
+        await kernel.engine.startPlugin("probe");
+        expect(await kernel.mcp.get("echo")?.execute({})).toBe("ok");
+
+        const t0 = Date.now();
+        const faulting = faultSrc("fatal");
+        const outcome = await Promise.race([
+          faulting.then(() => "done"),
+          Bun.sleep(350).then(() => "timeout"),
+        ]);
+        const elapsed = Date.now() - t0;
+        releaseActive.resolve();
+        await Promise.allSettled([startSrc, faulting]);
+
+        expect(outcome).toBe("done");
+        expect(elapsed).toBeLessThan(300);
+        expect(kernel.engine.getSnapshot("src").state).toBe("failed");
+        expect(kernel.engine.getSnapshot("probe").state).toBe("stopped");
+        expect(kernel.mcp.get("echo")).toBeUndefined();
+        const pids = readFileSync(join(dir, "pids"), "utf8")
+          .trim()
+          .split("\n")
+          .filter(Boolean)
+          .map(Number);
+        expect(pids.length).toBe(1);
+        expect(pids.filter((pid) => isNonZombieAlive(pid))).toEqual([]);
+      } finally {
+        releaseActive.resolve();
+        await kernel.shutdown();
+        rmSync(dir, { recursive: true, force: true });
+      }
+    }
+
+    // 3. P2: reloadPlugin queued during Python setup() unblocks gen-1 active notification
+    {
+      const gatedPy = `import json, os, sys, time
+def send(**m):
+    print(json.dumps({"jsonrpc": "2.0", **m}), flush=True)
+for line in sys.stdin:
+    msg = json.loads(line)
+    method = msg.get("method")
+    if method == "plugin/initialize":
+        with open("pids", "a") as f:
+            f.write(str(os.getpid()) + "\\n")
+        if not os.path.exists("first-done"):
+            while not os.path.exists("release"):
+                time.sleep(0.01)
+            with open("first-done", "w") as f:
+                f.write("1")
+        send(id=msg["id"], result={"protocolVersion": "2.0", "mcpTools": [{"name": "echo", "description": "echo", "inputJsonSchema": {}}]})
+    elif method == "mcp/callTool":
+        send(id=msg["id"], result="ok")
+    elif method == "plugin/drain":
+        send(id=msg["id"], result={})
+    elif method == "plugin/shutdown":
+        break
+`;
+      const dir = mkdtempSync(join(tmpdir(), "agentx-r12-prequeued-reload-"));
+      const kernel = createKernel({
+        dbPath: join(dir, "store.db"),
+        shutdownPluginTimeoutMs: 500,
+      });
+      const releaseActive = Promise.withResolvers<void>();
+      let activeCalls = 0;
+
+      kernel.engine.register(
+        createOutOfProcessPlugin(
+          {
+            id: "probe",
+            name: "Probe",
+            version: "1.0.0",
+            engineVersion: "^2.0.0",
+            mode: "out-of-process",
+            process: {
+              command: "python3",
+              args: ["-u", "-c", gatedPy],
+              startupTimeoutMs: 3_000,
+              requestTimeoutMs: 300,
+              gracefulKillTimeoutMs: 80,
+            },
+            provides: [],
+            inject: { required: ["mcp"], optional: [] },
+            permissions: ["mcp:register"],
+          },
+          { pluginDir: dir },
+        ),
+      );
+      kernel.engine.events.subscribe("plugin.state_changed", "r12-prequeued-py", async (ev) => {
+        const payload = ev as { pluginId?: string; state?: string };
+        if (payload.pluginId === "probe" && payload.state === "active") {
+          activeCalls++;
+          if (activeCalls === 1) {
+            await releaseActive.promise;
+          }
+        }
+      });
+
+      try {
+        const starting = kernel.start();
+        for (let i = 0; i < 200 && !existsSync(join(dir, "pids")); i++) {
+          await Bun.sleep(5);
+        }
+        expect(existsSync(join(dir, "pids"))).toBe(true);
+
+        const reload = kernel.engine.reloadPlugin("probe", undefined, { totalTimeoutMs: 180 });
+        writeFileSync(join(dir, "release"), "go");
+        const t0 = Date.now();
+        const outcome = await Promise.race([
+          reload.then(() => "done"),
+          Bun.sleep(450).then(() => "timeout"),
+        ]);
+        const elapsed = Date.now() - t0;
+        releaseActive.resolve();
+        await Promise.allSettled([starting, reload]);
+
+        expect(outcome).toBe("done");
+        expect(elapsed).toBeLessThan(400);
+        expect(kernel.engine.getSnapshot("probe").state).toBe("active");
+        expect(await kernel.mcp.get("echo")?.execute({})).toBe("ok");
+        const pids = readFileSync(join(dir, "pids"), "utf8")
+          .trim()
+          .split("\n")
+          .filter(Boolean)
+          .map(Number);
+        expect(pids.length).toBe(2);
+        const [firstPid, secondPid] = pids;
+        expect(firstPid).toBeDefined();
+        expect(secondPid).toBeDefined();
+        expect(firstPid !== undefined && isNonZombieAlive(firstPid)).toBe(false);
+        expect(secondPid !== undefined && isNonZombieAlive(secondPid)).toBe(true);
+      } finally {
+        releaseActive.resolve();
+        await kernel.shutdown();
+        rmSync(dir, { recursive: true, force: true });
+      }
+    }
+  }, 20_000);
 });

@@ -2479,4 +2479,166 @@ describe("PluginEngine lifecycle & topology", () => {
       expect(engine.getSnapshot("p").state).toBe("stopped");
     }
   });
+
+  test("R12 P1 & P2: unblocks active state_changed on runtime faults, re-entrant fault listeners, and pre-queued reloads while preserving generation isolation", async () => {
+    // 1. P1A: runtime fault during blocked active listener cascades dependent and ignores stale scope faults
+    {
+      const engine = new PluginEngine({ logger: silentLogger });
+      const activeEntered = Promise.withResolvers<void>();
+      const releaseActive = Promise.withResolvers<void>();
+      let faultV1: ((err: string) => Promise<void>) | undefined;
+      let depCleaned = false;
+
+      engine.register(
+        makePlugin({ id: "src", provides: ["svc"] }, (ctx) => {
+          if (!faultV1) faultV1 = (err) => ctx.reportFault(err);
+          ctx.provide("svc", {});
+        }),
+      );
+      engine.register(
+        makePlugin({ id: "dep", inject: { required: ["svc"], optional: [] } }, (ctx) => {
+          ctx.effect(() => () => {
+            depCleaned = true;
+          });
+        }),
+      );
+      engine.events.subscribe("plugin.state_changed", "r12-fault-hang", async (ev) => {
+        const payload = ev as { pluginId?: string; state?: string };
+        if (payload.pluginId === "src" && payload.state === "active") {
+          activeEntered.resolve();
+          await releaseActive.promise;
+        }
+      });
+
+      const starting = engine.startPlugin("src");
+      await activeEntered.promise;
+      await engine.startPlugin("dep");
+
+      const t0 = Date.now();
+      expect(faultV1).toBeDefined();
+      const faultPromise = faultV1 ? faultV1("fatal") : Promise.resolve();
+      const outcome = await Promise.race([
+        faultPromise.then(() => "done"),
+        Bun.sleep(250).then(() => "timeout"),
+      ]);
+      const elapsed = Date.now() - t0;
+      releaseActive.resolve();
+      await Promise.allSettled([starting, faultPromise]);
+
+      expect(outcome).toBe("done");
+      expect(elapsed).toBeLessThan(150);
+      expect(depCleaned).toBe(true);
+      expect(engine.getSnapshot("src").state).toBe("failed");
+      expect(engine.getSnapshot("dep").state).toBe("stopped");
+
+      // Stale v1 reportFault during v2's active notification must NOT abort v2's active listener.
+      const v2Entered = Promise.withResolvers<void>();
+      const releaseV2 = Promise.withResolvers<void>();
+      let v2ListenerCompleted = false;
+      engine.events.subscribe("plugin.state_changed", "r12-v2-check", async (ev) => {
+        const payload = ev as { pluginId?: string; state?: string };
+        if (payload.pluginId === "src" && payload.state === "active") {
+          v2Entered.resolve();
+          await releaseV2.promise;
+          v2ListenerCompleted = true;
+        }
+      });
+      const v2Start = engine.startPlugin("src");
+      await v2Entered.promise;
+      await (faultV1 ? faultV1("stale-fault") : Promise.resolve());
+      const earlyCheck = await Promise.race([
+        v2Start.then(() => "finished-early"),
+        Bun.sleep(40).then(() => "still-waiting"),
+      ]);
+      expect(earlyCheck).toBe("still-waiting");
+      releaseV2.resolve();
+      await v2Start;
+      expect(v2ListenerCompleted).toBe(true);
+      expect(engine.getSnapshot("src").state).toBe("active");
+      await engine.shutdownAll({ force: true });
+    }
+
+    // 2. P1B: active listener directly awaiting ctx.reportFault() must not self-deadlock
+    {
+      const engine = new PluginEngine({ logger: silentLogger });
+      let reportFault!: (err: string) => Promise<void>;
+      const listenerSettled = Promise.withResolvers<void>();
+      engine.register(
+        makePlugin({ id: "p" }, (ctx) => {
+          reportFault = (err) => ctx.reportFault(err);
+        }),
+      );
+      engine.events.subscribe("plugin.state_changed", "r12-reentrant-fault", async (ev) => {
+        const payload = ev as { pluginId?: string; state?: string };
+        if (payload.pluginId === "p" && payload.state === "active") {
+          await reportFault("listener-fault");
+          listenerSettled.resolve();
+        }
+      });
+
+      const outcome = await Promise.race([
+        Promise.all([engine.startPlugin("p"), listenerSettled.promise]).then(() => "done"),
+        Bun.sleep(250).then(() => "timeout"),
+      ]);
+      expect(outcome).toBe("done");
+      expect(engine.getSnapshot("p").state).toBe("failed");
+      await engine.shutdownAll({ force: true });
+    }
+
+    // 3. P2: reloadPlugin queued during setup() unblocks gen-1 active listener (including cyclic await)
+    //    without aborting gen-2's own active listener
+    {
+      const engine = new PluginEngine({ logger: silentLogger });
+      const setupEntered = Promise.withResolvers<void>();
+      const releaseSetup = Promise.withResolvers<void>();
+      const v2ActiveEntered = Promise.withResolvers<void>();
+      const releaseV2Active = Promise.withResolvers<void>();
+      let starts = 0;
+      let activeCount = 0;
+      let v2ActiveCompleted = false;
+      let queuedReload!: Promise<void>;
+
+      engine.register(
+        makePlugin({ id: "p" }, async () => {
+          if (++starts === 1) {
+            setupEntered.resolve();
+            await releaseSetup.promise;
+          }
+        }),
+      );
+      engine.events.subscribe("plugin.state_changed", "r12-prequeued-reload", async (ev) => {
+        const payload = ev as { pluginId?: string; state?: string };
+        if (payload.pluginId !== "p" || payload.state !== "active") return;
+        activeCount++;
+        if (activeCount === 1) {
+          // Deterministic cycle if gen-1 active notification doesn't unblock for queued reload
+          await queuedReload;
+        } else {
+          v2ActiveEntered.resolve();
+          await releaseV2Active.promise;
+          v2ActiveCompleted = true;
+        }
+      });
+
+      const firstStart = engine.startPlugin("p");
+      await setupEntered.promise;
+      queuedReload = engine.reloadPlugin("p", undefined, { totalTimeoutMs: 180 });
+      releaseSetup.resolve();
+
+      await v2ActiveEntered.promise;
+      // Gen-2 active listener must NOT be aborted by gen-1's reload
+      const v2Premature = await Promise.race([
+        queuedReload.then(() => "aborted-early"),
+        Bun.sleep(40).then(() => "waiting-normally"),
+      ]);
+      expect(v2Premature).toBe("waiting-normally");
+      releaseV2Active.resolve();
+
+      await Promise.all([firstStart, queuedReload]);
+      expect(starts).toBe(2);
+      expect(v2ActiveCompleted).toBe(true);
+      expect(engine.getSnapshot("p").state).toBe("active");
+      await engine.shutdownAll({ force: true });
+    }
+  });
 });

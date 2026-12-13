@@ -58,6 +58,8 @@ export interface RegisteredPlugin {
   activeFaultTail?: Promise<void>;
   /** Monotonic per-plugin operation sequence number for matching queued stops to earlier starts. */
   opSeq: number;
+  /** Most recent reloadPlugin() opSeq so pre-queued reloads unblock gen-1 active notifications. */
+  latestReloadSeq?: number;
   /** Non-guarded stops currently queued in opQueue, ordered by opSeq. */
   queuedStops: Array<{ opSeq: number; entry: ActiveStopEntry }>;
   /** Head cursor for O(1) amortized FIFO consumption of queuedStops. */
@@ -225,11 +227,13 @@ export async function transitionPluginState(
   events: EventBus,
   logger: Logger,
   error?: string,
+  activeOpSeq?: number,
 ): Promise<void> {
   record.scope.setState(state, error);
   let activeDeadline: DeadlineTracker | undefined;
   if (state === "active") {
-    activeDeadline = new DeadlineTracker();
+    const pendingReload = (record.latestReloadSeq ?? 0) > (activeOpSeq ?? 0);
+    activeDeadline = new DeadlineTracker(pendingReload ? Date.now() : undefined);
     record.activeNotificationDeadline = activeDeadline;
   }
   const baseTimeoutMs =

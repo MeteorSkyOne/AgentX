@@ -1,10 +1,28 @@
 import type { PluginLifecycleState } from "@agentx/protocol";
 import {
   type ActiveStopEntry,
+  type CascadeStopGuard,
+  createStopEntry,
   type RegisteredPlugin,
   resolveDeadlineAt,
   resolveMinDeadline,
 } from "./engine-helpers.ts";
+import type { PluginScope } from "./scope.ts";
+import type { StopPluginOptions } from "./types.ts";
+
+export function resolveReloadStopOptions(
+  stopOptions: StopPluginOptions | undefined,
+  stopDeadlineAt: number | undefined,
+  activeShutdowns: number,
+  activeShutdownDeadlineAt: number | undefined,
+): StopPluginOptions {
+  const reloadStopOpts: StopPluginOptions = stopOptions ? { ...stopOptions } : {};
+  if (activeShutdowns > 0) {
+    const effectiveDeadlineAt = resolveMinDeadline(stopDeadlineAt, activeShutdownDeadlineAt);
+    if (effectiveDeadlineAt !== undefined) reloadStopOpts.deadlineAt = effectiveDeadlineAt;
+  }
+  return reloadStopOpts;
+}
 
 export function registerQueuedStop(record: RegisteredPlugin, entry: ActiveStopEntry): void {
   const stopSeq = ++record.opSeq;
@@ -59,6 +77,37 @@ export function enqueuePluginOp<T>(record: RegisteredPlugin, fn: () => Promise<T
   );
   record.opQueue = tail;
   return result;
+}
+
+export function enqueueStopOperation(
+  record: RegisteredPlugin,
+  params: {
+    stopOptions: StopPluginOptions;
+    strength: { cascade: boolean; force: boolean };
+    predecessor?: ActiveStopEntry;
+    unwindingScope?: PluginScope;
+    cascadeGuard?: CascadeStopGuard;
+    runStop: (entry: ActiveStopEntry) => Promise<void>;
+    onFinish: (entry: ActiveStopEntry) => void;
+  },
+): { promise: Promise<void>; entry: ActiveStopEntry } {
+  const entry = createStopEntry(
+    params.stopOptions,
+    params.strength,
+    params.predecessor,
+    params.unwindingScope,
+    params.cascadeGuard,
+  );
+  const stopPromise = enqueuePluginOp(record, () => params.runStop(entry)).finally(() => {
+    params.onFinish(entry);
+  });
+  entry.promise = stopPromise;
+  entry.queueTail = record.opQueue;
+  if (!params.cascadeGuard) {
+    record.tailStop = entry;
+    registerQueuedStop(record, entry);
+  }
+  return { promise: stopPromise, entry };
 }
 
 export function resolveStopEntryDeadline(entry: ActiveStopEntry): number | undefined {
