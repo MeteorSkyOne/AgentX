@@ -1067,34 +1067,35 @@ while (true) {
     }
   });
 
-  test("R3 P2 #2: strictly validates initialize capabilities.tools schema and rejects invalid capability shapes", async () => {
-    // Valid capability shapes
+  test("R3/R4 P2 #2: strictly validates required InitializeResult fields (protocolVersion, capabilities, serverInfo) and reaps invalid children before notifications/initialized", async () => {
+    const validServerInfo = { name: "test-srv", version: "1.0.0" };
+
+    // Valid InitializeResult shapes
     expect(
       validateDownstreamInitializeResult({
         protocolVersion: "2025-11-25",
         capabilities: { tools: {} },
+        serverInfo: validServerInfo,
       }),
     ).toEqual({ protocolVersion: "2025-11-25", supportsTools: true });
     expect(
       validateDownstreamInitializeResult({
         protocolVersion: "2025-06-18",
         capabilities: { tools: { listChanged: true } },
+        serverInfo: validServerInfo,
       }),
     ).toEqual({ protocolVersion: "2025-06-18", supportsTools: true });
     expect(
       validateDownstreamInitializeResult({
         protocolVersion: "2025-06-18",
         capabilities: {},
-      }),
-    ).toEqual({ protocolVersion: "2025-06-18", supportsTools: false });
-    expect(
-      validateDownstreamInitializeResult({
-        protocolVersion: "2025-06-18",
+        serverInfo: validServerInfo,
       }),
     ).toEqual({ protocolVersion: "2025-06-18", supportsTools: false });
 
-    // Invalid capability shapes MUST throw
+    // Missing or invalid capabilities MUST throw
     for (const badCapabilities of [
+      undefined,
       "invalid",
       [],
       null,
@@ -1108,20 +1109,50 @@ while (true) {
       expect(() =>
         validateDownstreamInitializeResult({
           protocolVersion: "2025-11-25",
-          capabilities: badCapabilities,
+          ...(badCapabilities === undefined ? {} : { capabilities: badCapabilities }),
+          serverInfo: validServerInfo,
         }),
       ).toThrow(/Invalid downstream MCP capabilities/);
     }
 
-    // End-to-end downstream spawn returning capabilities.tools = "false" -> error status, 0 tools, child reaped
-    const scriptDir = makeTempDir("agentx-mcp-r3-cap-");
-    const pidFile = join(scriptDir, "bad-cap.pid");
-    const badCapScript = join(scriptDir, "bad-cap.ts");
+    // Missing or invalid serverInfo MUST throw
+    for (const badServerInfo of [
+      undefined,
+      null,
+      [],
+      "srv",
+      {},
+      { name: "srv" },
+      { version: "1.0.0" },
+      { name: "", version: "1.0.0" },
+      { name: "   ", version: "1.0.0" },
+      { name: "srv", version: "" },
+      { name: "srv", version: "   " },
+      { name: 123, version: "1.0.0" },
+      { name: "srv", version: 123 },
+    ]) {
+      expect(() =>
+        validateDownstreamInitializeResult({
+          protocolVersion: "2025-11-25",
+          capabilities: { tools: {} },
+          ...(badServerInfo === undefined ? {} : { serverInfo: badServerInfo }),
+        }),
+      ).toThrow(/Invalid downstream MCP serverInfo/);
+    }
+
+    // End-to-end downstream spawns with invalid InitializeResult shapes:
+    // capabilities.tools="false", missing capabilities, and missing serverInfo ->
+    // ALL MUST fail with status="error", 0 tools, ZERO notifications/initialized sent, and child reaped!
+    const scriptDir = makeTempDir("agentx-mcp-r4-init-");
+    const pidFile = join(scriptDir, "bad-init.pid");
+    const initializedFlag = join(scriptDir, "initialized.flag");
+    const badInitScript = join(scriptDir, "bad-init.ts");
     writeFileSync(
-      badCapScript,
+      badInitScript,
       `
 import { writeFileSync } from "node:fs";
 writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));
+const mode = process.argv[2] ?? "bad-tools";
 const decoder = new TextDecoder();
 let buf = "";
 const reader = Bun.stdin.stream().getReader();
@@ -1137,8 +1168,16 @@ while (true) {
     nl = buf.indexOf("\\n");
     if (!line) continue;
     const msg = JSON.parse(line);
-    if (msg.method === "initialize") {
-      write({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: "2025-11-25", capabilities: { tools: "false" }, serverInfo: { name: "bad-cap", version: "1.0.0" } } });
+    if (msg.method === "notifications/initialized") {
+      writeFileSync(${JSON.stringify(initializedFlag)}, "SENT");
+    } else if (msg.method === "initialize") {
+      if (mode === "missing-cap") {
+        write({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: "2025-11-25", serverInfo: { name: "no-cap", version: "1.0.0" } } });
+      } else if (mode === "missing-info") {
+        write({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: "2025-11-25", capabilities: { tools: {} } } });
+      } else {
+        write({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: "2025-11-25", capabilities: { tools: "false" }, serverInfo: { name: "bad-cap", version: "1.0.0" } } });
+      }
     } else if (msg.method === "tools/list") {
       write({ jsonrpc: "2.0", id: msg.id, result: { tools: [{ name: "echo1", description: "Should not be discovered", inputSchema: { type: "object" } }] } });
     }
@@ -1149,37 +1188,51 @@ while (true) {
 
     const h = createDownstreamHarness(true);
     await h.host.start();
-    let badPid = 0;
+    const spawnedPids: number[] = [];
     try {
-      const res = await h.app.request("/api/plugins/mcp-bridge/projects/prj_a1/servers", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          name: "BadCap",
-          slug: "badcap",
-          command: process.execPath,
-          args: [badCapScript],
-          timeoutMs: 2_000,
-        }),
-      });
-      expect(res.status).toBe(201);
-      const { server } = (await res.json()) as { server: DownstreamServerPublicView };
-      expect(server.status).toBe("error");
-      expect(server.toolCount).toBe(0);
-      expect(server.lastError ?? "").toContain("capabilities.tools");
-      if (existsSync(pidFile)) {
-        badPid = Number(readFileSync(pidFile, "utf8").trim());
-        for (let i = 0; i < 30 && isPidAlive(badPid); i++) {
-          await Bun.sleep(20);
+      const cases = [
+        { mode: "bad-tools", slug: "badtools", errMatch: "capabilities.tools" },
+        { mode: "missing-cap", slug: "nocap", errMatch: "capabilities" },
+        { mode: "missing-info", slug: "noinfo", errMatch: "serverInfo" },
+      ] as const;
+
+      for (const c of cases) {
+        if (existsSync(pidFile)) rmSync(pidFile);
+        if (existsSync(initializedFlag)) rmSync(initializedFlag);
+        const res = await h.app.request("/api/plugins/mcp-bridge/projects/prj_a1/servers", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            name: `Bad ${c.mode}`,
+            slug: c.slug,
+            command: process.execPath,
+            args: [badInitScript, c.mode],
+            timeoutMs: 2_000,
+          }),
+        });
+        expect(res.status).toBe(201);
+        const { server } = (await res.json()) as { server: DownstreamServerPublicView };
+        expect(server.status).toBe("error");
+        expect(server.toolCount).toBe(0);
+        expect(server.lastError ?? "").toContain(c.errMatch);
+        expect(existsSync(initializedFlag)).toBe(false);
+        if (existsSync(pidFile)) {
+          const badPid = Number(readFileSync(pidFile, "utf8").trim());
+          spawnedPids.push(badPid);
+          for (let i = 0; i < 30 && isPidAlive(badPid); i++) {
+            await Bun.sleep(20);
+          }
+          expect(isPidAlive(badPid)).toBe(false);
         }
-        expect(isPidAlive(badPid)).toBe(false);
       }
     } finally {
-      if (badPid > 0 && isPidAlive(badPid)) {
-        try {
-          process.kill(badPid, "SIGKILL");
-        } catch {
-          // ignore
+      for (const badPid of spawnedPids) {
+        if (badPid > 0 && isPidAlive(badPid)) {
+          try {
+            process.kill(badPid, "SIGKILL");
+          } catch {
+            // ignore
+          }
         }
       }
       await h.host.close();

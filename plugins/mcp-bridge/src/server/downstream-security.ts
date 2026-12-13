@@ -217,8 +217,14 @@ export function validateDownstreamInitializeResult(raw: unknown): {
   ) {
     throw new Error(`Unsupported downstream MCP protocol version: ${protocolVersion || "missing"}`);
   }
-  if (raw.capabilities === undefined) {
-    return { protocolVersion, supportsTools: false };
+  if (!isPlainObject(raw.serverInfo)) {
+    throw new Error("Invalid downstream MCP serverInfo: must be an object");
+  }
+  if (typeof raw.serverInfo.name !== "string" || !raw.serverInfo.name.trim()) {
+    throw new Error("Invalid downstream MCP serverInfo.name: must be a non-empty string");
+  }
+  if (typeof raw.serverInfo.version !== "string" || !raw.serverInfo.version.trim()) {
+    throw new Error("Invalid downstream MCP serverInfo.version: must be a non-empty string");
   }
   if (!isPlainObject(raw.capabilities)) {
     throw new Error("Invalid downstream MCP capabilities: must be an object");
