@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import exampleNotesPlugin from "@agentx/plugin-example-notes";
 import metricsPlugin from "@agentx/plugin-metrics";
+import notificationsPlugin from "@agentx/plugin-notifications";
 import roadmapPlugin from "@agentx/plugin-roadmap";
 import agyRuntimePlugin from "@agentx/plugin-runtime-agy";
 import claudeRuntimePlugin from "@agentx/plugin-runtime-claude";
@@ -25,6 +26,7 @@ export function getBuiltinPlugins(): PluginDefinition<unknown>[] {
     roadmapPlugin as PluginDefinition<unknown>,
     scheduledTasksPlugin as PluginDefinition<unknown>,
     metricsPlugin as PluginDefinition<unknown>,
+    notificationsPlugin as PluginDefinition<unknown>,
     workspaceFilesPlugin as PluginDefinition<unknown>,
     terminalPlugin as PluginDefinition<unknown>,
   ];

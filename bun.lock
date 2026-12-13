@@ -17,6 +17,7 @@
         "@agentx/kernel": "workspace:*",
         "@agentx/plugin-example-notes": "workspace:*",
         "@agentx/plugin-metrics": "workspace:*",
+        "@agentx/plugin-notifications": "workspace:*",
         "@agentx/plugin-roadmap": "workspace:*",
         "@agentx/plugin-runtime-agy": "workspace:*",
         "@agentx/plugin-runtime-claude": "workspace:*",
@@ -115,6 +116,23 @@
     },
     "plugins/metrics": {
       "name": "@agentx/plugin-metrics",
+      "version": "2.0.0",
+      "dependencies": {
+        "@agentx/plugin-sdk": "workspace:*",
+        "@agentx/protocol": "workspace:*",
+        "hono": "^4.7.10",
+        "zod": "^3.24.4",
+      },
+      "devDependencies": {
+        "@types/react": "^19.1.0",
+        "react": "^19.1.0",
+      },
+      "peerDependencies": {
+        "react": "^19.1.0",
+      },
+    },
+    "plugins/notifications": {
+      "name": "@agentx/plugin-notifications",
       "version": "2.0.0",
       "dependencies": {
         "@agentx/plugin-sdk": "workspace:*",
@@ -252,6 +270,8 @@
     "@agentx/plugin-example-notes": ["@agentx/plugin-example-notes@workspace:plugins/example-notes"],
 
     "@agentx/plugin-metrics": ["@agentx/plugin-metrics@workspace:plugins/metrics"],
+
+    "@agentx/plugin-notifications": ["@agentx/plugin-notifications@workspace:plugins/notifications"],
 
     "@agentx/plugin-roadmap": ["@agentx/plugin-roadmap@workspace:plugins/roadmap"],
 

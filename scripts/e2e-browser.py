@@ -9,6 +9,9 @@ Verifies:
   5. 105-message history + "Load earlier messages" + new message with zero pagination gap (P1 #9).
 """
 
+import hashlib
+import hmac
+import http.server
 import json
 import os
 import re
@@ -1657,6 +1660,135 @@ def main() -> None:
             page.get_by_test_id("metrics-table").wait_for(timeout=5000)
             assert "Fake" in page.get_by_test_id("metrics-view").inner_text()
             print("[e2e] M3 Batch 3 PASSED: Metrics plugin project/channel scopes, By Agent & All Runs modes, provider filter, stale-fetch race guard, and reload persistence")
+
+            # ================================================================
+            # M3 Batch 4: Notifications plugin (Inbox, Read Persistence, Signed Webhook, Unread Filter)
+            # ================================================================
+            webhook_hits: list[dict] = []
+
+            class WebhookHandler(http.server.BaseHTTPRequestHandler):
+                def do_POST(self):
+                    length = int(self.headers.get("Content-Length", "0"))
+                    raw_body = self.rfile.read(length).decode("utf-8")
+                    webhook_hits.append(
+                        {
+                            "path": self.path,
+                            "event": self.headers.get("X-AgentX-Event", ""),
+                            "timestamp": self.headers.get("X-AgentX-Timestamp", ""),
+                            "signature": self.headers.get("X-AgentX-Signature", ""),
+                            "body": raw_body,
+                        }
+                    )
+                    self.send_response(204)
+                    self.end_headers()
+
+                def log_message(self, format, *args):
+                    pass
+
+            webhook_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), WebhookHandler)
+            webhook_port = webhook_srv.server_address[1]
+            webhook_thread = threading.Thread(target=webhook_srv.serve_forever, daemon=True)
+            webhook_thread.start()
+
+            try:
+                page.get_by_role("button", name="Notifications", exact=True).wait_for(timeout=5000)
+                page.get_by_role("button", name="Notifications", exact=True).click()
+                page.get_by_test_id("notifications-view").wait_for(timeout=5000)
+                page.wait_for_function(
+                    "() => { const el = document.querySelector('[data-testid=\"notifications-unread-count\"]'); return el && /Unread:\\s*[1-9]/.test(el.textContent || ''); }",
+                    timeout=5000,
+                )
+                initial_unread_text = page.get_by_test_id("notifications-unread-count").inner_text()
+                initial_unread = int(initial_unread_text.split(":")[1].strip())
+                assert initial_unread >= 1, f"Expected unread notifications >= 1, got {initial_unread}"
+
+                # Create webhook channel and test HMAC-signed delivery
+                page.get_by_test_id("notifications-tab-channels").click()
+                page.get_by_test_id("notifications-channel-form").wait_for(timeout=5000)
+                page.get_by_label("Webhook name").fill("E2E Hook")
+                page.get_by_label("Webhook URL").fill(
+                    f"http://127.0.0.1:{webhook_port}/e2e/${{title}}/${{body}}"
+                )
+                page.get_by_label("Webhook secret").fill("e2e-hmac-secret")
+                page.get_by_role("button", name="Create Channel", exact=True).click()
+                page.get_by_text("E2E Hook (Enabled)").wait_for(timeout=5000)
+                assert "Secret: Configured" in page.get_by_test_id("notifications-channels-panel").inner_text()
+                assert "e2e-hmac-secret" not in page.get_by_test_id("notifications-channels-panel").inner_text()
+
+                page.get_by_role("button", name="Test", exact=True).click()
+                page.get_by_text("Test webhook delivered (HTTP 204)").wait_for(timeout=5000)
+                assert len(webhook_hits) == 1
+                expected_sig = "sha256=" + hmac.new(
+                    b"e2e-hmac-secret",
+                    f"{webhook_hits[0]['timestamp']}.{webhook_hits[0]['body']}".encode("utf-8"),
+                    hashlib.sha256,
+                ).hexdigest()
+                assert webhook_hits[0]["signature"] == expected_sig
+                assert webhook_hits[0]["event"] == "agent.message.created"
+
+                # Mark single notification read and verify persistence across reload
+                page.get_by_test_id("notifications-tab-inbox").click()
+                page.get_by_role("button", name="Mark read", exact=True).first.click()
+                page.wait_for_function(
+                    f"() => (document.querySelector('[data-testid=\"notifications-unread-count\"]')?.textContent || '').includes('Unread: {initial_unread - 1}')",
+                    timeout=5000,
+                )
+
+                page.reload()
+                page.get_by_role("button", name="Notifications", exact=True).wait_for(timeout=5000)
+                page.get_by_role("button", name="Notifications", exact=True).click()
+                page.wait_for_function(
+                    f"() => (document.querySelector('[data-testid=\"notifications-unread-count\"]')?.textContent || '').includes('Unread: {initial_unread - 1}')",
+                    timeout=5000,
+                )
+
+                # Mark all read + verify Unread only filter
+                if initial_unread - 1 > 0:
+                    page.get_by_test_id("notifications-mark-all-read").click()
+                    page.wait_for_function(
+                        "() => (document.querySelector('[data-testid=\"notifications-unread-count\"]')?.textContent || '').includes('Unread: 0')",
+                        timeout=5000,
+                    )
+                page.get_by_label("Unread only").check()
+                page.get_by_text("No unread notifications.").wait_for(timeout=5000)
+                page.get_by_label("Unread only").uncheck()
+                page.get_by_role("button", name="Mark unread", exact=True).first.wait_for(timeout=5000)
+
+                # Send a live chat message in # dual-agents and verify both live webhook and Unread: 1
+                page.get_by_role("button", name="# dual-agents").click()
+                notif_composer = page.get_by_placeholder("Message or /command...")
+                notif_composer.wait_for(timeout=5000)
+                notif_composer.fill("@bot1 Notify E2E live ping")
+                page.get_by_role("button", name="Send", exact=True).click()
+                page.get_by_text("Fake reply: @bot1 Notify E2E live ping").wait_for(timeout=8000)
+
+                deadline = time.time() + 5.0
+                while len(webhook_hits) < 2 and time.time() < deadline:
+                    time.sleep(0.05)
+                assert len(webhook_hits) == 2, f"Expected 2 webhook hits, got {len(webhook_hits)}"
+                live_hit = webhook_hits[1]
+                expected_live_sig = "sha256=" + hmac.new(
+                    b"e2e-hmac-secret",
+                    f"{live_hit['timestamp']}.{live_hit['body']}".encode("utf-8"),
+                    hashlib.sha256,
+                ).hexdigest()
+                assert live_hit["signature"] == expected_live_sig
+
+                page.get_by_role("button", name="Notifications", exact=True).click()
+                page.wait_for_function(
+                    "() => (document.querySelector('[data-testid=\"notifications-unread-count\"]')?.textContent || '').includes('Unread: 1')",
+                    timeout=5000,
+                )
+
+                # Verify delivery history rendered & clean up webhook channel
+                page.get_by_test_id("notifications-tab-channels").click()
+                page.get_by_text("delivered (204)").wait_for(timeout=5000)
+                page.get_by_role("button", name="Delete", exact=True).click()
+                page.get_by_text("No webhook channels configured.").wait_for(timeout=5000)
+                print("[e2e] M3 Batch 4 PASSED: Notifications plugin inbox, per-user read persistence across reload, HMAC-signed webhook test & live delivery, unread filter, and channel cleanup")
+            finally:
+                webhook_srv.shutdown()
+                webhook_srv.server_close()
 
             browser.close()
 

@@ -1,5 +1,6 @@
 import { registerExampleNotesWebPlugin } from "@agentx/plugin-example-notes/web";
 import { registerMetricsWebPlugin } from "@agentx/plugin-metrics/web";
+import { registerNotificationsWebPlugin } from "@agentx/plugin-notifications/web";
 import { registerRoadmapWebPlugin } from "@agentx/plugin-roadmap/web";
 import { registerScheduledTasksWebPlugin } from "@agentx/plugin-scheduled-tasks/web";
 import { registerTerminalWebPlugin } from "@agentx/plugin-terminal/web";
@@ -12,6 +13,7 @@ if (el) {
     registerRoadmapWebPlugin,
     registerScheduledTasksWebPlugin,
     registerMetricsWebPlugin,
+    registerNotificationsWebPlugin,
     registerWorkspaceFilesWebPlugin,
     registerTerminalWebPlugin,
     registerExampleNotesWebPlugin,

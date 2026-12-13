@@ -13,6 +13,7 @@
     "@agentx/kernel": "workspace:*",
     "@agentx/plugin-example-notes": "workspace:*",
     "@agentx/plugin-metrics": "workspace:*",
+    "@agentx/plugin-notifications": "workspace:*",
     "@agentx/plugin-roadmap": "workspace:*",
     "@agentx/plugin-runtime-agy": "workspace:*",
     "@agentx/plugin-runtime-claude": "workspace:*",
