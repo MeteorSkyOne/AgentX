@@ -39,6 +39,17 @@ export type PluginSource = z.infer<typeof PluginSourceSchema>;
 export const PluginModeSchema = z.enum(["in-process", "out-of-process"]);
 export type PluginMode = z.infer<typeof PluginModeSchema>;
 
+export const OutOfProcessConfigSchema = z.object({
+  command: z.string().min(1),
+  args: z.array(z.string()).default([]),
+  env: z.record(z.string()).optional(),
+  cwd: z.string().optional(),
+  startupTimeoutMs: z.number().int().min(100).max(60_000).optional(),
+  requestTimeoutMs: z.number().int().min(100).max(300_000).optional(),
+  gracefulKillTimeoutMs: z.number().int().min(50).max(10_000).optional(),
+});
+export type OutOfProcessConfig = z.infer<typeof OutOfProcessConfigSchema>;
+
 export const PluginConfigScopeTypeSchema = z.enum(["global", "org", "project", "channel"]);
 export type PluginConfigScopeType = z.infer<typeof PluginConfigScopeTypeSchema>;
 
@@ -61,39 +72,50 @@ export const UiSlotIdSchema = z.enum([
 ]);
 export type UiSlotId = z.infer<typeof UiSlotIdSchema>;
 
-export const PluginManifestSchema = z.object({
-  id: z
-    .string()
-    .regex(/^(@[a-z0-9-]+\/)?[a-z0-9-]+$/, "Plugin ID must be lowercase kebab-case or scoped"),
-  name: z.string().min(1),
-  version: z.string().min(1),
-  description: z.string().optional(),
-  engineVersion: z.string().default("^2.0.0"),
-  mode: PluginModeSchema.default("in-process"),
-  inject: z
-    .object({
-      required: z.array(z.string()).default([]),
-      optional: z.array(z.string()).default([]),
-    })
-    .default({}),
-  provides: z.array(z.string()).default([]),
-  permissions: z.array(PermissionSchema).default([]),
-  entry: z
-    .object({
-      server: z.string().optional(),
-      web: z.string().optional(),
-    })
-    .optional(),
-  configJsonSchema: z.record(z.unknown()).optional(),
-  contributes: z
-    .object({
-      commands: z.array(z.string()).optional(),
-      runtimes: z.array(z.string()).optional(),
-      uiSlots: z.array(UiSlotIdSchema).optional(),
-      mcpTools: z.array(z.string()).optional(),
-    })
-    .optional(),
-});
+export const PluginManifestSchema = z
+  .object({
+    id: z
+      .string()
+      .regex(/^(@[a-z0-9-]+\/)?[a-z0-9-]+$/, "Plugin ID must be lowercase kebab-case or scoped"),
+    name: z.string().min(1),
+    version: z.string().min(1),
+    description: z.string().optional(),
+    engineVersion: z.string().default("^2.0.0"),
+    mode: PluginModeSchema.default("in-process"),
+    inject: z
+      .object({
+        required: z.array(z.string()).default([]),
+        optional: z.array(z.string()).default([]),
+      })
+      .default({}),
+    provides: z.array(z.string()).default([]),
+    permissions: z.array(PermissionSchema).default([]),
+    entry: z
+      .object({
+        server: z.string().optional(),
+        web: z.string().optional(),
+      })
+      .optional(),
+    process: OutOfProcessConfigSchema.optional(),
+    configJsonSchema: z.record(z.unknown()).optional(),
+    contributes: z
+      .object({
+        commands: z.array(z.string()).optional(),
+        runtimes: z.array(z.string()).optional(),
+        uiSlots: z.array(UiSlotIdSchema).optional(),
+        mcpTools: z.array(z.string()).optional(),
+      })
+      .optional(),
+  })
+  .superRefine((val, ctx) => {
+    if (val.mode === "out-of-process" && !val.process) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["process"],
+        message: 'Out-of-process plugins must declare "process" configuration (command, args)',
+      });
+    }
+  });
 export type PluginManifest = z.infer<typeof PluginManifestSchema>;
 
 export const SlashCommandDescriptorSchema = z.object({

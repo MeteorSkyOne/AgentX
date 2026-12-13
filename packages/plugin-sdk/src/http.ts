@@ -2,15 +2,17 @@ import type { Disposer } from "@agentx/core";
 import type { Context, MiddlewareHandler } from "hono";
 import { Hono } from "hono";
 
+export type PluginPublicRoutePredicate = boolean | ((subPath: string, method: string) => boolean);
+
 export interface MountedPluginRoute {
   pluginId: string;
   app: Hono;
-  isPublic: boolean;
+  isPublic: PluginPublicRoutePredicate;
 }
 
 export interface PluginRouteMountOptions {
-  /** If true, requests bypass the host auth middleware (for external webhooks). */
-  isPublic?: boolean;
+  /** If true (or returns true for a subpath+method), requests bypass the host auth middleware. */
+  isPublic?: PluginPublicRoutePredicate;
 }
 
 export interface PluginRouterRegistryOptions {
@@ -85,7 +87,11 @@ export class PluginRouterRegistry {
         return c.json({ error: "plugin_draining", plugin: parsed.pluginKey }, 503);
       }
 
-      if (!entry.isPublic && authMiddleware) {
+      const routeIsPublic =
+        typeof entry.isPublic === "function"
+          ? entry.isPublic(parsed.subPath, c.req.method)
+          : entry.isPublic;
+      if (!routeIsPublic && authMiddleware) {
         let passed = false;
         // Pass an isolated local `next` so authMiddleware NEVER falls through to outer routes.
         const authResult = await authMiddleware(c, async () => {
