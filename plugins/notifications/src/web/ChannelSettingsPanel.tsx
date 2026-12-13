@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import type {
   NotificationChannel,
   NotificationDelivery,
@@ -38,6 +38,7 @@ export function ChannelSettingsPanel({
   const [notifyMessages, setNotifyMessages] = useState(true);
   const [notifyInput, setNotifyInput] = useState(true);
   const [browserPerm, setBrowserPerm] = useState(() => browserNotificationPermission());
+  const draftRevisionRef = useRef(0);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -46,6 +47,7 @@ export function ChannelSettingsPanel({
     if (notifyInput) events.push("agent.input.request");
     if (events.length === 0) return;
 
+    const submittedRevision = draftRevisionRef.current;
     const ok = await onCreateChannel({
       name: name.trim(),
       url: url.trim(),
@@ -53,7 +55,7 @@ export function ChannelSettingsPanel({
       enabled,
       events,
     });
-    if (ok) {
+    if (ok && draftRevisionRef.current === submittedRevision) {
       setName("");
       setUrl("");
       setSecret("");
@@ -109,7 +111,10 @@ export function ChannelSettingsPanel({
             placeholder="Channel name (e.g. Ops Webhook)"
             aria-label="Webhook name"
             value={name}
-            onChange={(e) => setName(e.target.value)}
+            onChange={(e) => {
+              draftRevisionRef.current += 1;
+              setName(e.target.value);
+            }}
             required
           />
           <input
@@ -117,7 +122,10 @@ export function ChannelSettingsPanel({
             placeholder="Webhook URL (supports ${title} and ${body})"
             aria-label="Webhook URL"
             value={url}
-            onChange={(e) => setUrl(e.target.value)}
+            onChange={(e) => {
+              draftRevisionRef.current += 1;
+              setUrl(e.target.value);
+            }}
             required={enabled}
           />
           <input
@@ -125,7 +133,10 @@ export function ChannelSettingsPanel({
             placeholder="Optional HMAC signing secret"
             aria-label="Webhook secret"
             value={secret}
-            onChange={(e) => setSecret(e.target.value)}
+            onChange={(e) => {
+              draftRevisionRef.current += 1;
+              setSecret(e.target.value);
+            }}
           />
         </div>
 
@@ -134,7 +145,10 @@ export function ChannelSettingsPanel({
             <input
               type="checkbox"
               checked={enabled}
-              onChange={(e) => setEnabled(e.target.checked)}
+              onChange={(e) => {
+                draftRevisionRef.current += 1;
+                setEnabled(e.target.checked);
+              }}
             />
             Enabled
           </label>
@@ -142,7 +156,10 @@ export function ChannelSettingsPanel({
             <input
               type="checkbox"
               checked={notifyMessages}
-              onChange={(e) => setNotifyMessages(e.target.checked)}
+              onChange={(e) => {
+                draftRevisionRef.current += 1;
+                setNotifyMessages(e.target.checked);
+              }}
             />
             Agent replies
           </label>
@@ -150,7 +167,10 @@ export function ChannelSettingsPanel({
             <input
               type="checkbox"
               checked={notifyInput}
-              onChange={(e) => setNotifyInput(e.target.checked)}
+              onChange={(e) => {
+                draftRevisionRef.current += 1;
+                setNotifyInput(e.target.checked);
+              }}
             />
             Input requests
           </label>

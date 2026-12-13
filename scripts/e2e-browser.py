@@ -1754,8 +1754,31 @@ def main() -> None:
                 page.get_by_label("Unread only").uncheck()
                 page.get_by_role("button", name="Mark unread", exact=True).first.wait_for(timeout=5000)
 
-                # Send a live chat message in # dual-agents and verify both live webhook and Unread: 1
+                # Send a live chat message in # dual-agents while NotificationsView is unmounted
+                # and verify live browser Notification (reply + input_request), webhook, and Unread count
+                page.evaluate(
+                    """
+                    () => {
+                      window.__browserNotifCalls = [];
+                      class FakeBrowserNotification {
+                        static permission = "granted";
+                        static async requestPermission() { return "granted"; }
+                        constructor(title, options) {
+                          window.__browserNotifCalls.push({
+                            title,
+                            body: options?.body || "",
+                            tag: options?.tag || "",
+                          });
+                        }
+                      }
+                      window.Notification = FakeBrowserNotification;
+                      Object.defineProperty(document, "hidden", { configurable: true, get: () => true });
+                      document.hasFocus = () => false;
+                    }
+                    """
+                )
                 page.get_by_role("button", name="# dual-agents").click()
+                page.get_by_test_id("notifications-view").wait_for(state="detached", timeout=5000)
                 notif_composer = page.get_by_placeholder("Message or /command...")
                 notif_composer.wait_for(timeout=5000)
                 notif_composer.fill("@bot1 Notify E2E live ping")
@@ -1774,18 +1797,79 @@ def main() -> None:
                 ).hexdigest()
                 assert live_hit["signature"] == expected_live_sig
 
-                page.get_by_role("button", name="Notifications", exact=True).click()
+                # Verify browser Notification fired for the live agent reply while NotificationsView was unmounted
                 page.wait_for_function(
-                    "() => (document.querySelector('[data-testid=\"notifications-unread-count\"]')?.textContent || '').includes('Unread: 1')",
+                    "() => (window.__browserNotifCalls || []).some((c) => c.tag.startsWith('agentx:msg_') && c.body.includes('Notify E2E live ping'))",
                     timeout=5000,
                 )
 
-                # Verify delivery history rendered & clean up webhook channel
+                # Trigger an input_request while NotificationsView is unmounted and verify browser Notification
+                notif_composer.fill("[ask] Browser E2E confirm?")
+                page.get_by_role("button", name="Send", exact=True).click()
+                page.wait_for_function(
+                    "() => (window.__browserNotifCalls || []).some((c) => c.tag.startsWith('agentx:input:') && c.body.includes('Browser E2E confirm?'))",
+                    timeout=5000,
+                )
+                # Answer both bots' pending input requests cleanly
+                for _ in range(2):
+                    page.get_by_role("button", name="proceed").first.wait_for(timeout=5000)
+                    page.get_by_role("button", name="proceed").first.click()
+                page.get_by_text("Fake received answer: proceed").first.wait_for(timeout=5000)
+
+                page.get_by_role("button", name="Notifications", exact=True).click()
+                page.wait_for_function(
+                    "() => { const el = document.querySelector('[data-testid=\"notifications-unread-count\"]'); return el && /Unread:\\s*[1-9]/.test(el.textContent || ''); }",
+                    timeout=5000,
+                )
+
+                # Verify delivery history rendered & P2 #2 draft preservation across slow POST
                 page.get_by_test_id("notifications-tab-channels").click()
-                page.get_by_text("delivered (204)").wait_for(timeout=5000)
-                page.get_by_role("button", name="Delete", exact=True).click()
+                page.get_by_text("delivered (204)").first.wait_for(timeout=5000)
+
+                page.evaluate(
+                    """
+                    () => {
+                      const origFetch = window.fetch.bind(window);
+                      window.__holdChannelPost = true;
+                      window.__releaseChannelPost = null;
+                      window.__restoreChannelFetch = () => { window.fetch = origFetch; };
+                      window.fetch = async (input, init) => {
+                        const url = typeof input === 'string' ? input : input.url;
+                        const method = (init?.method || 'GET').toUpperCase();
+                        if (window.__holdChannelPost && method === 'POST' && url.includes('/api/plugins/notifications/orgs/') && url.endsWith('/channels')) {
+                          window.__holdChannelPost = false;
+                          const res = await origFetch(input, init);
+                          await new Promise((resolve) => { window.__releaseChannelPost = resolve; });
+                          return res;
+                        }
+                        return origFetch(input, init);
+                      };
+                    }
+                    """
+                )
+                page.get_by_label("Webhook name").fill("Draft First")
+                page.get_by_label("Webhook URL").fill(f"http://127.0.0.1:{webhook_port}/first")
+                page.get_by_label("Webhook secret").fill("first-sec")
+                page.get_by_role("button", name="Create Channel", exact=True).click()
+                page.wait_for_function("() => window.__releaseChannelPost !== null", timeout=5000)
+
+                # While POST #1 is in flight, type next draft into the form
+                page.get_by_label("Webhook name").fill("Second")
+                page.get_by_label("Webhook URL").fill("http://127.0.0.1:1/second")
+                page.get_by_label("Webhook secret").fill("next-secret-1")
+
+                page.evaluate("() => { window.__releaseChannelPost(); window.__restoreChannelFetch(); }")
+                page.get_by_text("Draft First (Enabled)").wait_for(timeout=5000)
+                assert page.get_by_label("Webhook name").input_value() == "Second", "In-flight POST wiped next channel name draft!"
+                assert page.get_by_label("Webhook URL").input_value() == "http://127.0.0.1:1/second", "In-flight POST wiped next channel URL draft!"
+                assert page.get_by_label("Webhook secret").input_value() == "next-secret-1", "In-flight POST wiped next channel secret draft!"
+
+                # Clean up both channels
+                for _ in range(2):
+                    page.get_by_role("button", name="Delete", exact=True).first.click()
+                    page.wait_for_timeout(150)
                 page.get_by_text("No webhook channels configured.").wait_for(timeout=5000)
-                print("[e2e] M3 Batch 4 PASSED: Notifications plugin inbox, per-user read persistence across reload, HMAC-signed webhook test & live delivery, unread filter, and channel cleanup")
+                print("[e2e] M3 Batch 4 PASSED: Notifications plugin inbox, per-user read persistence across reload, live browser Notifications (unmounted reply + input_request), HMAC-signed webhook test & live delivery, draft preservation across async submit, and channel cleanup")
             finally:
                 webhook_srv.shutdown()
                 webhook_srv.server_close()
