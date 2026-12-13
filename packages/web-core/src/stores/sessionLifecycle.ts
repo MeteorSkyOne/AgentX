@@ -2,6 +2,7 @@ import type { QueryClient } from "@tanstack/react-query";
 import { resetExternalWebPlugins } from "../plugins/externalLoader.ts";
 import { useAuthStore } from "./authStore.ts";
 import { useNavStore } from "./navStore.ts";
+import { useSlotStore } from "./slotStore.ts";
 import { useStreamStore } from "./streamStore.ts";
 import { emitWebSessionReset } from "./webEventHub.ts";
 
@@ -10,6 +11,7 @@ import { emitWebSessionReset } from "./webEventHub.ts";
  */
 export function resetClientUserState(queryClient: QueryClient): void {
   resetExternalWebPlugins();
+  useSlotStore.getState().setInactivePluginIds([]);
   queryClient.clear();
   useNavStore.getState().reset();
   useStreamStore.getState().reset();
@@ -22,6 +24,7 @@ export function resetClientUserState(queryClient: QueryClient): void {
  */
 export async function destroyClientSession(queryClient: QueryClient): Promise<void> {
   resetExternalWebPlugins();
+  useSlotStore.getState().setInactivePluginIds([]);
   await queryClient.cancelQueries();
   queryClient.clear();
   useNavStore.getState().reset();

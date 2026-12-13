@@ -61,6 +61,14 @@ export function AppShell() {
   useExternalWebPlugins(pluginsQuery.data, token);
 
   useEffect(() => {
+    if (!pluginsQuery.data) return;
+    const inactive = pluginsQuery.data
+      .filter((p) => p.state !== "active" || !p.enabled)
+      .map((p) => p.id);
+    useSlotStore.getState().setInactivePluginIds(inactive);
+  }, [pluginsQuery.data]);
+
+  useEffect(() => {
     const firstProject = projectsQuery.data?.[0]?.id;
     if (!projectId && firstProject) selectProject(firstProject);
   }, [projectId, projectsQuery.data, selectProject]);
@@ -81,10 +89,13 @@ export function AppShell() {
       ws.onopen = () => {
         backoffMs = 250;
         // Cancel any stale in-flight initial GET before invalidating so a slow pre-open snapshot
-        // cannot resolve after first WS connect and hide tasks started while WS was retrying.
+        // cannot resolve after first WS connect and hide tasks or plugin changes made while WS was retrying.
         void queryClient
           .cancelQueries({ queryKey: ["background-tasks"] })
           .then(() => queryClient.invalidateQueries({ queryKey: ["background-tasks"] }));
+        void queryClient
+          .cancelQueries({ queryKey: ["plugins"] })
+          .then(() => queryClient.invalidateQueries({ queryKey: ["plugins"] }));
         // On reconnect, re-sync messages, pending questions, active runs, and queues
         if (connectedOnce) {
           void queryClient.invalidateQueries({ queryKey: ["messages"] });

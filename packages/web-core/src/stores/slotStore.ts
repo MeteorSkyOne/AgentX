@@ -12,9 +12,12 @@ export interface UiSlotEntry {
 }
 
 export interface SlotState {
+  rawSlots: Record<UiSlotId, UiSlotEntry[]>;
+  inactivePluginIds: ReadonlySet<string>;
   slots: Record<UiSlotId, UiSlotEntry[]>;
   register(slotId: UiSlotId, entry: UiSlotEntry): Disposer;
   unregisterPlugin(pluginId: string): void;
+  setInactivePluginIds(pluginIds: Iterable<string>): void;
   getSlot(slotId: UiSlotId): UiSlotEntry[];
   clear(): void;
 }
@@ -32,42 +35,89 @@ function emptySlots(): Record<UiSlotId, UiSlotEntry[]> {
   };
 }
 
+function filterVisibleSlots(
+  rawSlots: Record<UiSlotId, UiSlotEntry[]>,
+  inactivePluginIds: ReadonlySet<string>,
+): Record<UiSlotId, UiSlotEntry[]> {
+  if (inactivePluginIds.size === 0) {
+    return { ...rawSlots };
+  }
+  const filtered = emptySlots();
+  for (const key of Object.keys(rawSlots) as UiSlotId[]) {
+    filtered[key] = rawSlots[key].filter((item) => !inactivePluginIds.has(item.pluginId));
+  }
+  return filtered;
+}
+
 export const useSlotStore = create<SlotState>((set, get) => ({
+  rawSlots: emptySlots(),
+  inactivePluginIds: new Set<string>(),
   slots: emptySlots(),
   register(slotId, entry) {
     set((state) => {
-      const current = state.slots[slotId].filter(
+      const current = state.rawSlots[slotId].filter(
         (item) => !(item.pluginId === entry.pluginId && item.id === entry.id),
       );
-      const next = [...current, entry].sort((a, b) => (a.order ?? 100) - (b.order ?? 100));
-      return { slots: { ...state.slots, [slotId]: next } };
+      const nextList = [...current, entry].sort((a, b) => (a.order ?? 100) - (b.order ?? 100));
+      const nextRaw = { ...state.rawSlots, [slotId]: nextList };
+      return {
+        rawSlots: nextRaw,
+        slots: filterVisibleSlots(nextRaw, state.inactivePluginIds),
+      };
     });
 
     let active = true;
     return () => {
       if (!active) return;
       active = false;
-      set((state) => ({
-        slots: {
-          ...state.slots,
-          [slotId]: state.slots[slotId].filter(
+      set((state) => {
+        const nextRaw = {
+          ...state.rawSlots,
+          [slotId]: state.rawSlots[slotId].filter(
             (item) => !(item.pluginId === entry.pluginId && item.id === entry.id),
           ),
-        },
-      }));
+        };
+        return {
+          rawSlots: nextRaw,
+          slots: filterVisibleSlots(nextRaw, state.inactivePluginIds),
+        };
+      });
     };
   },
   unregisterPlugin(pluginId) {
     set((state) => {
-      const next = { ...state.slots };
-      for (const key of Object.keys(next) as UiSlotId[]) {
-        next[key] = next[key].filter((item) => item.pluginId !== pluginId);
+      const nextRaw = { ...state.rawSlots };
+      for (const key of Object.keys(nextRaw) as UiSlotId[]) {
+        nextRaw[key] = nextRaw[key].filter((item) => item.pluginId !== pluginId);
       }
-      return { slots: next };
+      return {
+        rawSlots: nextRaw,
+        slots: filterVisibleSlots(nextRaw, state.inactivePluginIds),
+      };
+    });
+  },
+  setInactivePluginIds(pluginIds) {
+    const nextInactive = new Set(pluginIds);
+    set((state) => {
+      if (
+        nextInactive.size === state.inactivePluginIds.size &&
+        Array.from(nextInactive).every((id) => state.inactivePluginIds.has(id))
+      ) {
+        return state;
+      }
+      return {
+        inactivePluginIds: nextInactive,
+        slots: filterVisibleSlots(state.rawSlots, nextInactive),
+      };
     });
   },
   getSlot(slotId) {
     return get().slots[slotId];
   },
-  clear: () => set({ slots: emptySlots() }),
+  clear: () =>
+    set({
+      rawSlots: emptySlots(),
+      inactivePluginIds: new Set<string>(),
+      slots: emptySlots(),
+    }),
 }));

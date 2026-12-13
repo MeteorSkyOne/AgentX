@@ -78,6 +78,7 @@ def main() -> None:
       properties: {
         greeting: { type: "string", title: "Greeting", minLength: 1 },
         retries: { type: "integer", title: "Retries", minimum: 0, maximum: 5 },
+        rank: { type: "integer", title: "Rank", enum: [1, 2, 3] },
         enableFeature: { type: "boolean", title: "Enable Feature" }
       }
     }
@@ -90,6 +91,18 @@ def main() -> None:
         f.write(
             """export function setupWeb(host) {
   const React = window.__AGENTX_SHARED__.React;
+  window.__extMounts = (window.__extMounts || 0) + 1;
+  window.__extLastHost = host;
+  const deferredReady = new Promise((done) => { window.__extFinishLateTask = done; });
+  deferredReady.then(() => {
+    host.registerSlot("nav.projectViews", {
+      id: "deferred-late-view",
+      pluginId: "e2e-ext-widget",
+      label: "Deferred Late",
+      order: 95,
+      component: () => React.createElement("div", null, "Deferred"),
+    });
+  });
   const Page = () => React.createElement("div", { "data-testid": "ext-widget-page" }, "External Widget Loaded");
   const Section = () => React.createElement("div", { "data-testid": "ext-widget-settings-body" }, "External Settings Active");
   const d1 = host.registerSlot("nav.projectViews", {
@@ -121,6 +134,39 @@ def main() -> None:
     assert install_res.returncode == 0, f"agentx plugin install failed: {install_res.stderr}"
     installed_meta = json.loads(install_res.stdout)
     assert installed_meta["id"] == "e2e-ext-widget" and installed_meta["source"] == "local"
+
+    # Also install a scoped plugin (@test/demo) via compiled `agentx plugin install`
+    src_scoped_dir = os.path.join(tmp_dir, "src-scoped-demo")
+    os.makedirs(src_scoped_dir, exist_ok=True)
+    with open(os.path.join(src_scoped_dir, "index.js"), "w", encoding="utf-8") as f:
+        f.write(
+            """export default {
+  manifest: {
+    id: "@test/demo",
+    name: "Scoped Demo Plugin",
+    version: "1.0.0",
+    engineVersion: "^2.0.0",
+    mode: "in-process",
+    provides: [],
+    inject: { required: [], optional: [] },
+    permissions: [],
+    configJsonSchema: {
+      type: "object",
+      properties: { greeting: { type: "string", title: "Greeting" } }
+    }
+  },
+  setup() {}
+};
+"""
+        )
+    scoped_inst = subprocess.run(
+        [BINARY, "plugin", "install", src_scoped_dir, "--data-dir", tmp_dir, "--json"],
+        cwd="/tmp",
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert scoped_inst.returncode == 0, f"scoped plugin install failed: {scoped_inst.stderr}"
 
     e2e_env = os.environ.copy()
     e2e_env["AGENTX_SCHEDULED_SHELL_ENABLED"] = "true"
@@ -4074,16 +4120,110 @@ def main() -> None:
             page.get_by_test_id("settings-section-ext-widget-section").wait_for(timeout=5000)
             assert "External Settings Active" in page.get_by_test_id("ext-widget-settings-body").inner_text()
 
-            # 3. Auto-generated configJsonSchema form -> save org-scoped config -> persists across reload
+            # 3. Auto-generated configJsonSchema form -> save org-scoped config (including typed integer enum) -> persists across reload
             ext_card.get_by_role("button", name="Configure", exact=True).click()
             cfg_form = page.get_by_test_id("plugin-config-form-e2e-ext-widget")
             cfg_form.wait_for(timeout=5000)
             cfg_form.get_by_label("Greeting").fill("Hello Batch 8")
             cfg_form.get_by_label("Retries").fill("3")
+            cfg_form.get_by_label("Rank").select_option("2")
             cfg_form.get_by_label("Enable Feature").check()
             cfg_form.get_by_role("button", name="Save Config", exact=True).click()
             cfg_form.get_by_text("Configuration saved").wait_for(timeout=5000)
             assert "Hello Batch 8" in cfg_form.inner_text()
+            assert '"rank":2' in cfg_form.inner_text()
+
+            # 3b. R1 P2 #3: Scoped `@test/demo` plugin Disable / Enable / Configure works via Web UI
+            scoped_card = page.get_by_test_id("plugin-card-@test/demo")
+            scoped_card.wait_for(timeout=5000)
+            scoped_card.get_by_role("button", name="Configure", exact=True).click()
+            scoped_form = page.get_by_test_id("plugin-config-form-@test/demo")
+            scoped_form.wait_for(timeout=5000)
+            scoped_form.get_by_label("Greeting").fill("Scoped OK")
+            scoped_form.get_by_role("button", name="Save Config", exact=True).click()
+            scoped_form.get_by_text("Configuration saved").wait_for(timeout=5000)
+            scoped_card.get_by_role("button", name="Disable", exact=True).click()
+            page.wait_for_function(
+                "() => (document.querySelector('[data-testid=\"plugin-card-@test/demo\"]')?.textContent || '').includes('stopped')",
+                timeout=5000,
+            )
+            scoped_card.get_by_role("button", name="Enable", exact=True).click()
+            page.wait_for_function(
+                "() => (document.querySelector('[data-testid=\"plugin-card-@test/demo\"]')?.textContent || '').includes('active')",
+                timeout=5000,
+            )
+
+            # 3c. R1 P1 #6 & P2 #4: Failed Global GET clears Org draft, disables Save, preserves Global DB, Retry recovers, and slow PUT during scope switch never locks Saving...
+            api_req(
+                base_url,
+                "/api/core/plugins/e2e-ext-widget/config",
+                alice_token,
+                method="PUT",
+                body={"scopeType": "global", "config": {"greeting": "GLOBAL_SAFE", "retries": 5}},
+            )
+            page.evaluate(
+                """
+                () => {
+                  const origFetch = window.fetch.bind(window);
+                  window.__cfgFailGlobalGet = true;
+                  window.__cfgHoldPut = false;
+                  window.__cfgPutRelease = null;
+                  window.__restoreCfgFetch = () => { window.fetch = origFetch; };
+                  window.fetch = async (input, init) => {
+                    const url = typeof input === 'string' ? input : input.url;
+                    const method = (init?.method || (typeof input !== 'string' ? input.method : 'GET') || 'GET').toUpperCase();
+                    if (method === 'GET' && url.includes('/api/core/plugins/e2e-ext-widget/config') && url.includes('scopeType=global') && window.__cfgFailGlobalGet) {
+                      window.__cfgFailGlobalGet = false;
+                      return new Response(JSON.stringify({ error: 'simulated 503' }), { status: 503, headers: { 'content-type': 'application/json' } });
+                    }
+                    if (method === 'PUT' && url.includes('/api/core/plugins/e2e-ext-widget/config') && window.__cfgHoldPut) {
+                      window.__cfgHoldPut = false;
+                      await new Promise((resolve) => { window.__cfgPutRelease = resolve; });
+                    }
+                    return origFetch(input, init);
+                  };
+                }
+                """
+            )
+            ext_card.get_by_role("button", name="Configure", exact=True).click()
+            cfg_form = page.get_by_test_id("plugin-config-form-e2e-ext-widget")
+            cfg_form.wait_for(timeout=5000)
+            page.wait_for_function(
+                "() => document.querySelector('[data-testid=\"plugin-config-form-e2e-ext-widget\"] input[aria-label=\"Greeting\"]')?.value === 'Hello Batch 8'",
+                timeout=5000,
+            )
+            cfg_form.get_by_label("Config scope for e2e-ext-widget").select_option("global")
+            cfg_form.get_by_role("alert").wait_for(timeout=5000)
+            assert cfg_form.get_by_label("Greeting").input_value() == "", "Org draft leaked after failed Global GET!"
+            assert cfg_form.get_by_role("button", name="Save Config", exact=True).is_disabled(), "Save Config stayed enabled after failed GET!"
+            # Retry recovers Global config cleanly
+            cfg_form.get_by_role("button", name="Retry", exact=True).click()
+            page.wait_for_function(
+                "() => document.querySelector('[data-testid=\"plugin-config-form-e2e-ext-widget\"] input[aria-label=\"Greeting\"]')?.value === 'GLOBAL_SAFE'",
+                timeout=5000,
+            )
+            # Verify Global DB was untouched
+            global_cfg_check = api_req(base_url, "/api/core/plugins/e2e-ext-widget/config?scopeType=global", alice_token)["config"]
+            assert global_cfg_check == {"greeting": "GLOBAL_SAFE", "retries": 5}, f"Global config corrupted: {global_cfg_check}"
+
+            # Slow PUT on Org, switch to Global mid-PUT, release PUT -> Save Config MUST NOT stay stuck on Saving...
+            cfg_form.get_by_label("Config scope for e2e-ext-widget").select_option("org")
+            page.wait_for_function(
+                "() => document.querySelector('[data-testid=\"plugin-config-form-e2e-ext-widget\"] input[aria-label=\"Greeting\"]')?.value === 'Hello Batch 8'",
+                timeout=5000,
+            )
+            page.evaluate("() => { window.__cfgHoldPut = true; }")
+            cfg_form.get_by_role("button", name="Save Config", exact=True).click()
+            page.wait_for_function("() => window.__cfgPutRelease !== null", timeout=5000)
+            cfg_form.get_by_label("Config scope for e2e-ext-widget").select_option("global")
+            page.wait_for_function(
+                "() => document.querySelector('[data-testid=\"plugin-config-form-e2e-ext-widget\"] input[aria-label=\"Greeting\"]')?.value === 'GLOBAL_SAFE'",
+                timeout=5000,
+            )
+            page.evaluate("() => { window.__cfgPutRelease(); window.__restoreCfgFetch(); }")
+            page.wait_for_timeout(150)
+            save_btn = cfg_form.get_by_role("button", name="Save Config", exact=True)
+            assert save_btn.is_visible() and save_btn.is_enabled(), "Save Config button stayed stuck on Saving...!"
 
             page.reload(wait_until="networkidle")
             page.get_by_role("button", name="# Settings", exact=True).click()
@@ -4096,24 +4236,61 @@ def main() -> None:
                 timeout=5000,
             )
 
-            # 4. Disable plugin live -> state flips to stopped AND external web UI slots vanish immediately without reload
+            # 4. R1 P2 #5: Same-version web/entry.js edit + Reload mounts fresh Widget V2, then Disable revokes deferred async registration
+            installed_entry = os.path.join(tmp_dir, "plugins", "e2e-ext-widget", "web", "entry.js")
+            with open(installed_entry, "r", encoding="utf-8") as f:
+                orig_entry_code = f.read()
+            with open(installed_entry, "w", encoding="utf-8") as f:
+                f.write(orig_entry_code.replace('"Ext Widget"', '"Widget V2"'))
+            mounts_before = page.evaluate("() => window.__extMounts")
             ext_card_live = page.get_by_test_id("plugin-card-e2e-ext-widget")
+            ext_card_live.get_by_role("button", name="Reload", exact=True).click()
+            page.get_by_role("button", name="Widget V2", exact=True).wait_for(timeout=8000)
+            assert page.evaluate("() => window.__extMounts") == mounts_before + 1
+            assert page.get_by_role("button", name="Ext Widget", exact=True).count() == 0
+
             ext_card_live.get_by_role("button", name="Disable", exact=True).click()
             page.wait_for_function(
                 "() => (document.querySelector('[data-testid=\"plugin-card-e2e-ext-widget\"]')?.textContent || '').includes('stopped')",
                 timeout=5000,
             )
-            page.get_by_role("button", name="Ext Widget", exact=True).wait_for(state="detached", timeout=5000)
+            page.get_by_role("button", name="Widget V2", exact=True).wait_for(state="detached", timeout=5000)
             page.get_by_test_id("settings-section-ext-widget-section").wait_for(state="detached", timeout=5000)
-
-            # 5. Re-enable plugin live -> state flips to active AND external web UI slots remount cleanly
-            ext_card_live.get_by_role("button", name="Enable", exact=True).click()
-            page.wait_for_function(
-                "() => (document.querySelector('[data-testid=\"plugin-card-e2e-ext-widget\"]')?.textContent || '').includes('active')",
-                timeout=5000,
+            # Fire deferred async task AND direct stashed host call AFTER disable -> MUST NOT register slots!
+            page.evaluate(
+                """
+                () => {
+                  window.__extFinishLateTask?.();
+                  window.__extLastHost?.registerSlot('settings.sections', { id: 'late-direct', label: 'Late', component: () => null });
+                }
+                """
             )
-            page.get_by_role("button", name="Ext Widget", exact=True).wait_for(timeout=8000)
+            page.wait_for_timeout(150)
+            assert page.get_by_role("button", name="Deferred Late", exact=True).count() == 0
+            assert page.get_by_test_id("settings-section-late-direct").count() == 0
+
+            # 5. R1 P2 #6: WS disconnect -> API enable during outage -> WS reconnect automatically syncs plugin & remounts Widget V2
+            ws_count_before = page.evaluate("() => window.__testSockets.length")
+            page.evaluate("() => window.__testSockets.at(-1).close()")
+            page.wait_for_timeout(40)
+            api_req(base_url, "/api/core/plugins/e2e-ext-widget/enable", alice_token, method="POST")
+            page.wait_for_function(
+                f"() => window.__testSockets.length > {ws_count_before} && window.__testSockets.at(-1).readyState === 1",
+                timeout=8000,
+            )
+            page.get_by_role("button", name="Widget V2", exact=True).wait_for(timeout=8000)
             page.get_by_test_id("settings-section-ext-widget-section").wait_for(timeout=8000)
+
+            # 5b. R1 P2 #6: Disabling built-in Roadmap hides its nav immediately AND across page reload, then Enable restores it
+            roadmap_card = page.get_by_test_id("plugin-card-roadmap")
+            roadmap_card.get_by_role("button", name="Disable", exact=True).click()
+            page.get_by_role("button", name="Roadmap", exact=True).wait_for(state="detached", timeout=5000)
+            page.reload(wait_until="networkidle")
+            page.get_by_role("button", name="# Settings", exact=True).wait_for(timeout=5000)
+            assert page.get_by_role("button", name="Roadmap", exact=True).count() == 0, "Disabled built-in Roadmap reappeared after reload!"
+            page.get_by_role("button", name="# Settings", exact=True).click()
+            page.get_by_test_id("plugin-card-roadmap").get_by_role("button", name="Enable", exact=True).click()
+            page.get_by_role("button", name="Roadmap", exact=True).wait_for(timeout=5000)
 
             # 6. Secondary-org owner Bob receives 403 on instance-wide plugin disable
             bob_disable_req = urllib.request.Request(

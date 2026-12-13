@@ -10,6 +10,7 @@ import { subscribeWebKernelEvent, subscribeWebSessionReset } from "../stores/web
 export interface ExternalWebPluginDescriptor {
   id: string;
   version: string;
+  activationEpoch?: number;
   state: PluginLifecycleState;
   enabled: boolean;
   hasWebEntry: boolean;
@@ -78,19 +79,24 @@ export interface ExternalPluginLoaderDeps {
 }
 
 function defaultCreateScopedHost(pluginId: string): { host: WebPluginHost; cleanup: () => void } {
+  let disposed = false;
   const ownedDisposers: Disposer[] = [];
+  const noop: Disposer = () => {};
   const host: WebPluginHost = {
     registerSlot: (slotId, entry) => {
+      if (disposed) return noop;
       const dispose = useSlotStore.getState().register(slotId, { ...entry, pluginId });
       ownedDisposers.push(dispose);
       return dispose;
     },
     onEvent: (listener) => {
+      if (disposed) return noop;
       const dispose = subscribeWebKernelEvent(listener);
       ownedDisposers.push(dispose);
       return dispose;
     },
     onSessionReset: (listener) => {
+      if (disposed) return noop;
       const dispose = subscribeWebSessionReset(listener);
       ownedDisposers.push(dispose);
       return dispose;
@@ -99,6 +105,8 @@ function defaultCreateScopedHost(pluginId: string): { host: WebPluginHost; clean
   return {
     host,
     cleanup: () => {
+      if (disposed) return;
+      disposed = true;
       while (ownedDisposers.length > 0) {
         const d = ownedDisposers.pop();
         try {
@@ -146,9 +154,11 @@ export class ExternalPluginWebLoader {
     const nextDesired = new Map<string, { signature: string; url: string }>();
     for (const p of plugins ?? []) {
       if (p.hasWebEntry && p.webEntryUrl && p.state === "active" && p.enabled) {
+        const epoch = p.activationEpoch ?? 0;
+        const sep = p.webEntryUrl.includes("?") ? "&" : "?";
         nextDesired.set(p.id, {
-          signature: `${p.version}:${p.webEntryUrl}`,
-          url: p.webEntryUrl,
+          signature: `${p.version}:${epoch}:${p.webEntryUrl}`,
+          url: `${p.webEntryUrl}${sep}epoch=${epoch}`,
         });
       }
     }
@@ -222,6 +232,7 @@ export class ExternalPluginWebLoader {
     try {
       const res = await this.fetcher(url, {
         headers: { authorization: `Bearer ${token}` },
+        cache: "no-store",
       });
       if (!res.ok) return;
       const code = await res.text();

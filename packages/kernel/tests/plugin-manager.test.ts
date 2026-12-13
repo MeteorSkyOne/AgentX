@@ -541,7 +541,25 @@ describe("PluginManagerService & /api/core/plugins management API (M3 Batch 8 TD
         { method: "POST", headers: { authorization: `Bearer ${ownerToken}` } },
       );
       expect(scopedEnable.status).toBe(200);
-      expect(((await scopedEnable.json()) as { state: string }).state).toBe("active");
+      const enabledBody = (await scopedEnable.json()) as {
+        state: string;
+        activationEpoch: number;
+      };
+      expect(enabledBody.state).toBe("active");
+      expect(enabledBody.activationEpoch).toBeGreaterThanOrEqual(2);
+
+      // Same-version reload bumps activationEpoch so external web loader re-imports fresh bundle
+      const scopedReload = await kernel.httpApp.request(
+        `/api/core/plugins/${encodedScopedId}/reload`,
+        { method: "POST", headers: { authorization: `Bearer ${ownerToken}` } },
+      );
+      expect(scopedReload.status).toBe(200);
+      const reloadedBody = (await scopedReload.json()) as {
+        state: string;
+        activationEpoch: number;
+      };
+      expect(reloadedBody.state).toBe("active");
+      expect(reloadedBody.activationEpoch).toBe(enabledBody.activationEpoch + 1);
 
       // Symlink-escaped plugin -> hasWebEntry=false and 404
       expect(kernel.pluginManager.getPlugin("escape-widget")?.hasWebEntry).toBe(false);

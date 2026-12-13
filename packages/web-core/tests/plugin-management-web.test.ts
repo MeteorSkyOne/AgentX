@@ -285,4 +285,121 @@ describe("ExternalPluginWebLoader lifecycle, slot cleanup, and async race safety
     expect(resolveTypedEnumValue([true, false], 2, "false")).toBe(false);
     expect(resolveTypedEnumValue(["fast", "safe"], 1, "fast")).toBe("fast");
   });
+
+  test("R1 P2 #5 & P2 #6: reloads same-version external bundle on activationEpoch bump, permanently revokes disposed scoped host, and hides/restores inactive builtin slots", async () => {
+    useSlotStore.getState().clear();
+    const { emitWebKernelEvent, emitWebSessionReset } = await import(
+      "../src/stores/webEventHub.ts"
+    );
+
+    let bundleVersion = 1;
+    let mounts = 0;
+    const hostBox: { current: import("../src/components/RootApp.tsx").WebPluginHost | null } = {
+      current: null,
+    };
+    let lateEventCalls = 0;
+    let lateResetCalls = 0;
+
+    const loader = new ExternalPluginWebLoader({
+      fetcher: async (input) => {
+        expect(String(input)).toContain(`epoch=${bundleVersion}`);
+        return new Response(`// bundle v${bundleVersion}`, { status: 200 });
+      },
+      importer: async (code) => ({
+        setupWeb: (host) => {
+          mounts++;
+          hostBox.current = host;
+          host.registerSlot("nav.projectViews", {
+            id: "ext-view",
+            pluginId: "ext-reload",
+            label: code.includes("v2") ? "Widget V2" : "Widget V1",
+            component: () => null,
+          });
+          return () => {};
+        },
+      }),
+    });
+
+    const basePlugin: ExternalWebPluginDescriptor = {
+      id: "ext-reload",
+      version: "1.0.0",
+      activationEpoch: 1,
+      state: "active",
+      enabled: true,
+      hasWebEntry: true,
+      webEntryUrl: "/api/plugins/ext-reload/web/entry.js",
+    };
+
+    // 1. Initial mount (epoch 1)
+    await loader.sync([basePlugin], "tok_reload");
+    expect(mounts).toBe(1);
+    expect(
+      useSlotStore
+        .getState()
+        .getSlot("nav.projectViews")
+        .map((s) => s.label),
+    ).toEqual(["Widget V1"]);
+
+    // 2. Same version, incremented activationEpoch (epoch 2) -> MUST re-fetch and mount Widget V2
+    bundleVersion = 2;
+    await loader.sync([{ ...basePlugin, activationEpoch: 2 }], "tok_reload");
+    expect(mounts).toBe(2);
+    expect(
+      useSlotStore
+        .getState()
+        .getSlot("nav.projectViews")
+        .map((s) => s.label),
+    ).toEqual(["Widget V2"]);
+
+    // 3. Disable -> disposes slots and permanently revokes old host (slots, events, session reset)
+    const oldHost = hostBox.current;
+    await loader.sync(
+      [{ ...basePlugin, activationEpoch: 2, state: "stopped", enabled: false }],
+      "tok_reload",
+    );
+    expect(useSlotStore.getState().getSlot("nav.projectViews")).toEqual([]);
+    if (!oldHost) throw new Error("Expected stashed host");
+    oldHost.registerSlot("nav.projectViews", {
+      id: "deferred",
+      pluginId: "ext-reload",
+      label: "Deferred",
+      component: () => null,
+    });
+    oldHost.onEvent?.(() => {
+      lateEventCalls++;
+    });
+    oldHost.onSessionReset?.(() => {
+      lateResetCalls++;
+    });
+    emitWebKernelEvent({ type: "plugin.state_changed", payload: {} });
+    emitWebSessionReset();
+    expect(useSlotStore.getState().getSlot("nav.projectViews")).toEqual([]);
+    expect(lateEventCalls).toBe(0);
+    expect(lateResetCalls).toBe(0);
+
+    // 4. P2 #6: Built-in plugin slots hide when inactive and restore when re-enabled
+    const builtinDispose = useSlotStore.getState().register("nav.projectViews", {
+      id: "roadmap-view",
+      pluginId: "roadmap",
+      label: "Roadmap",
+      component: () => null,
+    });
+    expect(
+      useSlotStore
+        .getState()
+        .getSlot("nav.projectViews")
+        .map((s) => s.id),
+    ).toEqual(["roadmap-view"]);
+    useSlotStore.getState().setInactivePluginIds(["roadmap"]);
+    expect(useSlotStore.getState().getSlot("nav.projectViews")).toEqual([]);
+    useSlotStore.getState().setInactivePluginIds([]);
+    expect(
+      useSlotStore
+        .getState()
+        .getSlot("nav.projectViews")
+        .map((s) => s.id),
+    ).toEqual(["roadmap-view"]);
+    builtinDispose();
+    expect(useSlotStore.getState().getSlot("nav.projectViews")).toEqual([]);
+  });
 });

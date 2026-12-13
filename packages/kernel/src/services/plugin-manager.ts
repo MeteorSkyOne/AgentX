@@ -67,11 +67,21 @@ export class PluginManagerService {
     }
   >();
   private readonly mgmtSeqById = new Map<string, number>();
+  private readonly activationEpochById = new Map<string, number>();
 
   constructor(deps: PluginManagerDeps) {
     this.kdb = deps.db;
     this.engine = deps.engine;
     this.storage = deps.storage;
+    this.engine.events.subscribe("plugin.state_changed", "__plugin_manager__", (payload) => {
+      const p = payload as { pluginId?: unknown; state?: unknown } | null;
+      if (p && typeof p.pluginId === "string" && p.state === "active") {
+        this.activationEpochById.set(
+          p.pluginId,
+          (this.activationEpochById.get(p.pluginId) ?? 0) + 1,
+        );
+      }
+    });
   }
 
   registerPlugin<TConfig = Record<string, unknown>>(
@@ -101,49 +111,7 @@ export class PluginManagerService {
   syncWithDatabase(): void {
     const now = Date.now();
     for (const snap of this.engine.listPlugins()) {
-      const id = snap.id;
-      const meta = this.metaById.get(id);
-      if (!meta) {
-        const existing = this.kdb.db
-          .select({ id: plugins.id })
-          .from(plugins)
-          .where(eq(plugins.id, id))
-          .get();
-        if (existing) {
-          this.kdb.db
-            .update(plugins)
-            .set({ version: snap.version, updatedAt: now })
-            .where(eq(plugins.id, id))
-            .run();
-          continue;
-        }
-      }
-      const manifest = meta?.manifest ?? snapshotToFallbackManifest(snap);
-      const source = meta?.source ?? "builtin";
-      const manifestJson = JSON.stringify(sanitizeManifestForStorage(manifest));
-      this.kdb.db
-        .insert(plugins)
-        .values({
-          id,
-          version: snap.version,
-          source,
-          mode: manifest.mode,
-          enabled: true,
-          manifestJson,
-          installedAt: now,
-          updatedAt: now,
-        })
-        .onConflictDoUpdate({
-          target: plugins.id,
-          set: {
-            version: snap.version,
-            source,
-            mode: manifest.mode,
-            manifestJson,
-            updatedAt: now,
-          },
-        })
-        .run();
+      this.persistPluginRow(snap, undefined, now);
     }
   }
 
@@ -355,8 +323,12 @@ export class PluginManagerService {
     return row?.enabled ?? true;
   }
 
-  private setPersistedEnabled(pluginId: string, snap: PluginSnapshot, enabled: boolean): void {
-    const now = Date.now();
+  private setPersistedEnabled(_pluginId: string, snap: PluginSnapshot, enabled: boolean): void {
+    this.persistPluginRow(snap, enabled, Date.now());
+  }
+
+  private persistPluginRow(snap: PluginSnapshot, enabled: boolean | undefined, now: number): void {
+    const pluginId = snap.id;
     const meta = this.metaById.get(pluginId);
     if (!meta) {
       const existing = this.kdb.db
@@ -367,7 +339,11 @@ export class PluginManagerService {
       if (existing) {
         this.kdb.db
           .update(plugins)
-          .set({ version: snap.version, enabled, updatedAt: now })
+          .set(
+            enabled === undefined
+              ? { version: snap.version, updatedAt: now }
+              : { version: snap.version, enabled, updatedAt: now },
+          )
           .where(eq(plugins.id, pluginId))
           .run();
         return;
@@ -376,6 +352,14 @@ export class PluginManagerService {
     const manifest = meta?.manifest ?? snapshotToFallbackManifest(snap);
     const source = meta?.source ?? "builtin";
     const manifestJson = JSON.stringify(sanitizeManifestForStorage(manifest));
+    const updateFields = {
+      version: snap.version,
+      source,
+      mode: manifest.mode,
+      manifestJson,
+      updatedAt: now,
+      ...(enabled === undefined ? {} : { enabled }),
+    };
     this.kdb.db
       .insert(plugins)
       .values({
@@ -383,22 +367,12 @@ export class PluginManagerService {
         version: snap.version,
         source,
         mode: manifest.mode,
-        enabled,
+        enabled: enabled ?? true,
         manifestJson,
         installedAt: now,
         updatedAt: now,
       })
-      .onConflictDoUpdate({
-        target: plugins.id,
-        set: {
-          version: snap.version,
-          source,
-          mode: manifest.mode,
-          enabled,
-          manifestJson,
-          updatedAt: now,
-        },
-      })
+      .onConflictDoUpdate({ target: plugins.id, set: updateFields })
       .run();
   }
 
@@ -423,6 +397,7 @@ export class PluginManagerService {
       configJsonSchema: manifest.configJsonSchema,
       hasWebEntry,
       webEntryUrl: hasWebEntry ? `/api/plugins/${encodeURIComponent(id)}/web/entry.js` : undefined,
+      activationEpoch: this.activationEpochById.get(id) ?? 0,
       error: snap.error,
     };
   }
