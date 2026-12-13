@@ -1,5 +1,6 @@
+import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
   existsSync,
   mkdirSync,
@@ -15,7 +16,21 @@ import { pathToFileURL } from "node:url";
 import { assembleAgentX, runCli } from "../src/cli.ts";
 import { classifyPluginSource, pluginIdToDirName } from "../src/plugin-installer.ts";
 
-const EXAMPLE_PY_DIR = resolve(import.meta.dir, "../../../plugins/example-python-hello");
+const REPO_ROOT = resolve(import.meta.dir, "../../..");
+const EXAMPLE_PY_DIR = resolve(REPO_ROOT, "plugins/example-python-hello");
+
+async function execBin(
+  cmd: string[],
+  cwd?: string,
+): Promise<{ code: number; stdout: string; stderr: string }> {
+  const proc = Bun.spawn(cmd, { cwd, stdout: "pipe", stderr: "pipe" });
+  const [code, stdout, stderr] = await Promise.all([
+    proc.exited,
+    new Response(proc.stdout).text(),
+    new Response(proc.stderr).text(),
+  ]);
+  return { code, stdout, stderr };
+}
 
 async function execCli(argv: string[]): Promise<{ code: number; stdout: string; stderr: string }> {
   let stdout = "";
@@ -33,9 +48,13 @@ async function execCli(argv: string[]): Promise<{ code: number; stdout: string; 
 
 async function runCmd(cmd: string[], cwd?: string): Promise<void> {
   const proc = Bun.spawn(cmd, { cwd, stdout: "pipe", stderr: "pipe" });
-  const [code, stderr] = await Promise.all([proc.exited, new Response(proc.stderr).text()]);
+  const [code, stdout, stderr] = await Promise.all([
+    proc.exited,
+    new Response(proc.stdout).text(),
+    new Response(proc.stderr).text(),
+  ]);
   if (code !== 0) {
-    throw new Error(`${cmd.join(" ")} failed (${code}): ${stderr}`);
+    throw new Error(`${cmd.join(" ")} failed (${code}): ${stderr || stdout}`);
   }
 }
 
@@ -434,4 +453,434 @@ describe("CLI plugin installer & management (local / git / npm) (M3 Batch 8 TDD)
       rmSync(dir, { recursive: true, force: true });
     }
   }, 20_000);
+
+  test("R1 P1 #1 & P2 #1: compiled single binary installs scoped npm plugin with same-scope sibling dep and git plugin with deps, and activates both", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "agentx-cli-bin-install-"));
+    const testBinPath = resolve(REPO_ROOT, "dist", `.test-agentx-installer-${randomUUID()}`);
+    mkdirSync(resolve(REPO_ROOT, "dist"), { recursive: true });
+
+    // Build real single binary into project dist/ (never /tmp)
+    await runCmd(
+      ["bun", "build", "--compile", "packages/cli/src/index.ts", "--outfile", testBinPath],
+      REPO_ROOT,
+    );
+
+    // Prepare @review/utils and @review/demo tarballs
+    const makePkgTarball = async (
+      pkgName: string,
+      files: Record<string, string>,
+    ): Promise<{ bytes: Uint8Array<ArrayBuffer>; shasum: string; integrity: string }> => {
+      const safe = pkgName.replace(/[^a-z0-9]/gi, "_");
+      const base = join(dir, `tar-${safe}`);
+      const pkgDir = join(base, "package");
+      mkdirSync(pkgDir, { recursive: true });
+      for (const [rel, content] of Object.entries(files)) {
+        writeFileSync(join(pkgDir, rel), content);
+      }
+      const tgz = join(dir, `${safe}.tgz`);
+      await runCmd(["tar", "-czf", tgz, "-C", base, "package"]);
+      const raw = readFileSync(tgz);
+      const bytes = new Uint8Array(new ArrayBuffer(raw.byteLength));
+      bytes.set(raw);
+      return {
+        bytes,
+        shasum: createHash("sha1").update(bytes).digest("hex"),
+        integrity: `sha512-${createHash("sha512").update(bytes).digest("base64")}`,
+      };
+    };
+
+    const utilsTgz = await makePkgTarball("@review/utils", {
+      "package.json": JSON.stringify({
+        name: "@review/utils",
+        version: "1.0.0",
+        type: "module",
+        main: "index.js",
+      }),
+      "index.js": `export default "UTILS_OK_123";\n`,
+    });
+
+    const demoManifest = {
+      id: "scoped-demo",
+      name: "Scoped Demo",
+      version: "1.0.0",
+      engineVersion: "^2.0.0",
+      mode: "in-process",
+      provides: [],
+      inject: { required: [], optional: [] },
+      permissions: [],
+    };
+    const demoTgz = await makePkgTarball("@review/demo", {
+      "package.json": JSON.stringify({
+        name: "@review/demo",
+        version: "1.0.0",
+        type: "module",
+        main: "index.js",
+        dependencies: { "@review/utils": "1.0.0" },
+      }),
+      "plugin.json": JSON.stringify(demoManifest),
+      "index.js": `import val from "@review/utils";
+export default {
+  manifest: ${JSON.stringify(demoManifest)},
+  setup(ctx) {
+    ctx.provide("scoped.demo.val", { val });
+  }
+};\n`,
+    });
+
+    const registryRequests: string[] = [];
+    const registryServer = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch(req) {
+        const url = new URL(req.url);
+        const key = decodeURIComponent(url.pathname.slice(1));
+        registryRequests.push(key);
+        if (key === "@review/demo") {
+          return Response.json({
+            name: "@review/demo",
+            "dist-tags": { latest: "1.0.0" },
+            versions: {
+              "1.0.0": {
+                name: "@review/demo",
+                version: "1.0.0",
+                main: "index.js",
+                dependencies: { "@review/utils": "1.0.0" },
+                dist: {
+                  tarball: `${url.origin}/tar/demo.tgz`,
+                  shasum: demoTgz.shasum,
+                  integrity: demoTgz.integrity,
+                },
+              },
+            },
+          });
+        }
+        if (key === "@review/utils") {
+          return Response.json({
+            name: "@review/utils",
+            "dist-tags": { latest: "1.0.0" },
+            versions: {
+              "1.0.0": {
+                name: "@review/utils",
+                version: "1.0.0",
+                main: "index.js",
+                dist: {
+                  tarball: `${url.origin}/tar/utils.tgz`,
+                  shasum: utilsTgz.shasum,
+                  integrity: utilsTgz.integrity,
+                },
+              },
+            },
+          });
+        }
+        if (key === "tar/demo.tgz") {
+          return new Response(demoTgz.bytes, { headers: { "content-type": "application/gzip" } });
+        }
+        if (key === "tar/utils.tgz") {
+          return new Response(utilsTgz.bytes, { headers: { "content-type": "application/gzip" } });
+        }
+        return new Response("not found", { status: 404 });
+      },
+    });
+
+    try {
+      const npmDataDir = join(dir, "npm-data");
+      const registryUrl = registryServer.url.toString().replace(/\/$/, "");
+      const npmInstall = await execBin(
+        [
+          testBinPath,
+          "plugin",
+          "install",
+          "npm:@review/demo@1.0.0",
+          "--data-dir",
+          npmDataDir,
+          "--registry",
+          registryUrl,
+          "--json",
+        ],
+        dir,
+      );
+      expect(npmInstall.code).toBe(0);
+      expect(registryRequests).toContain("@review/demo");
+      expect(registryRequests).toContain("@review/utils");
+      expect(existsSync(join(npmDataDir, "plugins/scoped-demo/node_modules/@review/utils"))).toBe(
+        true,
+      );
+
+      // Verify runtime import & activation of scoped npm plugin with sibling dependency
+      const npmKernel = await assembleAgentX({
+        dbPath: join(npmDataDir, "agentx.db"),
+        dataDir: npmDataDir,
+        pluginsDir: join(npmDataDir, "plugins"),
+      });
+      try {
+        expect((await npmKernel.start()).failed).toEqual([]);
+        expect(npmKernel.engine.getSnapshot("scoped-demo").state).toBe("active");
+      } finally {
+        await npmKernel.shutdown();
+      }
+
+      // Prepare git repo with a real local file: production dependency
+      const gitRepo = join(dir, "git-with-deps");
+      mkdirSync(join(gitRepo, "helper-pkg"), { recursive: true });
+      writeFileSync(
+        join(gitRepo, "helper-pkg/package.json"),
+        JSON.stringify({ name: "helper-pkg", version: "1.0.0", type: "module", main: "index.js" }),
+      );
+      writeFileSync(join(gitRepo, "helper-pkg/index.js"), `export default 42;\n`);
+      const gitManifest = {
+        id: "git-with-deps",
+        name: "Git With Deps",
+        version: "1.0.0",
+        engineVersion: "^2.0.0",
+        mode: "in-process",
+        provides: [],
+        inject: { required: [], optional: [] },
+        permissions: [],
+      };
+      writeFileSync(
+        join(gitRepo, "package.json"),
+        JSON.stringify({
+          name: "review-git-with-deps",
+          version: "1.0.0",
+          type: "module",
+          dependencies: { "helper-pkg": "file:./helper-pkg" },
+        }),
+      );
+      writeFileSync(join(gitRepo, "plugin.json"), JSON.stringify(gitManifest));
+      writeFileSync(
+        join(gitRepo, "index.js"),
+        `import answer from "helper-pkg";
+export default {
+  manifest: ${JSON.stringify(gitManifest)},
+  setup() {
+    if (answer !== 42) throw new Error("missing dep");
+  }
+};\n`,
+      );
+      await runCmd(["git", "init", "-q"], gitRepo);
+      await runCmd(["git", "config", "user.email", "test@example.com"], gitRepo);
+      await runCmd(["git", "config", "user.name", "Test User"], gitRepo);
+      await runCmd(["git", "add", "."], gitRepo);
+      await runCmd(["git", "commit", "-qm", "init"], gitRepo);
+
+      const gitDataDir = join(dir, "git-data");
+      const gitInstall = await execBin(
+        [
+          testBinPath,
+          "plugin",
+          "install",
+          `git+${pathToFileURL(gitRepo).href}`,
+          "--data-dir",
+          gitDataDir,
+          "--json",
+        ],
+        dir,
+      );
+      expect(gitInstall.code).toBe(0);
+      expect(existsSync(join(gitDataDir, "plugins/git-with-deps/node_modules/helper-pkg"))).toBe(
+        true,
+      );
+
+      const gitKernel = await assembleAgentX({
+        dbPath: join(gitDataDir, "agentx.db"),
+        dataDir: gitDataDir,
+        pluginsDir: join(gitDataDir, "plugins"),
+      });
+      try {
+        expect((await gitKernel.start()).failed).toEqual([]);
+        expect(gitKernel.engine.getSnapshot("git-with-deps").state).toBe("active");
+      } finally {
+        await gitKernel.shutdown();
+      }
+    } finally {
+      registryServer.stop(true);
+      rmSync(testBinPath, { force: true });
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 45_000);
+
+  test("R1 P1 #2: remove and --force install verify directory ownership and refuse unmanaged, manual, or foreign-ID directories", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "agentx-cli-owner-"));
+    const dataDir = join(dir, "data");
+    const pluginsDir = join(dataDir, "plugins");
+    mkdirSync(pluginsDir, { recursive: true });
+
+    try {
+      // 1. Manually placed directory named "work" whose plugin.json declares id "other"
+      const workDir = join(pluginsDir, "work");
+      mkdirSync(workDir, { recursive: true });
+      const otherManifest = {
+        id: "other",
+        name: "Other",
+        version: "1.0.0",
+        engineVersion: "^2.0.0",
+        mode: "in-process",
+        provides: [],
+        inject: { required: [], optional: [] },
+        permissions: [],
+      };
+      writeFileSync(join(workDir, "plugin.json"), JSON.stringify(otherManifest));
+      writeFileSync(
+        join(workDir, "index.js"),
+        `export default { manifest: ${JSON.stringify(otherManifest)}, setup() {} };\n`,
+      );
+      writeFileSync(join(workDir, "notes.txt"), "keep me");
+
+      // 2. Non-plugin arbitrary directory named "scratch"
+      const scratchDir = join(pluginsDir, "scratch");
+      mkdirSync(scratchDir, { recursive: true });
+      writeFileSync(join(scratchDir, "important.txt"), "do not delete");
+
+      // remove "work" MUST fail and preserve work/ + notes.txt
+      const rmWrongId = await execCli(["plugin", "remove", "work", "--data-dir", dataDir]);
+      expect(rmWrongId.code).toBe(1);
+      expect(existsSync(join(workDir, "notes.txt"))).toBe(true);
+
+      // remove "other" MUST also refuse because work/ is manually placed (not CLI-managed)
+      const rmManual = await execCli(["plugin", "remove", "other", "--data-dir", dataDir]);
+      expect(rmManual.code).toBe(1);
+      expect(existsSync(join(workDir, "notes.txt"))).toBe(true);
+
+      // remove "scratch" MUST refuse because it is not a plugin directory
+      const rmPlain = await execCli(["plugin", "remove", "scratch", "--data-dir", dataDir]);
+      expect(rmPlain.code).toBe(1);
+      expect(existsSync(join(scratchDir, "important.txt"))).toBe(true);
+
+      // --force install of plugin "work" MUST refuse to overwrite manually placed work/ (id="other")
+      const srcWork = join(dir, "src-work");
+      mkdirSync(srcWork, { recursive: true });
+      writeFileSync(
+        join(srcWork, "index.js"),
+        `export default { manifest: { id: "work", name: "Work", version: "1.0.0" }, setup() {} };\n`,
+      );
+      const forceOverManual = await execCli([
+        "plugin",
+        "install",
+        srcWork,
+        "--data-dir",
+        dataDir,
+        "--force",
+      ]);
+      expect(forceOverManual.code).toBe(1);
+      expect(readFileSync(join(workDir, "notes.txt"), "utf8")).toBe("keep me");
+
+      // --force install of plugin "scratch" MUST refuse to overwrite unmanaged non-plugin dir
+      const srcScratch = join(dir, "src-scratch");
+      mkdirSync(srcScratch, { recursive: true });
+      writeFileSync(
+        join(srcScratch, "index.js"),
+        `export default { manifest: { id: "scratch", name: "Scratch", version: "1.0.0" }, setup() {} };\n`,
+      );
+      const forceOverPlain = await execCli([
+        "plugin",
+        "install",
+        srcScratch,
+        "--data-dir",
+        dataDir,
+        "--force",
+      ]);
+      expect(forceOverPlain.code).toBe(1);
+      expect(readFileSync(join(scratchDir, "important.txt"), "utf8")).toBe("do not delete");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("R1 P1 #3: fresh install, --force upgrade, and remove roll back filesystem when SQLite write fails", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "agentx-cli-rollback-"));
+    const dataDir = join(dir, "data");
+    const dbPath = join(dataDir, "agentx.db");
+    const pluginsDir = join(dataDir, "plugins");
+
+    const makeLocalSrc = (id: string, version: string): string => {
+      const p = join(dir, `src-${id}-${version}`);
+      mkdirSync(p, { recursive: true });
+      const manifest = {
+        id,
+        name: id,
+        version,
+        engineVersion: "^2.0.0",
+        mode: "in-process",
+        provides: [],
+        inject: { required: [], optional: [] },
+        permissions: [],
+      };
+      writeFileSync(join(p, "plugin.json"), JSON.stringify(manifest));
+      writeFileSync(
+        join(p, "index.js"),
+        `export default { manifest: ${JSON.stringify(manifest)}, setup() {} };\n`,
+      );
+      return p;
+    };
+
+    try {
+      // 1. Install v1.0.0 cleanly (initializes DB schema too)
+      const v1 = makeLocalSrc("rollback-demo", "1.0.0");
+      expect((await execCli(["plugin", "install", v1, "--data-dir", dataDir])).code).toBe(0);
+
+      // 2. Fresh install of another plugin fails on BEFORE INSERT trigger -> dir rolled back
+      {
+        const db = new Database(dbPath);
+        db.exec(
+          `CREATE TRIGGER reject_insert BEFORE INSERT ON plugins BEGIN SELECT RAISE(ABORT, 'insert blocked'); END;`,
+        );
+        db.close();
+      }
+      const fresh = makeLocalSrc("fresh-fail", "1.0.0");
+      const freshRes = await execCli(["plugin", "install", fresh, "--data-dir", dataDir]);
+      expect(freshRes.code).toBe(1);
+      expect(existsSync(join(pluginsDir, "fresh-fail"))).toBe(false);
+
+      // 3. --force upgrade v1 -> v2 fails on BEFORE UPDATE trigger -> v1 restored on disk & DB
+      {
+        const db = new Database(dbPath);
+        db.exec("DROP TRIGGER reject_insert;");
+        db.exec(
+          `CREATE TRIGGER reject_update BEFORE UPDATE ON plugins BEGIN SELECT RAISE(ABORT, 'update blocked'); END;`,
+        );
+        db.close();
+      }
+      const v2 = makeLocalSrc("rollback-demo", "2.0.0");
+      const upgRes = await execCli(["plugin", "install", v2, "--data-dir", dataDir, "--force"]);
+      expect(upgRes.code).toBe(1);
+      const diskAfterUpg = JSON.parse(
+        readFileSync(join(pluginsDir, "rollback-demo/plugin.json"), "utf8"),
+      ) as { version: string };
+      expect(diskAfterUpg.version).toBe("1.0.0");
+      {
+        const db = new Database(dbPath);
+        const row = db.query("SELECT version FROM plugins WHERE id = 'rollback-demo'").get() as {
+          version: string;
+        } | null;
+        expect(row?.version).toBe("1.0.0");
+        db.exec("DROP TRIGGER reject_update;");
+        db.exec(
+          `CREATE TRIGGER reject_delete BEFORE DELETE ON plugins BEGIN SELECT RAISE(ABORT, 'delete blocked'); END;`,
+        );
+        db.close();
+      }
+
+      // 4. remove fails on BEFORE DELETE trigger -> dir restored on disk & DB intact
+      const rmRes = await execCli(["plugin", "remove", "rollback-demo", "--data-dir", dataDir]);
+      expect(rmRes.code).toBe(1);
+      expect(existsSync(join(pluginsDir, "rollback-demo/plugin.json"))).toBe(true);
+      {
+        const db = new Database(dbPath);
+        const row = db.query("SELECT version FROM plugins WHERE id = 'rollback-demo'").get() as {
+          version: string;
+        } | null;
+        expect(row?.version).toBe("1.0.0");
+        db.exec("DROP TRIGGER reject_delete;");
+        db.close();
+      }
+
+      // 5. After dropping trigger, remove succeeds cleanly and leaves no backup dirs
+      expect(
+        (await execCli(["plugin", "remove", "rollback-demo", "--data-dir", dataDir])).code,
+      ).toBe(0);
+      expect(existsSync(join(pluginsDir, "rollback-demo"))).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

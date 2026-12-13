@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import {
   existsSync,
+  lstatSync,
   mkdirSync,
   readdirSync,
   readFileSync,
@@ -90,6 +91,45 @@ function sanitizeManifestForMeta(manifest: PluginManifest): PluginManifest {
   };
 }
 
+type DirectoryOwnership =
+  | { kind: "managed"; id: string }
+  | { kind: "manual"; id: string }
+  | { kind: "ambiguous"; reason: string }
+  | { kind: "unmanaged"; reason: string };
+
+function inspectPluginDirectoryOwnership(dir: string): DirectoryOwnership {
+  try {
+    const lst = lstatSync(dir);
+    if (lst.isSymbolicLink() || !lst.isDirectory()) {
+      return { kind: "unmanaged", reason: "target is not a regular directory" };
+    }
+  } catch {
+    return { kind: "unmanaged", reason: "target directory cannot be inspected" };
+  }
+
+  const metaPath = join(dir, PLUGIN_INSTALL_META_FILE);
+  const manifestId = readIdFromJson(join(dir, "plugin.json"));
+  if (existsSync(metaPath)) {
+    const meta = readInstallMeta(dir);
+    if (!meta || !PLUGIN_ID_RE.test(meta.id)) {
+      return { kind: "ambiguous", reason: `corrupt ${PLUGIN_INSTALL_META_FILE}` };
+    }
+    if (manifestId && manifestId !== meta.id) {
+      return {
+        kind: "ambiguous",
+        reason: `${PLUGIN_INSTALL_META_FILE} declares "${meta.id}" but plugin.json declares "${manifestId}"`,
+      };
+    }
+    return { kind: "managed", id: meta.id };
+  }
+
+  if (manifestId && PLUGIN_ID_RE.test(manifestId)) {
+    return { kind: "manual", id: manifestId };
+  }
+
+  return { kind: "unmanaged", reason: "directory is not a CLI-managed plugin installation" };
+}
+
 export async function installPlugin(
   rawSpec: string,
   options: InstallPluginOptions,
@@ -105,7 +145,7 @@ export async function installPlugin(
       mkdirSync(stageDir, { recursive: true });
       await stageFromLocal(target, stageDir);
     } else if (source === "git") {
-      await stageFromGit(target, stageDir, timeoutMs);
+      await stageFromGit(target, stageDir, { npmRegistry: options.npmRegistry, timeoutMs });
     } else {
       mkdirSync(stageDir, { recursive: true });
       await stageFromNpm(target, stageDir, { npmRegistry: options.npmRegistry, timeoutMs });
@@ -137,12 +177,37 @@ export async function installPlugin(
     };
     writeFileSync(join(stageDir, PLUGIN_INSTALL_META_FILE), `${JSON.stringify(meta, null, 2)}\n`);
 
+    let enabled = true;
+    const dbPayload = {
+      id: manifest.id,
+      version: manifest.version,
+      source,
+      mode: manifest.mode,
+      manifest: meta.manifest,
+      now,
+    };
+
     if (existsSync(targetDir)) {
+      const ownership = inspectPluginDirectoryOwnership(targetDir);
+      if (ownership.kind !== "managed" || ownership.id !== manifest.id) {
+        if (ownership.kind === "managed") {
+          throw new Error(
+            `Refusing to overwrite "${targetDir}": belongs to installed plugin "${ownership.id}", not "${manifest.id}"`,
+          );
+        }
+        if (ownership.kind === "manual") {
+          throw new Error(
+            `Refusing to overwrite manually placed local plugin directory "${targetDir}" (plugin "${ownership.id}")`,
+          );
+        }
+        throw new Error(`Refusing to overwrite "${targetDir}": ${ownership.reason}`);
+      }
       if (!options.force) {
         throw new Error(
           `Plugin "${manifest.id}" is already installed at "${targetDir}"; pass --force to reinstall`,
         );
       }
+
       const backupDir = join(pluginsDir, `.backup-${randomUUID()}`);
       renameSync(targetDir, backupDir);
       try {
@@ -151,21 +216,26 @@ export async function installPlugin(
         renameSync(backupDir, targetDir);
         throw err;
       }
+      try {
+        if (options.dbPath) {
+          enabled = upsertInstalledPluginRow(options.dbPath, dbPayload);
+        }
+      } catch (err) {
+        rmSync(targetDir, { recursive: true, force: true });
+        renameSync(backupDir, targetDir);
+        throw err;
+      }
       rmSync(backupDir, { recursive: true, force: true });
     } else {
       renameSync(stageDir, targetDir);
-    }
-
-    let enabled = true;
-    if (options.dbPath) {
-      enabled = upsertInstalledPluginRow(options.dbPath, {
-        id: manifest.id,
-        version: manifest.version,
-        source,
-        mode: manifest.mode,
-        manifest: meta.manifest,
-        now,
-      });
+      try {
+        if (options.dbPath) {
+          enabled = upsertInstalledPluginRow(options.dbPath, dbPayload);
+        }
+      } catch (err) {
+        rmSync(targetDir, { recursive: true, force: true });
+        throw err;
+      }
     }
 
     return {
@@ -202,24 +272,45 @@ export function removePlugin(
     throw new Error(`Plugin "${pluginId}" is not installed`);
   }
 
-  const expectedDir = resolve(pluginsDir, pluginIdToDirName(pluginId));
-  let targetDir: string | null = existsSync(expectedDir) ? expectedDir : null;
-
-  if (!targetDir) {
-    for (const entry of readdirSync(pluginsDir, { withFileTypes: true })) {
-      if (!entry.isDirectory() || entry.name.startsWith(".")) continue;
-      const candidate = resolve(pluginsDir, entry.name);
-      const metaId =
-        readIdFromJson(join(candidate, PLUGIN_INSTALL_META_FILE)) ??
-        readIdFromJson(join(candidate, "plugin.json"));
-      if (metaId === pluginId) {
-        targetDir = candidate;
-        break;
-      }
+  const managedMatches: string[] = [];
+  const manualMatches: string[] = [];
+  for (const entry of readdirSync(pluginsDir, { withFileTypes: true })) {
+    if (!entry.isDirectory() || entry.name.startsWith(".")) continue;
+    const candidate = resolve(pluginsDir, entry.name);
+    const ownership = inspectPluginDirectoryOwnership(candidate);
+    if (ownership.kind === "managed" && ownership.id === pluginId) {
+      managedMatches.push(candidate);
+    } else if (ownership.kind === "manual" && ownership.id === pluginId) {
+      manualMatches.push(candidate);
     }
   }
 
+  if (managedMatches.length > 1) {
+    throw new Error(`Ambiguous plugin "${pluginId}": multiple installed directories match`);
+  }
+
+  const targetDir = managedMatches[0] ?? null;
   if (!targetDir) {
+    if (manualMatches.length > 0) {
+      throw new Error(
+        `Refusing to remove manually placed local plugin "${pluginId}" at "${manualMatches[0]}": not managed by "agentx plugin install"`,
+      );
+    }
+    const expectedDir = resolve(pluginsDir, pluginIdToDirName(pluginId));
+    if (existsSync(expectedDir)) {
+      const expectedOwnership = inspectPluginDirectoryOwnership(expectedDir);
+      if (expectedOwnership.kind === "managed") {
+        throw new Error(
+          `Refusing to remove "${expectedDir}": belongs to plugin "${expectedOwnership.id}", not "${pluginId}"`,
+        );
+      }
+      if (expectedOwnership.kind === "manual") {
+        throw new Error(
+          `Refusing to remove "${expectedDir}": manually placed directory belongs to plugin "${expectedOwnership.id}", not "${pluginId}"`,
+        );
+      }
+      throw new Error(`Refusing to remove "${expectedDir}": ${expectedOwnership.reason}`);
+    }
     throw new Error(`Plugin "${pluginId}" is not installed in "${pluginsDir}"`);
   }
 
@@ -228,11 +319,17 @@ export function removePlugin(
     throw new Error(`Refusing to remove directory outside "${pluginsDir}"`);
   }
 
-  rmSync(targetDir, { recursive: true, force: true });
-
-  if (options.dbPath) {
-    deleteInstalledPluginRow(options.dbPath, pluginId);
+  const backupDir = join(pluginsDir, `.remove-backup-${randomUUID()}`);
+  renameSync(targetDir, backupDir);
+  try {
+    if (options.dbPath) {
+      deleteInstalledPluginRow(options.dbPath, pluginId);
+    }
+  } catch (err) {
+    renameSync(backupDir, targetDir);
+    throw err;
   }
+  rmSync(backupDir, { recursive: true, force: true });
 
   return { id: pluginId, removedDir: targetDir };
 }

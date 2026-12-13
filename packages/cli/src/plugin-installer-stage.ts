@@ -280,7 +280,7 @@ export async function stageFromLocal(localPath: string, stageDir: string): Promi
 export async function stageFromGit(
   gitUrl: string,
   stageDir: string,
-  timeoutMs: number,
+  opts: { npmRegistry?: string; timeoutMs: number },
 ): Promise<void> {
   const env: Record<string, string> = {};
   for (const [k, v] of Object.entries(process.env)) {
@@ -289,7 +289,7 @@ export async function stageFromGit(
   env.GIT_TERMINAL_PROMPT = "0";
   await runBoundedCommand(["git", "clone", "--depth", "1", "--", gitUrl, stageDir], {
     env,
-    timeoutMs,
+    timeoutMs: opts.timeoutMs,
   });
   rmSync(join(stageDir, ".git"), { recursive: true, force: true });
 
@@ -299,10 +299,17 @@ export async function stageFromGit(
       dependencies?: Record<string, string>;
     };
     if (pkg.dependencies && Object.keys(pkg.dependencies).length > 0) {
+      const pkgManagerEnv: Record<string, string> = {
+        ...env,
+        BUN_BE_BUN: "1",
+      };
+      if (opts.npmRegistry) {
+        pkgManagerEnv.NPM_CONFIG_REGISTRY = opts.npmRegistry;
+      }
       await runBoundedCommand([process.execPath, "install", "--production", "--no-save"], {
         cwd: stageDir,
-        env,
-        timeoutMs,
+        env: pkgManagerEnv,
+        timeoutMs: opts.timeoutMs,
       });
     }
   }
@@ -322,13 +329,17 @@ export async function stageFromNpm(
     if (opts.npmRegistry) {
       writeFileSync(
         join(npmRoot, "bunfig.toml"),
-        `[install]\nregistry = ${JSON.stringify(opts.npmRegistry)}\n`,
+        `[install]\nregistry = ${JSON.stringify(opts.npmRegistry)}\nlinker = "hoisted"\n`,
       );
+    } else {
+      writeFileSync(join(npmRoot, "bunfig.toml"), `[install]\nlinker = "hoisted"\n`);
     }
     const env: Record<string, string> = {};
     for (const [k, v] of Object.entries(process.env)) {
       if (v !== undefined) env[k] = v;
     }
+    env.BUN_BE_BUN = "1";
+    env.BUN_INSTALL_CACHE_DIR = join(npmRoot, ".bun-cache");
     if (opts.npmRegistry) {
       env.NPM_CONFIG_REGISTRY = opts.npmRegistry;
     }
@@ -344,18 +355,37 @@ export async function stageFromNpm(
       throw new Error(`Installed npm package "${pkgName}" was not found in node_modules`);
     }
     cpSync(pkgDir, stageDir, { recursive: true, dereference: true });
-    const topDir = pkgName.split("/")[0] ?? "";
-    const nmEntries = readdirSync(join(npmRoot, "node_modules")).filter(
-      (n) => !n.startsWith(".") && n !== topDir,
-    );
-    if (nmEntries.length > 0) {
-      mkdirSync(join(stageDir, "node_modules"), { recursive: true });
-      for (const entry of nmEntries) {
-        cpSync(join(npmRoot, "node_modules", entry), join(stageDir, "node_modules", entry), {
-          recursive: true,
-          dereference: true,
-        });
+
+    const nmRoot = join(npmRoot, "node_modules");
+    const pkgParts = pkgName.split("/");
+    const isScoped = pkgParts.length === 2 && (pkgParts[0] ?? "").startsWith("@");
+    const scopeDir = isScoped ? (pkgParts[0] ?? "") : "";
+    const shortName = isScoped ? (pkgParts[1] ?? "") : (pkgParts[0] ?? "");
+    const nmEntries = readdirSync(nmRoot).filter((n) => !n.startsWith("."));
+
+    for (const entry of nmEntries) {
+      if (!isScoped && entry === shortName) continue;
+      if (isScoped && entry === scopeDir) {
+        const scopePath = join(nmRoot, scopeDir);
+        const scopedChildren = readdirSync(scopePath).filter(
+          (child) => !child.startsWith(".") && child !== shortName,
+        );
+        if (scopedChildren.length > 0) {
+          mkdirSync(join(stageDir, "node_modules", scopeDir), { recursive: true });
+          for (const child of scopedChildren) {
+            cpSync(join(scopePath, child), join(stageDir, "node_modules", scopeDir, child), {
+              recursive: true,
+              dereference: true,
+            });
+          }
+        }
+        continue;
       }
+      mkdirSync(join(stageDir, "node_modules"), { recursive: true });
+      cpSync(join(nmRoot, entry), join(stageDir, "node_modules", entry), {
+        recursive: true,
+        dereference: true,
+      });
     }
   } finally {
     rmSync(npmRoot, { recursive: true, force: true });
