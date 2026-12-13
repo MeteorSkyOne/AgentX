@@ -4,7 +4,6 @@ import type {
   NotificationDelivery,
   NotificationEventType,
 } from "../schema.ts";
-import { browserNotificationPermission, requestBrowserNotificationPermission } from "./browser.ts";
 
 export interface ChannelSettingsPanelProps {
   channels: NotificationChannel[];
@@ -37,7 +36,6 @@ export function ChannelSettingsPanel({
   const [enabled, setEnabled] = useState(true);
   const [notifyMessages, setNotifyMessages] = useState(true);
   const [notifyInput, setNotifyInput] = useState(true);
-  const [browserPerm, setBrowserPerm] = useState(() => browserNotificationPermission());
   const draftRevisionRef = useRef(0);
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -67,32 +65,6 @@ export function ChannelSettingsPanel({
 
   return (
     <section data-testid="notifications-channels-panel" style={{ display: "grid", gap: 16 }}>
-      <div
-        style={{
-          border: "1px solid #e5e7eb",
-          borderRadius: 6,
-          padding: 12,
-          display: "flex",
-          justifyContent: "space-between",
-          alignItems: "center",
-        }}
-      >
-        <div>
-          <strong>Browser Notifications</strong>
-          <div style={{ fontSize: 12, color: "#6b7280" }}>Permission: {browserPerm}</div>
-        </div>
-        <button
-          type="button"
-          disabled={browserPerm !== "default"}
-          onClick={async () => {
-            const next = await requestBrowserNotificationPermission();
-            setBrowserPerm(next);
-          }}
-        >
-          Enable Browser Alerts
-        </button>
-      </div>
-
       <form
         onSubmit={handleSubmit}
         data-testid="notifications-channel-form"

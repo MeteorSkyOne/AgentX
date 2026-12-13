@@ -1864,12 +1864,205 @@ def main() -> None:
                 assert page.get_by_label("Webhook URL").input_value() == "http://127.0.0.1:1/second", "In-flight POST wiped next channel URL draft!"
                 assert page.get_by_label("Webhook secret").input_value() == "next-secret-1", "In-flight POST wiped next channel secret draft!"
 
+                # P2 #1 (R2): Admin channel load race — toggling "Unread only" while initial inbox GET is held
+                # must NOT leave Channels stuck at Channels (0) when the stale initial GET resolves.
+                page.get_by_role("button", name="# dual-agents").click()
+                page.get_by_test_id("notifications-view").wait_for(state="detached", timeout=5000)
+                page.evaluate(
+                    """
+                    () => {
+                      const origFetch = window.fetch.bind(window);
+                      window.__holdFirstInboxGet = true;
+                      window.__releaseFirstInboxGet = null;
+                      window.__restoreInboxRaceFetch = () => { window.fetch = origFetch; };
+                      window.fetch = async (input, init) => {
+                        const url = typeof input === 'string' ? input : input.url;
+                        const method = (init?.method || 'GET').toUpperCase();
+                        if (window.__holdFirstInboxGet && method === 'GET' && url.includes('/api/plugins/notifications/orgs/') && url.includes('/inbox')) {
+                          window.__holdFirstInboxGet = false;
+                          const res = await origFetch(input, init);
+                          await new Promise((resolve) => { window.__releaseFirstInboxGet = resolve; });
+                          return res;
+                        }
+                        return origFetch(input, init);
+                      };
+                    }
+                    """
+                )
+                page.get_by_role("button", name="Notifications", exact=True).click()
+                page.get_by_test_id("notifications-view").wait_for(timeout=5000)
+                page.wait_for_function("() => window.__releaseFirstInboxGet !== null", timeout=5000)
+                page.get_by_label("Unread only").check()
+                page.wait_for_function(
+                    "() => (document.querySelector('[data-testid=\"notifications-tab-channels\"]')?.textContent || '').includes('Channels (2)')",
+                    timeout=5000,
+                )
+                page.evaluate("() => { window.__releaseFirstInboxGet(); window.__restoreInboxRaceFetch(); }")
+                page.wait_for_timeout(150)
+                assert "Channels (2)" in page.get_by_test_id("notifications-tab-channels").inner_text()
+                page.get_by_label("Unread only").uncheck()
+                page.get_by_test_id("notifications-tab-channels").click()
+
+                # P1 #1 & P1 #2 (R2): Plain org member sees Enable Browser Alerts (no Channels tab,
+                # 0 admin API requests), grants permission, and receives ONLY non-suppressed browser alerts.
+                conn_m = sqlite3.connect(db_path)
+                alice_org_id = conn_m.execute(
+                    "SELECT org_id FROM org_members WHERE user_id = (SELECT id FROM users WHERE username = 'alice') LIMIT 1"
+                ).fetchone()[0]
+                now_m = int(time.time() * 1000)
+                conn_m.execute(
+                    "INSERT INTO users (id, username, display_name, password_hash, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
+                    ("usr_member_notif", "member_notif", "Member Notif", alice_hash, now_m, now_m),
+                )
+                conn_m.execute(
+                    "INSERT INTO org_members (org_id, user_id, role, created_at) VALUES (?, ?, ?, ?)",
+                    (alice_org_id, "usr_member_notif", "member", now_m),
+                )
+                conn_m.commit()
+                conn_m.close()
+
+                member_ctx = browser.new_context()
+                member_admin_reqs: list[str] = []
+                member_ctx.add_init_script(
+                    """
+                    (() => {
+                      window.__memberNotifCalls = [];
+                      class MemberFakeNotification {
+                        static permission = "default";
+                        static async requestPermission() {
+                          MemberFakeNotification.permission = "granted";
+                          return "granted";
+                        }
+                        constructor(title, options) {
+                          window.__memberNotifCalls.push({
+                            title,
+                            body: options?.body || "",
+                            tag: options?.tag || "",
+                          });
+                        }
+                      }
+                      window.Notification = MemberFakeNotification;
+                    })();
+                    """
+                )
+                member_page = member_ctx.new_page()
+                member_page.on("pageerror", lambda err: page_errors.append(f"[member] {err}"))
+                member_page.on(
+                    "console",
+                    lambda msg: console_errors.append(f"[member] {msg.text}") if msg.type == "error" else None,
+                )
+                member_page.on(
+                    "request",
+                    lambda req: member_admin_reqs.append(req.url)
+                    if "/api/plugins/notifications/orgs/" in req.url
+                    and (req.url.endswith("/channels") or "/deliveries" in req.url)
+                    else None,
+                )
+                try:
+                    member_page.goto(base_url, wait_until="networkidle")
+                    member_page.locator('input[name="username"]').fill("member_notif")
+                    member_page.locator('input[name="password"]').fill("alicepass")
+                    member_page.get_by_role("button", name="Sign In", exact=True).click()
+                    member_page.get_by_role("button", name="Sign Out").wait_for(timeout=5000)
+
+                    member_page.get_by_role("button", name="Notifications", exact=True).click()
+                    member_page.get_by_test_id("notifications-view").wait_for(timeout=5000)
+                    member_page.get_by_test_id("notifications-browser-permission").wait_for(timeout=5000)
+                    assert member_page.get_by_test_id("notifications-tab-channels").count() == 0
+                    member_enable_btn = member_page.get_by_role("button", name="Enable Browser Alerts", exact=True)
+                    assert member_enable_btn.is_enabled(), "Plain member must be able to enable browser alerts!"
+                    member_enable_btn.click()
+                    member_page.wait_for_function(
+                        "() => (document.querySelector('[data-testid=\"notifications-browser-permission\"]')?.textContent || '').includes('Permission: granted')",
+                        timeout=5000,
+                    )
+                    assert not member_admin_reqs, f"Plain member requested admin endpoints: {member_admin_reqs}"
+
+                    # Mark member tab inactive, trigger a real server-side silent scheduled task
+                    # (notify: false -> suppressNotifications: true) and one public message via Alice's API
+                    member_page.evaluate(
+                        """
+                        () => {
+                          Object.defineProperty(document, "hidden", { configurable: true, get: () => true });
+                          document.hasFocus = () => false;
+                        }
+                        """
+                    )
+                    silent_task = api_req(
+                        base_url,
+                        f"/api/plugins/scheduled-tasks/projects/{project_id}/tasks",
+                        alice_token,
+                        method="POST",
+                        body={
+                            "name": "Silent Member Check",
+                            "kind": "agent_prompt",
+                            "enabled": False,
+                            "schedule": "0 0 1 1 *",
+                            "conversationType": "channel",
+                            "conversationId": dual_ch["id"],
+                            "agentId": bot1["id"],
+                            "prompt": "Silent scheduled member check",
+                            "notify": False,
+                        },
+                    )["task"]
+                    try:
+                        api_req(
+                            base_url,
+                            f"/api/plugins/scheduled-tasks/tasks/{silent_task['id']}/run",
+                            alice_token,
+                            method="POST",
+                            body={},
+                        )
+                        # Wait for the silent agent reply to land in chat history before sending public control
+                        silent_deadline = time.time() + 5.0
+                        while time.time() < silent_deadline:
+                            msgs = api_req(
+                                base_url,
+                                f"/api/core/conversations/channel/{dual_ch['id']}/messages?limit=10",
+                                alice_token,
+                            )
+                            if any(
+                                m.get("senderType") == "agent"
+                                and "Silent scheduled member check" in (m.get("body") or "")
+                                for m in msgs
+                            ):
+                                break
+                            time.sleep(0.05)
+                    finally:
+                        api_req(
+                            base_url,
+                            f"/api/plugins/scheduled-tasks/tasks/{silent_task['id']}",
+                            alice_token,
+                            method="DELETE",
+                        )
+
+                    api_req(
+                        base_url,
+                        f"/api/core/conversations/channel/{dual_ch['id']}/messages",
+                        alice_token,
+                        method="POST",
+                        body={"body": "@bot1 Public member check"},
+                    )
+                    member_page.wait_for_function(
+                        "() => (window.__memberNotifCalls || []).some((c) => c.body.includes('Public member check'))",
+                        timeout=8000,
+                    )
+                    member_page.wait_for_timeout(200)
+                    member_notifs = member_page.evaluate("() => window.__memberNotifCalls")
+                    member_bodies = [n["body"] for n in member_notifs]
+                    assert all("Silent" not in b for b in member_bodies), (
+                        f"Suppressed trigger leaked into member browser notifications: {member_notifs}"
+                    )
+                    assert any("Public member check" in b for b in member_bodies)
+                finally:
+                    member_ctx.close()
+
                 # Clean up both channels
                 for _ in range(2):
                     page.get_by_role("button", name="Delete", exact=True).first.click()
                     page.wait_for_timeout(150)
                 page.get_by_text("No webhook channels configured.").wait_for(timeout=5000)
-                print("[e2e] M3 Batch 4 PASSED: Notifications plugin inbox, per-user read persistence across reload, live browser Notifications (unmounted reply + input_request), HMAC-signed webhook test & live delivery, draft preservation across async submit, and channel cleanup")
+                print("[e2e] M3 Batch 4 PASSED: Notifications plugin inbox, per-user read persistence across reload, live browser Notifications (unmounted reply + input_request + member permission + silent suppression), admin channel load race, HMAC-signed webhook test & live delivery, draft preservation across async submit, and channel cleanup")
             finally:
                 webhook_srv.shutdown()
                 webhook_srv.server_close()

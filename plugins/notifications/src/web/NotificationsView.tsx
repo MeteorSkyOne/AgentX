@@ -5,6 +5,7 @@ import type {
   NotificationEventType,
   NotificationItem,
 } from "../schema.ts";
+import { browserNotificationPermission, requestBrowserNotificationPermission } from "./browser.ts";
 import { ChannelSettingsPanel } from "./ChannelSettingsPanel.tsx";
 import { createNotificationsClient } from "./client.ts";
 import { InboxPanel } from "./InboxPanel.tsx";
@@ -22,6 +23,7 @@ export interface NotificationsViewProps {
 }
 
 type ActiveTab = "inbox" | "channels";
+type InboxFetchStatus = "manageable" | "readonly" | "stale";
 
 let nextMountId = 1;
 
@@ -31,9 +33,10 @@ export function NotificationsView({ token = null, orgId = null }: NotificationsV
   const [items, setItems] = useState<NotificationItem[]>([]);
   const [unreadCount, setUnreadCount] = useState(0);
   const [totalCount, setTotalCount] = useState(0);
-  const [canManageChannels, setCanManageChannels] = useState(false);
+  const [manageableOwnerKey, setManageableOwnerKey] = useState<string | null>(null);
   const [channels, setChannels] = useState<NotificationChannel[]>([]);
   const [deliveries, setDeliveries] = useState<NotificationDelivery[]>([]);
+  const [browserPerm, setBrowserPerm] = useState(() => browserNotificationPermission());
   const [busy, setBusy] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
@@ -46,6 +49,10 @@ export function NotificationsView({ token = null, orgId = null }: NotificationsV
   const ownerKeyRef = useRef(ownerKey);
   ownerKeyRef.current = ownerKey;
 
+  const canManageChannels = Boolean(ownerKey) && manageableOwnerKey === ownerKey;
+  const manageableOwnerKeyRef = useRef<string | null>(manageableOwnerKey);
+  manageableOwnerKeyRef.current = manageableOwnerKey;
+
   const unreadOnlyRef = useRef(unreadOnly);
   unreadOnlyRef.current = unreadOnly;
 
@@ -56,8 +63,8 @@ export function NotificationsView({ token = null, orgId = null }: NotificationsV
   const client = useMemo(() => createNotificationsClient(() => token), [token]);
 
   const fetchInbox = useCallback(
-    async (targetUnreadOnly?: boolean): Promise<boolean> => {
-      if (!token || !orgId) return false;
+    async (targetUnreadOnly?: boolean): Promise<InboxFetchStatus> => {
+      if (!token || !orgId) return "stale";
       const effectiveUnread = targetUnreadOnly ?? unreadOnlyRef.current;
       const expectedOwner = `${token}\0${orgId}`;
       const seq = ++inboxSeqRef.current;
@@ -68,19 +75,21 @@ export function NotificationsView({ token = null, orgId = null }: NotificationsV
         inboxSeqRef.current !== seq ||
         mutationGenRef.current !== startGen
       ) {
-        return false;
+        return "stale";
       }
       const manageable = data.canManageChannels === true;
+      const nextManageableOwner = manageable ? expectedOwner : null;
+      manageableOwnerKeyRef.current = nextManageableOwner;
       setItems(data.items);
       setUnreadCount(data.unreadCount);
       setTotalCount(data.totalCount);
-      setCanManageChannels(manageable);
+      setManageableOwnerKey(nextManageableOwner);
       if (!manageable) {
         setTab("inbox");
         setChannels([]);
         setDeliveries([]);
       }
-      return manageable;
+      return manageable ? "manageable" : "readonly";
     },
     [client, orgId, token],
   );
@@ -106,40 +115,67 @@ export function NotificationsView({ token = null, orgId = null }: NotificationsV
   }, [client, orgId, token]);
 
   const refreshAll = useCallback(async () => {
+    if (!token || !orgId) return;
+    const expectedOwner = `${token}\0${orgId}`;
     setErrorMessage(null);
     try {
-      const manageable = await fetchInbox();
-      if (manageable) {
+      const status = await fetchInbox();
+      if (
+        ownerKeyRef.current === expectedOwner &&
+        (status === "manageable" ||
+          (status === "stale" && manageableOwnerKeyRef.current === expectedOwner))
+      ) {
         await fetchChannelsAndDeliveries();
       }
     } catch (err) {
-      setErrorMessage(err instanceof Error ? err.message : "Failed to load notifications");
+      if (ownerKeyRef.current === expectedOwner) {
+        setErrorMessage(err instanceof Error ? err.message : "Failed to load notifications");
+      }
     }
-  }, [fetchChannelsAndDeliveries, fetchInbox]);
+  }, [fetchChannelsAndDeliveries, fetchInbox, orgId, token]);
 
   useEffect(() => {
     syncNotificationsAuthScope(token);
     inboxSeqRef.current += 1;
     channelsSeqRef.current += 1;
+    manageableOwnerKeyRef.current = null;
     setTab("inbox");
-    setCanManageChannels(false);
+    setManageableOwnerKey(null);
     setItems([]);
     setUnreadCount(0);
     setTotalCount(0);
     setChannels([]);
     setDeliveries([]);
+    setBrowserPerm(browserNotificationPermission());
     setErrorMessage(null);
     setStatusMessage(null);
 
     if (!token || !orgId) return;
-    void refreshAll();
+    const expectedOwner = `${token}\0${orgId}`;
+    void fetchInbox().catch((err) => {
+      if (ownerKeyRef.current === expectedOwner) {
+        setErrorMessage(err instanceof Error ? err.message : "Failed to load notifications");
+      }
+    });
 
     return subscribeNotificationsMutationSettled(token, orgId, (originMountId) => {
       if (originMountId !== mountIdRef.current) {
         void refreshAll();
       }
     });
-  }, [orgId, token, refreshAll]);
+  }, [orgId, token, fetchInbox, refreshAll]);
+
+  useEffect(() => {
+    if (!token || !orgId || !canManageChannels) return;
+    const expectedOwner = `${token}\0${orgId}`;
+    void fetchChannelsAndDeliveries().catch((err) => {
+      if (ownerKeyRef.current === expectedOwner) {
+        setErrorMessage(
+          err instanceof Error ? err.message : "Failed to load notification channels",
+        );
+      }
+    });
+  }, [canManageChannels, fetchChannelsAndDeliveries, orgId, token]);
 
   const runMutation = useCallback(
     async <T,>(
@@ -175,8 +211,12 @@ export function NotificationsView({ token = null, orgId = null }: NotificationsV
       }
 
       try {
-        const manageable = await fetchInbox();
-        if (manageable) {
+        const status = await fetchInbox();
+        if (
+          ownerKeyRef.current === expectedOwner &&
+          (status === "manageable" ||
+            (status === "stale" && manageableOwnerKeyRef.current === expectedOwner))
+        ) {
           await fetchChannelsAndDeliveries();
         }
       } catch (err) {
@@ -230,6 +270,33 @@ export function NotificationsView({ token = null, orgId = null }: NotificationsV
             </button>
           ) : null}
         </div>
+      </div>
+
+      <div
+        data-testid="notifications-browser-permission"
+        style={{
+          border: "1px solid #e5e7eb",
+          borderRadius: 6,
+          padding: 12,
+          display: "flex",
+          justifyContent: "space-between",
+          alignItems: "center",
+        }}
+      >
+        <div>
+          <strong>Browser Notifications</strong>
+          <div style={{ fontSize: 12, color: "#6b7280" }}>Permission: {browserPerm}</div>
+        </div>
+        <button
+          type="button"
+          disabled={browserPerm !== "default"}
+          onClick={async () => {
+            const next = await requestBrowserNotificationPermission();
+            setBrowserPerm(next);
+          }}
+        >
+          Enable Browser Alerts
+        </button>
       </div>
 
       {errorMessage ? (
