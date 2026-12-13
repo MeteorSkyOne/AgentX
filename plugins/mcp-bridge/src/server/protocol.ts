@@ -395,7 +395,10 @@ export class McpProtocolServer {
         );
       }
 
-      const execution = Promise.resolve().then(() => tool.execute(toolArgs, execCtx));
+      const execution = Promise.resolve().then(() => {
+        controller.signal.throwIfAborted();
+        return tool.execute(toolArgs, execCtx);
+      });
       const rawResult = await raceWithAbort(execution, controller.signal);
       if (controller.signal.aborted) {
         return rpcError(

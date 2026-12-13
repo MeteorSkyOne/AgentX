@@ -2067,4 +2067,94 @@ describe("serveMcpStdio concurrent NDJSON transport", () => {
       expect((responses[0]?.error as { code?: number })?.code).toBe(-32000);
     }
   });
+
+  test("R11 P1: never invokes tool.execute() after cancellation or overload abort across microtask boundary", async () => {
+    const { appendFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } = await import(
+      "node:fs"
+    );
+    const { tmpdir } = await import("node:os");
+    const { join } = await import("node:path");
+    const dir = mkdtempSync(join(tmpdir(), "agentx-mcp-r11-"));
+    const logPath = join(dir, "side-effect.log");
+    const encoder = new TextEncoder();
+    const mkLine = (obj: Record<string, unknown>) =>
+      `${JSON.stringify({ jsonrpc: "2.0", ...obj })}\n`;
+    const callLine = mkLine({ id: 7, method: "tools/call", params: { name: "record" } });
+    const cancelLine = mkLine({ method: "notifications/cancelled", params: { requestId: 7 } });
+    const overloadBatch = Array.from({ length: 650 }, (_, i) =>
+      mkLine({ id: i + 100, method: "ping" }),
+    ).join("");
+
+    try {
+      for (const mode of ["global", "scoped"] as const) {
+        for (const event of ["cancel", "overload"] as const) {
+          const triggerText = event === "cancel" ? cancelLine : overloadBatch;
+          for (const pieces of [1, 2, 3, 4, 5] as const) {
+            const chunks = [
+              callLine,
+              ...Array.from({ length: pieces }, (_, i) =>
+                triggerText.slice(i * 8, i === pieces - 1 ? undefined : (i + 1) * 8),
+              ),
+            ];
+            expect(chunks.join("")).toBe(callLine + triggerText);
+
+            writeFileSync(logPath, "");
+            let invokeCount = 0;
+            const tool: McpToolRegistration = {
+              pluginId: "r11",
+              name: "record",
+              description: "Records entry and abort status as side effect",
+              inputJsonSchema: { type: "object" },
+              execute: async (_args, ctx) => {
+                invokeCount++;
+                appendFileSync(logPath, ctx?.signal?.aborted ? "entered-aborted" : "entered-live");
+                return "done";
+              },
+            };
+
+            const server = new McpProtocolServer({
+              mcp: createFakeMcpRegistry(mode === "global" ? [tool] : []),
+              resolveScopedTools: mode === "scoped" ? async () => [tool] : undefined,
+            });
+            const input = new ReadableStream<Uint8Array>({
+              start(controller) {
+                for (const chunk of chunks) {
+                  controller.enqueue(encoder.encode(chunk));
+                }
+                controller.close();
+              },
+            });
+            const out: Array<Record<string, unknown>> = [];
+            const res = await serveMcpStdio(server, input, (line) => {
+              out.push(JSON.parse(line) as Record<string, unknown>);
+            });
+
+            const sideEffect = readFileSync(logPath, "utf8");
+            // Invariant across ALL chunkings: execute() must NEVER be entered with an already-aborted signal!
+            expect(sideEffect).not.toContain("entered-aborted");
+            expect(server.activeCallCount).toBe(0);
+
+            // Specifically assert the 4 exact microtask-race regression boundaries:
+            // global + cancel/overload at pieces=2 and scoped + cancel/overload at pieces=4
+            const isTargetRace =
+              (mode === "global" && pieces === 2) || (mode === "scoped" && pieces === 4);
+            if (isTargetRace) {
+              expect(invokeCount).toBe(0);
+              expect(sideEffect).toBe("");
+              if (event === "cancel") {
+                expect(res).toEqual({ complete: true, truncatedFrame: false });
+                const reply = out.find((m) => m.id === 7);
+                expect((reply?.error as { code?: number })?.code).toBe(-32000);
+              } else {
+                expect(res.complete).toBe(false);
+                expect(res.reason).toContain("overloaded");
+              }
+            }
+          }
+        }
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
