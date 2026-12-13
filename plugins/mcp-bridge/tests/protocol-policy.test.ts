@@ -436,4 +436,78 @@ describe("serveMcpStdio concurrent NDJSON transport", () => {
     expect(resA?.error?.code).toBe(JSONRPC_SERVER_ERROR);
     expect(resB?.result).toEqual({ content: [{ type: "text", text: "ok" }] });
   });
+
+  test("R2 P1 #3: cancels same-chunk stdio call before execute and bounds lookup phase for cancel, drain, and timeout", async () => {
+    const encoder = new TextEncoder();
+    const call = { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "local" } };
+    const cancel = { jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: 1 } };
+
+    // 1. Same-chunk [call, cancel] on stdio -> cancelled BEFORE execute() runs (starts === 0)
+    let sameChunkStarts = 0;
+    const sameChunkTool: McpToolRegistration = {
+      name: "local",
+      pluginId: "fixture",
+      description: "local",
+      inputJsonSchema: { type: "object" },
+      execute: async () => {
+        sameChunkStarts++;
+        return "ok";
+      },
+    };
+    const sameChunkServer = new McpProtocolServer({ mcp: createFakeMcpRegistry([sameChunkTool]) });
+    const sameChunkStream = new ReadableStream<Uint8Array>({
+      start(c) {
+        c.enqueue(encoder.encode(`${JSON.stringify(call)}\n${JSON.stringify(cancel)}\n`));
+        c.close();
+      },
+    });
+    const sameChunkOut: Record<string, unknown>[] = [];
+    await serveMcpStdio(sameChunkServer, sameChunkStream, (line) => {
+      sameChunkOut.push(JSON.parse(line) as Record<string, unknown>);
+    });
+    expect(sameChunkStarts).toBe(0);
+    expect(sameChunkOut).toHaveLength(1);
+    expect((sameChunkOut[0]?.error as { code?: number })?.code).toBe(JSONRPC_SERVER_ERROR);
+
+    // 2. Slow async lookup: cancel, drain, and timeout all track activeCallCount and abort before execute()
+    for (const mode of ["cancel", "drain", "timeout"] as const) {
+      let starts = 0;
+      const slowLookupTool: McpToolRegistration = {
+        name: "local",
+        pluginId: "fixture",
+        description: "local",
+        inputJsonSchema: { type: "object" },
+        execute: async () => {
+          starts++;
+          return "ok";
+        },
+      };
+      const server = new McpProtocolServer({
+        mcp: createFakeMcpRegistry([]),
+        resolveScopedTools: async () => {
+          await Bun.sleep(350);
+          return [slowLookupTool];
+        },
+      });
+      const scope = { sessionId: `probe-${mode}`, timeoutMs: 100 };
+      const t0 = Date.now();
+      const task = server.handleMessage(call, scope);
+      await Bun.sleep(20);
+      expect(server.activeCallCount).toBe(1);
+      if (mode === "cancel") {
+        await server.handleMessage(cancel, scope);
+      } else if (mode === "drain") {
+        await server.drain(15);
+      }
+      const res = await task;
+      const elapsed = Date.now() - t0;
+      expect(starts).toBe(0);
+      expect(server.activeCallCount).toBe(0);
+      expect(res?.error?.code).toBe(JSONRPC_SERVER_ERROR);
+      expect(elapsed).toBeLessThan(260);
+      if (mode === "timeout") {
+        expect(res?.error?.message).toContain("timed out");
+      }
+    }
+  });
 });

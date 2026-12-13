@@ -12,6 +12,7 @@ import {
   sanitizeToolSegment,
 } from "./downstream-security.ts";
 import type { McpCallScope } from "./protocol.ts";
+import { raceWithAbort } from "./protocol-wire.ts";
 import type { McpBridgeStore } from "./store.ts";
 
 export { resolveValidatedWorkspaceDir } from "./downstream-security.ts";
@@ -84,10 +85,13 @@ export class DownstreamMcpManager {
    * cross-process disables, deletions, and edits (e.g. HTTP server -> connected `agentx mcp` CLI)
    * take effect immediately and stale child processes are terminated.
    */
-  async reconcileScope(orgId: string, projectId: string): Promise<void> {
+  async reconcileScope(orgId: string, projectId: string, signal?: AbortSignal): Promise<void> {
     if (!this.options.enabled || this.stopped) return;
     if (!this.matchesScopeFilter(orgId, projectId)) return;
     if (typeof this.options.store?.listServersByProject !== "function") return;
+    if (signal?.aborted) {
+      throw signal.reason ?? new Error("Request cancelled");
+    }
 
     const latestRecords = this.options.store.listServersByProject(orgId, projectId);
     const byId = new Map(latestRecords.map((r) => [r.id, r]));
@@ -99,7 +103,7 @@ export class DownstreamMcpManager {
       }
     }
     if (toRemove.length > 0) {
-      await Promise.allSettled(toRemove.map((id) => this.removeServer(id)));
+      await raceWithAbort(Promise.allSettled(toRemove.map((id) => this.removeServer(id))), signal);
     }
 
     const toSync: DownstreamServerRecord[] = [];
@@ -127,7 +131,7 @@ export class DownstreamMcpManager {
       }
     }
     if (toSync.length > 0) {
-      await Promise.allSettled(toSync.map((rec) => this.syncServer(rec)));
+      await raceWithAbort(Promise.allSettled(toSync.map((rec) => this.syncServer(rec))), signal);
     }
   }
 
@@ -138,7 +142,7 @@ export class DownstreamMcpManager {
     if (!this.matchesScopeFilter(scope.orgId, scope.projectId)) {
       return [];
     }
-    await this.reconcileScope(scope.orgId, scope.projectId);
+    await this.reconcileScope(scope.orgId, scope.projectId, scope.signal);
     return this.resolveToolsForScope(scope);
   }
 

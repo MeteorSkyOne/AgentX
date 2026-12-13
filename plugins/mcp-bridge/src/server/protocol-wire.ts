@@ -91,3 +91,31 @@ export function clampTimeout(ms: number | undefined, fallback: number): number {
 export function formatRequestIdKey(id: string | number): string {
   return typeof id === "number" ? `n:${String(id)}` : `s:${id}`;
 }
+
+/**
+ * Races an async operation against an AbortSignal without leaking event listeners
+ * or cancelling the underlying shared work unless the operation itself observes the signal.
+ */
+export function raceWithAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) {
+    promise.catch(() => {});
+    return Promise.reject(signal.reason ?? new Error("Request cancelled"));
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      reject(signal.reason ?? new Error("Request cancelled"));
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (err) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(err);
+      },
+    );
+  });
+}

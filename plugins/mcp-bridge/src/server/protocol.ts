@@ -23,6 +23,7 @@ import {
   type JsonRpcResponse,
   MCP_SERVER_INSTRUCTIONS,
   normalizeToolResult,
+  raceWithAbort,
   rpcError,
   rpcResult,
   toMcpWireTool,
@@ -180,7 +181,16 @@ export class McpProtocolServer {
 
     if (msg.method === "initialize") return rpcResult(id, this.handleInitialize(msg.params));
     if (msg.method === "ping") return rpcResult(id, {});
-    if (msg.method === "tools/list") return rpcResult(id, await this.handleToolsList(scope));
+    if (msg.method === "tools/list") {
+      try {
+        return rpcResult(id, await this.handleToolsList(scope));
+      } catch (err) {
+        if (scope.signal?.aborted) {
+          return rpcError(id, JSONRPC_SERVER_ERROR, "Request cancelled");
+        }
+        return rpcError(id, JSONRPC_SERVER_ERROR, err instanceof Error ? err.message : String(err));
+      }
+    }
     if (msg.method === "tools/call") return this.handleToolsCall(id, msg.params, scope);
     return rpcError(id, JSONRPC_METHOD_NOT_FOUND, `Method not found: ${msg.method}`);
   }
@@ -275,26 +285,13 @@ export class McpProtocolServer {
     }
     const toolArgs = (rawArgs ?? {}) as Record<string, unknown>;
     const toolName = params.name.trim();
-    const tool = await this.findTool(toolName, scope);
-    if (!tool) {
-      return rpcError(id, JSONRPC_INVALID_PARAMS, `Unknown tool: ${toolName}`);
-    }
-    const decision = evaluateToolAccess(tool, {
-      projectPolicy: scope.projectPolicy,
-      agentPolicy: scope.agentPolicy,
-      userRole: scope.userRole,
-    });
-    if (!decision.allowed) {
-      return rpcError(
-        id,
-        JSONRPC_INVALID_PARAMS,
-        `Tool "${toolName}" is not permitted (${decision.reason ?? "denied"})`,
-      );
-    }
     if (this.inFlightPromises.size >= this.maxConcurrentCalls) {
       return rpcError(id, JSONRPC_SERVER_ERROR, "Too many concurrent MCP tool calls");
     }
 
+    // Register cancellation, timeout, and drain tracking SYNCHRONOUSLY before any await
+    // (including async tool lookup / downstream reconciliation) so same-chunk cancels,
+    // lookup timeouts, and drain() abort cleanly before tool.execute() ever starts.
     const timeoutMs = clampTimeout(scope.timeoutMs, this.defaultTimeoutMs);
     const controller = new AbortController();
     const sessionId = scope.sessionId ?? "default";
@@ -340,77 +337,68 @@ export class McpProtocolServer {
 
     try {
       if (controller.signal.aborted) {
-        return {
-          jsonrpc: "2.0",
+        return rpcError(
           id,
-          error: {
-            code: JSONRPC_SERVER_ERROR,
-            message: timedOut ? `Tool "${toolName}" timed out` : "Request cancelled",
-          },
-        };
+          JSONRPC_SERVER_ERROR,
+          timedOut ? `Tool "${toolName}" timed out after ${timeoutMs}ms` : "Request cancelled",
+        );
+      }
+
+      const lookupScope: McpCallScope = { ...scope, signal: controller.signal };
+      const tool = await raceWithAbort(this.findTool(toolName, lookupScope), controller.signal);
+      if (controller.signal.aborted) {
+        return rpcError(
+          id,
+          JSONRPC_SERVER_ERROR,
+          timedOut ? `Tool "${toolName}" timed out after ${timeoutMs}ms` : "Request cancelled",
+        );
+      }
+      if (!tool) {
+        return rpcError(id, JSONRPC_INVALID_PARAMS, `Unknown tool: ${toolName}`);
+      }
+      const decision = evaluateToolAccess(tool, {
+        projectPolicy: scope.projectPolicy,
+        agentPolicy: scope.agentPolicy,
+        userRole: scope.userRole,
+      });
+      if (!decision.allowed) {
+        return rpcError(
+          id,
+          JSONRPC_INVALID_PARAMS,
+          `Tool "${toolName}" is not permitted (${decision.reason ?? "denied"})`,
+        );
       }
 
       const execution = Promise.resolve().then(() => tool.execute(toolArgs, execCtx));
-      const abortPromise = new Promise<never>((_, reject) => {
-        if (controller.signal.aborted) {
-          reject(controller.signal.reason ?? new Error("Request cancelled"));
-          return;
-        }
-        controller.signal.addEventListener(
-          "abort",
-          () => reject(controller.signal.reason ?? new Error("Request cancelled")),
-          { once: true },
-        );
-      });
-      execution.catch(() => {});
-
-      const rawResult = await Promise.race([execution, abortPromise]);
+      const rawResult = await raceWithAbort(execution, controller.signal);
       if (controller.signal.aborted) {
-        return {
-          jsonrpc: "2.0",
+        return rpcError(
           id,
-          error: {
-            code: JSONRPC_SERVER_ERROR,
-            message: timedOut ? `Tool "${toolName}" timed out` : "Request cancelled",
-          },
-        };
+          JSONRPC_SERVER_ERROR,
+          timedOut ? `Tool "${toolName}" timed out after ${timeoutMs}ms` : "Request cancelled",
+        );
       }
-      return {
-        jsonrpc: "2.0",
-        id,
-        result: normalizeToolResult(rawResult),
-      };
+      return rpcResult(id, normalizeToolResult(rawResult));
     } catch (err) {
       if (timedOut) {
-        return {
-          jsonrpc: "2.0",
+        return rpcError(
           id,
-          error: {
-            code: JSONRPC_SERVER_ERROR,
-            message: `Tool "${toolName}" timed out after ${timeoutMs}ms`,
-          },
-        };
+          JSONRPC_SERVER_ERROR,
+          `Tool "${toolName}" timed out after ${timeoutMs}ms`,
+        );
       }
       if (controller.signal.aborted) {
-        return {
-          jsonrpc: "2.0",
-          id,
-          error: { code: JSONRPC_SERVER_ERROR, message: "Request cancelled" },
-        };
+        return rpcError(id, JSONRPC_SERVER_ERROR, "Request cancelled");
       }
-      return {
-        jsonrpc: "2.0",
-        id,
-        result: {
-          content: [
-            {
-              type: "text",
-              text: `Tool "${toolName}" failed: ${err instanceof Error ? err.message : String(err)}`,
-            },
-          ],
-          isError: true,
-        },
-      };
+      return rpcResult(id, {
+        content: [
+          {
+            type: "text",
+            text: `Tool "${toolName}" failed: ${err instanceof Error ? err.message : String(err)}`,
+          },
+        ],
+        isError: true,
+      });
     } finally {
       clearTimeout(timer);
       scope.signal?.removeEventListener("abort", onParentAbort);
