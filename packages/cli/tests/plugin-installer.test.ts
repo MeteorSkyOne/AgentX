@@ -3114,4 +3114,272 @@ export default class Plugin {
       rmSync(dir, { recursive: true, force: true });
     }
   }, 30_000);
+
+  test("R7 P1 #2-#4 & P2 #3: rejects truncated package.json on remove/--force, validates dual plugin.json + package.json#agentx on install, validates hint entry.web on install/--force, and preserves hint web entry after lazy enable", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "agentx-cli-r7-decl-web-"));
+    try {
+      const baseManifest = {
+        id: "probe",
+        name: "probe",
+        version: "1.0.0",
+        engineVersion: "^2.0.0",
+        mode: "in-process",
+        provides: [] as string[],
+        inject: { required: [] as string[], optional: [] as string[] },
+        permissions: [] as string[],
+        contributes: { mcpTools: ["demo"] },
+      };
+
+      // 1. P1 #2: Truncated/malformed package.json blocks remove and --force, preserving notes, dir, and SQLite row
+      for (const action of ["remove", "force"] as const) {
+        const sub = join(dir, `truncated-${action}`);
+        const dataDir = join(sub, "data");
+        const pluginsDir = join(dataDir, "plugins");
+        const src = join(sub, "src");
+        mkdirSync(src, { recursive: true });
+        writeFileSync(
+          join(src, "package.json"),
+          JSON.stringify({ agentx: { id: "probe", contributes: { mcpTools: ["demo"] } } }),
+        );
+        writeFileSync(
+          join(src, "index.js"),
+          `export default { manifest: ${JSON.stringify(baseManifest)}, setup() {} };\n`,
+        );
+        expect((await execCli(["plugin", "install", src, "--data-dir", dataDir])).code).toBe(0);
+
+        const dest = join(pluginsDir, "probe");
+        const notes = join(dest, "notes");
+        writeFileSync(notes, "manual");
+        writeFileSync(join(dest, "package.json"), '{"agentx":{"id":"other",');
+        writeFileSync(
+          join(dest, "index.js"),
+          `export default { manifest: ${JSON.stringify({ ...baseManifest, id: "other" })}, setup() {} };\n`,
+        );
+
+        const res =
+          action === "remove"
+            ? await execCli(["plugin", "remove", "probe", "--data-dir", dataDir])
+            : await execCli(["plugin", "install", src, "--force", "--data-dir", dataDir]);
+        expect(res.code).toBe(1);
+        expect(existsSync(notes)).toBe(true);
+        expect(existsSync(dest)).toBe(true);
+        const listRes = await execCli(["plugin", "list", "--data-dir", dataDir, "--json"]);
+        expect(listRes.code).toBe(0);
+        expect(listRes.stdout).toContain('"probe"');
+      }
+
+      // 2. P1 #3: Dual plugin.json + package.json#agentx validated jointly during install/--force
+      for (const mode of ["ok", "conflict", "null"] as const) {
+        const sub = join(dir, `dual-${mode}`);
+        const dataDir = join(sub, "data");
+        const pluginsDir = join(dataDir, "plugins");
+        const src = join(sub, "src");
+        mkdirSync(src, { recursive: true });
+        writeFileSync(join(src, "plugin.json"), JSON.stringify(baseManifest));
+        writeFileSync(
+          join(src, "index.js"),
+          `export default { manifest: ${JSON.stringify(baseManifest)}, setup() {} };\n`,
+        );
+        expect((await execCli(["plugin", "install", src, "--data-dir", dataDir])).code).toBe(0);
+
+        const dest = join(pluginsDir, "probe");
+        const notes = join(dest, "notes");
+        writeFileSync(notes, "preserve");
+
+        const v2 = { ...baseManifest, version: "2.0.0" };
+        writeFileSync(join(src, "plugin.json"), JSON.stringify(v2));
+        writeFileSync(
+          join(src, "index.js"),
+          `export default { manifest: ${JSON.stringify(v2)}, setup() {} };\n`,
+        );
+        writeFileSync(
+          join(src, "package.json"),
+          JSON.stringify({
+            agentx: mode === "null" ? null : { ...v2, id: mode === "conflict" ? "other" : "probe" },
+          }),
+        );
+
+        const upg = await execCli(["plugin", "install", src, "--force", "--data-dir", dataDir]);
+        const meta = JSON.parse(readFileSync(join(dest, ".agentx-install.json"), "utf8")) as {
+          version: string;
+        };
+        if (mode === "ok") {
+          expect(upg.code).toBe(0);
+          expect(existsSync(notes)).toBe(false);
+          expect(meta.version).toBe("2.0.0");
+        } else {
+          expect(upg.code).toBe(1);
+          expect(existsSync(notes)).toBe(true);
+          expect(meta.version).toBe("1.0.0");
+        }
+
+        // Subsequent fixed upgrade and remove must succeed cleanly
+        rmSync(join(src, "package.json"), { force: true });
+        expect(
+          (await execCli(["plugin", "install", src, "--force", "--data-dir", dataDir])).code,
+        ).toBe(0);
+        expect((await execCli(["plugin", "remove", "probe", "--data-dir", dataDir])).code).toBe(0);
+      }
+
+      // 3. P1 #4: Minimal hint entry.web validated on fresh install & --force (missing file, wrong ext)
+      {
+        const sub = join(dir, "web-fresh-absent");
+        const dataDir = join(sub, "data");
+        const src = join(sub, "src");
+        mkdirSync(src, { recursive: true });
+        writeFileSync(
+          join(src, "package.json"),
+          JSON.stringify({
+            agentx: { id: "probe", contributes: { mcpTools: ["demo"] }, entry: { web: "web.js" } },
+          }),
+        );
+        writeFileSync(
+          join(src, "index.js"),
+          `export default { manifest: ${JSON.stringify(baseManifest)}, setup() {} };\n`,
+        );
+        expect((await execCli(["plugin", "install", src, "--data-dir", dataDir])).code).toBe(1);
+      }
+      for (const mode of ["ok", "missing", "wrong-ext", "explicit-missing"] as const) {
+        const sub = join(dir, `webup-${mode}`);
+        const dataDir = join(sub, "data");
+        const pluginsDir = join(dataDir, "plugins");
+        const src = join(sub, "src");
+        mkdirSync(src, { recursive: true });
+
+        const hint: Record<string, unknown> = {
+          id: "probe",
+          contributes: { mcpTools: ["demo"] },
+          entry: { web: "web.js" },
+        };
+        writeFileSync(join(src, "package.json"), JSON.stringify({ agentx: hint }));
+        writeFileSync(join(src, "web.js"), "export const v = 1;\n");
+        writeFileSync(
+          join(src, "index.js"),
+          `export default { manifest: ${JSON.stringify(baseManifest)}, setup() {} };\n`,
+        );
+        expect((await execCli(["plugin", "install", src, "--data-dir", dataDir])).code).toBe(0);
+
+        const v2: Record<string, unknown> = { ...baseManifest, version: "2.0.0" };
+        if (mode !== "ok") rmSync(join(src, "web.js"), { force: true });
+        if (mode === "wrong-ext") {
+          hint.entry = { web: "app.txt" };
+          writeFileSync(join(src, "app.txt"), "export const v = 2;\n");
+        }
+        if (mode === "explicit-missing") {
+          v2.entry = { web: "web.js" };
+        }
+        writeFileSync(join(src, "package.json"), JSON.stringify({ agentx: hint }));
+        writeFileSync(
+          join(src, "index.js"),
+          `export default { manifest: ${JSON.stringify(v2)}, setup() {} };\n`,
+        );
+
+        const upg = await execCli(["plugin", "install", src, "--force", "--data-dir", dataDir]);
+        const dest = join(pluginsDir, "probe");
+        const meta = JSON.parse(readFileSync(join(dest, ".agentx-install.json"), "utf8")) as {
+          version: string;
+        };
+        if (mode === "ok") {
+          expect(upg.code).toBe(0);
+          expect(meta.version).toBe("2.0.0");
+          expect(existsSync(join(dest, "web.js"))).toBe(true);
+        } else {
+          expect(upg.code).toBe(1);
+          expect(meta.version).toBe("1.0.0");
+          expect(existsSync(join(dest, "web.js"))).toBe(true);
+        }
+      }
+
+      // 4. P2 #3: Hint-only entry.web stays available after disabled boot -> online enable -> restart
+      for (const mode of ["both", "pkg", "dir", "managed"] as const) {
+        const sub = join(dir, `web-enable-${mode}`);
+        const dataDir = join(sub, "data");
+        const dbPath = join(dataDir, "agentx.db");
+        const pluginsDir = join(dataDir, "plugins");
+        const target = mode === "managed" ? join(sub, "src") : join(pluginsDir, "work");
+        mkdirSync(target, { recursive: true });
+
+        const m = mode === "both" ? { ...baseManifest, entry: { web: "web.js" } } : baseManifest;
+        const hint = {
+          id: "probe",
+          contributes: { mcpTools: ["demo"] },
+          entry: { web: "web.js" },
+        };
+        writeFileSync(
+          join(target, "index.js"),
+          `export default { manifest: ${JSON.stringify(m)}, setup() {} };\n`,
+        );
+        writeFileSync(join(target, "web.js"), "export const web = 1;\n");
+        if (mode === "dir") {
+          writeFileSync(join(target, "plugin.json"), JSON.stringify(hint));
+        } else {
+          writeFileSync(join(target, "package.json"), JSON.stringify({ agentx: hint }));
+        }
+
+        if (mode === "managed") {
+          expect((await execCli(["plugin", "install", target, "--data-dir", dataDir])).code).toBe(
+            0,
+          );
+        }
+
+        // Initial enabled boot -> web entry 200
+        let token = "";
+        const k1 = await assembleAgentX({ dbPath, dataDir, pluginsDir });
+        try {
+          expect((await k1.start()).failed).toEqual([]);
+          const admin = await k1.auth.setupAdmin({
+            setupToken: k1.auth.setupToken,
+            username: "admin",
+            displayName: "Admin",
+            password: "password123",
+            orgName: "Primary",
+          });
+          token = admin.token;
+          const r1 = await k1.httpApp.request("/api/plugins/probe/web/entry.js", {
+            headers: { authorization: `Bearer ${token}` },
+          });
+          expect(r1.status).toBe(200);
+          expect(await r1.text()).toContain("const web");
+        } finally {
+          await k1.shutdown();
+        }
+
+        // Disable -> boot disabled -> enable online -> hasWebEntry=true and web entry 200
+        expect((await execCli(["plugin", "disable", "probe", "--data-dir", dataDir])).code).toBe(0);
+        const k2 = await assembleAgentX({ dbPath, dataDir, pluginsDir });
+        try {
+          expect((await k2.start()).failed).toEqual([]);
+          const en = await k2.httpApp.request("/api/core/plugins/probe/enable", {
+            method: "POST",
+            headers: { authorization: `Bearer ${token}` },
+          });
+          expect(en.status).toBe(200);
+          const enBody = (await en.json()) as { state?: string; hasWebEntry?: boolean };
+          expect(enBody.state).toBe("active");
+          expect(enBody.hasWebEntry).toBe(true);
+          const r2 = await k2.httpApp.request("/api/plugins/probe/web/entry.js", {
+            headers: { authorization: `Bearer ${token}` },
+          });
+          expect(r2.status).toBe(200);
+          expect(await r2.text()).toContain("const web");
+        } finally {
+          await k2.shutdown();
+        }
+
+        // Restart -> still 200
+        const k3 = await assembleAgentX({ dbPath, dataDir, pluginsDir });
+        try {
+          expect((await k3.start()).failed).toEqual([]);
+          const r3 = await k3.httpApp.request("/api/plugins/probe/web/entry.js", {
+            headers: { authorization: `Bearer ${token}` },
+          });
+          expect(r3.status).toBe(200);
+        } finally {
+          await k3.shutdown();
+        }
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 45_000);
 });

@@ -184,7 +184,7 @@ export async function assertNoForeignPluginIdConflict(
       }
       if (declaredIds.size > 0) continue;
 
-      if (manifestCheck.state === "missing" && !installMeta && pkgCheck.state === "missing") {
+      if (!installMeta) {
         const defaultEntry = ["index.ts", "index.mjs", "index.js"]
           .map((f) => join(candidate, f))
           .find((p) => existsSync(p));
@@ -306,8 +306,11 @@ export function findHintMismatchInDir(
     exported,
     sourceLabel,
     pluginDir
-      ? (decl, exp) =>
-          resolveConfinedServerEntry(pluginDir, decl) === resolveConfinedServerEntry(pluginDir, exp)
+      ? (decl, exp) => {
+          const a = resolveConfinedServerEntry(pluginDir, decl);
+          const b = resolveConfinedServerEntry(pluginDir, exp);
+          return a !== undefined && b !== undefined ? a === b : decl.trim() === exp.trim();
+        }
       : undefined,
   );
 }

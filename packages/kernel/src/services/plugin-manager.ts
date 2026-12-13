@@ -101,10 +101,9 @@ export class PluginManagerService {
             onDefinitionResolved: (resolvedManifest: PluginManifest) => {
               stored.manifest = resolvedManifest;
               stored.isPlaceholderManifest = false;
-              stored.webEntryPath = resolveSafeWebEntryPath(
-                stored.pluginDir,
-                resolvedManifest.entry?.web,
-              );
+              stored.webEntryPath = resolvedManifest.entry?.web
+                ? resolveSafeWebEntryPath(stored.pluginDir, resolvedManifest.entry.web)
+                : stored.webEntryPath;
               const snap = this.findSnapshot(id);
               if (snap) this.persistPluginRow(snap, undefined, Date.now());
             },

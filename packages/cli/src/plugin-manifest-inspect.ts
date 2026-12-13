@@ -122,9 +122,11 @@ export function inspectPackageJsonAgentx(
   try {
     raw = JSON.parse(readFileSync(pkgPath, "utf8"));
   } catch {
-    return { state: "missing" };
+    return { state: "corrupt", reason: "malformed package.json" };
   }
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return { state: "missing" };
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return { state: "corrupt", reason: "invalid package.json" };
+  }
   const agentx = (raw as Record<string, unknown>).agentx;
   if (agentx === undefined) return { state: "missing" };
   return inspectDeclarationObject(agentx, allowMinimalHint, "package.json#agentx");
@@ -231,7 +233,10 @@ export function findHintMismatch(
     }
   }
   if (hint.webEntry !== undefined && exported.entry?.web !== undefined) {
-    if (hint.webEntry !== exported.entry.web.trim()) {
+    const matches = sameEntry
+      ? sameEntry(hint.webEntry, exported.entry.web)
+      : hint.webEntry === exported.entry.web.trim();
+    if (!matches) {
       return `Plugin manifest entry.web mismatch: declared "${hint.webEntry}" but ${sourceLabel} exports "${exported.entry.web}"`;
     }
   }

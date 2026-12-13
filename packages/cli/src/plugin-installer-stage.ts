@@ -243,49 +243,60 @@ async function validateDeclaredInProcessEntry(
 
 export async function discoverAndValidateManifest(stageDir: string): Promise<PluginManifest> {
   const manifestPath = join(stageDir, "plugin.json");
+  const pkgCheck = inspectPackageJsonAgentx(join(stageDir, "package.json"), true);
+  if (pkgCheck.state === "corrupt") {
+    throw new Error(`Failed to parse plugin manifest "package.json#agentx": ${pkgCheck.reason}`);
+  }
   let manifest: PluginManifest;
 
   if (existsSync(manifestPath)) {
     const raw: unknown = JSON.parse(readFileSync(manifestPath, "utf8"));
     manifest = PluginManifestSchema.parse(raw);
+    if (pkgCheck.state === "valid") {
+      const dualMismatch = findManifestMismatch(
+        manifest,
+        pkgCheck.manifest,
+        '"package.json#agentx"',
+      );
+      if (dualMismatch) throw new Error(dualMismatch);
+    } else if (pkgCheck.state === "hint") {
+      const hintMismatch = findHintMismatchInDir(pkgCheck, manifest, stageDir, '"plugin.json"');
+      if (hintMismatch) throw new Error(hintMismatch);
+    }
+    await validateDeclaredInProcessEntry(stageDir, manifest);
+  } else if (pkgCheck.state === "valid") {
+    manifest = pkgCheck.manifest;
     await validateDeclaredInProcessEntry(stageDir, manifest);
   } else {
-    const pkgCheck = inspectPackageJsonAgentx(join(stageDir, "package.json"), true);
-    if (pkgCheck.state === "corrupt") {
-      throw new Error(`Failed to parse plugin manifest "package.json#agentx": ${pkgCheck.reason}`);
+    const entryFile =
+      (pkgCheck.state === "hint" ? pkgCheck.serverEntry : undefined) ??
+      findDefaultServerEntry(stageDir);
+    if (!entryFile) {
+      throw new Error(
+        'Plugin directory must contain "plugin.json", "package.json#agentx", or an index.ts/mjs/js entrypoint',
+      );
     }
-    if (pkgCheck.state === "valid") {
-      manifest = pkgCheck.manifest;
-      await validateDeclaredInProcessEntry(stageDir, manifest);
-    } else {
-      const entryFile =
-        (pkgCheck.state === "hint" ? pkgCheck.serverEntry : undefined) ??
-        findDefaultServerEntry(stageDir);
-      if (!entryFile) {
-        throw new Error(
-          'Plugin directory must contain "plugin.json", "package.json#agentx", or an index.ts/mjs/js entrypoint',
-        );
-      }
-      const imported = await importStageModuleManifest(stageDir, entryFile, "entrypoint");
-      manifest = imported.manifest;
-      if (pkgCheck.state === "hint") {
-        const hintMismatch = findHintMismatchInDir(pkgCheck, manifest, stageDir, `"${entryFile}"`);
-        if (hintMismatch) throw new Error(hintMismatch);
-      }
-      if (manifest.mode === "in-process" && manifest.entry?.server) {
-        const finalEntryAbs = assertConfinedFile(stageDir, manifest.entry.server, "entry.server");
-        if (finalEntryAbs !== imported.entryAbs) {
-          await validateDeclaredInProcessEntry(stageDir, manifest);
-        }
+    const imported = await importStageModuleManifest(stageDir, entryFile, "entrypoint");
+    manifest = imported.manifest;
+    if (pkgCheck.state === "hint") {
+      const hintMismatch = findHintMismatchInDir(pkgCheck, manifest, stageDir, `"${entryFile}"`);
+      if (hintMismatch) throw new Error(hintMismatch);
+    }
+    if (manifest.mode === "in-process" && manifest.entry?.server) {
+      const finalEntryAbs = assertConfinedFile(stageDir, manifest.entry.server, "entry.server");
+      if (finalEntryAbs !== imported.entryAbs) {
+        await validateDeclaredInProcessEntry(stageDir, manifest);
       }
     }
   }
 
-  if (manifest.entry?.web) {
-    const webFile = assertConfinedFile(stageDir, manifest.entry.web, "entry.web");
+  const effectiveWebEntry =
+    manifest.entry?.web ?? (pkgCheck.state === "hint" ? pkgCheck.webEntry : undefined);
+  if (effectiveWebEntry) {
+    const webFile = assertConfinedFile(stageDir, effectiveWebEntry, "entry.web");
     const ext = extname(webFile).toLowerCase();
     if (ext !== ".js" && ext !== ".mjs") {
-      throw new Error(`Plugin entry.web "${manifest.entry.web}" must be a .js or .mjs file`);
+      throw new Error(`Plugin entry.web "${effectiveWebEntry}" must be a .js or .mjs file`);
     }
   }
 
@@ -324,16 +335,20 @@ export async function stageFromLocal(localPath: string, stageDir: string): Promi
   });
 }
 
+function cloneProcessEnv(extra: Record<string, string | undefined> = {}): Record<string, string> {
+  return Object.fromEntries(
+    Object.entries({ ...process.env, ...extra }).filter(
+      (entry): entry is [string, string] => entry[1] !== undefined,
+    ),
+  );
+}
+
 export async function stageFromGit(
   gitUrl: string,
   stageDir: string,
   opts: { npmRegistry?: string; timeoutMs: number },
 ): Promise<void> {
-  const env: Record<string, string> = {};
-  for (const [k, v] of Object.entries(process.env)) {
-    if (v !== undefined) env[k] = v;
-  }
-  env.GIT_TERMINAL_PROMPT = "0";
+  const env = cloneProcessEnv({ GIT_TERMINAL_PROMPT: "0" });
   await runBoundedCommand(["git", "clone", "--depth", "1", "--", gitUrl, stageDir], {
     env,
     timeoutMs: opts.timeoutMs,
@@ -346,13 +361,11 @@ export async function stageFromGit(
       dependencies?: Record<string, string>;
     };
     if (pkg.dependencies && Object.keys(pkg.dependencies).length > 0) {
-      const pkgManagerEnv: Record<string, string> = {
-        ...env,
+      const pkgManagerEnv = cloneProcessEnv({
+        GIT_TERMINAL_PROMPT: "0",
         BUN_BE_BUN: "1",
-      };
-      if (opts.npmRegistry) {
-        pkgManagerEnv.NPM_CONFIG_REGISTRY = opts.npmRegistry;
-      }
+        NPM_CONFIG_REGISTRY: opts.npmRegistry,
+      });
       await runBoundedCommand([process.execPath, "install", "--production", "--no-save"], {
         cwd: stageDir,
         env: pkgManagerEnv,
@@ -373,23 +386,17 @@ export async function stageFromNpm(
       join(npmRoot, "package.json"),
       JSON.stringify({ name: "agentx-npm-stage", private: true }),
     );
-    if (opts.npmRegistry) {
-      writeFileSync(
-        join(npmRoot, "bunfig.toml"),
-        `[install]\nregistry = ${JSON.stringify(opts.npmRegistry)}\nlinker = "hoisted"\n`,
-      );
-    } else {
-      writeFileSync(join(npmRoot, "bunfig.toml"), `[install]\nlinker = "hoisted"\n`);
-    }
-    const env: Record<string, string> = {};
-    for (const [k, v] of Object.entries(process.env)) {
-      if (v !== undefined) env[k] = v;
-    }
-    env.BUN_BE_BUN = "1";
-    env.BUN_INSTALL_CACHE_DIR = join(npmRoot, ".bun-cache");
-    if (opts.npmRegistry) {
-      env.NPM_CONFIG_REGISTRY = opts.npmRegistry;
-    }
+    writeFileSync(
+      join(npmRoot, "bunfig.toml"),
+      opts.npmRegistry
+        ? `[install]\nregistry = ${JSON.stringify(opts.npmRegistry)}\nlinker = "hoisted"\n`
+        : `[install]\nlinker = "hoisted"\n`,
+    );
+    const env = cloneProcessEnv({
+      BUN_BE_BUN: "1",
+      BUN_INSTALL_CACHE_DIR: join(npmRoot, ".bun-cache"),
+      NPM_CONFIG_REGISTRY: opts.npmRegistry,
+    });
 
     await runBoundedCommand(
       [process.execPath, "add", "--no-save", "--exact", "--no-cache", "--", npmSpec],
