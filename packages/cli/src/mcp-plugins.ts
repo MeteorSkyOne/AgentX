@@ -10,7 +10,7 @@ import {
   PluginManifestSchema,
   type PluginSource,
 } from "@agentx/plugin-sdk";
-import { readInstallMeta } from "./plugin-installer.ts";
+import { readInstallMeta, resolveConfinedServerEntry } from "./plugin-ownership.ts";
 
 export interface McpLocalPluginEntry {
   definition: PluginDefinition<unknown>;
@@ -82,15 +82,28 @@ function hasNonEmptyMcpToolsList(obj: Record<string, unknown> | null): boolean {
   return false;
 }
 
+function extractDeclaredServerEntry(
+  pluginJson: Record<string, unknown> | null,
+  installMetaEntry?: string,
+): string | undefined {
+  const entry = pluginJson?.entry;
+  if (entry && typeof entry === "object" && !Array.isArray(entry)) {
+    const server = (entry as Record<string, unknown>).server;
+    if (typeof server === "string" && server.trim()) return server;
+  }
+  return installMetaEntry;
+}
+
 function resolveLocalPluginEntry(
   pluginsDir: string,
   entry: { name: string; isDirectory: () => boolean },
+  declaredServerEntry?: string,
 ): { target: string; manifestCandidates: string[] } | null {
   if (entry.isDirectory()) {
     const dir = join(pluginsDir, entry.name);
-    const entryFile = ["index.ts", "index.mjs", "index.js"]
-      .map((f) => join(dir, f))
-      .find((p) => existsSync(p));
+    const entryFile = declaredServerEntry
+      ? resolveConfinedServerEntry(dir, declaredServerEntry)
+      : ["index.ts", "index.mjs", "index.js"].map((f) => join(dir, f)).find((p) => existsSync(p));
     if (!entryFile) return null;
     return {
       target: entryFile,
@@ -155,11 +168,19 @@ export async function loadMcpToolLocalPluginEntries(
         continue;
       }
 
-      const resolved = resolveLocalPluginEntry(pluginsDir, entry);
-      if (!resolved) continue;
-      const declaresMcpTools = resolved.manifestCandidates.some((candidate) =>
-        hasNonEmptyMcpToolsList(readJsonFileSafe(candidate)),
+      const declaredServerEntry = extractDeclaredServerEntry(
+        pluginJson,
+        installMeta?.manifest.entry?.server,
       );
+      const resolved = resolveLocalPluginEntry(pluginsDir, entry, declaredServerEntry);
+      if (!resolved) continue;
+      const declaresMcpTools =
+        hasNonEmptyMcpToolsList(
+          installMeta ? (installMeta.manifest as unknown as Record<string, unknown>) : null,
+        ) ||
+        resolved.manifestCandidates.some((candidate) =>
+          hasNonEmptyMcpToolsList(readJsonFileSafe(candidate)),
+        );
       if (!declaresMcpTools) continue;
 
       const mod = (await import(pathToFileURL(resolved.target).href)) as {

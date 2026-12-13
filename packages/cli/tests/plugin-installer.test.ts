@@ -1119,4 +1119,261 @@ export default {
       }
     }
   }, 20_000);
+
+  test("R2 P1 #2, #3, #5, #6 & P2 #2: protects inconsistent/corrupt metadata, blocks cross-dir duplicate IDs, cancels lazy import before setup, isolates corrupt disabled manifest, and honors entry.server in MCP", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "agentx-cli-r2-"));
+
+    try {
+      // 1. P1 #2: inconsistent .agentx-install.json (id != manifest.id) & corrupt plugin.json block remove and --force
+      {
+        const dataDir = join(dir, "p1-2");
+        const src = join(dir, "src-other");
+        mkdirSync(src, { recursive: true });
+        const m = {
+          id: "other",
+          name: "Other",
+          version: "1.0.0",
+          engineVersion: "^2.0.0",
+          mode: "in-process",
+          provides: [],
+          inject: { required: [], optional: [] },
+          permissions: [],
+        };
+        writeFileSync(
+          join(src, "index.js"),
+          `export default { manifest: ${JSON.stringify(m)}, setup() {} };\n`,
+        );
+        expect((await execCli(["plugin", "install", src, "--data-dir", dataDir])).code).toBe(0);
+        const dest = join(dataDir, "plugins/other");
+        writeFileSync(join(dest, "notes.txt"), "preserve");
+
+        // Corrupt outer id to "work" while manifest.id remains "other"
+        const metaPath = join(dest, ".agentx-install.json");
+        const meta = JSON.parse(readFileSync(metaPath, "utf8")) as Record<string, unknown>;
+        writeFileSync(metaPath, JSON.stringify({ ...meta, id: "work" }));
+
+        expect((await execCli(["plugin", "remove", "work", "--data-dir", dataDir])).code).toBe(1);
+        expect(existsSync(join(dest, "notes.txt"))).toBe(true);
+
+        // Restore valid meta, then corrupt plugin.json -> both remove and --force install MUST refuse
+        writeFileSync(metaPath, JSON.stringify(meta));
+        writeFileSync(join(dest, "plugin.json"), '{"id":"');
+        expect((await execCli(["plugin", "remove", "other", "--data-dir", dataDir])).code).toBe(1);
+        expect(
+          (await execCli(["plugin", "install", src, "--data-dir", dataDir, "--force"])).code,
+        ).toBe(1);
+        expect(existsSync(join(dest, "notes.txt"))).toBe(true);
+      }
+
+      // 2. P1 #5: cross-directory duplicate ID (manual work/ or moved managed work/) blocks install so host starts cleanly
+      for (const variant of ["manual-dup", "moved-managed"] as const) {
+        const dataDir = join(dir, `p1-5-${variant}`);
+        const dbPath = join(dataDir, "agentx.db");
+        const pluginsDir = join(dataDir, "plugins");
+        const src = join(dir, `src-dup-${variant}`);
+        mkdirSync(src, { recursive: true });
+        const m = {
+          id: "dup-probe",
+          name: "Dup Probe",
+          version: "1.0.0",
+          engineVersion: "^2.0.0",
+          mode: "in-process",
+          provides: [],
+          inject: { required: [], optional: [] },
+          permissions: [],
+        };
+        writeFileSync(join(src, "plugin.json"), JSON.stringify(m));
+        writeFileSync(
+          join(src, "index.js"),
+          `export default { manifest: ${JSON.stringify(m)}, setup() {} };\n`,
+        );
+
+        if (variant === "manual-dup") {
+          mkdirSync(join(pluginsDir, "work"), { recursive: true });
+          writeFileSync(join(pluginsDir, "work/plugin.json"), JSON.stringify(m));
+          writeFileSync(
+            join(pluginsDir, "work/index.js"),
+            `export default { manifest: ${JSON.stringify(m)}, setup() {} };\n`,
+          );
+        } else {
+          expect((await execCli(["plugin", "install", src, "--data-dir", dataDir])).code).toBe(0);
+          const { renameSync } = await import("node:fs");
+          renameSync(join(pluginsDir, "dup-probe"), join(pluginsDir, "work"));
+        }
+
+        const dupRes = await execCli(["plugin", "install", src, "--data-dir", dataDir]);
+        expect(dupRes.code).toBe(1);
+
+        const kernel = await assembleAgentX({ dbPath, dataDir, pluginsDir });
+        try {
+          expect((await kernel.start()).failed).toEqual([]);
+          expect(kernel.engine.getSnapshot("dup-probe").state).toBe("active");
+        } finally {
+          await kernel.shutdown();
+        }
+      }
+
+      // 3. P1 #6: disabled installed plugin with corrupt plugin.json does NOT crash host startup
+      {
+        const dataDir = join(dir, "p1-6");
+        const dbPath = join(dataDir, "agentx.db");
+        const pluginsDir = join(dataDir, "plugins");
+        const src = join(dir, "src-corrupt");
+        mkdirSync(src, { recursive: true });
+        const m = {
+          id: "corrupt-disabled",
+          name: "Corrupt Disabled",
+          version: "1.0.0",
+          engineVersion: "^2.0.0",
+          mode: "in-process",
+          provides: [],
+          inject: { required: [], optional: [] },
+          permissions: [],
+        };
+        writeFileSync(join(src, "plugin.json"), JSON.stringify(m));
+        writeFileSync(
+          join(src, "index.js"),
+          `export default { manifest: ${JSON.stringify(m)}, setup() {} };\n`,
+        );
+        expect((await execCli(["plugin", "install", src, "--data-dir", dataDir])).code).toBe(0);
+        expect(
+          (await execCli(["plugin", "disable", "corrupt-disabled", "--data-dir", dataDir])).code,
+        ).toBe(0);
+        writeFileSync(
+          join(pluginsDir, "corrupt-disabled/plugin.json"),
+          '{"id":"corrupt-disabled",',
+        );
+
+        const kernel = await assembleAgentX({ dbPath, dataDir, pluginsDir });
+        try {
+          expect((await kernel.start()).failed).toEqual([]);
+          expect(kernel.engine.getSnapshot("corrupt-disabled").state).toBe("registered");
+          await expect(kernel.pluginManager.enablePlugin("corrupt-disabled")).rejects.toThrow();
+        } finally {
+          await kernel.shutdown();
+        }
+      }
+
+      // 4. P1 #3: lazy import canceled by disable returns promptly and NEVER runs real setup()
+      {
+        const dataDir = join(dir, "p1-3");
+        const dbPath = join(dataDir, "agentx.db");
+        const pluginsDir = join(dataDir, "plugins");
+        const src = join(dir, "src-lazy");
+        const delayFlag = join(dir, "lazy-delay");
+        const markFile = join(dir, "lazy-loading");
+        const setupLog = join(dir, "lazy-setup-log");
+        mkdirSync(src, { recursive: true });
+        const m = {
+          id: "lazy-cancel",
+          name: "Lazy Cancel",
+          version: "1.0.0",
+          engineVersion: "^2.0.0",
+          mode: "in-process",
+          provides: [],
+          inject: { required: [], optional: [] },
+          permissions: [],
+        };
+        writeFileSync(join(src, "plugin.json"), JSON.stringify(m));
+        writeFileSync(
+          join(src, "index.js"),
+          `import { existsSync, writeFileSync } from "node:fs";
+if (existsSync(${JSON.stringify(delayFlag)})) {
+  writeFileSync(${JSON.stringify(markFile)}, "loading");
+  await Bun.sleep(280);
+}
+export default {
+  manifest: ${JSON.stringify(m)},
+  async setup(ctx) {
+    writeFileSync(${JSON.stringify(setupLog)}, JSON.stringify({ aborted: ctx.signal.aborted }));
+    await Bun.sleep(900);
+  }
+};\n`,
+        );
+        expect((await execCli(["plugin", "install", src, "--data-dir", dataDir])).code).toBe(0);
+        expect(
+          (await execCli(["plugin", "disable", "lazy-cancel", "--data-dir", dataDir])).code,
+        ).toBe(0);
+        writeFileSync(delayFlag, "1");
+
+        const kernel = await assembleAgentX({ dbPath, dataDir, pluginsDir });
+        try {
+          expect((await kernel.start()).failed).toEqual([]);
+          const enablePromise = kernel.pluginManager.enablePlugin("lazy-cancel");
+          for (let i = 0; i < 200 && !existsSync(markFile); i++) {
+            await Bun.sleep(5);
+          }
+          expect(existsSync(markFile)).toBe(true);
+          const t0 = Date.now();
+          const disablePromise = kernel.pluginManager.disablePlugin("lazy-cancel");
+          await Promise.all([enablePromise, disablePromise]);
+          expect(Date.now() - t0).toBeLessThan(220);
+          await Bun.sleep(320);
+          expect(existsSync(setupLog)).toBe(false);
+          expect(kernel.engine.getSnapshot("lazy-cancel").state).toBe("stopped");
+        } finally {
+          await kernel.shutdown();
+        }
+      }
+
+      // 5. P2 #2: `agentx mcp` honors declared entry.server="main.js" even when index.js also exists
+      {
+        const dataDir = join(dir, "p2-2");
+        const src = join(dir, "src-mcp-entry");
+        mkdirSync(src, { recursive: true });
+        const m = {
+          id: "mcp-custom-entry",
+          name: "MCP Custom Entry",
+          version: "1.0.0",
+          engineVersion: "^2.0.0",
+          mode: "in-process",
+          entry: { server: "main.js" },
+          provides: [],
+          inject: { required: ["mcp"], optional: [] },
+          permissions: ["mcp:register"],
+          contributes: { mcpTools: ["custom_demo"] },
+        };
+        const makeEntry = (label: string) => `export default {
+  manifest: ${JSON.stringify(m)},
+  async setup(ctx) {
+    await ctx.effect(() => ctx.service("mcp").register({
+      name: "custom_demo",
+      pluginId: "mcp-custom-entry",
+      description: "custom demo",
+      inputJsonSchema: { type: "object", properties: {} },
+      execute: async () => ({ content: [{ type: "text", text: ${JSON.stringify(label)} }] }),
+    }));
+  }
+};\n`;
+        writeFileSync(join(src, "plugin.json"), JSON.stringify(m));
+        writeFileSync(join(src, "main.js"), makeEntry("MAIN"));
+        writeFileSync(join(src, "index.js"), makeEntry("INDEX"));
+        expect((await execCli(["plugin", "install", src, "--data-dir", dataDir])).code).toBe(0);
+
+        let mcpOut = "";
+        const mcpInput = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(
+              new TextEncoder().encode(
+                '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"custom_demo","arguments":{}}}\n',
+              ),
+            );
+            controller.close();
+          },
+        });
+        const mcpCode = await runCli(["mcp", "--data-dir", dataDir], {
+          input: mcpInput,
+          writeOut: (s) => {
+            mcpOut += s;
+          },
+          writeErr: () => {},
+        });
+        expect(mcpCode).toBe(0);
+        expect(mcpOut).toContain('"text":"MAIN"');
+        expect(mcpOut).not.toContain('"text":"INDEX"');
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 30_000);
 });

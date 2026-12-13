@@ -1,5 +1,5 @@
-import { existsSync, readdirSync, readFileSync, realpathSync } from "node:fs";
-import { isAbsolute, join, relative, resolve } from "node:path";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { resolveSafeWebEntryPath } from "@agentx/kernel";
 import diagramsPlugin from "@agentx/plugin-diagrams";
@@ -24,7 +24,7 @@ import {
 } from "@agentx/plugin-sdk";
 import terminalPlugin from "@agentx/plugin-terminal";
 import workspaceFilesPlugin from "@agentx/plugin-workspace-files";
-import { readInstallMeta } from "./plugin-installer.ts";
+import { readInstallMeta, resolveConfinedServerEntry } from "./plugin-ownership.ts";
 
 export {
   getMcpCliBuiltinPlugins,
@@ -105,9 +105,34 @@ function createLazyLocalPlugin(
   return {
     manifest: declaredManifest,
     async setup(ctx) {
-      const mod = (await import(`${pathToFileURL(targetPath).href}?load=${Date.now()}`)) as {
+      if (ctx.signal.aborted) return;
+      const importPromise = import(
+        `${pathToFileURL(targetPath).href}?load=${Date.now()}`
+      ) as Promise<{
         default?: PluginDefinition<unknown>;
-      };
+      }>;
+      void importPromise.catch(() => undefined);
+      const mod = await new Promise<{ default?: PluginDefinition<unknown> } | null>(
+        (resolveImport, rejectImport) => {
+          if (ctx.signal.aborted) {
+            resolveImport(null);
+            return;
+          }
+          const onAbort = () => resolveImport(null);
+          ctx.signal.addEventListener("abort", onAbort, { once: true });
+          importPromise.then(
+            (value) => {
+              ctx.signal.removeEventListener("abort", onAbort);
+              resolveImport(value);
+            },
+            (err) => {
+              ctx.signal.removeEventListener("abort", onAbort);
+              rejectImport(err);
+            },
+          );
+        },
+      );
+      if (ctx.signal.aborted || !mod) return;
       if (!mod.default?.manifest || typeof mod.default.setup !== "function") {
         throw new Error(
           `Plugin entrypoint "${targetPath}" must default-export { manifest, setup }`,
@@ -119,21 +144,10 @@ function createLazyLocalPlugin(
           `Plugin manifest ID mismatch: metadata declares "${expectedId}" but entrypoint exports "${parsed.id}"`,
         );
       }
+      if (ctx.signal.aborted) return;
       return mod.default.setup(ctx);
     },
   };
-}
-
-function resolveConfinedServerEntry(pluginDir: string, declared: string): string | undefined {
-  const trimmed = declared.trim();
-  if (!trimmed || isAbsolute(trimmed)) return undefined;
-  const rootReal = realpathSync(pluginDir);
-  const full = resolve(rootReal, trimmed);
-  if (!existsSync(full)) return undefined;
-  const targetReal = realpathSync(full);
-  const rel = relative(rootReal, targetReal);
-  if (!rel || rel.startsWith("..") || isAbsolute(rel)) return undefined;
-  return targetReal;
 }
 
 export async function loadLocalDirectoryPluginEntries(
@@ -160,9 +174,17 @@ export async function loadLocalDirectoryPluginEntries(
             fileManifest = PluginManifestSchema.parse(raw);
           }
         } catch (err) {
-          throw new Error(
-            `Failed to parse plugin manifest "${manifestPath}": ${err instanceof Error ? err.message : String(err)}`,
-          );
+          const msg = `Failed to parse plugin manifest "${manifestPath}": ${err instanceof Error ? err.message : String(err)}`;
+          if (installMeta) {
+            loaded.push({
+              definition: createFailingPluginStub(installMeta.manifest, msg),
+              source,
+              origin,
+              pluginDir: dir,
+            });
+            continue;
+          }
+          throw new Error(msg);
         }
       }
 

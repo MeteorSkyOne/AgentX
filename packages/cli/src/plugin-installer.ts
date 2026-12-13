@@ -1,7 +1,6 @@
 import { randomUUID } from "node:crypto";
 import {
   existsSync,
-  lstatSync,
   mkdirSync,
   readdirSync,
   readFileSync,
@@ -29,23 +28,21 @@ import {
   stageFromLocal,
   stageFromNpm,
 } from "./plugin-installer-stage.ts";
+import {
+  assertNoForeignPluginIdConflict,
+  inspectPluginDirectoryOwnership,
+  type PluginInstallMeta,
+  readInstallMeta,
+} from "./plugin-ownership.ts";
 
 export {
   classifyPluginSource,
   PLUGIN_INSTALL_META_FILE,
   pluginIdToDirName,
 } from "./plugin-installer-stage.ts";
+export { type PluginInstallMeta, readInstallMeta } from "./plugin-ownership.ts";
 
 const DEFAULT_CMD_TIMEOUT_MS = 60_000;
-
-export interface PluginInstallMeta {
-  id: string;
-  version: string;
-  source: Exclude<PluginSource, "builtin">;
-  origin: string;
-  installedAt: number;
-  manifest: PluginManifest;
-}
 
 export interface InstalledPluginRecord {
   id: string;
@@ -91,45 +88,6 @@ function sanitizeManifestForMeta(manifest: PluginManifest): PluginManifest {
   };
 }
 
-type DirectoryOwnership =
-  | { kind: "managed"; id: string }
-  | { kind: "manual"; id: string }
-  | { kind: "ambiguous"; reason: string }
-  | { kind: "unmanaged"; reason: string };
-
-function inspectPluginDirectoryOwnership(dir: string): DirectoryOwnership {
-  try {
-    const lst = lstatSync(dir);
-    if (lst.isSymbolicLink() || !lst.isDirectory()) {
-      return { kind: "unmanaged", reason: "target is not a regular directory" };
-    }
-  } catch {
-    return { kind: "unmanaged", reason: "target directory cannot be inspected" };
-  }
-
-  const metaPath = join(dir, PLUGIN_INSTALL_META_FILE);
-  const manifestId = readIdFromJson(join(dir, "plugin.json"));
-  if (existsSync(metaPath)) {
-    const meta = readInstallMeta(dir);
-    if (!meta || !PLUGIN_ID_RE.test(meta.id)) {
-      return { kind: "ambiguous", reason: `corrupt ${PLUGIN_INSTALL_META_FILE}` };
-    }
-    if (manifestId && manifestId !== meta.id) {
-      return {
-        kind: "ambiguous",
-        reason: `${PLUGIN_INSTALL_META_FILE} declares "${meta.id}" but plugin.json declares "${manifestId}"`,
-      };
-    }
-    return { kind: "managed", id: meta.id };
-  }
-
-  if (manifestId && PLUGIN_ID_RE.test(manifestId)) {
-    return { kind: "manual", id: manifestId };
-  }
-
-  return { kind: "unmanaged", reason: "directory is not a CLI-managed plugin installation" };
-}
-
 export async function installPlugin(
   rawSpec: string,
   options: InstallPluginOptions,
@@ -165,6 +123,7 @@ export async function installPlugin(
     if (relative(pluginsDir, targetDir) !== dirName) {
       throw new Error(`Resolved install directory for "${manifest.id}" escapes plugins directory`);
     }
+    assertNoForeignPluginIdConflict(pluginsDir, manifest.id, targetDir);
 
     const now = Date.now();
     const meta: PluginInstallMeta = {
@@ -401,26 +360,4 @@ export function listInstalledPlugins(
   }
 
   return Array.from(byId.values()).sort((a, b) => a.id.localeCompare(b.id));
-}
-
-export function readInstallMeta(dir: string): PluginInstallMeta | null {
-  const metaPath = join(dir, PLUGIN_INSTALL_META_FILE);
-  if (!existsSync(metaPath)) return null;
-  try {
-    const raw = JSON.parse(readFileSync(metaPath, "utf8")) as PluginInstallMeta;
-    if (!raw || typeof raw.id !== "string" || !raw.manifest) return null;
-    return raw;
-  } catch {
-    return null;
-  }
-}
-
-function readIdFromJson(filePath: string): string | null {
-  if (!existsSync(filePath)) return null;
-  try {
-    const raw = JSON.parse(readFileSync(filePath, "utf8")) as { id?: unknown };
-    return typeof raw.id === "string" ? raw.id : null;
-  } catch {
-    return null;
-  }
 }
