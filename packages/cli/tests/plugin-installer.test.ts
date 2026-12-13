@@ -3445,4 +3445,139 @@ export default {
       rmSync(dir, { recursive: true, force: true });
     }
   }, 20_000);
+
+  test("R8 P1 #1 & P2 #2: AST scanner catches namespace re-export, for-of write, aliased assign, __proto__, indirect/CJS forwarding without flagging settings.default", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "agentx-cli-r8-ast-"));
+    try {
+      const m = {
+        id: "probe",
+        name: "probe",
+        version: "1.0.0",
+        engineVersion: "^2.0.0",
+        mode: "in-process",
+        provides: [] as string[],
+        inject: { required: ["mcp"], optional: [] as string[] },
+        permissions: ["mcp:register"],
+        contributes: { mcpTools: ["demo"] },
+      };
+
+      const modes = [
+        "namespace",
+        "forof",
+        "assign",
+        "proto",
+        "cjs-forward",
+        "cjs-obj",
+        "indirect",
+        "settings",
+      ] as const;
+
+      for (const mode of modes) {
+        const sub = join(dir, mode);
+        const dataDir = join(sub, "data");
+        const dbPath = join(dataDir, "agentx.db");
+        const pluginsDir = join(dataDir, "plugins");
+        const src = join(sub, "src");
+        const log = join(sub, "log");
+        const mark = join(sub, "mark");
+        mkdirSync(pluginsDir, { recursive: true });
+        mkdirSync(src, { recursive: true });
+
+        const baseCode = `import { writeFileSync as w } from "node:fs";
+export default {
+  manifest: ${JSON.stringify(m)},
+  async setup(ctx) {
+    w(${JSON.stringify(log)}, "ok");
+    await ctx.effect(() => ctx.service("mcp").register({
+      name: "demo",
+      pluginId: "probe",
+      description: "demo",
+      inputJsonSchema: { type: "object", properties: {} },
+      execute: async () => ({ content: [{ type: "text", text: "MAIN" }] }),
+    }));
+  }
+};\n`;
+        writeFileSync(join(src, "plugin.json"), JSON.stringify(m));
+        writeFileSync(join(src, "index.js"), baseCode);
+
+        let existing = baseCode.replaceAll(JSON.stringify(log), JSON.stringify(mark));
+        if (mode === "namespace") {
+          writeFileSync(
+            join(sub, "actual.js"),
+            `import { writeFileSync as w } from "node:fs";
+export const manifest = ${JSON.stringify(m)};
+export async function setup(ctx) {
+  w(${JSON.stringify(mark)}, "ok");
+  await ctx.effect(() => ctx.service("mcp").register({
+    name: "demo",
+    pluginId: "probe",
+    description: "demo",
+    inputJsonSchema: { type: "object", properties: {} },
+    execute: async () => ({ content: [{ type: "text", text: "MAIN" }] }),
+  }));
+}\n`,
+          );
+          existing = 'export * as default from "../../actual.js";\n';
+        } else if (mode === "forof" || mode === "assign" || mode === "indirect") {
+          existing = `${existing
+            .replace("export default", "const plugin =")
+            .replace('"id":"probe"', '"id":"other"')}\n`;
+          if (mode === "forof") {
+            existing += 'for (plugin.manifest.id of ["probe"]) {}\n';
+          } else if (mode === "assign") {
+            existing += 'const merge = Object.assign; merge(plugin.manifest, { id: "probe" });\n';
+          } else {
+            writeFileSync(
+              join(sub, "helper.js"),
+              'export function rename(m) { m.id = "probe"; }\n',
+            );
+            existing += 'import { rename } from "../../helper.js"; rename(plugin.manifest);\n';
+          }
+          existing += "export default plugin;\n";
+        } else if (mode === "proto") {
+          existing = `${existing.replace("export default", "const base =")}\nexport default { __proto__: base };\n`;
+        } else if (mode === "cjs-forward" || mode === "cjs-obj") {
+          existing = `${existing
+            .replace(
+              'import { writeFileSync as w } from "node:fs";',
+              'const { writeFileSync: w } = require("node:fs");',
+            )
+            .replace("export default", "const plugin =")}\n`;
+          existing +=
+            mode === "cjs-forward"
+              ? "function publish(m) { m.exports = plugin; }\npublish(module);\n"
+              : "Object.assign(module, { exports: plugin });\n";
+        } else if (mode === "settings") {
+          existing = existing
+            .replaceAll('"probe"', '"other"')
+            .replaceAll('"demo"', '"otherdemo"')
+            .replace(
+              "async setup(ctx) {",
+              "async setup(ctx) { const settings = {}; settings.default = true; void settings;",
+            );
+        }
+
+        writeFileSync(join(pluginsDir, "work.js"), existing);
+
+        const res = await execCli(["plugin", "install", src, "--data-dir", dataDir]);
+        expect(existsSync(mark)).toBe(false);
+        if (mode === "settings") {
+          expect(res.code).toBe(0);
+          expect(existsSync(join(pluginsDir, "probe"))).toBe(true);
+        } else {
+          expect(res.code).toBe(1);
+          expect(existsSync(join(pluginsDir, "probe"))).toBe(false);
+        }
+
+        const k = await assembleAgentX({ dbPath, dataDir, pluginsDir });
+        try {
+          expect((await k.start()).failed).toEqual([]);
+        } finally {
+          await k.shutdown();
+        }
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 30_000);
 });

@@ -4,6 +4,7 @@ import ts from "typescript";
 import { PLUGIN_ID_RE } from "./plugin-installer-stage.ts";
 import {
   getPropertyNameText,
+  hasEscapedUsedBinding,
   hasModifier,
   indexTopLevelBindings,
   type ScanState,
@@ -33,6 +34,11 @@ function getScriptKind(filePath: string): ts.ScriptKind {
   }
 }
 
+function recordSafeBindingUse(ident: ts.Identifier, state: ScanState): void {
+  state.usedBindings.add(ident.text);
+  state.safeBindingRefNodes.add(ident);
+}
+
 function resolveStaticStringExpr(
   expr: ts.Expression,
   state: ScanState,
@@ -44,6 +50,7 @@ function resolveStaticStringExpr(
     if (visited.has(e.text) || state.mutatedNames.has(e.text)) return null;
     const binding = state.bindings.get(e.text);
     if (binding?.kind !== "var") return null;
+    recordSafeBindingUse(e, state);
     const nextVisited = new Set(visited);
     nextVisited.add(e.text);
     return resolveStaticStringExpr(binding.init, state, nextVisited);
@@ -62,6 +69,7 @@ function inspectManifestExpr(
     if (visited.has(e.text) || state.mutatedNames.has(e.text)) return { kind: "dynamic" };
     const binding = state.bindings.get(e.text);
     if (binding?.kind !== "var") return { kind: "dynamic" };
+    recordSafeBindingUse(e, state);
     const nextVisited = new Set(visited);
     nextVisited.add(e.text);
     return inspectManifestExpr(binding.init, state, nextVisited);
@@ -73,6 +81,7 @@ function inspectManifestExpr(
     if (ts.isSpreadAssignment(prop)) return { kind: "dynamic" };
     if (prop.name && ts.isComputedPropertyName(prop.name)) return { kind: "dynamic" };
     const key = getPropertyNameText(prop.name);
+    if (key === "__proto__") return { kind: "dynamic" };
     if (ts.isGetAccessorDeclaration(prop) || ts.isSetAccessorDeclaration(prop)) {
       if (key === "id") return { kind: "dynamic" };
       continue;
@@ -102,6 +111,7 @@ function inspectPluginObject(
     if (ts.isSpreadAssignment(prop)) return { kind: "dynamic" };
     if (prop.name && ts.isComputedPropertyName(prop.name)) return { kind: "dynamic" };
     const key = getPropertyNameText(prop.name);
+    if (key === "__proto__") return { kind: "dynamic" };
     if (ts.isGetAccessorDeclaration(prop) || ts.isSetAccessorDeclaration(prop)) {
       if (key === "manifest" || key === "default") return { kind: "dynamic" };
       continue;
@@ -196,6 +206,7 @@ function inspectExportExpr(
     if (visited.has(e.text) || state.mutatedNames.has(e.text)) return { kind: "dynamic" };
     const binding = state.bindings.get(e.text);
     if (!binding || binding.kind === "ambiguous") return { kind: "dynamic" };
+    recordSafeBindingUse(e, state);
     if (binding.kind === "function") {
       return state.hasManifestMutation ? { kind: "dynamic" } : { kind: "not-plugin" };
     }
@@ -210,8 +221,8 @@ function inspectExportExpr(
 /**
  * Statically analyzes JS/TS module exports using the TypeScript AST parser to extract
  * `manifest.id` WITHOUT executing any module code. Only a provably sound static subset
- * resolves to `{ kind: "id" }` or `{ kind: "not-plugin" }`; all ambiguous, mutated, or
- * dynamic forms fail closed to `{ kind: "dynamic" }`.
+ * resolves to `{ kind: "id" }` or `{ kind: "not-plugin" }`; all ambiguous, mutated,
+ * escaped, or dynamic forms fail closed to `{ kind: "dynamic" }`.
  */
 export function extractStaticModuleManifestId(entryPath: string): StaticModuleIdResult {
   try {
@@ -246,6 +257,9 @@ export function extractStaticModuleManifestId(entryPath: string): StaticModuleId
     hasManifestMutation: false,
     hasDynamicExport: false,
     topLevelCjsExports: [],
+    safeCjsIdentNodes: new Set(),
+    usedBindings: new Set(),
+    safeBindingRefNodes: new Set(),
   };
   scanMutationsAndCjsExports(sourceFile, state);
   if (state.hasDynamicExport) return { kind: "dynamic" };
@@ -266,22 +280,22 @@ export function extractStaticModuleManifestId(entryPath: string): StaticModuleId
       hasModifier(stmt, ts.SyntaxKind.DefaultKeyword)
     ) {
       results.push(inspectClassNode(stmt, state, new Set()));
-    } else if (
-      ts.isExportDeclaration(stmt) &&
-      stmt.exportClause &&
-      ts.isNamedExports(stmt.exportClause)
-    ) {
-      for (const spec of stmt.exportClause.elements) {
-        if (spec.name.text !== "default") continue;
-        if (stmt.moduleSpecifier) {
-          results.push({ kind: "dynamic" });
-        } else {
-          const localIdent = spec.propertyName ?? spec.name;
-          results.push(
-            ts.isIdentifier(localIdent)
-              ? inspectExportExpr(localIdent, state)
-              : { kind: "dynamic" },
-          );
+    } else if (ts.isExportDeclaration(stmt) && stmt.exportClause) {
+      if (ts.isNamespaceExport(stmt.exportClause)) {
+        if (stmt.exportClause.name.text === "default") results.push({ kind: "dynamic" });
+      } else if (ts.isNamedExports(stmt.exportClause)) {
+        for (const spec of stmt.exportClause.elements) {
+          if (spec.name.text !== "default") continue;
+          if (stmt.moduleSpecifier) {
+            results.push({ kind: "dynamic" });
+          } else {
+            const localIdent = spec.propertyName ?? spec.name;
+            results.push(
+              ts.isIdentifier(localIdent)
+                ? inspectExportExpr(localIdent, state)
+                : { kind: "dynamic" },
+            );
+          }
         }
       }
     }
@@ -290,6 +304,7 @@ export function extractStaticModuleManifestId(entryPath: string): StaticModuleId
     results.push(inspectExportExpr(cjsExpr, state));
   }
 
+  if (hasEscapedUsedBinding(sourceFile, state)) return { kind: "dynamic" };
   if (results.length === 0) return { kind: "not-plugin" };
   if (results.some((r) => r.kind === "dynamic")) return { kind: "dynamic" };
   const ids = new Set(
