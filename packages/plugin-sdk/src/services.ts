@@ -78,6 +78,13 @@ export interface PluginStorageContract {
     options?: { ttlMs?: number },
   ): void;
   getKv<T = unknown>(pluginId: string, scopeKey: string, key: string): T | undefined;
+  incrementKv?(
+    pluginId: string,
+    scopeKey: string,
+    key: string,
+    delta?: number,
+    options?: { ttlMs?: number },
+  ): number;
   deleteKv(pluginId: string, scopeKey: string, key: string): void;
   listKv<T = unknown>(
     pluginId: string,

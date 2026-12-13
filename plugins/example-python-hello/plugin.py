@@ -54,11 +54,11 @@ class AgentXBridgeClient:
         return box.get("result")
 
     def increment_kv_counter(self, scope_key: str, key: str) -> int:
-        res = self.call_host("host/storage.kv.get", {"scopeKey": scope_key, "key": key})
-        current = int(res["value"]) if res and res.get("found") and isinstance(res.get("value"), (int, float)) else 0
-        nxt = current + 1
-        self.call_host("host/storage.kv.set", {"scopeKey": scope_key, "key": key, "value": nxt})
-        return nxt
+        res = self.call_host(
+            "host/storage.kv.increment",
+            {"scopeKey": scope_key, "key": key, "delta": 1},
+        )
+        return int(res["value"]) if isinstance(res, dict) and isinstance(res.get("value"), (int, float)) else 0
 
     def handle_request(self, req_id: Any, method: str, params: dict[str, Any]) -> None:
         cancel_ev = threading.Event()

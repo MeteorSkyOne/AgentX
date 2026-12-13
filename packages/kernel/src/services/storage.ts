@@ -69,6 +69,54 @@ export class PluginStorageService {
     return JSON.parse(row.valueJson) as T;
   }
 
+  /**
+   * Atomically increments a numeric KV entry inside an IMMEDIATE SQLite transaction,
+   * guaranteeing lost-update freedom across concurrent threads and processes.
+   */
+  incrementKv(
+    pluginId: string,
+    scopeKey: string,
+    key: string,
+    delta = 1,
+    options: { ttlMs?: number } = {},
+  ): number {
+    this.assertOpen();
+    const tx = this.kdb.sqlite.transaction(() => {
+      const now = Date.now();
+      const row = this.kdb.db
+        .select()
+        .from(pluginKv)
+        .where(
+          and(
+            eq(pluginKv.pluginId, pluginId),
+            eq(pluginKv.scopeKey, scopeKey),
+            eq(pluginKv.key, key),
+          ),
+        )
+        .get();
+      let current = 0;
+      if (row && (row.expiresAt === null || row.expiresAt > now)) {
+        const parsed: unknown = JSON.parse(row.valueJson);
+        if (typeof parsed === "number" && Number.isFinite(parsed)) {
+          current = parsed;
+        }
+      }
+      const next = current + delta;
+      const expiresAt = options.ttlMs !== undefined ? now + options.ttlMs : null;
+      const valueJson = JSON.stringify(next);
+      this.kdb.db
+        .insert(pluginKv)
+        .values({ pluginId, scopeKey, key, valueJson, expiresAt, updatedAt: now })
+        .onConflictDoUpdate({
+          target: [pluginKv.pluginId, pluginKv.scopeKey, pluginKv.key],
+          set: { valueJson, expiresAt, updatedAt: now },
+        })
+        .run();
+      return next;
+    });
+    return tx.immediate();
+  }
+
   deleteKv(pluginId: string, scopeKey: string, key: string): void {
     this.assertOpen();
     this.kdb.db

@@ -39,6 +39,13 @@ const KvListParamsSchema = z.object({
   prefix: z.string().optional(),
 });
 
+const KvIncrementParamsSchema = z.object({
+  scopeKey: z.string().default("global"),
+  key: z.string().min(1),
+  delta: z.number().int().finite().default(1),
+  ttlMs: z.number().int().positive().optional(),
+});
+
 const EmitEventParamsSchema = z.object({
   name: z.string().min(1),
   payload: z.unknown().optional(),
@@ -167,6 +174,22 @@ export async function dispatchHostRpcCall(
       const p = parseOrThrow(KvListParamsSchema, params);
       const storage = requireHostService(ctx, "storage");
       return { items: storage.listKv(ctx.pluginId, p.scopeKey, p.prefix) };
+    }
+
+    case "host/storage.kv.increment": {
+      requirePermission(ctx, "storage:kv");
+      const p = parseOrThrow(KvIncrementParamsSchema, params);
+      const storage = requireHostService(ctx, "storage");
+      const ttlOpt = p.ttlMs ? { ttlMs: p.ttlMs } : undefined;
+      if (typeof storage.incrementKv === "function") {
+        const value = storage.incrementKv(ctx.pluginId, p.scopeKey, p.key, p.delta, ttlOpt);
+        return { value };
+      }
+      const existing = storage.getKv<unknown>(ctx.pluginId, p.scopeKey, p.key);
+      const current = typeof existing === "number" && Number.isFinite(existing) ? existing : 0;
+      const next = current + p.delta;
+      storage.setKv(ctx.pluginId, p.scopeKey, p.key, next, ttlOpt);
+      return { value: next };
     }
 
     case "host/events.emit": {

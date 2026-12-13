@@ -281,6 +281,46 @@ for line in sys.stdin:
       };
       // Persisted SQLite KV incremented from 1 (HTTP RPC) -> 2 (CLI stdio)!
       expect(JSON.parse(callResp.result.content[0]?.text ?? "{}").count).toBe(2);
+
+      // 7. R1 P2 #2: Concurrent py_kv_counter & /pyhello calls never lose updates
+      const counterTool = kernel.mcp.get("py_kv_counter");
+      expect(counterTool).toBeDefined();
+      for (const key of ["k-conc-1", "k-conc-2", "k-conc-3"]) {
+        const batch = await Promise.all(
+          Array.from(
+            { length: 8 },
+            () =>
+              counterTool?.execute({ scopeKey: "concurrent", key }) as Promise<{
+                content: Array<{ text: string }>;
+              }>,
+          ),
+        );
+        const counts = batch
+          .map((r) => (JSON.parse(r.content[0]?.text ?? "{}") as { count: number }).count)
+          .sort((a, b) => a - b);
+        expect(counts).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
+        const ninth = (await counterTool?.execute({ scopeKey: "concurrent", key })) as {
+          content: Array<{ text: string }>;
+        };
+        expect((JSON.parse(ninth.content[0]?.text ?? "{}") as { count: number }).count).toBe(9);
+      }
+
+      const cmdBatch = await Promise.all(
+        Array.from({ length: 6 }, (_, idx) =>
+          kernel.orchestrator.sendMessage({
+            orgId: org.id,
+            conversationType: "channel",
+            conversationId: channel.id,
+            senderId: setup.user.id,
+            body: `/pyhello burst-${idx}`,
+          }),
+        ),
+      );
+      const cmdCounts = cmdBatch
+        .map((m) => Number(m.body.match(/count=(\d+)/)?.[1] ?? 0))
+        .sort((a, b) => a - b);
+      // Previously 2 (/pyhello AgentX + /pyhello Reloaded), so 6 concurrent calls must yield 3..8!
+      expect(cmdCounts).toEqual([3, 4, 5, 6, 7, 8]);
     } finally {
       server.stop(true);
       await kernel.shutdown();

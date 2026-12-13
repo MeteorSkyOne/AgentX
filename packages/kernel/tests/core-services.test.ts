@@ -176,6 +176,16 @@ describe("Kernel DB, Auth, Chat & PluginStorage (TDD)", () => {
       await Bun.sleep(40);
       expect(storage.getKv("plugin-a", "global", "ephemeral")).toBeUndefined();
 
+      // Atomic incrementKv: creates, increments, isolates by pluginId, resets after TTL
+      expect(storage.incrementKv("plugin-a", "global", "hits")).toBe(1);
+      expect(storage.incrementKv("plugin-a", "global", "hits", 4)).toBe(5);
+      expect(storage.incrementKv("plugin-b", "global", "hits")).toBe(1);
+      expect(storage.incrementKv("plugin-a", "global", "hits", -2)).toBe(3);
+      expect(storage.getKv<number>("plugin-a", "global", "hits")).toBe(3);
+      expect(storage.incrementKv("plugin-a", "global", "exp_hits", 1, { ttlMs: 25 })).toBe(1);
+      await Bun.sleep(40);
+      expect(storage.incrementKv("plugin-a", "global", "exp_hits", 1)).toBe(1);
+
       // Layered config merge: global -> org -> project -> channel
       storage.setConfig("plugin-a", "global", "", { a: 1, b: 2, c: 3 });
       storage.setConfig("plugin-a", "org", "org_1", { b: 20 });
