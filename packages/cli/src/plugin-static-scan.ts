@@ -5,8 +5,10 @@ import {
   findMatchingClose,
   indexTopLevelBindings,
   isIdent,
+  isPropertyValueTerminator,
   isPunct,
-  isTerminatorAfterValue,
+  isStatementTerminator,
+  isTsEsModuleMarker,
   type JsToken,
   skipObjectPropertyValue,
   tokenizeJs,
@@ -28,6 +30,7 @@ function inspectManifestObject(
   openBraceIdx: number,
   index: BindingIndex,
 ): StaticModuleIdResult {
+  if (index.hasIdOrManifestMutation) return { kind: "dynamic" };
   const closeIdx = findMatchingClose(tokens, openBraceIdx);
   if (closeIdx === -1) return { kind: "dynamic" };
 
@@ -39,7 +42,6 @@ function inspectManifestObject(
       i++;
       continue;
     }
-    // Any object spread or computed key can overwrite `id` dynamically -> fail closed.
     if (isPunct(t, "...") || isPunct(t, "[")) return { kind: "dynamic" };
 
     if (
@@ -56,7 +58,6 @@ function inspectManifestObject(
     const key = t.value;
     const afterKey = tokens[i + 1];
 
-    // Shorthand property `{ id, ... }`
     if (isPunct(afterKey, ",") || i + 1 === closeIdx) {
       if (key === "id") {
         const b = index.bindings.get("id");
@@ -64,7 +65,7 @@ function inspectManifestObject(
           const valTok = tokens[b.exprIdx];
           if (
             valTok?.kind === "string" &&
-            isTerminatorAfterValue(tokens, b.exprIdx + 1) &&
+            isStatementTerminator(tokens, b.exprIdx + 1) &&
             PLUGIN_ID_RE.test(valTok.value)
           ) {
             lastId = valTok.value;
@@ -90,12 +91,11 @@ function inspectManifestObject(
       const valTok = tokens[valIdx];
       if (
         valTok?.kind === "string" &&
-        isTerminatorAfterValue(tokens, valIdx + 1) &&
+        isPropertyValueTerminator(tokens, valIdx + 1) &&
         PLUGIN_ID_RE.test(valTok.value)
       ) {
         lastId = valTok.value;
       } else {
-        // Non-literal, concat (`"pro" + "be"`), template-expr, identifier, etc. -> dynamic
         return { kind: "dynamic" };
       }
     }
@@ -110,10 +110,12 @@ function resolveManifestIdentifier(
   name: string,
   index: BindingIndex,
 ): StaticModuleIdResult {
-  if (index.mutated.has(name)) return { kind: "dynamic" };
+  if (index.mutated.has(name) || index.hasIdOrManifestMutation) return { kind: "dynamic" };
   const b = index.bindings.get(name);
   if (b?.kind !== "var" || b.exprIdx === undefined) return { kind: "dynamic" };
   if (isPunct(tokens[b.exprIdx], "{")) {
+    const close = findMatchingClose(tokens, b.exprIdx);
+    if (close === -1 || !isStatementTerminator(tokens, close + 1)) return { kind: "dynamic" };
     return inspectManifestObject(tokens, b.exprIdx, index);
   }
   return { kind: "dynamic" };
@@ -182,15 +184,19 @@ function inspectPluginObject(
     if (key === "manifest") {
       const valTok = tokens[valIdx];
       if (isPunct(valTok, "{")) {
-        manifestResult = inspectManifestObject(tokens, valIdx, index);
-      } else if (valTok?.kind === "ident" && isTerminatorAfterValue(tokens, valIdx + 1)) {
+        const closeObj = findMatchingClose(tokens, valIdx);
+        if (closeObj === -1 || !isPropertyValueTerminator(tokens, closeObj + 1)) {
+          manifestResult = { kind: "dynamic" };
+        } else {
+          manifestResult = inspectManifestObject(tokens, valIdx, index);
+        }
+      } else if (valTok?.kind === "ident" && isPropertyValueTerminator(tokens, valIdx + 1)) {
         manifestResult = resolveManifestIdentifier(tokens, valTok.value, index);
       } else {
         manifestResult = { kind: "dynamic" };
       }
     } else if (key === "default") {
-      // CJS interop wrapper `{ default: plugin }`
-      defaultPropResult = inspectExportExpr(tokens, valIdx, index, new Set(visited));
+      defaultPropResult = inspectExportExpr(tokens, valIdx, index, new Set(visited), true);
     }
     i = skipObjectPropertyValue(tokens, valIdx, closeIdx);
   }
@@ -198,37 +204,75 @@ function inspectPluginObject(
   return manifestResult ?? defaultPropResult ?? { kind: "not-plugin" };
 }
 
+function isStandaloneFunctionOrClass(tokens: readonly JsToken[], startIdx: number): boolean {
+  let idx = startIdx;
+  if (isIdent(tokens[idx], "async")) idx++;
+  if (isIdent(tokens[idx], "function")) {
+    idx++;
+    if (isPunct(tokens[idx], "*")) idx++;
+    if (tokens[idx]?.kind === "ident") idx++;
+    if (!isPunct(tokens[idx], "(")) return false;
+    const closeParen = findMatchingClose(tokens, idx);
+    if (closeParen === -1) return false;
+    idx = closeParen + 1;
+    // Skip optional return type annotation before `{`
+    while (idx < tokens.length && !isPunct(tokens[idx], "{")) idx++;
+    if (!isPunct(tokens[idx], "{")) return false;
+    const closeBody = findMatchingClose(tokens, idx);
+    return closeBody !== -1 && isStatementTerminator(tokens, closeBody + 1);
+  }
+  if (isIdent(tokens[idx], "class")) {
+    idx++;
+    while (idx < tokens.length && !isPunct(tokens[idx], "{")) idx++;
+    if (!isPunct(tokens[idx], "{")) return false;
+    const closeBody = findMatchingClose(tokens, idx);
+    return closeBody !== -1 && isStatementTerminator(tokens, closeBody + 1);
+  }
+  return false;
+}
+
 function inspectExportExpr(
   tokens: readonly JsToken[],
   exprIdx: number,
   index: BindingIndex,
   visited: Set<string> = new Set(),
+  inPropertyValue = false,
 ): StaticModuleIdResult {
   const t = tokens[exprIdx];
   if (!t) return { kind: "dynamic" };
+
+  const checkEnd = (idx: number): boolean =>
+    inPropertyValue ? isPropertyValueTerminator(tokens, idx) : isStatementTerminator(tokens, idx);
 
   if (
     isIdent(t, "function") ||
     (isIdent(t, "async") && isIdent(tokens[exprIdx + 1], "function")) ||
     isIdent(t, "class")
   ) {
+    if (!isStandaloneFunctionOrClass(tokens, exprIdx)) return { kind: "dynamic" };
     return index.hasManifestAssignment ? { kind: "dynamic" } : { kind: "not-plugin" };
   }
 
+  // Parenthesized plain object literal `({ manifest: ..., setup() {} })` ONLY if sole inner expression
   if (isPunct(t, "(")) {
-    const close = findMatchingClose(tokens, exprIdx);
-    if (close !== -1 && isPunct(tokens[close + 1], "=>")) {
+    const closeParen = findMatchingClose(tokens, exprIdx);
+    if (closeParen !== -1 && isPunct(tokens[closeParen + 1], "=>")) {
       return index.hasManifestAssignment ? { kind: "dynamic" } : { kind: "not-plugin" };
     }
-    if (close !== -1 && isPunct(tokens[exprIdx + 1], "{")) {
-      return inspectPluginObject(tokens, exprIdx + 1, index, visited);
+    if (closeParen !== -1 && isPunct(tokens[exprIdx + 1], "{") && checkEnd(closeParen + 1)) {
+      const closeBrace = findMatchingClose(tokens, exprIdx + 1);
+      if (closeBrace !== -1 && closeBrace + 1 === closeParen) {
+        return inspectPluginObject(tokens, exprIdx + 1, index, visited);
+      }
     }
+    return { kind: "dynamic" };
   }
   if (isIdent(t, "async") && isPunct(tokens[exprIdx + 1], "(")) {
     const close = findMatchingClose(tokens, exprIdx + 1);
     if (close !== -1 && isPunct(tokens[close + 1], "=>")) {
       return index.hasManifestAssignment ? { kind: "dynamic" } : { kind: "not-plugin" };
     }
+    return { kind: "dynamic" };
   }
   if (t.kind === "ident" && isPunct(tokens[exprIdx + 1], "=>")) {
     return index.hasManifestAssignment ? { kind: "dynamic" } : { kind: "not-plugin" };
@@ -240,28 +284,18 @@ function inspectExportExpr(
       isIdent(t, "true") ||
       isIdent(t, "false") ||
       isIdent(t, "null")) &&
-    isTerminatorAfterValue(tokens, exprIdx + 1)
+    checkEnd(exprIdx + 1)
   ) {
     return { kind: "not-plugin" };
   }
 
   if (isPunct(t, "{")) {
+    const closeBrace = findMatchingClose(tokens, exprIdx);
+    if (closeBrace === -1 || !checkEnd(closeBrace + 1)) return { kind: "dynamic" };
     return inspectPluginObject(tokens, exprIdx, index, visited);
   }
 
-  if (
-    t.kind === "ident" &&
-    isPunct(tokens[exprIdx + 1], "(") &&
-    isPunct(tokens[exprIdx + 2], "{")
-  ) {
-    const closeParen = findMatchingClose(tokens, exprIdx + 1);
-    const closeBrace = findMatchingClose(tokens, exprIdx + 2);
-    if (closeParen !== -1 && closeBrace !== -1 && closeBrace + 1 === closeParen) {
-      return inspectPluginObject(tokens, exprIdx + 2, index, visited);
-    }
-  }
-
-  if (t.kind === "ident" && isTerminatorAfterValue(tokens, exprIdx + 1)) {
+  if (t.kind === "ident" && (checkEnd(exprIdx + 1) || isIdent(tokens[exprIdx + 1], "as"))) {
     const name = t.value;
     if (visited.has(name) || index.mutated.has(name)) return { kind: "dynamic" };
     visited.add(name);
@@ -271,18 +305,20 @@ function inspectExportExpr(
       return index.hasManifestAssignment ? { kind: "dynamic" } : { kind: "not-plugin" };
     }
     if (b.exprIdx !== undefined) {
-      return inspectExportExpr(tokens, b.exprIdx, index, visited);
+      return inspectExportExpr(tokens, b.exprIdx, index, visited, false);
     }
     return { kind: "dynamic" };
   }
 
+  // Unknown call expressions (`make({...})`), binary/logical expressions, IIFEs, etc. -> fail closed
   return { kind: "dynamic" };
 }
 
 /**
- * Statically analyzes JS/TS module default/CommonJS export bindings to extract `manifest.id`
- * WITHOUT executing any module code. Conservatively returns `{ kind: "dynamic" }` for any
- * re-exports, spreads, computed keys, string concatenations, or ambiguous bindings.
+ * Statically analyzes JS/TS module default/CommonJS/TS export bindings to extract `manifest.id`
+ * WITHOUT executing any module code. Only a provably sound static syntax subset resolves to
+ * `{ kind: "id" }` or `{ kind: "not-plugin" }`; all ambiguous/dynamic forms fail closed to
+ * `{ kind: "dynamic" }`.
  */
 export function extractStaticModuleManifestId(entryPath: string): StaticModuleIdResult {
   try {
@@ -307,8 +343,10 @@ export function extractStaticModuleManifestId(entryPath: string): StaticModuleId
   for (let i = 0; i < tokens.length; i++) {
     const t = tokens[i];
     if (depth === 0) {
-      // 1. `export default <expr>`
+      // 1. `export default <expr>` or TypeScript `export = <expr>`
       if (isIdent(t, "export") && isIdent(tokens[i + 1], "default")) {
+        results.push(inspectExportExpr(tokens, i + 2, index));
+      } else if (isIdent(t, "export") && isPunct(tokens[i + 1], "=")) {
         results.push(inspectExportExpr(tokens, i + 2, index));
       }
       // 2. `export { ... } [from "..."]`
@@ -334,7 +372,7 @@ export function extractStaticModuleManifestId(entryPath: string): StaticModuleId
           }
         }
       }
-      // 3. `module.exports = <expr>` or `module.exports.default = <expr>`
+      // 3. `module.exports = <expr>` or `module.exports.<prop> = <expr>`
       else if (
         isIdent(t, "module") &&
         isPunct(tokens[i + 1], ".") &&
@@ -342,24 +380,26 @@ export function extractStaticModuleManifestId(entryPath: string): StaticModuleId
       ) {
         if (isPunct(tokens[i + 3], "=")) {
           results.push(inspectExportExpr(tokens, i + 4, index));
-        } else if (
-          isPunct(tokens[i + 3], ".") &&
-          isIdent(tokens[i + 4], "default") &&
-          isPunct(tokens[i + 5], "=")
-        ) {
-          results.push(inspectExportExpr(tokens, i + 6, index));
+        } else if (isPunct(tokens[i + 3], ".") && tokens[i + 4]?.kind === "ident") {
+          const prop = (tokens[i + 4] as { value: string }).value;
+          if (prop === "default" && isPunct(tokens[i + 5], "=")) {
+            results.push(inspectExportExpr(tokens, i + 6, index));
+          } else if (prop !== "__esModule" && isPunct(tokens[i + 5], "=")) {
+            results.push({ kind: "dynamic" });
+          }
         } else if (isPunct(tokens[i + 3], "[")) {
           results.push({ kind: "dynamic" });
         }
       }
-      // 4. `exports.default = <expr>` or `exports["default"] = <expr>`
+      // 4. `exports.<prop> = <expr>` or `exports[...] = <expr>`
       else if (isIdent(t, "exports")) {
-        if (
-          isPunct(tokens[i + 1], ".") &&
-          isIdent(tokens[i + 2], "default") &&
-          isPunct(tokens[i + 3], "=")
-        ) {
-          results.push(inspectExportExpr(tokens, i + 4, index));
+        if (isPunct(tokens[i + 1], ".") && tokens[i + 2]?.kind === "ident") {
+          const prop = (tokens[i + 2] as { value: string }).value;
+          if (prop === "default" && isPunct(tokens[i + 3], "=")) {
+            results.push(inspectExportExpr(tokens, i + 4, index));
+          } else if (prop !== "__esModule" && isPunct(tokens[i + 3], "=")) {
+            results.push({ kind: "dynamic" });
+          }
         } else if (isPunct(tokens[i + 1], "[")) {
           results.push({ kind: "dynamic" });
         }
@@ -375,7 +415,7 @@ export function extractStaticModuleManifestId(entryPath: string): StaticModuleId
             isPunct(tokens[i + 5], ".") &&
             isIdent(tokens[i + 6], "exports")))
       ) {
-        results.push({ kind: "dynamic" });
+        if (!isTsEsModuleMarker(tokens, i)) results.push({ kind: "dynamic" });
       }
     }
 

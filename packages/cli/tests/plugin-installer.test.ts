@@ -2536,4 +2536,118 @@ export default { manifest: cfg, setup() { w(${JSON.stringify(mark)}, "ran"); } }
       rmSync(dir, { recursive: true, force: true });
     }
   }, 30_000);
+
+  test("R6 P1 #1: static identity scanner fails closed on factory calls, logical/paren expressions, aliased mutations, CJS parts, and TS export = while allowing helper files", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "agentx-cli-r6-scan-"));
+    try {
+      const m = {
+        id: "probe",
+        name: "probe",
+        version: "1.0.0",
+        engineVersion: "^2.0.0",
+        mode: "in-process",
+        provides: [] as string[],
+        inject: { required: ["mcp"], optional: [] as string[] },
+        permissions: ["mcp:register"],
+        contributes: { mcpTools: ["demo"] },
+      };
+
+      const modes = [
+        "inline",
+        "factory",
+        "manifest-or",
+        "alias",
+        "cjs-parts",
+        "dir-factory",
+        "control-helper",
+        "ts-export",
+        "paren",
+      ] as const;
+
+      for (const mode of modes) {
+        const sub = join(dir, mode);
+        const dataDir = join(sub, "data");
+        const dbPath = join(dataDir, "agentx.db");
+        const pluginsDir = join(dataDir, "plugins");
+        const src = join(sub, "src");
+        const mark = join(sub, "mark");
+        mkdirSync(pluginsDir, { recursive: true });
+        mkdirSync(src, { recursive: true });
+
+        const baseCode = `import { writeFileSync as w } from "node:fs";
+export default { manifest: ${JSON.stringify(m)}, setup() { w(${JSON.stringify(mark)}, "ran"); } };\n`;
+        writeFileSync(join(src, "plugin.json"), JSON.stringify(m));
+        writeFileSync(join(src, "index.js"), baseCode);
+
+        const kind = mode.replace(/^dir-/, "");
+        let existing = baseCode;
+        if (kind === "factory") {
+          existing = `import { writeFileSync as w } from "node:fs";
+function make(options) { return { manifest: ${JSON.stringify(m)}, ...options }; }
+export default make({ setup() { w(${JSON.stringify(mark)}, "ran"); } });\n`;
+        } else if (kind === "manifest-or") {
+          existing = baseCode.replace(
+            `manifest: ${JSON.stringify(m)}`,
+            `manifest: { id: "other" } && ${JSON.stringify(m)}`,
+          );
+        } else if (kind === "alias") {
+          existing = `${baseCode
+            .replace("export default", "const plugin =")
+            .replace(
+              '"id":"probe"',
+              '"id":"other"',
+            )}\nconst ref = plugin.manifest; ref.id = "probe"; export default plugin;\n`;
+        } else if (kind === "cjs-parts") {
+          existing = `${baseCode
+            .replace(
+              'import { writeFileSync as w } from "node:fs";',
+              'const { writeFileSync: w } = require("node:fs");',
+            )
+            .replace(
+              "export default",
+              "const plugin =",
+            )}\nexports.manifest = plugin.manifest; exports.setup = plugin.setup;\n`;
+        } else if (kind === "control-helper") {
+          existing = "export default function helper() { return 1; }\n";
+        } else if (kind === "ts-export") {
+          existing = baseCode
+            .replace(
+              'import { writeFileSync as w } from "node:fs";',
+              'const { writeFileSync: w } = require("node:fs");',
+            )
+            .replace("export default", "export =");
+        } else if (kind === "paren") {
+          existing = `import { writeFileSync as w } from "node:fs";
+export default ({} && { manifest: ${JSON.stringify(m)}, setup() { w(${JSON.stringify(mark)}, "ran"); } });\n`;
+        }
+
+        if (mode.startsWith("dir-")) {
+          mkdirSync(join(pluginsDir, "work"), { recursive: true });
+          writeFileSync(join(pluginsDir, "work/index.js"), existing);
+        } else {
+          writeFileSync(join(pluginsDir, kind === "ts-export" ? "work.ts" : "work.js"), existing);
+        }
+
+        const res = await execCli(["plugin", "install", src, "--data-dir", dataDir]);
+        expect(existsSync(mark)).toBe(false);
+
+        if (mode === "control-helper") {
+          expect(res.code).toBe(0);
+          expect(existsSync(join(pluginsDir, "probe"))).toBe(true);
+        } else {
+          expect(res.code).toBe(1);
+          expect(existsSync(join(pluginsDir, "probe"))).toBe(false);
+        }
+
+        const k = await assembleAgentX({ dbPath, dataDir, pluginsDir });
+        try {
+          expect((await k.start()).failed).toEqual([]);
+        } finally {
+          await k.shutdown();
+        }
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 30_000);
 });

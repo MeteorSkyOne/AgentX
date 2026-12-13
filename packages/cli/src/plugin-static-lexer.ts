@@ -1,10 +1,10 @@
 export type JsToken =
-  | { kind: "ident"; value: string }
-  | { kind: "string"; value: string }
-  | { kind: "template-expr" }
-  | { kind: "number"; value: string }
-  | { kind: "regex" }
-  | { kind: "punct"; value: string };
+  | { kind: "ident"; value: string; line: number }
+  | { kind: "string"; value: string; line: number }
+  | { kind: "template-expr"; line: number }
+  | { kind: "number"; value: string; line: number }
+  | { kind: "regex"; line: number }
+  | { kind: "punct"; value: string; line: number };
 
 export interface TopLevelBinding {
   kind: "var" | "function" | "class" | "ambiguous";
@@ -15,25 +15,14 @@ export interface BindingIndex {
   bindings: Map<string, TopLevelBinding>;
   mutated: Set<string>;
   hasManifestAssignment: boolean;
+  hasIdOrManifestMutation: boolean;
 }
 
-const REGEX_PRECEDING_KEYWORDS = new Set([
-  "return",
-  "throw",
-  "case",
-  "typeof",
-  "void",
-  "delete",
-  "in",
-  "of",
-  "new",
-  "yield",
-  "await",
-  "export",
-  "default",
-  "else",
-  "do",
-]);
+const REGEX_PRECEDING_KEYWORDS = new Set(
+  "return throw case typeof void delete in of new yield await export default else do".split(" "),
+);
+
+const CONTINUATION_PUNCTS = new Set("& | ? : + - * / % . [ ( = < > ! ^ =>".split(" "));
 
 function canStartRegex(prev: JsToken | undefined): boolean {
   if (!prev) return true;
@@ -42,6 +31,14 @@ function canStartRegex(prev: JsToken | undefined): boolean {
     return prev.value !== ")" && prev.value !== "]" && prev.value !== "++" && prev.value !== "--";
   }
   return false;
+}
+
+function countNewlines(source: string, from: number, to: number): number {
+  let count = 0;
+  for (let i = from; i < to; i++) {
+    if (source[i] === "\n") count++;
+  }
+  return count;
 }
 
 function skipTemplateExpression(source: string, start: number): number {
@@ -90,7 +87,11 @@ function skipQuoted(source: string, start: number): number {
   return i;
 }
 
-function readStringToken(source: string, start: number): { token: JsToken; next: number } {
+function readStringToken(
+  source: string,
+  start: number,
+  line: number,
+): { token: JsToken; next: number; newlines: number } {
   const quote = source[start];
   let i = start + 1;
   let value = "";
@@ -115,17 +116,27 @@ function readStringToken(source: string, start: number): { token: JsToken; next:
     if (ch === quote) break;
     value += ch;
   }
-  return { token: hasExpr ? { kind: "template-expr" } : { kind: "string", value }, next: i };
+  return {
+    token: hasExpr ? { kind: "template-expr", line } : { kind: "string", value, line },
+    next: i,
+    newlines: countNewlines(source, start, i),
+  };
 }
 
 export function tokenizeJs(source: string): JsToken[] {
   const tokens: JsToken[] = [];
   const shebangEnd = source.startsWith("#!") ? source.indexOf("\n") : -1;
   let i = source.startsWith("#!") ? (shebangEnd === -1 ? source.length : shebangEnd + 1) : 0;
+  let line = source.startsWith("#!") && shebangEnd !== -1 ? 2 : 1;
   const len = source.length;
 
   while (i < len) {
     const ch = source[i] ?? "";
+    if (ch === "\n") {
+      line++;
+      i++;
+      continue;
+    }
     if (/\s/.test(ch)) {
       i++;
       continue;
@@ -136,9 +147,11 @@ export function tokenizeJs(source: string): JsToken[] {
       continue;
     }
     if (ch === "/" && source[i + 1] === "*") {
+      const start = i;
       i += 2;
       while (i + 1 < len && !(source[i] === "*" && source[i + 1] === "/")) i++;
       i += 2;
+      line += countNewlines(source, start, Math.min(i, len));
       continue;
     }
     if (ch === "/" && canStartRegex(tokens[tokens.length - 1])) {
@@ -159,45 +172,46 @@ export function tokenizeJs(source: string): JsToken[] {
         }
         i++;
       }
-      tokens.push({ kind: "regex" });
+      tokens.push({ kind: "regex", line });
       continue;
     }
     if (ch === "'" || ch === '"' || ch === "`") {
-      const res = readStringToken(source, i);
+      const res = readStringToken(source, i, line);
       tokens.push(res.token);
+      line += res.newlines;
       i = res.next;
       continue;
     }
     if (/[A-Za-z_$]/.test(ch)) {
       let end = i + 1;
       while (end < len && /[A-Za-z0-9_$]/.test(source[end] ?? "")) end++;
-      tokens.push({ kind: "ident", value: source.slice(i, end) });
+      tokens.push({ kind: "ident", value: source.slice(i, end), line });
       i = end;
       continue;
     }
     if (/[0-9]/.test(ch)) {
       let end = i + 1;
       while (end < len && /[0-9a-zA-Z._]/.test(source[end] ?? "")) end++;
-      tokens.push({ kind: "number", value: source.slice(i, end) });
+      tokens.push({ kind: "number", value: source.slice(i, end), line });
       i = end;
       continue;
     }
     if (ch === "." && source[i + 1] === "." && source[i + 2] === ".") {
-      tokens.push({ kind: "punct", value: "..." });
+      tokens.push({ kind: "punct", value: "...", line });
       i += 3;
       continue;
     }
     if (ch === "=" && source[i + 1] === ">") {
-      tokens.push({ kind: "punct", value: "=>" });
+      tokens.push({ kind: "punct", value: "=>", line });
       i += 2;
       continue;
     }
     if ((ch === "+" && source[i + 1] === "+") || (ch === "-" && source[i + 1] === "-")) {
-      tokens.push({ kind: "punct", value: source.slice(i, i + 2) });
+      tokens.push({ kind: "punct", value: source.slice(i, i + 2), line });
       i += 2;
       continue;
     }
-    tokens.push({ kind: "punct", value: ch });
+    tokens.push({ kind: "punct", value: ch, line });
     i++;
   }
   return tokens;
@@ -229,17 +243,32 @@ export function isIdent(t: JsToken | undefined, value?: string): boolean {
   return t?.kind === "ident" && (value === undefined || t.value === value);
 }
 
-export function isTerminatorAfterValue(tokens: readonly JsToken[], idx: number): boolean {
+/** True if `tokens[idx]` cleanly terminates an object property value (never allows `&&`, `||`, `+`, etc.). */
+export function isPropertyValueTerminator(tokens: readonly JsToken[], idx: number): boolean {
   const t = tokens[idx];
-  return (
-    t === undefined ||
-    isPunct(t, ",") ||
-    isPunct(t, "}") ||
-    isPunct(t, ";") ||
-    isPunct(t, ")") ||
-    isIdent(t, "as") ||
-    isIdent(t, "satisfies")
-  );
+  if (isPunct(t, ",") || isPunct(t, "}")) return true;
+  if (isIdent(t, "as") && isIdent(tokens[idx + 1], "const")) {
+    return isPunct(tokens[idx + 2], ",") || isPunct(tokens[idx + 2], "}");
+  }
+  return false;
+}
+
+/** True if `tokens[idx]` cleanly terminates an exported expression or binding initializer. */
+export function isStatementTerminator(tokens: readonly JsToken[], idx: number): boolean {
+  const t = tokens[idx];
+  if (t === undefined || isPunct(t, ";") || isPunct(t, ",") || isPunct(t, "}") || isPunct(t, ")")) {
+    return true;
+  }
+  if (isIdent(t, "as") && isIdent(tokens[idx + 1], "const")) {
+    return isStatementTerminator(tokens, idx + 2);
+  }
+  const prev = tokens[idx - 1];
+  if (prev && t.line > prev.line) {
+    if (t.kind === "punct" && CONTINUATION_PUNCTS.has(t.value)) return false;
+    if (isIdent(t, "in") || isIdent(t, "instanceof")) return false;
+    return true;
+  }
+  return false;
 }
 
 export function skipObjectPropertyValue(
@@ -259,10 +288,25 @@ export function skipObjectPropertyValue(
   return endBrace;
 }
 
+export function isTsEsModuleMarker(tokens: readonly JsToken[], objIdx: number): boolean {
+  const keyTok = tokens[objIdx + 6];
+  return (
+    isIdent(tokens[objIdx], "Object") &&
+    isPunct(tokens[objIdx + 1], ".") &&
+    isIdent(tokens[objIdx + 2], "defineProperty") &&
+    isPunct(tokens[objIdx + 3], "(") &&
+    isIdent(tokens[objIdx + 4], "exports") &&
+    isPunct(tokens[objIdx + 5], ",") &&
+    keyTok?.kind === "string" &&
+    keyTok.value === "__esModule"
+  );
+}
+
 export function indexTopLevelBindings(tokens: readonly JsToken[]): BindingIndex {
   const bindings = new Map<string, TopLevelBinding>();
   const mutated = new Set<string>();
   let hasManifestAssignment = false;
+  let hasIdOrManifestMutation = false;
   let depth = 0;
 
   const record = (name: string, entry: TopLevelBinding) => {
@@ -273,9 +317,26 @@ export function indexTopLevelBindings(tokens: readonly JsToken[]): BindingIndex 
     const t = tokens[i];
     if (isPunct(t, ".") && isIdent(tokens[i + 1], "manifest") && isPunct(tokens[i + 2], "=")) {
       hasManifestAssignment = true;
+      hasIdOrManifestMutation = true;
     }
+    if (isPunct(t, ".") && isIdent(tokens[i + 1], "id") && isPunct(tokens[i + 2], "=")) {
+      hasIdOrManifestMutation = true;
+    }
+    if (isPunct(t, "[")) {
+      const close = findMatchingClose(tokens, i);
+      if (close !== -1 && isPunct(tokens[close + 1], "=")) {
+        const inner = tokens[i + 1];
+        if (close === i + 2 && inner?.kind === "string") {
+          if (inner.value === "manifest") hasManifestAssignment = true;
+          if (inner.value === "id" || inner.value === "manifest") hasIdOrManifestMutation = true;
+        } else {
+          // Dynamic bracket assignment `obj[key] = ...` can mutate `id` or `manifest`.
+          hasIdOrManifestMutation = true;
+        }
+      }
+    }
+
     if (t?.kind === "ident") {
-      // Detect mutations: `x = ...`, `x.a = ...`, `x.a.b = ...`, `x["a"] = ...`, `Object.assign(x, ...)`
       let k = i + 1;
       while (k < tokens.length) {
         if (isPunct(tokens[k], ".") && tokens[k + 1]?.kind === "ident") {
@@ -297,13 +358,19 @@ export function indexTopLevelBindings(tokens: readonly JsToken[]): BindingIndex 
         mutated.add(t.value);
       }
       if (
-        t.value === "Object" &&
-        isPunct(tokens[i + 1], ".") &&
-        (isIdent(tokens[i + 2], "assign") || isIdent(tokens[i + 2], "defineProperty")) &&
+        ((t.value === "Object" &&
+          isPunct(tokens[i + 1], ".") &&
+          (isIdent(tokens[i + 2], "assign") || isIdent(tokens[i + 2], "defineProperty"))) ||
+          (t.value === "Reflect" &&
+            isPunct(tokens[i + 1], ".") &&
+            isIdent(tokens[i + 2], "set"))) &&
         isPunct(tokens[i + 3], "(") &&
-        tokens[i + 4]?.kind === "ident"
+        !isTsEsModuleMarker(tokens, i)
       ) {
-        mutated.add((tokens[i + 4] as { kind: "ident"; value: string }).value);
+        hasIdOrManifestMutation = true;
+        if (tokens[i + 4]?.kind === "ident") {
+          mutated.add((tokens[i + 4] as { kind: "ident"; value: string }).value);
+        }
       }
     }
 
@@ -349,5 +416,5 @@ export function indexTopLevelBindings(tokens: readonly JsToken[]): BindingIndex 
     else if (isPunct(t, "}") || isPunct(t, ")") || isPunct(t, "]")) depth = Math.max(0, depth - 1);
   }
 
-  return { bindings, mutated, hasManifestAssignment };
+  return { bindings, mutated, hasManifestAssignment, hasIdOrManifestMutation };
 }
