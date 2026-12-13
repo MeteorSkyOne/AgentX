@@ -1647,4 +1647,49 @@ describe("PluginEngine lifecycle & topology", () => {
       }
     }
   });
+
+  test("R9 P1 #1: shutdownAll() halts an in-flight startAll() batch before unstarted plugins activate and allows later restart", async () => {
+    const engine = new PluginEngine({ logger: silentLogger });
+    const gateEntered = Promise.withResolvers<void>();
+    let probeStarts = 0;
+
+    engine.register(
+      makePlugin({ id: "sibling" }, async (ctx) => {
+        await ctx.effect(() => async () => {
+          await Bun.sleep(60);
+        });
+      }),
+    );
+    engine.register(
+      makePlugin({ id: "gate" }, async (ctx) => {
+        gateEntered.resolve();
+        await new Promise<void>((resolve) => {
+          ctx.signal.addEventListener("abort", () => resolve(), { once: true });
+        });
+      }),
+    );
+    engine.register(
+      makePlugin({ id: "probe" }, () => {
+        probeStarts++;
+      }),
+    );
+
+    const starting = engine.startAll();
+    await gateEntered.promise;
+    const shuttingDown = engine.shutdownAll({ totalTimeoutMs: 250 });
+    const [startRes] = await Promise.all([starting, shuttingDown]);
+
+    expect(probeStarts).toBe(0);
+    expect(startRes.started).toEqual(["sibling"]);
+    expect(engine.getSnapshot("sibling").state).toBe("stopped");
+    expect(engine.getSnapshot("gate").state).toBe("stopped");
+    expect(engine.getSnapshot("probe").state).toBe("registered");
+
+    // Explicit restart after shutdownAll() completes must work normally.
+    await engine.startPlugin("probe");
+    expect(probeStarts).toBe(1);
+    expect(engine.getSnapshot("probe").state).toBe("active");
+    await engine.shutdownAll();
+    expect(engine.getSnapshot("probe").state).toBe("stopped");
+  });
 });

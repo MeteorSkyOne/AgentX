@@ -1625,4 +1625,133 @@ for line in sys.stdin:
       }
     }
   }, 20_000);
+
+  test("R9 P1 #1: kernel.shutdown() during multi-plugin kernel.start() prevents unstarted Python probe from spawning or leaking MCP tools", async () => {
+    const py = `import json, os, sys, time
+def send(**m):
+    print(json.dumps({"jsonrpc": "2.0", **m}), flush=True)
+for line in sys.stdin:
+    m = json.loads(line)
+    name = m.get("method")
+    if name == "plugin/initialize":
+        with open("pids", "a") as f:
+            f.write(f"{os.getpid()}\\n")
+        send(id=m["id"], result={"protocolVersion": "2.0", "mcpTools": [{"name": "echo", "description": "echo", "inputJsonSchema": {}}]})
+    elif name == "mcp/callTool":
+        send(id=m["id"], result="ok")
+    elif name == "plugin/drain":
+        send(id=m["id"], result={})
+    elif name == "plugin/shutdown":
+        break
+`;
+    const gatePy = py
+      .replaceAll("pids", "gatepid")
+      .replaceAll("echo", "gate_echo")
+      .replace("send(id=m", "time.sleep(0.6)\n        send(id=m");
+    const isNonZombieAlive = (pid: number): boolean => {
+      try {
+        return !readFileSync(`/proc/${pid}/stat`, "utf8").includes(") Z ");
+      } catch {
+        return false;
+      }
+    };
+
+    for (const mode of ["serial", "overlap"] as const) {
+      const dir = mkdtempSync(join(tmpdir(), `agentx-r9-two-python-${mode}-`));
+      const kernel = createKernel({ dbPath: join(dir, "store.db"), shutdownPluginTimeoutMs: 700 });
+      kernel.engine.register({
+        manifest: {
+          id: "sibling",
+          name: "sibling",
+          version: "1.0.0",
+          engineVersion: "^2.0.0",
+          mode: "in-process",
+          provides: [],
+          inject: { required: [], optional: [] },
+          permissions: [],
+        },
+        async setup(ctx) {
+          await ctx.effect(() => async () => {
+            await Bun.sleep(160);
+          });
+        },
+      });
+      kernel.engine.register(
+        createOutOfProcessPlugin(
+          {
+            id: "gate",
+            name: "Gate",
+            version: "1.0.0",
+            engineVersion: "^2.0.0",
+            mode: "out-of-process",
+            process: {
+              command: "python3",
+              args: ["-u", "-c", gatePy],
+              startupTimeoutMs: 3_000,
+              requestTimeoutMs: 300,
+              gracefulKillTimeoutMs: 80,
+            },
+            inject: { required: ["mcp"], optional: [] },
+            provides: [],
+            permissions: ["mcp:register"],
+          },
+          { pluginDir: dir },
+        ),
+      );
+      kernel.engine.register(
+        createOutOfProcessPlugin(
+          {
+            id: "probe",
+            name: "Probe",
+            version: "2.0.0",
+            engineVersion: "^2.0.0",
+            mode: "out-of-process",
+            process: {
+              command: "python3",
+              args: ["-u", "-c", py],
+              startupTimeoutMs: 3_000,
+              requestTimeoutMs: 300,
+              gracefulKillTimeoutMs: 80,
+            },
+            inject: { required: ["mcp"], optional: [] },
+            provides: [],
+            permissions: ["mcp:register"],
+          },
+          { pluginDir: dir },
+        ),
+      );
+
+      try {
+        const starting = kernel.start();
+        for (let i = 0; i < 300 && !existsSync(join(dir, "gatepid")); i++) {
+          await Bun.sleep(5);
+        }
+        expect(existsSync(join(dir, "gatepid"))).toBe(true);
+        if (mode === "serial") await starting;
+
+        const shuttingDown = kernel.shutdown();
+        const settled = await Promise.allSettled([starting, shuttingDown]);
+        expect(settled.map((r) => r.status)).toEqual(["fulfilled", "fulfilled"]);
+
+        const probeState = kernel.engine.getSnapshot("probe").state;
+        const pids = existsSync(join(dir, "pids"))
+          ? readFileSync(join(dir, "pids"), "utf8").trim().split("\n").filter(Boolean).map(Number)
+          : [];
+        if (mode === "overlap") {
+          expect(pids.length).toBe(0);
+          expect(probeState).toBe("registered");
+        } else {
+          expect(pids.length).toBe(1);
+          expect(probeState).toBe("stopped");
+        }
+        expect(pids.filter((pid) => isNonZombieAlive(pid))).toEqual([]);
+        expect(kernel.mcp.get("echo")).toBeUndefined();
+      } finally {
+        await kernel.engine.stopPlugin("probe", { force: true, cascade: true });
+        await kernel.engine.stopPlugin("gate", { force: true });
+        await kernel.shutdown();
+        rmSync(dir, { recursive: true, force: true });
+      }
+    }
+  }, 20_000);
 });

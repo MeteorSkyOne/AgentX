@@ -2,6 +2,7 @@ import { type PluginLifecycleState, PluginManifestSchema } from "@agentx/protoco
 import { createPluginContext } from "./context.ts";
 import {
   type ActiveStopEntry,
+  applyReloadReplacement,
   assertRequiredServicesAvailable,
   buildPluginSnapshot,
   type CascadeStopGuard,
@@ -24,7 +25,7 @@ import {
   resolveDeadlineAt,
   upgradePendingForceCascade,
 } from "./engine-stop.ts";
-import { PluginError, PluginLifecycleError } from "./errors.ts";
+import { PluginError } from "./errors.ts";
 import { EventBus } from "./events.ts";
 import { HookPipeline } from "./hooks.ts";
 import { PluginScope } from "./scope.ts";
@@ -52,6 +53,8 @@ export class PluginEngine {
   private readonly logger: Logger;
   private readonly configReader: ConfigReader;
   private readonly plugins = new Map<string, RegisteredPlugin>();
+  private activeShutdowns = 0;
+  private shutdownGeneration = 0;
 
   constructor(options: PluginEngineOptions = {}) {
     this.logger = options.logger ?? defaultLogger;
@@ -97,6 +100,11 @@ export class PluginEngine {
    * Non-fatal plugin failures are isolated and rolled back without crashing unrelated plugins.
    */
   async startAll(): Promise<{ started: string[]; failed: Array<{ id: string; error: string }> }> {
+    const startShutdownGen = this.shutdownGeneration;
+    if (this.activeShutdowns > 0) {
+      return { started: [], failed: [] };
+    }
+
     const pending = Array.from(this.plugins.values())
       .filter((p) => p.scope.getState() === "registered" || p.scope.getState() === "stopped")
       .map((p) => p.definition.manifest);
@@ -106,9 +114,14 @@ export class PluginEngine {
     const failed: Array<{ id: string; error: string }> = [];
 
     for (const manifest of ordered) {
+      if (this.activeShutdowns > 0 || this.shutdownGeneration !== startShutdownGen) {
+        break;
+      }
       try {
         await this.startPlugin(manifest.id);
-        started.push(manifest.id);
+        if (this.plugins.get(manifest.id)?.scope.getState() === "active") {
+          started.push(manifest.id);
+        }
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
         failed.push({ id: manifest.id, error: message });
@@ -221,18 +234,7 @@ export class PluginEngine {
       });
       await this.doStopPlugin(record, reloadStopEntry);
       if (replacement) {
-        const manifest = PluginManifestSchema.parse(replacement.manifest);
-        if (manifest.id !== pluginId) {
-          throw new PluginLifecycleError(
-            pluginId,
-            `Replacement manifest id "${manifest.id}" does not match "${pluginId}"`,
-          );
-        }
-        record.definition = {
-          manifest,
-          setup: replacement.setup as PluginDefinition<unknown>["setup"],
-        };
-        record.permissions = new Set(manifest.permissions);
+        applyReloadReplacement(pluginId, record, replacement);
       }
       await this.doStartPlugin(record);
     });
@@ -242,17 +244,23 @@ export class PluginEngine {
    * Shuts down all plugins in reverse dependency topological order (consumers before providers).
    */
   async shutdownAll(options: StopPluginOptions = {}): Promise<void> {
-    const orderedIds = resolveShutdownOrder(this.plugins, this.services);
-    const deadlineAt = resolveDeadlineAt(options);
-    preparePluginsForShutdown(this.plugins, options, deadlineAt);
+    this.activeShutdowns++;
+    this.shutdownGeneration++;
+    try {
+      const orderedIds = resolveShutdownOrder(this.plugins, this.services);
+      const deadlineAt = resolveDeadlineAt(options);
+      preparePluginsForShutdown(this.plugins, options, deadlineAt);
 
-    for (const id of orderedIds) {
-      await this.stopPlugin(id, {
-        ...options,
-        force: options.force ?? false,
-        cascade: false,
-        deadlineAt,
-      });
+      for (const id of orderedIds) {
+        await this.stopPlugin(id, {
+          ...options,
+          force: options.force ?? false,
+          cascade: false,
+          deadlineAt,
+        });
+      }
+    } finally {
+      this.activeShutdowns--;
     }
   }
 

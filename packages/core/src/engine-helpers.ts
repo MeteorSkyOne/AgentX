@@ -1,5 +1,5 @@
-import type { Permission, PluginLifecycleState } from "@agentx/protocol";
-import { PluginDependencyError } from "./errors.ts";
+import { type Permission, type PluginLifecycleState, PluginManifestSchema } from "@agentx/protocol";
+import { PluginDependencyError, PluginLifecycleError } from "./errors.ts";
 import type { EventBus } from "./events.ts";
 import { type PluginScope, runBounded } from "./scope.ts";
 import { resolveStartOrder, type ServiceRegistry } from "./services.ts";
@@ -242,6 +242,25 @@ export async function transitionPluginState(
       error: err instanceof Error ? err.message : String(err),
     });
   }
+}
+
+export function applyReloadReplacement<TConfig>(
+  pluginId: string,
+  record: RegisteredPlugin,
+  replacement: PluginDefinition<TConfig>,
+): void {
+  const manifest = PluginManifestSchema.parse(replacement.manifest);
+  if (manifest.id !== pluginId) {
+    throw new PluginLifecycleError(
+      pluginId,
+      `Replacement manifest id "${manifest.id}" does not match "${pluginId}"`,
+    );
+  }
+  record.definition = {
+    manifest,
+    setup: replacement.setup as PluginDefinition<unknown>["setup"],
+  };
+  record.permissions = new Set(manifest.permissions);
 }
 
 export function resolveShutdownOrder(
