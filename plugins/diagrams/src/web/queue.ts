@@ -1,4 +1,4 @@
-import type { DiagramRecord } from "../schema.ts";
+import type { DiagramFormat, DiagramRecord } from "../schema.ts";
 import {
   createEmptyDiagramEntry,
   type DiagramEntryState,
@@ -38,6 +38,7 @@ export type DiagramsMutationEvent =
       chainId: number;
       opId: number;
       sentExpectedVersion: number;
+      previousFormat: DiagramFormat | null;
       updated: DiagramRecord;
     }
   | {
@@ -45,6 +46,7 @@ export type DiagramsMutationEvent =
       originMountId: number;
       diagramId: string;
       op: PendingSaveOp;
+      previousFormat: DiagramFormat | null;
       failure: SaveFailureInfo;
     };
 

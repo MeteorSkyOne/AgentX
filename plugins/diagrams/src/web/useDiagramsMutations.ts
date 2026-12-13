@@ -5,6 +5,7 @@ import { DiagramsApiError, type DiagramsClient } from "./client.ts";
 import {
   commitSaveFailureToEntry,
   commitSaveSuccessToEntry,
+  didFilterMembershipChange,
   type EditorSnapshot,
   mergeDiagramListMonotonic,
   nextDiagramSaveOpId,
@@ -21,6 +22,12 @@ import {
   notifyDiagramsMutationSettled,
 } from "./queue.ts";
 
+class AbandonedDiagramSaveError extends Error {
+  constructor() {
+    super("Diagram save was abandoned by Reload latest");
+  }
+}
+
 export interface DiagramsMutationDeps {
   token: string | null;
   projectId: string | null;
@@ -29,6 +36,7 @@ export interface DiagramsMutationDeps {
   mountedRef: MutableRefObject<boolean>;
   ownerKeyRef: MutableRefObject<string>;
   formatFilterRef: MutableRefObject<"" | DiagramFormat>;
+  diagramsRef: MutableRefObject<DiagramRecord[]>;
   mutationGenRef: MutableRefObject<number>;
   selectionSeqRef: MutableRefObject<number>;
   editRevRef: MutableRefObject<number>;
@@ -54,6 +62,7 @@ export function useDiagramsMutations(deps: DiagramsMutationDeps) {
     mountedRef,
     ownerKeyRef,
     formatFilterRef,
+    diagramsRef,
     mutationGenRef,
     selectionSeqRef,
     editRevRef,
@@ -181,6 +190,9 @@ export function useDiagramsMutations(deps: DiagramsMutationDeps) {
     let updated: DiagramRecord;
     try {
       updated = await enqueueDiagramWrite(token, projectId, targetId, () => {
+        if (op.opId <= entry.abandonedUpToOpId) {
+          return Promise.reject(new AbandonedDiagramSaveError());
+        }
         sentExpectedVersion = resolveEntryExpectedVersion(
           entry,
           op.chainId,
@@ -193,6 +205,12 @@ export function useDiagramsMutations(deps: DiagramsMutationDeps) {
         });
       });
     } catch (err) {
+      if (err instanceof AbandonedDiagramSaveError) {
+        if (isSameLiveMount(expectedOwner)) {
+          setSavingCount((c) => Math.max(0, c - 1));
+        }
+        return;
+      }
       const isConflict =
         err instanceof DiagramsApiError && err.status === 409 && Boolean(err.current);
       const failure: SaveFailureInfo = {
@@ -201,13 +219,25 @@ export function useDiagramsMutations(deps: DiagramsMutationDeps) {
         current: isConflict && err instanceof DiagramsApiError ? err.current : undefined,
       };
 
+      const previousServerFormat = entry.server?.format ?? currentEditor.server.format ?? null;
       commitSaveFailureToEntry(entry, op, failure);
 
+      let conflictMembershipChanged = false;
       if (isSameLiveMount(expectedOwner)) {
         setSavingCount((c) => Math.max(0, c - 1));
         if (failure.isConflict && failure.current) {
           const current = failure.current;
-          setDiagrams((prev) => mergeDiagramListMonotonic(prev, current, formatFilterRef.current));
+          const activeFilter = formatFilterRef.current;
+          conflictMembershipChanged = didFilterMembershipChange(
+            diagramsRef.current,
+            previousServerFormat,
+            current,
+            activeFilter,
+          );
+          setDiagrams((prev) => mergeDiagramListMonotonic(prev, current, activeFilter));
+          if (conflictMembershipChanged) {
+            setTotalCount((c) => (current.format === activeFilter ? c + 1 : Math.max(0, c - 1)));
+          }
         }
         const res = projectSaveFailureToEditor(entry, editorRef.current, op, targetId, failure);
         if (res.nextEditor !== editorRef.current) {
@@ -220,17 +250,42 @@ export function useDiagramsMutations(deps: DiagramsMutationDeps) {
         originMountId: mountId,
         diagramId: targetId,
         op,
+        previousFormat: previousServerFormat,
         failure,
       });
+
+      if (conflictMembershipChanged && isSameLiveMount(expectedOwner)) {
+        void fetchDiagrams().catch(() => {});
+      }
       return;
     }
 
-    commitSaveSuccessToEntry(entry, op.opId, op.chainId, sentExpectedVersion, updated);
+    const previousServerFormat = entry.server?.format ?? currentEditor.server.format ?? null;
+    commitSaveSuccessToEntry(
+      entry,
+      op.opId,
+      op.chainId,
+      sentExpectedVersion,
+      updated,
+      op.draftRevision,
+    );
 
+    let membershipChanged = false;
     if (isSameLiveMount(expectedOwner)) {
       mutationGenRef.current += 1;
       setSavingCount((c) => Math.max(0, c - 1));
-      setDiagrams((prev) => mergeDiagramListMonotonic(prev, updated, formatFilterRef.current));
+      const activeFilter = formatFilterRef.current;
+      membershipChanged = didFilterMembershipChange(
+        diagramsRef.current,
+        previousServerFormat,
+        updated,
+        activeFilter,
+      );
+      setDiagrams((prev) => mergeDiagramListMonotonic(prev, updated, activeFilter));
+      if (membershipChanged) {
+        setTotalCount((c) => (updated.format === activeFilter ? c + 1 : Math.max(0, c - 1)));
+        setViewStatus(`Saved "${updated.title}" (v${updated.version})`);
+      }
       const res = projectSaveSuccessToEditor(
         entry,
         editorRef.current,
@@ -251,8 +306,17 @@ export function useDiagramsMutations(deps: DiagramsMutationDeps) {
       chainId: op.chainId,
       opId: op.opId,
       sentExpectedVersion,
+      previousFormat: previousServerFormat,
       updated,
     });
+
+    if (membershipChanged && isSameLiveMount(expectedOwner)) {
+      try {
+        await fetchDiagrams();
+      } catch {
+        // Save already persisted; keep optimistic list/count update on transient refresh failure.
+      }
+    }
   };
 
   const handleDeleteSelected = async () => {

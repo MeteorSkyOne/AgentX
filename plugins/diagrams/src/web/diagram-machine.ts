@@ -1,10 +1,15 @@
 import type { DiagramRecord } from "../schema.ts";
 import {
+  commitSaveFailureToEntry,
+  projectSaveFailureToEditor as projectSaveFailureToEditorWithReconciler,
+} from "./diagram-machine-failure.ts";
+import {
   type DiagramDraftSnapshot,
   type DiagramEntryState,
   draftFromRecord,
   type EditorSnapshot,
   formatSaveFailureBanner,
+  nextDiagramDraftRevision,
   nextDiagramEditChainId,
   observeServerRecord,
   type PendingSaveOp,
@@ -13,6 +18,7 @@ import {
   type SaveFailureInfo,
 } from "./diagram-machine-types.ts";
 
+export { commitSaveFailureToEntry, reloadLatestInEditor } from "./diagram-machine-failure.ts";
 export * from "./diagram-machine-types.ts";
 
 /**
@@ -40,10 +46,37 @@ export function selectDiagramInEditor(
   const authoritative = observeServerRecord(entry, record);
   const latestPending = entry.pendingOps[entry.pendingOps.length - 1];
   if (latestPending && maxSelfCoveredVersion(entry, latestPending) >= authoritative.version) {
+    const newerEdit =
+      entry.latestDraft &&
+      entry.latestDraft.chainId === latestPending.chainId &&
+      entry.latestDraft.draftRevision > latestPending.draftRevision
+        ? entry.latestDraft
+        : null;
+    if (newerEdit) {
+      return {
+        diagramId: authoritative.id,
+        server: authoritative,
+        draft: { ...newerEdit.draft },
+        draftRevision: newerEdit.draftRevision,
+        draftBaseVersion: resolveEntryExpectedVersion(
+          entry,
+          latestPending.chainId,
+          newerEdit.baseVersion,
+        ),
+        draftChainId: latestPending.chainId,
+        awaitingOpId: null,
+        dirty: true,
+        conflictRecord: null,
+        errorMessage: null,
+        errorOpId: null,
+        statusMessage: null,
+      };
+    }
     return {
       diagramId: authoritative.id,
       server: authoritative,
       draft: { ...latestPending.draft },
+      draftRevision: latestPending.draftRevision,
       draftBaseVersion: latestPending.effectiveExpectedVersion,
       draftChainId: latestPending.chainId,
       awaitingOpId: latestPending.opId,
@@ -57,11 +90,18 @@ export function selectDiagramInEditor(
 
   if (entry.unhandledFailure) {
     const f = entry.unhandledFailure;
+    const newerEdit =
+      entry.latestDraft &&
+      entry.latestDraft.chainId === f.chainId &&
+      entry.latestDraft.draftRevision > f.draftRevision
+        ? entry.latestDraft
+        : null;
     return {
       diagramId: authoritative.id,
       server: authoritative,
-      draft: { ...f.draft },
-      draftBaseVersion: f.baseVersion,
+      draft: { ...(newerEdit?.draft ?? f.draft) },
+      draftRevision: newerEdit?.draftRevision ?? f.draftRevision,
+      draftBaseVersion: newerEdit?.baseVersion ?? f.baseVersion,
       draftChainId: f.chainId,
       awaitingOpId: null,
       dirty: true,
@@ -72,10 +112,32 @@ export function selectDiagramInEditor(
     };
   }
 
+  if (entry.latestDraft) {
+    return {
+      diagramId: authoritative.id,
+      server: authoritative,
+      draft: { ...entry.latestDraft.draft },
+      draftRevision: entry.latestDraft.draftRevision,
+      draftBaseVersion: resolveEntryExpectedVersion(
+        entry,
+        entry.latestDraft.chainId,
+        entry.latestDraft.baseVersion,
+      ),
+      draftChainId: entry.latestDraft.chainId,
+      awaitingOpId: null,
+      dirty: true,
+      conflictRecord: null,
+      errorMessage: null,
+      errorOpId: null,
+      statusMessage: null,
+    };
+  }
+
   return {
     diagramId: authoritative.id,
     server: authoritative,
     draft: draftFromRecord(authoritative),
+    draftRevision: nextDiagramDraftRevision(),
     draftBaseVersion: authoritative.version,
     draftChainId: nextDiagramEditChainId(),
     awaitingOpId: null,
@@ -93,16 +155,31 @@ export function editEditorDraft(
   entry?: DiagramEntryState,
 ): EditorSnapshot {
   const nextDraft = { ...editor.draft, ...patch };
-  if (entry?.unhandledFailure && entry.unhandledFailure.chainId === editor.draftChainId) {
-    entry.unhandledFailure = {
-      ...entry.unhandledFailure,
-      draft: { ...nextDraft },
-      baseVersion: editor.draftBaseVersion,
-    };
+  const nextRevision = nextDiagramDraftRevision();
+  if (entry) {
+    const hasFailureInChain = entry.unhandledFailure?.chainId === editor.draftChainId;
+    const hasPendingInChain = entry.pendingOps.some((o) => o.chainId === editor.draftChainId);
+    if (hasFailureInChain && entry.unhandledFailure) {
+      entry.unhandledFailure = {
+        ...entry.unhandledFailure,
+        draft: { ...nextDraft },
+        draftRevision: nextRevision,
+        baseVersion: editor.draftBaseVersion,
+      };
+    }
+    if (hasFailureInChain || hasPendingInChain) {
+      entry.latestDraft = {
+        chainId: editor.draftChainId,
+        draft: { ...nextDraft },
+        draftRevision: nextRevision,
+        baseVersion: editor.draftBaseVersion,
+      };
+    }
   }
   return {
     ...editor,
     draft: nextDraft,
+    draftRevision: nextRevision,
     awaitingOpId: null,
     dirty: true,
     statusMessage: null,
@@ -124,9 +201,11 @@ export function submitEditorSave(
     opId,
     chainId: editor.draftChainId,
     draft: { ...patch },
+    draftRevision: editor.draftRevision,
     effectiveExpectedVersion,
   };
   entry.pendingOps.push(op);
+  entry.lastSubmittedOpId = Math.max(entry.lastSubmittedOpId, opId);
 
   return {
     op,
@@ -165,6 +244,7 @@ export function reconcileServerRecordInEditor(
     ...editor,
     server: authoritative,
     draft: draftFromRecord(authoritative),
+    draftRevision: nextDiagramDraftRevision(),
     draftBaseVersion: authoritative.version,
     draftChainId: versionAdvanced ? nextDiagramEditChainId() : editor.draftChainId,
     awaitingOpId: null,
@@ -178,10 +258,21 @@ export function commitSaveSuccessToEntry(
   chainId: number,
   sentExpectedVersion: number,
   updated: DiagramRecord,
+  opDraftRevision?: number,
 ): void {
   entry.pendingOps = entry.pendingOps.filter((o) => o.opId !== opId);
   if (entry.unhandledFailure && entry.unhandledFailure.opId <= opId) {
     entry.unhandledFailure = null;
+  }
+  if (entry.latestDraft && entry.latestDraft.chainId === chainId) {
+    if (opDraftRevision === undefined || entry.latestDraft.draftRevision <= opDraftRevision) {
+      entry.latestDraft = null;
+    } else if (entry.latestDraft.baseVersion === sentExpectedVersion) {
+      entry.latestDraft = {
+        ...entry.latestDraft,
+        baseVersion: Math.max(entry.latestDraft.baseVersion, updated.version),
+      };
+    }
   }
   observeServerRecord(entry, updated);
   recordEntryVersionTransition(entry, chainId, sentExpectedVersion, updated.version);
@@ -204,6 +295,12 @@ export function projectSaveSuccessToEditor(
 ): { nextEditor: EditorSnapshot | null; handled: boolean } {
   if (!editor || editor.diagramId !== updated.id) {
     return { nextEditor: editor, handled: false };
+  }
+
+  // An explicitly abandoned op settling with a non-newer version is a no-op; a strictly
+  // newer server-confirmed version still advances monotonically below.
+  if (opId <= entry.abandonedUpToOpId && updated.version <= editor.server.version) {
+    return { nextEditor: editor, handled: true };
   }
 
   const isMonotonic = updated.version >= editor.server.version;
@@ -231,6 +328,7 @@ export function projectSaveSuccessToEditor(
           ...editor,
           server: updated,
           draft: draftFromRecord(updated),
+          draftRevision: nextDiagramDraftRevision(),
           draftBaseVersion: nextBase,
           awaitingOpId: null,
           dirty: false,
@@ -248,6 +346,7 @@ export function projectSaveSuccessToEditor(
           ...editor,
           server: updated,
           draft: draftFromRecord(updated),
+          draftRevision: nextDiagramDraftRevision(),
           draftBaseVersion: nextBase,
           conflictRecord: null,
           errorMessage: nextErrorMessage,
@@ -275,6 +374,7 @@ export function projectSaveSuccessToEditor(
         ...editor,
         server: updated,
         draft: draftFromRecord(updated),
+        draftRevision: nextDiagramDraftRevision(),
         draftBaseVersion: updated.version,
         draftChainId: nextDiagramEditChainId(),
         conflictRecord: null,
@@ -298,33 +398,10 @@ export function settleSaveSuccess(
   chainId: number,
   sentExpectedVersion: number,
   updated: DiagramRecord,
+  opDraftRevision?: number,
 ): { nextEditor: EditorSnapshot | null; handled: boolean } {
-  commitSaveSuccessToEntry(entry, opId, chainId, sentExpectedVersion, updated);
+  commitSaveSuccessToEntry(entry, opId, chainId, sentExpectedVersion, updated, opDraftRevision);
   return projectSaveSuccessToEditor(entry, editor, opId, chainId, sentExpectedVersion, updated);
-}
-
-export function commitSaveFailureToEntry(
-  entry: DiagramEntryState,
-  op: PendingSaveOp,
-  failure: SaveFailureInfo,
-): void {
-  entry.pendingOps = entry.pendingOps.filter((o) => o.opId !== op.opId);
-  if (failure.isConflict && failure.current) {
-    observeServerRecord(entry, failure.current);
-  }
-  // R6 P1 #1: Always retain the unresolved failed draft on the diagram entry whenever no later
-  // pending op supersedes it, regardless of whether the diagram is currently selected.
-  if (entry.pendingOps.length === 0) {
-    entry.unhandledFailure = {
-      opId: op.opId,
-      chainId: op.chainId,
-      draft: { ...op.draft },
-      baseVersion: op.effectiveExpectedVersion,
-      isConflict: failure.isConflict,
-      message: failure.message,
-      current: failure.current,
-    };
-  }
 }
 
 export function projectSaveFailureToEditor(
@@ -334,57 +411,14 @@ export function projectSaveFailureToEditor(
   diagramId: string,
   failure: SaveFailureInfo,
 ): { nextEditor: EditorSnapshot | null; handled: boolean } {
-  const banner = formatSaveFailureBanner(failure);
-  const conflict = failure.isConflict && failure.current ? failure.current : null;
-
-  if (editor && editor.diagramId === diagramId) {
-    const nextServer =
-      conflict && conflict.version >= editor.server.version ? conflict : editor.server;
-
-    if (editor.draftChainId === op.chainId) {
-      // Keep unhandledFailure draft synchronized if the user edited further before this failure settled.
-      if (entry.unhandledFailure && entry.unhandledFailure.opId === op.opId && editor.dirty) {
-        entry.unhandledFailure = {
-          ...entry.unhandledFailure,
-          draft: { ...editor.draft },
-          baseVersion: editor.draftBaseVersion,
-        };
-      }
-      return {
-        nextEditor: {
-          ...editor,
-          server: nextServer,
-          awaitingOpId: editor.awaitingOpId === op.opId ? null : editor.awaitingOpId,
-          dirty: true,
-          conflictRecord: conflict ?? editor.conflictRecord,
-          errorMessage: banner,
-          errorOpId: op.opId,
-        },
-        handled: true,
-      };
-    }
-
-    if (!editor.dirty && entry.pendingOps.length === 0) {
-      return {
-        nextEditor: {
-          ...editor,
-          server: nextServer,
-          draft: { ...op.draft },
-          draftBaseVersion: op.effectiveExpectedVersion,
-          draftChainId: op.chainId,
-          awaitingOpId: null,
-          dirty: true,
-          conflictRecord: conflict,
-          errorMessage: banner,
-          errorOpId: op.opId,
-          statusMessage: null,
-        },
-        handled: true,
-      };
-    }
-  }
-
-  return { nextEditor: editor, handled: false };
+  return projectSaveFailureToEditorWithReconciler(
+    entry,
+    editor,
+    op,
+    diagramId,
+    failure,
+    reconcileServerRecordInEditor,
+  );
 }
 
 export function settleSaveFailure(
@@ -396,27 +430,4 @@ export function settleSaveFailure(
 ): { nextEditor: EditorSnapshot | null; handled: boolean } {
   commitSaveFailureToEntry(entry, op, failure);
   return projectSaveFailureToEditor(entry, editor, op, diagramId, failure);
-}
-
-export function reloadLatestInEditor(
-  entry: DiagramEntryState,
-  latest: DiagramRecord,
-): EditorSnapshot {
-  entry.pendingOps = [];
-  entry.transitionsByChain.clear();
-  entry.unhandledFailure = null;
-  const authoritative = observeServerRecord(entry, latest);
-  return {
-    diagramId: authoritative.id,
-    server: authoritative,
-    draft: draftFromRecord(authoritative),
-    draftBaseVersion: authoritative.version,
-    draftChainId: nextDiagramEditChainId(),
-    awaitingOpId: null,
-    dirty: false,
-    conflictRecord: null,
-    errorMessage: null,
-    errorOpId: null,
-    statusMessage: null,
-  };
 }

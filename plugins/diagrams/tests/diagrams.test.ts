@@ -408,6 +408,7 @@ describe("@agentx/plugin-diagrams isolated host tests (North Star #1 TDD)", () =
         description: "",
         source: "graph TD\nX-->Y",
       },
+      draftRevision: 1,
       effectiveExpectedVersion: 1,
     };
     const entry = getOrCreateDiagramEntry("tok_a", "prj_a", "dgm_1");
@@ -424,6 +425,7 @@ describe("@agentx/plugin-diagrams isolated host tests (North Star #1 TDD)", () =
         originMountId: 1,
         diagramId: "dgm_1",
         op,
+        previousFormat: "mermaid",
         failure: { isConflict: true, message: "conflict", current: newerRec },
       }),
     ).toBe(true);

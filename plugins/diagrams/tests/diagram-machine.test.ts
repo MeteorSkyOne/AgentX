@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import type { DiagramRecord } from "../src/schema.ts";
 import {
   createEmptyDiagramEntry,
+  didFilterMembershipChange,
   type EditorSnapshot,
   editEditorDraft,
   mergeDiagramListMonotonic,
@@ -401,5 +402,241 @@ describe("@agentx/plugin-diagrams pure editor state machine (R1-R5 invariants)",
     expect(editor.errorOpId).toBeNull();
     expect(editor.dirty).toBe(false);
     expect(editor.statusMessage).toContain("v2");
+  });
+
+  test("R7 P1 #1 (edit-retry parameterized): editing further during retry preserves THIRD --> KEEP across active A, active B, and unmounted settlement", () => {
+    for (const settlementMode of ["active-a", "active-b", "unmounted"] as const) {
+      const entryA = createEmptyDiagramEntry();
+      const entryB = createEmptyDiagramEntry();
+      const recA1 = makeRecord({ id: "dgm_a", version: 1, source: "graph TD\nA --> B" });
+      const recA2 = makeRecord({
+        id: "dgm_a",
+        version: 2,
+        source: "graph LR\nExternal --> Update",
+      });
+      const recB1 = makeRecord({ id: "dgm_b", title: "Diagram B", version: 1 });
+
+      // 1. Initial save fails with 409 while on B -> reopen A recovers SAVE --> THIS
+      let editor: EditorSnapshot | null = selectDiagramInEditor(entryA, recA1);
+      editor = editEditorDraft(editor, { source: "graph TD\nSAVE --> THIS" }, entryA);
+      const op1 = submitEditorSave(entryA, editor, nextDiagramSaveOpId(), editor.draft);
+      editor = selectDiagramInEditor(entryB, recB1);
+      settleSaveFailure(entryA, editor, op1.op, "dgm_a", {
+        isConflict: true,
+        message: "current version is 2",
+        current: recA2,
+      });
+      editor = selectDiagramInEditor(entryA, recA2);
+      expect(editor.draft.source).toBe("graph TD\nSAVE --> THIS");
+
+      // 2. Edit to SECOND --> TRY and retry (held in flight)
+      editor = editEditorDraft(editor, { source: "graph TD\nSECOND --> TRY" }, entryA);
+      const op2 = submitEditorSave(entryA, editor, nextDiagramSaveOpId(), editor.draft);
+      editor = op2.nextEditor;
+
+      // 3. Edit further to THIRD --> KEEP while op2 is still pending
+      editor = editEditorDraft(editor, { source: "graph TD\nTHIRD --> KEEP" }, entryA);
+
+      // 4. Switch A -> B -> A before op2 settles -> keeps THIRD --> KEEP
+      editor = selectDiagramInEditor(entryB, recB1);
+      editor = selectDiagramInEditor(entryA, recA2);
+      expect(editor.draft.source).toBe("graph TD\nTHIRD --> KEEP");
+
+      // 5. Move to target settlement state (A active, B active, or component unmounted)
+      const editorAtSettlement: EditorSnapshot | null =
+        settlementMode === "active-a"
+          ? editor
+          : settlementMode === "active-b"
+            ? selectDiagramInEditor(entryB, recB1)
+            : null;
+
+      // 6. Release op2's late 409 response
+      const res = settleSaveFailure(entryA, editorAtSettlement, op2.op, "dgm_a", {
+        isConflict: true,
+        message: "current version is 2",
+        current: recA2,
+      });
+
+      if (settlementMode === "active-b") {
+        expect(res.handled).toBe(false);
+        expect(res.nextEditor?.diagramId).toBe("dgm_b");
+        expect(res.nextEditor?.errorMessage).toBeNull();
+      } else if (settlementMode === "active-a") {
+        expect(res.handled).toBe(true);
+        expect(res.nextEditor?.draft.source).toBe("graph TD\nTHIRD --> KEEP");
+        expect(res.nextEditor?.errorMessage).toContain("Save conflict");
+      } else {
+        expect(res.handled).toBe(false);
+        expect(res.nextEditor).toBeNull();
+      }
+
+      // 7. Reopen A and Refresh -> MUST retain THIRD --> KEEP with conflict banner!
+      let reopened = selectDiagramInEditor(entryA, recA2);
+      expect(reopened.draft.source).toBe("graph TD\nTHIRD --> KEEP");
+      expect(reopened.dirty).toBe(true);
+      expect(reopened.conflictRecord?.version).toBe(2);
+      expect(reopened.errorMessage).toContain("Save conflict");
+
+      reopened = requireEditor(reconcileServerRecordInEditor(entryA, reopened, recA2));
+      expect(reopened.draft.source).toBe("graph TD\nTHIRD --> KEEP");
+    }
+  });
+
+  test("R7 P1 #1 bonus: editing further during FIRST pending save (no prior failure) preserves newer draft when op1 fails on B or unmounted", () => {
+    for (const isConflict of [true, false]) {
+      const entryA = createEmptyDiagramEntry();
+      const entryB = createEmptyDiagramEntry();
+      const recA1 = makeRecord({ id: "dgm_a", version: 1, source: "graph TD\nA --> B" });
+      const recA2 = makeRecord({
+        id: "dgm_a",
+        version: 2,
+        source: "graph LR\nExternal --> Update",
+      });
+      const recB1 = makeRecord({ id: "dgm_b", title: "Diagram B", version: 1 });
+
+      let editor = selectDiagramInEditor(entryA, recA1);
+      editor = editEditorDraft(editor, { source: "graph TD\nFIRST --> TRY" }, entryA);
+      const op1 = submitEditorSave(entryA, editor, nextDiagramSaveOpId(), editor.draft);
+      editor = op1.nextEditor;
+
+      editor = editEditorDraft(editor, { source: "graph TD\nNEWER --> KEEP" }, entryA);
+      editor = selectDiagramInEditor(entryB, recB1);
+
+      const res = settleSaveFailure(entryA, editor, op1.op, "dgm_a", {
+        isConflict,
+        message: isConflict ? "current version is 2" : "Failed to fetch",
+        current: isConflict ? recA2 : undefined,
+      });
+      expect(res.handled).toBe(false);
+      expect(res.nextEditor?.errorMessage).toBeNull();
+
+      const reopened = selectDiagramInEditor(entryA, isConflict ? recA2 : recA1);
+      expect(reopened.draft.source).toBe("graph TD\nNEWER --> KEEP");
+      expect(reopened.dirty).toBe(true);
+      expect(reopened.errorMessage).toContain(isConflict ? "Save conflict" : "Failed to fetch");
+    }
+  });
+
+  test("R7 P2 #1 (discard): Reload latest abandons in-flight op so late 409 never reactivates discarded draft, while late server success stays monotonic", () => {
+    const entryA = createEmptyDiagramEntry();
+    const entryB = createEmptyDiagramEntry();
+    const recA1 = makeRecord({ id: "dgm_a", version: 1, source: "graph TD\nA --> B" });
+    const recA2 = makeRecord({
+      id: "dgm_a",
+      version: 2,
+      source: "graph LR\nExternal --> Update",
+    });
+    const recA3 = makeRecord({
+      id: "dgm_a",
+      version: 3,
+      source: "graph TD\nServer --> Confirmed",
+    });
+    const recB1 = makeRecord({ id: "dgm_b", title: "Diagram B", version: 1 });
+
+    // 1. Trigger initial 409 conflict
+    let editor = selectDiagramInEditor(entryA, recA1);
+    editor = editEditorDraft(editor, { source: "graph TD\nSAVE --> THIS" }, entryA);
+    const op1 = submitEditorSave(entryA, editor, nextDiagramSaveOpId(), editor.draft);
+    editor = requireEditor(
+      settleSaveFailure(entryA, op1.nextEditor, op1.op, "dgm_a", {
+        isConflict: true,
+        message: "current version is 2",
+        current: recA2,
+      }).nextEditor,
+    );
+
+    // 2. Retry with SECOND --> TRY (held in flight)
+    editor = editEditorDraft(editor, { source: "graph TD\nSECOND --> TRY" }, entryA);
+    const op2 = submitEditorSave(entryA, editor, nextDiagramSaveOpId(), editor.draft);
+    editor = op2.nextEditor;
+
+    // 3. Click Reload latest while op2 is in flight -> loads External --> Update cleanly
+    editor = reloadLatestInEditor(entryA, recA2);
+    expect(editor.draft.source).toBe("graph LR\nExternal --> Update");
+    expect(editor.dirty).toBe(false);
+    expect(editor.conflictRecord).toBeNull();
+    expect(editor.errorMessage).toBeNull();
+
+    // 4. Late 409 from op2 arrives -> MUST NOT reactivate SECOND --> TRY or show conflict!
+    const afterLate409 = settleSaveFailure(entryA, editor, op2.op, "dgm_a", {
+      isConflict: true,
+      message: "current version is 2",
+      current: recA2,
+    });
+    editor = requireEditor(afterLate409.nextEditor);
+    expect(editor.draft.source).toBe("graph LR\nExternal --> Update");
+    expect(editor.dirty).toBe(false);
+    expect(editor.conflictRecord).toBeNull();
+    expect(editor.errorMessage).toBeNull();
+    expect(entryA.unhandledFailure).toBeNull();
+
+    // 5. Switch B -> A -> STILL shows External --> Update!
+    editor = selectDiagramInEditor(entryB, recB1);
+    editor = selectDiagramInEditor(entryA, recA2);
+    expect(editor.draft.source).toBe("graph LR\nExternal --> Update");
+    expect(editor.dirty).toBe(false);
+    expect(editor.conflictRecord).toBeNull();
+
+    // 6. A server-confirmed newer write (v3) from an abandoned op still advances monotonically
+    const afterLateSuccess = settleSaveSuccess(
+      entryA,
+      editor,
+      op2.op.opId,
+      op2.op.chainId,
+      2,
+      recA3,
+    );
+    editor = requireEditor(afterLateSuccess.nextEditor);
+    expect(editor.server.version).toBe(3);
+    expect(editor.draft.source).toBe("graph TD\nServer --> Confirmed");
+
+    // 7. A NEW edit + save after Reload latest (op3) still recovers normally on failure
+    editor = editEditorDraft(editor, { source: "graph TD\nAFTER --> RELOAD" }, entryA);
+    const op3 = submitEditorSave(entryA, editor, nextDiagramSaveOpId(), editor.draft);
+    editor = requireEditor(
+      settleSaveFailure(entryA, op3.nextEditor, op3.op, "dgm_a", {
+        isConflict: false,
+        message: "Failed to fetch",
+      }).nextEditor,
+    );
+    expect(editor.draft.source).toBe("graph TD\nAFTER --> RELOAD");
+    expect(editor.dirty).toBe(true);
+    expect(editor.errorMessage).toContain("Failed to fetch");
+    editor = selectDiagramInEditor(entryB, recB1);
+    editor = selectDiagramInEditor(entryA, recA3);
+    expect(editor.draft.source).toBe("graph TD\nAFTER --> RELOAD");
+  });
+
+  test("R7 P2 #2 (format / format-page): didFilterMembershipChange detects leaving, entering, and off-page filter changes", () => {
+    const m1 = makeRecord({ id: "dgm_1", format: "mermaid", version: 1 });
+    const m2 = makeRecord({ id: "dgm_2", format: "mermaid", version: 1 });
+    const d1FromM1 = makeRecord({ id: "dgm_1", format: "d2", version: 2 });
+    const m1Updated = makeRecord({ id: "dgm_1", format: "mermaid", version: 2 });
+    const offPageToD2 = makeRecord({ id: "dgm_off", format: "d2", version: 2 });
+    const offPageToMermaid = makeRecord({ id: "dgm_off", format: "mermaid", version: 2 });
+
+    // All filter ("") never changes filter membership
+    expect(didFilterMembershipChange([m1, m2], "mermaid", d1FromM1, "")).toBe(false);
+
+    // Leaving active mermaid filter (mermaid -> d2)
+    expect(didFilterMembershipChange([m1, m2], "mermaid", d1FromM1, "mermaid")).toBe(true);
+    // Leaving when previousServerFormat is unknown but record was in the current list
+    expect(didFilterMembershipChange([m1, m2], null, d1FromM1, "mermaid")).toBe(true);
+
+    // Entering active d2 filter (mermaid -> d2)
+    expect(didFilterMembershipChange([], "mermaid", d1FromM1, "d2")).toBe(true);
+    expect(didFilterMembershipChange([], null, d1FromM1, "d2")).toBe(true);
+
+    // Staying inside active filter (mermaid -> mermaid)
+    expect(didFilterMembershipChange([m1, m2], "mermaid", m1Updated, "mermaid")).toBe(false);
+
+    // Staying outside active filter (d2 -> d2 under mermaid filter)
+    expect(didFilterMembershipChange([m1, m2], "d2", offPageToD2, "mermaid")).toBe(false);
+
+    // Off-page diagram leaving active filter (mermaid -> d2 while not in page 1)
+    expect(didFilterMembershipChange([m1, m2], "mermaid", offPageToD2, "mermaid")).toBe(true);
+
+    // Off-page diagram entering active filter (d2 -> mermaid while not in page 1)
+    expect(didFilterMembershipChange([m1, m2], "d2", offPageToMermaid, "mermaid")).toBe(true);
   });
 });

@@ -3305,6 +3305,138 @@ def main() -> None:
                 timeout=5000,
             )
 
+            # 5f-xi) R7 P1 #1 (edit-retry) & R7 P2 #1 (discard):
+            # - Editing further while retry 409 is in flight + switching to B before 409 settles MUST preserve THIRD --> KEEP.
+            # - Clicking Reload latest while retry 409 is in flight MUST NOT let the late 409 reactivate discarded draft.
+            page.get_by_test_id("diagrams-list").get_by_text("Arch Diagram Twice Safe").click()
+            page.wait_for_function(
+                "() => document.querySelector('[data-testid=\"diagram-editor-heading\"]')?.textContent === 'Arch Diagram Twice Safe'",
+                timeout=5000,
+            )
+            r7_srv = api_req(
+                base_url,
+                f"/api/plugins/diagrams/diagrams/{arch_dgm['id']}",
+                alice_token,
+            )["diagram"]
+            api_req(
+                base_url,
+                f"/api/plugins/diagrams/diagrams/{arch_dgm['id']}",
+                alice_token,
+                method="PATCH",
+                body={
+                    "source": "flowchart LR\n  External --> R7Base",
+                    "expectedVersion": r7_srv["version"],
+                },
+            )
+            page.get_by_test_id("diagram-source-editor").fill("flowchart LR\n  R7_TRY --> ONE")
+            page.get_by_test_id("diagram-save-btn").click()
+            page.get_by_test_id("diagram-conflict-banner").wait_for(timeout=5000)
+            if expected_dgm_409 in console_errors:
+                console_errors.remove(expected_dgm_409)
+
+            # Hold retry 409 response while editing further to THIRD --> KEEP and switching to B
+            page.evaluate(
+                """
+                () => {
+                  const origFetch = window.fetch.bind(window);
+                  window.__r7HoldRetryCount = 2;
+                  window.__r7ReleaseRetry = null;
+                  window.__restoreR7Fetch = () => { window.fetch = origFetch; };
+                  window.fetch = async (input, init) => {
+                    const url = typeof input === 'string' ? input : input.url;
+                    const method = (init?.method || 'GET').toUpperCase();
+                    if (window.__r7HoldRetryCount > 0 && method === 'PATCH' && url.includes('/api/plugins/diagrams/diagrams/')) {
+                      window.__r7HoldRetryCount -= 1;
+                      const res = await origFetch(input, init);
+                      await new Promise((resolve) => { window.__r7ReleaseRetry = resolve; });
+                      return res;
+                    }
+                    return origFetch(input, init);
+                  };
+                }
+                """
+            )
+            page.get_by_test_id("diagram-source-editor").fill("flowchart LR\n  SECOND --> TRY")
+            page.get_by_test_id("diagram-save-btn").click()
+            page.wait_for_function("() => window.__r7ReleaseRetry !== null", timeout=5000)
+            page.get_by_test_id("diagram-source-editor").fill("flowchart LR\n  THIRD --> KEEP")
+            page.get_by_test_id("diagrams-list").get_by_text("XSS Diagram").click()
+            page.evaluate("() => { const r = window.__r7ReleaseRetry; window.__r7ReleaseRetry = null; r(); }")
+            page.wait_for_function(
+                "() => document.querySelector('[data-testid=\"diagram-save-btn\"]')?.textContent === 'Save Diagram'",
+                timeout=5000,
+            )
+            if expected_dgm_409 in console_errors:
+                console_errors.remove(expected_dgm_409)
+            assert page.get_by_test_id("diagrams-error-banner").count() == 0, (
+                "R7 P1 #1: B was polluted by A's retry 409!"
+            )
+            page.get_by_test_id("diagrams-list").get_by_text("Arch Diagram Twice Safe").click()
+            page.get_by_test_id("diagram-conflict-banner").wait_for(timeout=5000)
+            assert (
+                page.get_by_test_id("diagram-source-editor").input_value()
+                == "flowchart LR\n  THIRD --> KEEP"
+            ), "R7 P1 #1: Late 409 while on B overwrote newer THIRD --> KEEP draft!"
+
+            # Now test R7 P2 #1 (discard): retry again (held), click Reload latest, release late 409 -> stays External --> R7Base!
+            page.get_by_test_id("diagram-source-editor").fill("flowchart LR\n  DISCARD --> ME")
+            page.get_by_test_id("diagram-save-btn").click()
+            page.wait_for_function("() => window.__r7ReleaseRetry !== null", timeout=5000)
+            page.get_by_role("button", name="Reload latest", exact=True).click()
+            page.wait_for_function(
+                "() => (document.querySelector('[data-testid=\"diagram-source-editor\"]')?.value || '').includes('External --> R7Base')",
+                timeout=5000,
+            )
+            page.evaluate("() => { const r = window.__r7ReleaseRetry; window.__r7ReleaseRetry = null; window.__restoreR7Fetch(); r(); }")
+            page.wait_for_function(
+                "() => document.querySelector('[data-testid=\"diagram-save-btn\"]')?.textContent === 'Save Diagram'",
+                timeout=5000,
+            )
+            if expected_dgm_409 in console_errors:
+                console_errors.remove(expected_dgm_409)
+            page.wait_for_timeout(150)
+            assert "External --> R7Base" in page.get_by_test_id("diagram-source-editor").input_value(), (
+                "R7 P2 #1: Late 409 after Reload latest reactivated discarded draft!"
+            )
+            assert page.get_by_test_id("diagram-conflict-banner").count() == 0
+            page.get_by_test_id("diagrams-list").get_by_text("XSS Diagram").click()
+            page.get_by_test_id("diagrams-list").get_by_text("Arch Diagram Twice Safe").click()
+            assert "External --> R7Base" in page.get_by_test_id("diagram-source-editor").input_value(), (
+                "R7 P2 #1: Reopening after Reload latest restored discarded draft!"
+            )
+
+            # 5f-xii) R7 P2 #2 (format): Saving a Mermaid diagram as D2 under Mermaid filter MUST update
+            # filtered count & list immediately without manual Refresh!
+            page.get_by_label("Filter diagram format").select_option("mermaid")
+            page.wait_for_function(
+                "() => document.querySelectorAll('[data-testid^=\"diagram-item-\"]').length >= 2",
+                timeout=5000,
+            )
+            before_mermaid_items = page.locator('[data-testid^="diagram-item-"]').count()
+            page.get_by_test_id("diagrams-list").get_by_text("Arch Diagram Twice Safe").click()
+            page.get_by_label("Edit diagram format").select_option("d2")
+            page.get_by_test_id("diagram-source-editor").fill("A -> B")
+            page.get_by_test_id("diagram-save-btn").click()
+            page.get_by_test_id("diagrams-status-banner").wait_for(timeout=5000)
+            page.wait_for_function(
+                f"() => document.querySelector('[data-testid=\"diagrams-count\"]')?.textContent === '{before_mermaid_items - 1} diagram(s)' && document.querySelectorAll('[data-testid^=\"diagram-item-\"]').length === {before_mermaid_items - 1}",
+                timeout=5000,
+            )
+            # Restore Arch Diagram back to mermaid & filter back to All formats
+            expected_dgm_503 = "Failed to load resource: the server responded with a status of 503 (Service Unavailable)"
+            console_errors[:] = [e for e in console_errors if e != expected_dgm_503]
+            page.get_by_label("Filter diagram format").select_option("")
+            page.wait_for_function(
+                f"() => document.querySelectorAll('[data-testid^=\"diagram-item-\"]').length === {before_mermaid_items}",
+                timeout=5000,
+            )
+            page.get_by_test_id("diagrams-list").get_by_text("Arch Diagram Twice Safe").click()
+            page.get_by_label("Edit diagram format").select_option("mermaid")
+            page.get_by_test_id("diagram-source-editor").fill("flowchart LR\n  Restored --> Mermaid")
+            page.get_by_test_id("diagram-save-btn").click()
+            page.get_by_test_id("diagrams-status-banner").wait_for(timeout=5000)
+            console_errors[:] = [e for e in console_errors if e != expected_dgm_503]
+
             # 5g) R2 P2 #1 (XML-illegal control char rejected + DiagramPreview onError decode fallback & recovery)
             #     AND R2 P2 #4 (Nested loop/alt sequence SVG getBBox() non-overlapping header geometry)
             page.get_by_role("button", name="Refresh", exact=True).click()

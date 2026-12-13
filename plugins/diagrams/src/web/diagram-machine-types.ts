@@ -7,10 +7,19 @@ export interface DiagramDraftSnapshot {
   source: string;
 }
 
+export interface ActiveChainDraft {
+  chainId: number;
+  draft: DiagramDraftSnapshot;
+  draftRevision: number;
+  baseVersion: number;
+}
+
 export interface PendingSaveOp {
   opId: number;
   chainId: number;
   draft: DiagramDraftSnapshot;
+  /** Monotonic draft edit revision captured when this save was submitted. */
+  draftRevision: number;
   /**
    * Effective server version this save expects. Starts at the draft's baseVersion at submit
    * time and advances ONLY when an earlier op in the SAME chainId confirms a transition.
@@ -22,6 +31,7 @@ export interface UnhandledSaveFailure {
   opId: number;
   chainId: number;
   draft: DiagramDraftSnapshot;
+  draftRevision: number;
   baseVersion: number;
   isConflict: boolean;
   message: string;
@@ -33,12 +43,19 @@ export interface DiagramEntryState {
   pendingOps: PendingSaveOp[];
   transitionsByChain: Map<number, Map<number, number>>;
   unhandledFailure: UnhandledSaveFailure | null;
+  /** Latest local edit made while this entry has pending saves or an unresolved failure. */
+  latestDraft: ActiveChainDraft | null;
+  /** Highest save opId submitted on this entry (used to bound explicit Reload latest). */
+  lastSubmittedOpId: number;
+  /** Explicit user-abandonment boundary set by `reloadLatestInEditor`. */
+  abandonedUpToOpId: number;
 }
 
 export interface EditorSnapshot {
   diagramId: string;
   server: DiagramRecord;
   draft: DiagramDraftSnapshot;
+  draftRevision: number;
   draftBaseVersion: number;
   draftChainId: number;
   /** Op ID that a clean/submitted draft is waiting to settle, or null once locally edited. */
@@ -68,6 +85,7 @@ const MAX_TRANSITION_HOPS = 64;
 
 let editChainCounter = 1;
 let saveOpCounter = 1;
+let draftRevisionCounter = 1;
 
 export function nextDiagramEditChainId(): number {
   return editChainCounter++;
@@ -77,12 +95,19 @@ export function nextDiagramSaveOpId(): number {
   return saveOpCounter++;
 }
 
+export function nextDiagramDraftRevision(): number {
+  return draftRevisionCounter++;
+}
+
 export function createEmptyDiagramEntry(): DiagramEntryState {
   return {
     server: null,
     pendingOps: [],
     transitionsByChain: new Map(),
     unhandledFailure: null,
+    latestDraft: null,
+    lastSubmittedOpId: 0,
+    abandonedUpToOpId: 0,
   };
 }
 
@@ -134,6 +159,20 @@ export function mergeDiagramListMonotonic(
     return prev.map((d) => (d.id === incoming.id ? incoming : d));
   }
   return matchesFilter ? [incoming, ...prev] : prev;
+}
+
+export function didFilterMembershipChange(
+  prevList: DiagramRecord[],
+  previousServerFormat: DiagramFormat | null,
+  incoming: DiagramRecord,
+  formatFilter: "" | DiagramFormat,
+): boolean {
+  if (!formatFilter) return false;
+  const nowMatches = incoming.format === formatFilter;
+  const wasInList = prevList.some((d) => d.id === incoming.id);
+  const previouslyMatched =
+    previousServerFormat !== null ? previousServerFormat === formatFilter : wasInList;
+  return nowMatches !== previouslyMatched || (wasInList && !nowMatches);
 }
 
 export function recordEntryVersionTransition(
