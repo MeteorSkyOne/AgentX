@@ -60,6 +60,14 @@ export function registerDiagramsWebPlugin(host: DiagramsWebPluginHost): Disposer
     component: DiagramCodeBlock as ComponentType<Record<string, unknown>>,
   });
 
+  const disposeMmd = host.registerSlot("markdown.codeBlocks", {
+    id: "mmd",
+    pluginId: diagramsWebManifest.pluginId,
+    label: "Mermaid Diagram (mmd)",
+    order: 15,
+    component: DiagramCodeBlock as ComponentType<Record<string, unknown>>,
+  });
+
   const disposeD2 = host.registerSlot("markdown.codeBlocks", {
     id: "d2",
     pluginId: diagramsWebManifest.pluginId,
@@ -78,6 +86,7 @@ export function registerDiagramsWebPlugin(host: DiagramsWebPluginHost): Disposer
     clearDiagramCodeBlockCache();
     resetDiagramsWebState();
     void disposeD2();
+    void disposeMmd();
     void disposeMermaid();
     void disposeView();
   };

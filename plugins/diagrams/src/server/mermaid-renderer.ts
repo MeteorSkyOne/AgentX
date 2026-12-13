@@ -5,11 +5,11 @@ import {
   type GraphNode,
   type PieSlice,
   renderGraphSvg,
-  renderPieSvg,
-  renderSequenceSvg,
+  type SequenceFrame,
   type SequenceItem,
   type SequenceParticipant,
 } from "./mermaid-layout.ts";
+import { renderPieSvg, renderSequenceSvg } from "./mermaid-layout-extra.ts";
 import { DiagramRenderError } from "./svg-sanitizer.ts";
 
 const MAX_LINES = 2_000;
@@ -17,13 +17,55 @@ const MAX_NODES = 500;
 const MAX_EDGES = 2_000;
 const MAX_SEQUENCE_ITEMS = 500;
 const MAX_PIE_SLICES = 100;
+const MAX_ID_LEN = 128;
+
+// Ordered longest-first so `-->>` / `-->` are ALWAYS matched before `->>` / `->`
+// even when participant IDs contain hyphens (e.g. `web-client-->>api-server`).
+const SEQUENCE_ARROWS = ["-->>", "--x", "--)", "-->", "->>", "-x", "-)", "->"] as const;
+const VALID_PARTICIPANT_ID_RE = /^[A-Za-z0-9_][A-Za-z0-9_.-]*$/;
+
+function parseSequenceMessageLine(
+  text: string,
+): { from: string; to: string; dashed: boolean; label: string } | null {
+  const colonIdx = text.indexOf(":");
+  if (colonIdx <= 0) return null;
+  const lhs = text.slice(0, colonIdx);
+  const label = text.slice(colonIdx + 1).trim();
+
+  for (let i = 0; i < lhs.length; i++) {
+    if (lhs[i] !== "-") continue;
+    for (const op of SEQUENCE_ARROWS) {
+      if (!lhs.startsWith(op, i)) continue;
+      const from = lhs.slice(0, i).trim();
+      let to = lhs.slice(i + op.length).trim();
+      if (to.startsWith("+") || to.startsWith("-")) {
+        to = to.slice(1).trim();
+      }
+      if (
+        from.length > 0 &&
+        from.length <= MAX_ID_LEN &&
+        to.length > 0 &&
+        to.length <= MAX_ID_LEN &&
+        VALID_PARTICIPANT_ID_RE.test(from) &&
+        VALID_PARTICIPANT_ID_RE.test(to)
+      ) {
+        return { from, to, dashed: op.startsWith("--"), label };
+      }
+    }
+  }
+  return null;
+}
 
 function parseSequenceDiagram(lines: Array<{ text: string; lineNo: number }>): string {
   const participants = new Map<string, SequenceParticipant>();
   const items: SequenceItem[] = [];
-  let blockDepth = 0;
+  const frames: SequenceFrame[] = [];
+  const frameStack: SequenceFrame[] = [];
 
   const ensureParticipant = (id: string, label?: string, isActor = false) => {
+    if (id.length > MAX_ID_LEN) {
+      throw new DiagramRenderError(400, "mermaid_syntax_error", "Participant identifier too long");
+    }
     const existing = participants.get(id);
     if (existing) {
       if (label) existing.label = label;
@@ -42,20 +84,51 @@ function parseSequenceDiagram(lines: Array<{ text: string; lineNo: number }>): s
 
   for (const { text, lineNo } of lines) {
     if (/^(?:autonumber|activate|deactivate|title\b)/i.test(text)) continue;
-    if (/^(?:loop|alt|opt|par|critical|break|rect)\b/i.test(text)) {
-      blockDepth += 1;
+
+    const frameStart = /^(loop|alt|opt|par|critical|break|rect)(?:\s+(.*))?$/i.exec(text);
+    if (frameStart?.[1]) {
+      const frame: SequenceFrame = {
+        kind: frameStart[1].toLowerCase(),
+        label: frameStart[2]?.trim() ?? "",
+        startRow: items.length,
+        endRow: items.length,
+        depth: frameStack.length,
+        dividers: [],
+      };
+      frames.push(frame);
+      frameStack.push(frame);
       continue;
     }
-    if (/^(?:else|and|option)\b/i.test(text)) continue;
+
+    const branchMatch = /^(else|and|option)(?:\s+(.*))?$/i.exec(text);
+    if (branchMatch?.[1]) {
+      const kw = branchMatch[1].toLowerCase();
+      const top = frameStack[frameStack.length - 1];
+      const allowed =
+        (kw === "else" && top?.kind === "alt") ||
+        (kw === "and" && top?.kind === "par") ||
+        (kw === "option" && top?.kind === "critical");
+      if (!top || !allowed) {
+        throw new DiagramRenderError(
+          400,
+          "mermaid_syntax_error",
+          `Line ${lineNo}: unexpected "${kw}" outside matching sequence block`,
+        );
+      }
+      top.dividers.push({ kind: kw, label: branchMatch[2]?.trim() ?? "", row: items.length });
+      continue;
+    }
+
     if (/^end$/i.test(text)) {
-      if (blockDepth === 0) {
+      const top = frameStack.pop();
+      if (!top) {
         throw new DiagramRenderError(
           400,
           "mermaid_syntax_error",
           `Line ${lineNo}: unexpected "end" in sequenceDiagram`,
         );
       }
-      blockDepth -= 1;
+      top.endRow = Math.max(top.startRow + 1, items.length);
       continue;
     }
 
@@ -93,22 +166,19 @@ function parseSequenceDiagram(lines: Array<{ text: string; lineNo: number }>): s
       continue;
     }
 
-    const msgMatch =
-      /^([A-Za-z0-9_.-]+)\s*(-->>|->>|-->|->|--x|-x|--\)|-\))\s*([+-])?\s*([A-Za-z0-9_.-]+)\s*:\s*(.*)$/.exec(
-        text,
-      );
-    if (msgMatch?.[1] && msgMatch[2] && msgMatch[4]) {
-      ensureParticipant(msgMatch[1]);
-      ensureParticipant(msgMatch[4]);
+    const parsedMsg = parseSequenceMessageLine(text);
+    if (parsedMsg) {
+      ensureParticipant(parsedMsg.from);
+      ensureParticipant(parsedMsg.to);
       if (items.length >= MAX_SEQUENCE_ITEMS) {
         throw new DiagramRenderError(400, "diagram_complexity_limit", "Too many sequence messages");
       }
       items.push({
         kind: "message",
-        from: msgMatch[1],
-        to: msgMatch[4],
-        label: msgMatch[5]?.trim() ?? "",
-        dashed: msgMatch[2].startsWith("--"),
+        from: parsedMsg.from,
+        to: parsedMsg.to,
+        label: parsedMsg.label,
+        dashed: parsedMsg.dashed,
       });
       continue;
     }
@@ -120,7 +190,7 @@ function parseSequenceDiagram(lines: Array<{ text: string; lineNo: number }>): s
     );
   }
 
-  if (blockDepth !== 0) {
+  if (frameStack.length !== 0) {
     throw new DiagramRenderError(400, "mermaid_syntax_error", "Unclosed block in sequenceDiagram");
   }
   if (participants.size === 0) {
@@ -131,16 +201,19 @@ function parseSequenceDiagram(lines: Array<{ text: string; lineNo: number }>): s
     );
   }
 
-  return renderSequenceSvg(Array.from(participants.values()), items);
+  return renderSequenceSvg(Array.from(participants.values()), items, frames);
 }
 
 function parseStateDiagram(lines: Array<{ text: string; lineNo: number }>): string {
   const nodesMap = new Map<string, GraphNode>();
   const edges: GraphEdge[] = [];
 
-  const ensureState = (rawId: string, label?: string) => {
+  const ensureState = (rawId: string, role: "source" | "target" | "named", label?: string) => {
     const isTerminal = rawId === "[*]";
-    const id = isTerminal ? "__start_end__" : rawId;
+    const id = isTerminal ? (role === "source" ? "__start__" : "__end__") : rawId;
+    if (id.length > MAX_ID_LEN) {
+      throw new DiagramRenderError(400, "mermaid_syntax_error", "State identifier too long");
+    }
     const existing = nodesMap.get(id);
     if (existing) {
       if (label) existing.label = label;
@@ -151,8 +224,8 @@ function parseStateDiagram(lines: Array<{ text: string; lineNo: number }>): stri
     }
     nodesMap.set(id, {
       id,
-      label: label ?? (isTerminal ? "*" : rawId),
-      shape: isTerminal ? "circle" : "round",
+      label: label ?? (isTerminal ? "" : rawId),
+      shape: isTerminal ? (role === "source" ? "start" : "end") : "round",
     });
     return id;
   };
@@ -162,15 +235,15 @@ function parseStateDiagram(lines: Array<{ text: string; lineNo: number }>): stri
 
     const aliasMatch = /^state\s+"([^"]+)"\s+as\s+([A-Za-z0-9_.-]+)$/i.exec(text);
     if (aliasMatch?.[1] && aliasMatch[2]) {
-      ensureState(aliasMatch[2], aliasMatch[1]);
+      ensureState(aliasMatch[2], "named", aliasMatch[1]);
       continue;
     }
 
     const transMatch =
       /^(\[\*\]|[A-Za-z0-9_.-]+)\s*-->\s*(\[\*\]|[A-Za-z0-9_.-]+)(?:\s*:\s*(.*))?$/.exec(text);
     if (transMatch?.[1] && transMatch[2]) {
-      const from = ensureState(transMatch[1]);
-      const to = ensureState(transMatch[2]);
+      const from = ensureState(transMatch[1], "source");
+      const to = ensureState(transMatch[2], "target");
       if (edges.length >= MAX_EDGES) {
         throw new DiagramRenderError(400, "diagram_complexity_limit", "Too many state transitions");
       }
@@ -180,7 +253,7 @@ function parseStateDiagram(lines: Array<{ text: string; lineNo: number }>): stri
 
     const descMatch = /^([A-Za-z0-9_.-]+)\s*:\s*(.+)$/.exec(text);
     if (descMatch?.[1] && descMatch[2]) {
-      ensureState(descMatch[1], `${descMatch[1]}: ${descMatch[2].trim()}`);
+      ensureState(descMatch[1], "named", `${descMatch[1]}: ${descMatch[2].trim()}`);
       continue;
     }
 
@@ -240,6 +313,63 @@ function parsePieDiagram(
   return renderPieSvg(title, slices);
 }
 
+function stripInlineCommentAndSplitStatements(rawLine: string): string[] {
+  let inQuote: '"' | "'" | null = null;
+  let bracketDepth = 0;
+  let end = rawLine.length;
+
+  for (let i = 0; i < rawLine.length; i++) {
+    const ch = rawLine[i];
+    if (inQuote) {
+      if (ch === inQuote) inQuote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      inQuote = ch;
+      continue;
+    }
+    if (ch === "%" && rawLine[i + 1] === "%") {
+      end = i;
+      break;
+    }
+  }
+
+  const withoutComment = rawLine.slice(0, end).trim();
+  if (!withoutComment) return [];
+
+  const parts: string[] = [];
+  let start = 0;
+  inQuote = null;
+  bracketDepth = 0;
+  for (let i = 0; i < withoutComment.length; i++) {
+    const ch = withoutComment[i];
+    if (inQuote) {
+      if (ch === inQuote) inQuote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      inQuote = ch;
+      continue;
+    }
+    if (ch === "[" || ch === "(" || ch === "{") {
+      bracketDepth += 1;
+      continue;
+    }
+    if (ch === "]" || ch === ")" || ch === "}") {
+      bracketDepth = Math.max(0, bracketDepth - 1);
+      continue;
+    }
+    if (ch === ";" && bracketDepth === 0) {
+      const seg = withoutComment.slice(start, i).trim();
+      if (seg) parts.push(seg);
+      start = i + 1;
+    }
+  }
+  const tail = withoutComment.slice(start).trim();
+  if (tail) parts.push(tail);
+  return parts;
+}
+
 export function renderMermaidSvg(source: string): string {
   const rawLines = source.replace(/\r\n?/g, "\n").split("\n");
   if (rawLines.length > MAX_LINES) {
@@ -263,10 +393,8 @@ export function renderMermaidSvg(source: string): string {
       continue;
     }
     if (!trimmed || trimmed.startsWith("%%")) continue;
-    const commentIdx = trimmed.indexOf("%%");
-    const cleaned = (commentIdx >= 0 ? trimmed.slice(0, commentIdx) : trimmed).trim();
-    if (cleaned) {
-      contentLines.push({ text: cleaned, lineNo: i + 1 });
+    for (const stmt of stripInlineCommentAndSplitStatements(trimmed)) {
+      contentLines.push({ text: stmt, lineNo: i + 1 });
     }
   }
 

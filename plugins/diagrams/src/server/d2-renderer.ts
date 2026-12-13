@@ -177,16 +177,6 @@ export class D2CliRenderer {
     signal?.addEventListener("abort", onAbort, { once: true });
 
     try {
-      const stdin = proc.stdin;
-      if (stdin && typeof stdin !== "number") {
-        try {
-          stdin.write(source);
-          await stdin.end();
-        } catch {
-          // subprocess may have closed stdin early
-        }
-      }
-
       const stdoutStream = proc.stdout;
       const stderrStream = proc.stderr;
       const stdoutPromise =
@@ -201,10 +191,24 @@ export class D2CliRenderer {
           ? readBoundedStream(stderrStream, MAX_D2_STDERR_BYTES)
           : Promise.resolve({ text: "", exceeded: false });
 
+      const stdin = proc.stdin;
+      const stdinPromise =
+        stdin && typeof stdin !== "number"
+          ? (async () => {
+              try {
+                stdin.write(source);
+                await stdin.end();
+              } catch {
+                // subprocess may have closed stdin early
+              }
+            })()
+          : Promise.resolve();
+
       const [exitCode, stdoutRes, stderrRes] = await Promise.all([
         proc.exited,
         stdoutPromise,
         stderrPromise,
+        stdinPromise,
       ]);
 
       if (killPromise) {
@@ -235,7 +239,7 @@ export class D2CliRenderer {
         );
       }
 
-      if (!stdoutRes.text.trim().startsWith("<svg")) {
+      if (!stdoutRes.text.trim()) {
         throw new DiagramRenderError(400, "d2_render_failed", "D2 did not return SVG output");
       }
       return stdoutRes.text;

@@ -206,7 +206,7 @@ printf '<svg width="160" height="80" onload="alert(1)"><script>bad()</script><te
           .getState()
           .getSlot("markdown.codeBlocks")
           .map((s) => s.id),
-      ).toEqual(["mermaid", "d2"]);
+      ).toEqual(["mermaid", "mmd", "d2"]);
       await disposeWeb();
       expect(useSlotStore.getState().getSlot("nav.projectViews")).toHaveLength(0);
       expect(useSlotStore.getState().getSlot("markdown.codeBlocks")).toHaveLength(0);

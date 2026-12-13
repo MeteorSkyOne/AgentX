@@ -77,6 +77,110 @@ describe("@agentx/plugin-diagrams Mermaid & D2 renderers (TDD)", () => {
     expect(() => renderMermaidSvg(tooManyNodes)).toThrow(DiagramRenderError);
   });
 
+  test("P1 #3 (R1): sequenceDiagram preserves exact participants/dashed arrows (including hyphenated IDs), renders alt/else/loop frames, and stateDiagram separates start/end", () => {
+    const seqBasic = renderMermaidSvg(`
+      sequenceDiagram
+        Alice->>Bob: request
+        Bob-->>Alice: response
+    `);
+    const basicParticipants = Array.from(seqBasic.matchAll(/data-participant-id="([^"]+)"/g)).map(
+      (m) => m[1],
+    );
+    expect(basicParticipants).toEqual(["Alice", "Bob"]);
+    expect(seqBasic).toContain('data-seq-from="Alice" data-seq-to="Bob" data-seq-dashed="false"');
+    expect(seqBasic).toContain('data-seq-from="Bob" data-seq-to="Alice" data-seq-dashed="true"');
+
+    const seqHyphen = renderMermaidSvg(`
+      sequenceDiagram
+        web-client->>api-server: GET
+        api-server-->>web-client: 200
+    `);
+    const hyphenParticipants = Array.from(seqHyphen.matchAll(/data-participant-id="([^"]+)"/g)).map(
+      (m) => m[1],
+    );
+    expect(hyphenParticipants).toEqual(["web-client", "api-server"]);
+    expect(seqHyphen).toContain(
+      'data-seq-from="api-server" data-seq-to="web-client" data-seq-dashed="true"',
+    );
+
+    const seqAlt = renderMermaidSvg(`
+      sequenceDiagram
+        alt valid
+          Alice->>Bob: request
+        else invalid
+          Bob-->>Alice: response
+        end
+    `);
+    expect(seqAlt).not.toBe(seqBasic);
+    expect(seqAlt).toContain('data-sequence-frame="alt"');
+    expect(seqAlt).toContain("[valid]");
+    expect(seqAlt).toContain("[else invalid]");
+
+    expect(() =>
+      renderMermaidSvg(`
+        sequenceDiagram
+          loop retry
+            Alice->>Bob: ping
+          else nope
+            Bob-->>Alice: pong
+          end
+      `),
+    ).toThrow(DiagramRenderError);
+
+    const stateSvg = renderMermaidSvg(`
+      stateDiagram-v2
+        [*] --> Idle
+        Idle --> Running : start
+        Running --> [*]
+    `);
+    expect(stateSvg).toContain('data-node-id="__start__"');
+    expect(stateSvg).toContain('data-node-id="__end__"');
+    expect(stateSvg).not.toContain("__start_end__");
+  });
+
+  test("P1 #4 & P2 #2 (R1): flowchart scanning stays O(n) without blocking event loop, enforces ID/label bounds, and supports semicolons & subgraphs", async () => {
+    const semiSvg = sanitizeSvg(renderMermaidSvg("graph TD; A-->B; B-->C"));
+    expect(semiSvg).toContain('data-node-id="A"');
+    expect(semiSvg).toContain('data-node-id="B"');
+    expect(semiSvg).toContain('data-node-id="C"');
+
+    const sgSvg = sanitizeSvg(
+      renderMermaidSvg(`
+        flowchart LR
+          subgraph core [Core Layer]
+            K[Kernel] --> E[Engine]
+          end
+          E --> P[Plugin]
+      `),
+    );
+    expect(sgSvg).toContain('data-subgraph-id="core"');
+    expect(sgSvg).toContain("Core Layer");
+
+    const timerStart = performance.now();
+    let timerDriftMs = 0;
+    const timerPromise = new Promise<void>((resolve) => {
+      setTimeout(() => {
+        timerDriftMs = performance.now() - timerStart;
+        resolve();
+      }, 15);
+    });
+
+    const hugeId = "A".repeat(64_000);
+    const t0 = performance.now();
+    expect(() => renderMermaidSvg(`flowchart TD\n  ${hugeId} --> B`)).toThrow(DiagramRenderError);
+    expect(() => renderMermaidSvg(`flowchart TD\n  A["${"X".repeat(1000)}"] --> B`)).toThrow(
+      DiagramRenderError,
+    );
+    const longChain = Array.from({ length: 25 }, (_, i) => `Node_${i}[Label ${i}]`).join(" --> ");
+    const chainSvg = renderMermaidSvg(`flowchart LR\n  ${longChain}`);
+    expect(chainSvg).toContain('data-node-id="Node_24"');
+    const elapsedMs = performance.now() - t0;
+
+    await timerPromise;
+    expect(elapsedMs).toBeLessThan(80);
+    expect(timerDriftMs).toBeLessThan(120);
+  });
+
   test("D2 CLI renderer supports singleflight + LRU cache, sanitizes output, enforces timeouts & kills orphan children, and rejects oversized/broken output", async () => {
     const dir = mkdtempSync(join(tmpdir(), "agentx-d2-test-"));
     try {
@@ -237,6 +341,83 @@ describe("@agentx/plugin-diagrams Mermaid & D2 renderers (TDD)", () => {
         expect((caught as DiagramRenderError).code).toBe("d2_command_unavailable");
       } finally {
         disposeMissing();
+      }
+
+      // 6. Singleflight caller abort: aborting 1 of 2 callers keeps caller 2 alive;
+      //    aborting ALL callers terminates the D2 subprocess immediately; XML prolog accepted.
+      const abortPidFile = join(dir, "abort-child.pid");
+      const prologSlowScript = createFakeD2Script(
+        dir,
+        `
+        cat >/dev/null
+        sleep 0.15
+        printf '<?xml version="1.0" encoding="UTF-8"?><svg xmlns="http://www.w3.org/2000/svg"><text>prolog-ok</text></svg>'
+        `,
+      );
+      const prologService = new DiagramRenderService({
+        d2Command: prologSlowScript,
+        d2TimeoutMs: 5_000,
+      });
+      const disposeProlog = prologService.arm();
+      try {
+        const c1 = new AbortController();
+        const c2 = new AbortController();
+        const p1 = prologService.render("d2", "shared -> abort", c1.signal);
+        const p2 = prologService.render("d2", "shared -> abort", c2.signal);
+        c1.abort();
+        let err1: unknown;
+        try {
+          await p1;
+        } catch (err) {
+          err1 = err;
+        }
+        expect(err1).toBeInstanceOf(DiagramRenderError);
+        expect((err1 as DiagramRenderError).code).toBe("render_aborted");
+        const res2 = await p2;
+        expect(res2.svg).toContain("prolog-ok");
+      } finally {
+        disposeProlog();
+      }
+
+      const abortHangScript = createFakeD2Script(
+        dir,
+        `
+        cat >/dev/null
+        sleep 30 &
+        echo $! > "${abortPidFile}"
+        wait
+        `,
+      );
+      const abortAllService = new DiagramRenderService({
+        d2Command: abortHangScript,
+        d2TimeoutMs: 10_000,
+      });
+      const disposeAbortAll = abortAllService.arm();
+      try {
+        const ac = new AbortController();
+        const pending = abortAllService.render("d2", "abort -> all", ac.signal);
+        await Bun.sleep(100);
+        ac.abort();
+        let caught: unknown;
+        try {
+          await pending;
+        } catch (err) {
+          caught = err;
+        }
+        expect(caught).toBeInstanceOf(DiagramRenderError);
+        expect((caught as DiagramRenderError).code).toBe("render_aborted");
+        await Bun.sleep(120);
+        const pid = Number.parseInt(readFileSync(abortPidFile, "utf8").trim(), 10);
+        expect(pid).toBeGreaterThan(0);
+        let alive = true;
+        try {
+          process.kill(pid, 0);
+        } catch {
+          alive = false;
+        }
+        expect(alive).toBe(false);
+      } finally {
+        disposeAbortAll();
       }
     } finally {
       rmSync(dir, { recursive: true, force: true });

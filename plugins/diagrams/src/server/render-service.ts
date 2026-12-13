@@ -19,6 +19,13 @@ interface CacheEntry {
   expiresAt: number;
 }
 
+interface InFlightEntry {
+  promise: Promise<string>;
+  controller: AbortController;
+  waiters: number;
+  settled: boolean;
+}
+
 export interface DiagramRenderServiceOptions {
   d2Command?: string;
   d2TimeoutMs?: number;
@@ -38,7 +45,7 @@ export class DiagramRenderService {
   private readonly now: () => number;
 
   private readonly cache = new Map<string, CacheEntry>();
-  private readonly inFlight = new Map<string, Promise<string>>();
+  private readonly inFlight = new Map<string, InFlightEntry>();
   private readonly activePromises = new Set<Promise<unknown>>();
   private shutdownAbort = new AbortController();
   private accepting = false;
@@ -112,40 +119,69 @@ export class DiagramRenderService {
       );
     }
 
+    if (callerSignal?.aborted) {
+      throw new DiagramRenderError(503, "render_aborted", "Diagram render request aborted");
+    }
+
     const key = `${format}:${createHash("sha256").update(source).digest("hex")}`;
     const cached = this.getCached(key);
     if (cached !== null) {
       return { format, svg: cached, cached: true };
     }
 
-    let pending = this.inFlight.get(key);
-    const shared = pending !== undefined;
-    if (!pending) {
-      const created = this.renderUncached(format, source, key);
-      pending = created;
-      this.inFlight.set(key, created);
+    let entry = this.inFlight.get(key);
+    const shared = entry !== undefined;
+    if (!entry) {
+      const controller = new AbortController();
+      const onShutdownAbort = () => {
+        if (!controller.signal.aborted) {
+          controller.abort(this.shutdownAbort.signal.reason);
+        }
+      };
+      if (this.shutdownAbort.signal.aborted) {
+        onShutdownAbort();
+      } else {
+        this.shutdownAbort.signal.addEventListener("abort", onShutdownAbort, { once: true });
+      }
+      const created = this.renderUncached(format, source, key, controller.signal);
+      entry = { promise: created, controller, waiters: 0, settled: false };
+      this.inFlight.set(key, entry);
       this.activePromises.add(created);
       void created
         .catch(() => {})
         .finally(() => {
-          this.inFlight.delete(key);
+          if (entry) entry.settled = true;
+          this.shutdownAbort.signal.removeEventListener("abort", onShutdownAbort);
+          if (this.inFlight.get(key) === entry) {
+            this.inFlight.delete(key);
+          }
           this.activePromises.delete(created);
         });
     }
 
-    const svg = await this.awaitWithCallerAbort(pending, callerSignal);
-    return { format, svg, cached: shared };
+    entry.waiters += 1;
+    try {
+      const svg = await this.awaitWithCallerAbort(entry.promise, callerSignal);
+      return { format, svg, cached: shared };
+    } finally {
+      entry.waiters -= 1;
+      if (!entry.settled && entry.waiters <= 0 && !entry.controller.signal.aborted) {
+        if (this.inFlight.get(key) === entry) {
+          this.inFlight.delete(key);
+        }
+        entry.controller.abort(new Error("all diagram render callers aborted"));
+      }
+    }
   }
 
   private async renderUncached(
     format: DiagramFormat,
     source: string,
     key: string,
+    signal: AbortSignal,
   ): Promise<string> {
     const rawSvg =
-      format === "mermaid"
-        ? renderMermaidSvg(source)
-        : await this.d2.render(source, this.shutdownAbort.signal);
+      format === "mermaid" ? renderMermaidSvg(source) : await this.d2.render(source, signal);
     const safeSvg = sanitizeSvg(rawSvg, this.maxSvgBytes);
     this.setCached(key, safeSvg);
     return safeSvg;

@@ -12,9 +12,18 @@ interface CachedSvg {
 }
 
 const blockSvgCache = new Map<string, CachedSvg>();
+let blockSvgCacheToken: string | null = null;
 
 export function clearDiagramCodeBlockCache(): void {
   blockSvgCache.clear();
+  blockSvgCacheToken = null;
+}
+
+function syncCacheAuthScope(token: string | null): void {
+  if (blockSvgCacheToken !== token) {
+    blockSvgCache.clear();
+    blockSvgCacheToken = token;
+  }
 }
 
 function readCachedSvg(key: string): string | null {
@@ -66,6 +75,7 @@ export function DiagramCodeBlock({
       setLoading(false);
       return;
     }
+    syncCacheAuthScope(token);
     if (!token) {
       setSvg(null);
       setError("Sign in to render diagrams");

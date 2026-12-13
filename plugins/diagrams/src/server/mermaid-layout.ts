@@ -1,5 +1,13 @@
 export type GraphDirection = "TD" | "TB" | "BT" | "LR" | "RL";
-export type NodeShape = "rect" | "round" | "diamond" | "circle" | "stadium" | "subroutine";
+export type NodeShape =
+  | "rect"
+  | "round"
+  | "diamond"
+  | "circle"
+  | "stadium"
+  | "subroutine"
+  | "start"
+  | "end";
 export type EdgeStyle = "solid" | "dashed" | "thick" | "open";
 
 export interface GraphNode {
@@ -14,6 +22,12 @@ export interface GraphEdge {
   label: string;
   style: EdgeStyle;
   bidirectional?: boolean;
+}
+
+export interface GraphSubgraph {
+  id: string;
+  title: string;
+  nodeIds: string[];
 }
 
 export interface SequenceParticipant {
@@ -31,6 +45,21 @@ export interface SequenceItem {
   position?: "left" | "right" | "over";
 }
 
+export interface SequenceFrameDivider {
+  kind: string;
+  label: string;
+  row: number;
+}
+
+export interface SequenceFrame {
+  kind: string;
+  label: string;
+  startRow: number;
+  endRow: number;
+  depth: number;
+  dividers: SequenceFrameDivider[];
+}
+
 export interface PieSlice {
   label: string;
   value: number;
@@ -45,7 +74,7 @@ export function escapeXml(text: string): string {
     .replaceAll("'", "&#39;");
 }
 
-function wrapLabelLines(label: string, maxChars = 24): string[] {
+export function wrapLabelLines(label: string, maxChars = 24): string[] {
   const normalized = label.replace(/<br\s*\/?>/gi, "\n").trim();
   if (!normalized) return [""];
   const result: string[] = [];
@@ -71,7 +100,7 @@ function wrapLabelLines(label: string, maxChars = 24): string[] {
   return result.slice(0, 4);
 }
 
-function renderMultilineText(
+export function renderMultilineText(
   x: number,
   y: number,
   lines: string[],
@@ -93,11 +122,11 @@ export function renderGraphSvg(
   direction: GraphDirection,
   nodes: GraphNode[],
   edges: GraphEdge[],
+  subgraphs: GraphSubgraph[] = [],
 ): string {
   const horizontal = direction === "LR" || direction === "RL";
   const reversed = direction === "BT" || direction === "RL";
 
-  // Assign topological layers with cycle protection
   const inDegree = new Map<string, number>();
   const adj = new Map<string, string[]>();
   for (const n of nodes) {
@@ -137,27 +166,23 @@ export function renderGraphSvg(
       }
     }
   }
-  // Place any cycle members deterministically
   let fallbackLayer = 0;
   for (const n of nodes) {
-    if (!layerOf.has(n.id)) {
-      layerOf.set(n.id, fallbackLayer++);
-    }
+    if (!layerOf.has(n.id)) layerOf.set(n.id, fallbackLayer++);
   }
 
   const maxLayer = Math.max(0, ...layerOf.values());
   const layers: GraphNode[][] = Array.from({ length: maxLayer + 1 }, () => []);
   for (const n of nodes) {
     const rawL = layerOf.get(n.id) ?? 0;
-    const finalL = reversed ? maxLayer - rawL : rawL;
-    layers[finalL]?.push(n);
+    layers[reversed ? maxLayer - rawL : rawL]?.push(n);
   }
 
   const boxW = 168;
   const boxH = 54;
   const gapX = horizontal ? 84 : 44;
   const gapY = horizontal ? 44 : 74;
-  const pad = 36;
+  const pad = subgraphs.length > 0 ? 52 : 36;
 
   const maxPerLayer = Math.max(1, ...layers.map((l) => l.length));
   const width = horizontal
@@ -175,18 +200,29 @@ export function renderGraphSvg(
       if (!node) continue;
       if (horizontal) {
         const totalH = row.length * boxH + Math.max(0, row.length - 1) * gapY;
-        const startY = (height - totalH) / 2;
         const cx = pad + lIdx * (boxW + gapX) + boxW / 2;
-        const cy = startY + i * (boxH + gapY) + boxH / 2;
+        const cy = (height - totalH) / 2 + i * (boxH + gapY) + boxH / 2;
         pos.set(node.id, { cx, cy, w: boxW, h: boxH });
       } else {
         const totalW = row.length * boxW + Math.max(0, row.length - 1) * gapX;
-        const startX = (width - totalW) / 2;
-        const cx = startX + i * (boxW + gapX) + boxW / 2;
+        const cx = (width - totalW) / 2 + i * (boxW + gapX) + boxW / 2;
         const cy = pad + lIdx * (boxH + gapY) + boxH / 2;
         pos.set(node.id, { cx, cy, w: boxW, h: boxH });
       }
     }
+  }
+
+  const subgraphSvg: string[] = [];
+  for (const sg of subgraphs) {
+    const memberPos = sg.nodeIds.map((id) => pos.get(id)).filter((p) => p !== undefined);
+    if (memberPos.length === 0) continue;
+    const minX = Math.min(...memberPos.map((p) => p.cx - p.w / 2)) - 18;
+    const maxX = Math.max(...memberPos.map((p) => p.cx + p.w / 2)) + 18;
+    const minY = Math.min(...memberPos.map((p) => p.cy - p.h / 2)) - 28;
+    const maxY = Math.max(...memberPos.map((p) => p.cy + p.h / 2)) + 18;
+    subgraphSvg.push(
+      `<g data-subgraph-id="${escapeXml(sg.id)}"><rect x="${minX}" y="${minY}" width="${maxX - minX}" height="${maxY - minY}" rx="8" fill="#f8fafc" stroke="#94a3b8" stroke-dasharray="5 3" stroke-width="1.2" /><text x="${minX + 10}" y="${minY + 16}" font-family="system-ui, -apple-system, sans-serif" font-size="11" font-weight="600" fill="#475569">${escapeXml(sg.title)}</text></g>`,
+    );
   }
 
   const edgeSvg: string[] = [];
@@ -247,6 +283,16 @@ export function renderGraphSvg(
     const y = p.cy - p.h / 2;
     const lines = wrapLabelLines(n.label, 22);
     let shapeEl: string;
+    if (n.shape === "start") {
+      shapeEl = `<circle cx="${p.cx}" cy="${p.cy}" r="14" fill="#1e293b" stroke="#0f172a" stroke-width="1.5" />`;
+      nodeSvg.push(`<g data-node-id="${escapeXml(n.id)}">${shapeEl}</g>`);
+      continue;
+    }
+    if (n.shape === "end") {
+      shapeEl = `<g><circle cx="${p.cx}" cy="${p.cy}" r="16" fill="#ffffff" stroke="#0f172a" stroke-width="2" /><circle cx="${p.cx}" cy="${p.cy}" r="9" fill="#0f172a" /></g>`;
+      nodeSvg.push(`<g data-node-id="${escapeXml(n.id)}">${shapeEl}</g>`);
+      continue;
+    }
     if (n.shape === "diamond") {
       const pts = `${p.cx},${y - 4} ${x + p.w + 4},${p.cy} ${p.cx},${y + p.h + 4} ${x - 4},${p.cy}`;
       shapeEl = `<polygon points="${pts}" fill="#eff6ff" stroke="#2563eb" stroke-width="1.5" />`;
@@ -273,140 +319,9 @@ export function renderGraphSvg(
     `<marker id="dgm-arrow-rev" viewBox="0 0 10 10" refX="1" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M 10 1 L 0 5 L 10 9 z" fill="#475569" /></marker>`,
     `</defs>`,
     `<rect width="100%" height="100%" fill="#ffffff" />`,
+    ...subgraphSvg,
     ...edgeSvg,
     ...nodeSvg,
-    `</svg>`,
-  ].join("");
-}
-
-export function renderSequenceSvg(
-  participants: SequenceParticipant[],
-  items: SequenceItem[],
-): string {
-  const colW = 180;
-  const boxW = 136;
-  const boxH = 40;
-  const rowH = 52;
-  const padX = 36;
-  const topY = 24;
-
-  const width = padX * 2 + Math.max(1, participants.length) * colW;
-  const bodyHeight = Math.max(1, items.length) * rowH + 36;
-  const bottomY = topY + boxH + bodyHeight;
-  const height = bottomY + boxH + 24;
-
-  const xOf = new Map<string, number>();
-  const partsSvg: string[] = [];
-  participants.forEach((p, idx) => {
-    const cx = padX + idx * colW + colW / 2;
-    xOf.set(p.id, cx);
-    const lines = wrapLabelLines(p.label, 18);
-    const fill = p.isActor ? "#fef3c7" : "#f1f5f9";
-    partsSvg.push(
-      `<line x1="${cx}" y1="${topY + boxH}" x2="${cx}" y2="${bottomY}" stroke="#94a3b8" stroke-dasharray="4 4" stroke-width="1.2" />`,
-      `<rect x="${cx - boxW / 2}" y="${topY}" width="${boxW}" height="${boxH}" rx="6" fill="${fill}" stroke="#334155" stroke-width="1.5" />`,
-      renderMultilineText(cx, topY + boxH / 2, lines, 12),
-      `<rect x="${cx - boxW / 2}" y="${bottomY}" width="${boxW}" height="${boxH}" rx="6" fill="${fill}" stroke="#334155" stroke-width="1.5" />`,
-      renderMultilineText(cx, bottomY + boxH / 2, lines, 12),
-    );
-  });
-
-  const itemSvg: string[] = [];
-  items.forEach((item, idx) => {
-    const y = topY + boxH + 30 + idx * rowH;
-    const x1 = xOf.get(item.from) ?? padX + colW / 2;
-    const x2 = xOf.get(item.to) ?? x1;
-    if (item.kind === "note") {
-      const nx =
-        item.position === "left" ? x1 - 80 : item.position === "right" ? x1 + 80 : (x1 + x2) / 2;
-      const nw = Math.max(120, Math.abs(x2 - x1) + 48);
-      itemSvg.push(
-        `<rect x="${nx - nw / 2}" y="${y - 16}" width="${nw}" height="32" rx="4" fill="#fef9c3" stroke="#ca8a04" stroke-width="1.2" />`,
-        renderMultilineText(nx, y, wrapLabelLines(item.label, 28), 11, "#713f12"),
-      );
-      return;
-    }
-    const dash = item.dashed ? ' stroke-dasharray="6 4"' : "";
-    if (x1 === x2) {
-      itemSvg.push(
-        `<path d="M ${x1} ${y - 8} L ${x1 + 44} ${y - 8} L ${x1 + 44} ${y + 12} L ${x1} ${y + 12}" fill="none" stroke="#1e293b" stroke-width="1.5"${dash} marker-end="url(#dgm-seq-arrow)" />`,
-        renderMultilineText(x1 + 48, y - 16, wrapLabelLines(item.label, 24), 12),
-      );
-    } else {
-      itemSvg.push(
-        `<line x1="${x1}" y1="${y}" x2="${x2}" y2="${y}" stroke="#1e293b" stroke-width="1.5"${dash} marker-end="url(#dgm-seq-arrow)" />`,
-        renderMultilineText((x1 + x2) / 2, y - 12, wrapLabelLines(item.label, 30), 12),
-      );
-    }
-  });
-
-  return [
-    `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}" role="img">`,
-    `<defs><marker id="dgm-seq-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M 0 1 L 10 5 L 0 9 z" fill="#1e293b" /></marker></defs>`,
-    `<rect width="100%" height="100%" fill="#ffffff" />`,
-    ...partsSvg,
-    ...itemSvg,
-    `</svg>`,
-  ].join("");
-}
-
-const PIE_COLORS = [
-  "#2563eb",
-  "#0891b2",
-  "#16a34a",
-  "#d97706",
-  "#dc2626",
-  "#7c3aed",
-  "#db2777",
-  "#475569",
-];
-
-export function renderPieSvg(title: string, slices: PieSlice[]): string {
-  const total = slices.reduce((sum, s) => sum + s.value, 0);
-  const cx = 140;
-  const cy = title ? 164 : 140;
-  const r = 100;
-  const width = 460;
-  const height = Math.max(cy + r + 32, 60 + slices.length * 26 + 32);
-
-  const elements: string[] = [];
-  if (title) {
-    elements.push(renderMultilineText(width / 2, 28, [title], 15, "#0f172a"));
-  }
-
-  let angle = -Math.PI / 2;
-  slices.forEach((slice, idx) => {
-    const color = PIE_COLORS[idx % PIE_COLORS.length] ?? "#2563eb";
-    const frac = total > 0 ? slice.value / total : 0;
-    const sweep = frac * Math.PI * 2;
-    if (slices.length === 1 || frac >= 0.9999) {
-      elements.push(
-        `<circle cx="${cx}" cy="${cy}" r="${r}" fill="${color}" stroke="#ffffff" stroke-width="2" />`,
-      );
-    } else if (sweep > 0) {
-      const x1 = cx + r * Math.cos(angle);
-      const y1 = cy + r * Math.sin(angle);
-      const x2 = cx + r * Math.cos(angle + sweep);
-      const y2 = cy + r * Math.sin(angle + sweep);
-      const largeArc = sweep > Math.PI ? 1 : 0;
-      elements.push(
-        `<path d="M ${cx} ${cy} L ${x1.toFixed(2)} ${y1.toFixed(2)} A ${r} ${r} 0 ${largeArc} 1 ${x2.toFixed(2)} ${y2.toFixed(2)} Z" fill="${color}" stroke="#ffffff" stroke-width="2" />`,
-      );
-    }
-    angle += sweep;
-
-    const ly = (title ? 68 : 48) + idx * 26;
-    const pct = total > 0 ? `${Math.round(frac * 100)}%` : "0%";
-    elements.push(
-      `<rect x="272" y="${ly - 7}" width="14" height="14" rx="3" fill="${color}" />`,
-      `<text x="294" y="${ly}" dominant-baseline="central" font-family="system-ui, -apple-system, sans-serif" font-size="12" fill="#1e293b">${escapeXml(slice.label)} (${pct})</text>`,
-    );
-  });
-
-  return [
-    `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}" role="img">`,
-    `<rect width="100%" height="100%" fill="#ffffff" />`,
-    ...elements,
     `</svg>`,
   ].join("");
 }

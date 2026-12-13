@@ -3,6 +3,7 @@ import {
   type GraphDirection,
   type GraphEdge,
   type GraphNode,
+  type GraphSubgraph,
   type NodeShape,
   renderGraphSvg,
 } from "./mermaid-layout.ts";
@@ -10,6 +11,9 @@ import { DiagramRenderError } from "./svg-sanitizer.ts";
 
 const MAX_NODES = 500;
 const MAX_EDGES = 2_000;
+const MAX_NODE_ID_LENGTH = 128;
+const MAX_LABEL_LENGTH = 512;
+const MAX_STATEMENT_LENGTH = 4_096;
 
 interface ParsedNodeToken {
   id: string;
@@ -26,6 +30,23 @@ function unquote(value: string): string {
     return trimmed.slice(1, -1);
   }
   return trimmed;
+}
+
+function assertBoundedIdAndLabel(id: string, label: string | undefined, lineNo: number): void {
+  if (id.length > MAX_NODE_ID_LENGTH) {
+    throw new DiagramRenderError(
+      400,
+      "mermaid_syntax_error",
+      `Line ${lineNo}: node identifier exceeds maximum length of ${MAX_NODE_ID_LENGTH} characters`,
+    );
+  }
+  if (label !== undefined && label.length > MAX_LABEL_LENGTH) {
+    throw new DiagramRenderError(
+      400,
+      "mermaid_syntax_error",
+      `Line ${lineNo}: node label exceeds maximum length of ${MAX_LABEL_LENGTH} characters`,
+    );
+  }
 }
 
 function parseNodeToken(raw: string, lineNo: number): ParsedNodeToken {
@@ -51,11 +72,14 @@ function parseNodeToken(raw: string, lineNo: number): ParsedNodeToken {
   for (const { re, shape } of shapePatterns) {
     const m = re.exec(token);
     if (m?.[1] && m[2] !== undefined) {
-      return { id: m[1], label: unquote(m[2]), shape };
+      const label = unquote(m[2]);
+      assertBoundedIdAndLabel(m[1], label, lineNo);
+      return { id: m[1], label, shape };
     }
   }
 
   if (/^[A-Za-z0-9_.-]+$/.test(token)) {
+    assertBoundedIdAndLabel(token, undefined, lineNo);
     return { id: token };
   }
 
@@ -66,8 +90,20 @@ function parseNodeToken(raw: string, lineNo: number): ParsedNodeToken {
   );
 }
 
-const EDGE_CONNECTOR_RE =
-  /(<-->|-->|---|-\.->|-\.-|==>|\.\.>|-->)(?:\|([^|]*)\|)?|--\s+([^-\n]+?)\s+-->|-\.\s+([^.\n]+?)\s+\.->|==\s+([^=\n]+?)\s+==>/g;
+// Sticky (/y) regex guarantees O(1) anchored matching at index `i` (strictly O(n) total scan).
+const EDGE_CONNECTOR_STICKY_RE =
+  /(<-->|-->|---|-\.->|-\.-|==>|\.\.>)(?:\|([^|\n]*)\|)?|--\s+([^-\n]+?)\s+-->|-\.\s+([^.\n]+?)\s+\.->|==\s+([^=\n]+?)\s+==>/y;
+
+function parseSubgraphHeader(text: string, index: number): { id: string; title: string } {
+  const rest = text.replace(/^subgraph\b/i, "").trim();
+  if (!rest) return { id: `sg_${index}`, title: `Subgraph ${index}` };
+  const idAndBracket = /^([A-Za-z0-9_.-]+)\s*\[([^\]]+)\]$/.exec(rest);
+  if (idAndBracket?.[1] && idAndBracket[2]) {
+    return { id: idAndBracket[1], title: unquote(idAndBracket[2]) };
+  }
+  const clean = unquote(rest);
+  return { id: `sg_${index}`, title: clean.slice(0, MAX_LABEL_LENGTH) };
+}
 
 export function parseFlowchart(
   direction: GraphDirection,
@@ -75,9 +111,13 @@ export function parseFlowchart(
 ): string {
   const nodesMap = new Map<string, GraphNode>();
   const edges: GraphEdge[] = [];
-  let subgraphDepth = 0;
+  const subgraphs: GraphSubgraph[] = [];
+  const subgraphStack: GraphSubgraph[] = [];
 
   const upsertNode = (tok: ParsedNodeToken) => {
+    for (const sg of subgraphStack) {
+      if (!sg.nodeIds.includes(tok.id)) sg.nodeIds.push(tok.id);
+    }
     const existing = nodesMap.get(tok.id);
     if (existing) {
       if (tok.label !== undefined) existing.label = tok.label;
@@ -99,20 +139,30 @@ export function parseFlowchart(
   };
 
   for (const { text, lineNo } of lines) {
+    if (text.length > MAX_STATEMENT_LENGTH) {
+      throw new DiagramRenderError(
+        400,
+        "mermaid_syntax_error",
+        `Line ${lineNo}: flowchart statement exceeds maximum length of ${MAX_STATEMENT_LENGTH} characters`,
+      );
+    }
     if (/^(?:classDef|class|style|linkStyle|click|direction)\b/i.test(text)) continue;
     if (/^subgraph\b/i.test(text)) {
-      subgraphDepth += 1;
+      const { id, title } = parseSubgraphHeader(text, subgraphs.length + 1);
+      const sg: GraphSubgraph = { id, title, nodeIds: [] };
+      subgraphs.push(sg);
+      subgraphStack.push(sg);
       continue;
     }
     if (/^end$/i.test(text)) {
-      if (subgraphDepth === 0) {
+      if (subgraphStack.length === 0) {
         throw new DiagramRenderError(
           400,
           "mermaid_syntax_error",
           `Line ${lineNo}: unexpected "end" without matching subgraph`,
         );
       }
-      subgraphDepth -= 1;
+      subgraphStack.pop();
       continue;
     }
 
@@ -145,15 +195,24 @@ export function parseFlowchart(
         continue;
       }
       if (depth > 0) continue;
+      if (ch !== "-" && ch !== "=" && ch !== "<" && ch !== ".") continue;
 
-      EDGE_CONNECTOR_RE.lastIndex = i;
-      const m = EDGE_CONNECTOR_RE.exec(text);
-      if (m && m.index === i) {
+      EDGE_CONNECTOR_STICKY_RE.lastIndex = i;
+      const m = EDGE_CONNECTOR_STICKY_RE.exec(text);
+      if (m) {
         const op = m[1] ?? "";
         const pipeLabel = m[2] ?? "";
         const midSolid = m[3] ?? "";
         const midDashed = m[4] ?? "";
         const midThick = m[5] ?? "";
+        const edgeLabel = unquote(pipeLabel || midSolid || midDashed || midThick);
+        if (edgeLabel.length > MAX_LABEL_LENGTH) {
+          throw new DiagramRenderError(
+            400,
+            "mermaid_syntax_error",
+            `Line ${lineNo}: edge label exceeds maximum length of ${MAX_LABEL_LENGTH} characters`,
+          );
+        }
 
         let style: EdgeStyle = "solid";
         if (op === "---" || op === "-.-") style = "open";
@@ -165,7 +224,7 @@ export function parseFlowchart(
           length: m[0].length,
           style,
           bidirectional: op === "<-->",
-          label: unquote(pipeLabel || midSolid || midDashed || midThick),
+          label: edgeLabel,
         });
         i += m[0].length - 1;
       }
@@ -217,7 +276,7 @@ export function parseFlowchart(
     }
   }
 
-  if (subgraphDepth !== 0) {
+  if (subgraphStack.length !== 0) {
     throw new DiagramRenderError(
       400,
       "mermaid_syntax_error",
@@ -232,5 +291,5 @@ export function parseFlowchart(
     );
   }
 
-  return renderGraphSvg(direction, Array.from(nodesMap.values()), edges);
+  return renderGraphSvg(direction, Array.from(nodesMap.values()), edges, subgraphs);
 }
