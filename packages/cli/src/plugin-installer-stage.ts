@@ -19,7 +19,7 @@ import {
   PluginManifestSchema,
   type PluginSource,
 } from "@agentx/plugin-sdk";
-import { findManifestMismatch } from "./plugin-ownership.ts";
+import { findManifestMismatch, inspectPackageJsonAgentx } from "./plugin-ownership.ts";
 
 export const PLUGIN_INSTALL_META_FILE = ".agentx-install.json";
 export const PLUGIN_ID_RE = /^(@[a-z0-9-]+\/)?[a-z0-9-]+$/;
@@ -200,6 +200,43 @@ function assertConfinedFile(rootDir: string, relPath: string, label: string): st
   return targetReal;
 }
 
+async function importStageModuleManifest(
+  stageDir: string,
+  serverRel: string,
+  label: string,
+): Promise<{ entryAbs: string; manifest: PluginManifest }> {
+  const entryAbs = assertConfinedFile(stageDir, serverRel, label);
+  const mod = (await import(`${pathToFileURL(entryAbs).href}?install=${Date.now()}`)) as {
+    default?: Partial<PluginDefinition<unknown>>;
+  };
+  if (!mod.default?.manifest || typeof mod.default.setup !== "function") {
+    throw new Error(`Plugin entrypoint "${serverRel}" must default-export { manifest, setup }`);
+  }
+  return { entryAbs, manifest: PluginManifestSchema.parse(mod.default.manifest) };
+}
+
+function findDefaultServerEntry(stageDir: string): string | undefined {
+  return ["index.ts", "index.mjs", "index.js"].find((f) => existsSync(join(stageDir, f)));
+}
+
+async function validateDeclaredInProcessEntry(
+  stageDir: string,
+  manifest: PluginManifest,
+): Promise<void> {
+  if (manifest.mode !== "in-process") return;
+  const serverRel = manifest.entry?.server ?? findDefaultServerEntry(stageDir);
+  if (!serverRel) {
+    throw new Error('In-process plugin is missing entry file ("entry.server" or index.ts/js)');
+  }
+  const { manifest: moduleManifest } = await importStageModuleManifest(
+    stageDir,
+    serverRel,
+    "entry.server",
+  );
+  const mismatch = findManifestMismatch(manifest, moduleManifest, `"${serverRel}"`);
+  if (mismatch) throw new Error(mismatch);
+}
+
 export async function discoverAndValidateManifest(stageDir: string): Promise<PluginManifest> {
   const manifestPath = join(stageDir, "plugin.json");
   let manifest: PluginManifest;
@@ -207,64 +244,45 @@ export async function discoverAndValidateManifest(stageDir: string): Promise<Plu
   if (existsSync(manifestPath)) {
     const raw: unknown = JSON.parse(readFileSync(manifestPath, "utf8"));
     manifest = PluginManifestSchema.parse(raw);
-    if (manifest.mode === "in-process") {
-      const serverRel =
-        manifest.entry?.server ??
-        ["index.ts", "index.mjs", "index.js"].find((f) => existsSync(join(stageDir, f)));
-      if (!serverRel) {
-        throw new Error('In-process plugin is missing entry file ("entry.server" or index.ts/js)');
-      }
-      const entryAbs = assertConfinedFile(stageDir, serverRel, "entry.server");
-      const mod = (await import(`${pathToFileURL(entryAbs).href}?install=${Date.now()}`)) as {
-        default?: Partial<PluginDefinition<unknown>>;
-      };
-      if (!mod.default?.manifest || typeof mod.default.setup !== "function") {
-        throw new Error(`Plugin entrypoint "${serverRel}" must default-export { manifest, setup }`);
-      }
-      const moduleManifest = PluginManifestSchema.parse(mod.default.manifest);
-      const mismatch = findManifestMismatch(manifest, moduleManifest, `"${serverRel}"`);
-      if (mismatch) {
-        throw new Error(mismatch);
-      }
-    }
+    await validateDeclaredInProcessEntry(stageDir, manifest);
   } else {
-    const entryFile = ["index.ts", "index.mjs", "index.js"].find((f) =>
-      existsSync(join(stageDir, f)),
-    );
-    if (!entryFile) {
-      throw new Error(
-        'Plugin directory must contain "plugin.json" or an index.ts/mjs/js entrypoint',
-      );
+    const pkgCheck = inspectPackageJsonAgentx(join(stageDir, "package.json"), true);
+    if (pkgCheck.state === "corrupt") {
+      throw new Error(`Failed to parse plugin manifest "package.json#agentx": ${pkgCheck.reason}`);
     }
-    const entryAbs = assertConfinedFile(stageDir, entryFile, "entrypoint");
-    const mod = (await import(`${pathToFileURL(entryAbs).href}?install=${Date.now()}`)) as {
-      default?: Partial<PluginDefinition<unknown>>;
-    };
-    if (!mod.default?.manifest || typeof mod.default.setup !== "function") {
-      throw new Error(`Plugin entrypoint "${entryFile}" must default-export { manifest, setup }`);
-    }
-    manifest = PluginManifestSchema.parse(mod.default.manifest);
-    if (manifest.mode === "in-process" && manifest.entry?.server) {
-      const finalEntryAbs = assertConfinedFile(stageDir, manifest.entry.server, "entry.server");
-      if (finalEntryAbs !== entryAbs) {
-        const finalMod = (await import(
-          `${pathToFileURL(finalEntryAbs).href}?install=${Date.now()}`
-        )) as {
-          default?: Partial<PluginDefinition<unknown>>;
-        };
-        if (!finalMod.default?.manifest || typeof finalMod.default.setup !== "function") {
-          throw new Error(
-            `Plugin entrypoint "${manifest.entry.server}" must default-export { manifest, setup }`,
-          );
-        }
-        const finalManifest = PluginManifestSchema.parse(finalMod.default.manifest);
-        const mismatch = findManifestMismatch(
-          manifest,
-          finalManifest,
-          `"${manifest.entry.server}"`,
+    if (pkgCheck.state === "valid") {
+      manifest = pkgCheck.manifest;
+      await validateDeclaredInProcessEntry(stageDir, manifest);
+    } else {
+      const entryFile =
+        (pkgCheck.state === "hint" ? pkgCheck.serverEntry : undefined) ??
+        findDefaultServerEntry(stageDir);
+      if (!entryFile) {
+        throw new Error(
+          'Plugin directory must contain "plugin.json", "package.json#agentx", or an index.ts/mjs/js entrypoint',
         );
-        if (mismatch) {
-          throw new Error(mismatch);
+      }
+      const imported = await importStageModuleManifest(stageDir, entryFile, "entrypoint");
+      manifest = imported.manifest;
+      if (pkgCheck.state === "hint" && manifest.id !== pkgCheck.id) {
+        throw new Error(
+          `Plugin manifest ID mismatch: package.json#agentx declares "${pkgCheck.id}" but "${entryFile}" exports "${manifest.id}"`,
+        );
+      }
+      if (manifest.mode === "in-process" && manifest.entry?.server) {
+        const finalEntryAbs = assertConfinedFile(stageDir, manifest.entry.server, "entry.server");
+        if (finalEntryAbs !== imported.entryAbs) {
+          const { manifest: finalManifest } = await importStageModuleManifest(
+            stageDir,
+            manifest.entry.server,
+            "entry.server",
+          );
+          const mismatch = findManifestMismatch(
+            manifest,
+            finalManifest,
+            `"${manifest.entry.server}"`,
+          );
+          if (mismatch) throw new Error(mismatch);
         }
       }
     }

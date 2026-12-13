@@ -2342,4 +2342,198 @@ export default { manifest: cfg, setup() { w(${JSON.stringify(mark)}, "ran"); } }
       rmSync(dir, { recursive: true, force: true });
     }
   }, 30_000);
+
+  test("R5 P1 #3 & P2: package.json#agentx validates conflicts on install/--force, supports managed minimal hints in MCP, and dispatches out-of-process plugins in MCP", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "agentx-cli-r5-p1-3-"));
+    try {
+      const callMcpTool = async (
+        dataDir: string,
+        toolName: string,
+        args: Record<string, unknown>,
+      ) => {
+        const input = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(
+              new TextEncoder().encode(
+                `${JSON.stringify({
+                  jsonrpc: "2.0",
+                  id: 1,
+                  method: "tools/call",
+                  params: { name: toolName, arguments: args },
+                })}\n`,
+              ),
+            );
+            controller.close();
+          },
+        });
+        let out = "";
+        const code = await runCli(["mcp", "--data-dir", dataDir], {
+          input,
+          writeOut: (s) => {
+            out += s;
+          },
+          writeErr: () => {},
+        });
+        return { code, out };
+      };
+
+      const makeManifest = (version = "1.0.0") => ({
+        id: "probe",
+        name: "probe",
+        version,
+        engineVersion: "^2.0.0",
+        mode: "in-process",
+        provides: [] as string[],
+        inject: { required: ["mcp"], optional: [] as string[] },
+        permissions: ["mcp:register"],
+        contributes: { mcpTools: ["demo"] },
+      });
+
+      const makeCode = (m: ReturnType<typeof makeManifest>, text: string, logPath: string) =>
+        [
+          'import { writeFileSync as w } from "node:fs";',
+          `export default { manifest: ${JSON.stringify(m)}, async setup(ctx) {`,
+          `  w(${JSON.stringify(logPath)}, ${JSON.stringify(text)});`,
+          `  await ctx.effect(() => ctx.service("mcp").register({ name: "demo", pluginId: "probe", description: "demo", inputJsonSchema: { type: "object", properties: {} }, execute: async () => ({ content: [{ type: "text", text: ${JSON.stringify(text)} }] }) }));`,
+          "} };",
+        ].join("\n");
+
+      // 1. Managed minimal package.json#agentx hint (fresh install & --force upgrade) works in host + MCP
+      for (const mode of ["hint", "hint-force"] as const) {
+        const sub = join(dir, mode);
+        const dataDir = join(sub, "data");
+        const dbPath = join(dataDir, "agentx.db");
+        const pluginsDir = join(dataDir, "plugins");
+        const src = join(sub, "src");
+        const log = join(sub, "setup.log");
+        mkdirSync(src, { recursive: true });
+        mkdirSync(pluginsDir, { recursive: true });
+
+        const m1 = makeManifest("1.0.0");
+        writeFileSync(join(src, "plugin.json"), JSON.stringify(m1));
+        writeFileSync(join(src, "index.js"), makeCode(m1, "MAIN", log));
+
+        if (mode === "hint-force") {
+          expect((await execCli(["plugin", "install", src, "--data-dir", dataDir])).code).toBe(0);
+          const m2 = makeManifest("2.0.0");
+          writeFileSync(join(src, "index.js"), makeCode(m2, "MAIN", log));
+        }
+
+        rmSync(join(src, "plugin.json"));
+        writeFileSync(
+          join(src, "package.json"),
+          JSON.stringify({
+            name: "probe",
+            version: "1.0.0",
+            agentx: { id: "probe", contributes: { mcpTools: ["demo"] } },
+          }),
+        );
+
+        const res = await execCli(["plugin", "install", src, "--force", "--data-dir", dataDir]);
+        expect(res.code).toBe(0);
+
+        const k = await assembleAgentX({ dbPath, dataDir, pluginsDir });
+        try {
+          expect((await k.start()).failed).toEqual([]);
+          expect(k.mcp.get("demo")).toBeDefined();
+        } finally {
+          await k.shutdown();
+        }
+
+        const mcp = await callMcpTool(dataDir, "demo", {});
+        expect(mcp.code).toBe(0);
+        expect(mcp.out).toContain('"text":"MAIN"');
+      }
+
+      // 2. Conflicting package.json#agentx (wrong-id, wrong-version) MUST fail --force upgrade & preserve v1
+      for (const bad of ["wrong-id", "wrong-version"] as const) {
+        const sub = join(dir, bad);
+        const dataDir = join(sub, "data");
+        const dbPath = join(dataDir, "agentx.db");
+        const pluginsDir = join(dataDir, "plugins");
+        const src = join(sub, "src");
+        const log = join(sub, "setup.log");
+        mkdirSync(src, { recursive: true });
+        mkdirSync(pluginsDir, { recursive: true });
+
+        const m1 = makeManifest("1.0.0");
+        writeFileSync(join(src, "plugin.json"), JSON.stringify(m1));
+        writeFileSync(join(src, "index.js"), makeCode(m1, "MAIN", log));
+        expect((await execCli(["plugin", "install", src, "--data-dir", dataDir])).code).toBe(0);
+
+        const m2 = makeManifest("2.0.0");
+        rmSync(join(src, "plugin.json"));
+        writeFileSync(join(src, "index.js"), makeCode(m2, "V2", log));
+        const badAgentx = bad === "wrong-id" ? { ...m2, id: "other" } : { ...m2, version: "3.0.0" };
+        writeFileSync(
+          join(src, "package.json"),
+          JSON.stringify({ name: "probe", version: "2.0.0", agentx: badAgentx }),
+        );
+
+        const upgradeRes = await execCli([
+          "plugin",
+          "install",
+          src,
+          "--force",
+          "--data-dir",
+          dataDir,
+        ]);
+        expect(upgradeRes.code).toBe(1);
+
+        const db = new Database(dbPath);
+        try {
+          const row = db.query("SELECT version FROM plugins WHERE id = 'probe'").get() as {
+            version: string;
+          } | null;
+          expect(row?.version).toBe("1.0.0");
+        } finally {
+          db.close();
+        }
+        const installMeta = JSON.parse(
+          readFileSync(join(pluginsDir, "probe/.agentx-install.json"), "utf8"),
+        ) as { version: string };
+        expect(installMeta.version).toBe("1.0.0");
+
+        const mcp = await callMcpTool(dataDir, "demo", {});
+        expect(mcp.code).toBe(0);
+        expect(mcp.out).toContain('"text":"MAIN"');
+        expect(mcp.out).not.toContain('"text":"V2"');
+      }
+
+      // 3. P2: Out-of-process Python plugin declared via package.json#agentx works in BOTH host and agentx mcp
+      {
+        const sub = join(dir, "py-pkg");
+        const dataDir = join(sub, "data");
+        const dbPath = join(dataDir, "agentx.db");
+        const pluginsDir = join(dataDir, "plugins");
+        const workDir = join(pluginsDir, "work");
+        mkdirSync(workDir, { recursive: true });
+
+        const pyManifest = JSON.parse(
+          readFileSync(join(EXAMPLE_PY_DIR, "plugin.json"), "utf8"),
+        ) as Record<string, unknown>;
+        writeFileSync(join(workDir, "package.json"), JSON.stringify({ agentx: pyManifest }));
+        writeFileSync(
+          join(workDir, "plugin.py"),
+          readFileSync(join(EXAMPLE_PY_DIR, "plugin.py"), "utf8"),
+        );
+
+        const k = await assembleAgentX({ dbPath, dataDir, pluginsDir });
+        try {
+          expect((await k.start()).failed).toEqual([]);
+          const res = await k.httpApp.request("/api/plugins/example-python-hello/health");
+          expect(res.status).toBe(200);
+        } finally {
+          await k.shutdown();
+        }
+
+        const mcp = await callMcpTool(dataDir, "py_echo", { text: "test" });
+        expect(mcp.code).toBe(0);
+        expect(mcp.out).toContain("test");
+        expect(mcp.out).not.toContain("Unknown tool");
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 30_000);
 });

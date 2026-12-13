@@ -119,6 +119,27 @@ async function importValidatedMcpPlugin(
   return plugin;
 }
 
+function buildOutOfProcessMcpEntry(
+  manifest: PluginManifest,
+  dir: string,
+  source: Exclude<PluginSource, "builtin">,
+  origin: string | undefined,
+  options: LoadMcpLocalPluginsOptions,
+): McpLocalPluginEntry | null {
+  if (!hasNonEmptyMcpToolsList(manifest as unknown as Record<string, unknown>)) return null;
+  return {
+    definition: createOutOfProcessPlugin(manifest, {
+      pluginDir: dir,
+      startupSignal: options.startupSignal,
+      processTracker: options.processTracker,
+    }) as PluginDefinition<unknown>,
+    source,
+    origin,
+    pluginDir: dir,
+    webEntryPath: resolveSafeWebEntryPath(dir, manifest.entry?.web),
+  };
+}
+
 /**
  * Loads only third-party local plugins that declaratively advertise MCP tools in a
  * JSON manifest (`plugin.json`, `package.json#agentx`, or `<file>.plugin.json`) BEFORE
@@ -138,19 +159,22 @@ export async function loadMcpToolLocalPluginEntries(
       const installMeta = readInstallMeta(dir);
       const source: Exclude<PluginSource, "builtin"> = installMeta?.source ?? "local";
       const origin = installMeta?.origin;
-      const manifestCheck = inspectDeclarationFile(
-        join(dir, "plugin.json"),
-        !installMeta,
-        "plugin.json",
-      );
+      const manifestCheck = inspectDeclarationFile(join(dir, "plugin.json"), true, "plugin.json");
 
       if (manifestCheck.state === "corrupt") continue;
 
       if (manifestCheck.state === "hint") {
+        if (installMeta && installMeta.id !== manifestCheck.id) continue;
         if (options.disabledIds?.has(manifestCheck.id)) continue;
-        const target = resolveDirServerEntry(dir, manifestCheck.serverEntry);
+        const target = resolveDirServerEntry(
+          dir,
+          manifestCheck.serverEntry ?? installMeta?.manifest.entry?.server,
+        );
         if (!target) continue;
-        const plugin = await importValidatedMcpPlugin(target, { expectedId: manifestCheck.id });
+        const plugin = await importValidatedMcpPlugin(
+          target,
+          installMeta ? { declared: installMeta.manifest } : { expectedId: manifestCheck.id },
+        );
         if (plugin) {
           loaded.push({
             definition: plugin,
@@ -169,19 +193,8 @@ export async function loadMcpToolLocalPluginEntries(
         if (options.disabledIds?.has(fileManifest.id)) continue;
 
         if (fileManifest.mode === "out-of-process") {
-          if (!hasNonEmptyMcpToolsList(fileManifest as unknown as Record<string, unknown>))
-            continue;
-          loaded.push({
-            definition: createOutOfProcessPlugin(fileManifest, {
-              pluginDir: dir,
-              startupSignal: options.startupSignal,
-              processTracker: options.processTracker,
-            }) as PluginDefinition<unknown>,
-            source,
-            origin,
-            pluginDir: dir,
-            webEntryPath: resolveSafeWebEntryPath(dir, fileManifest.entry?.web),
-          });
+          const oop = buildOutOfProcessMcpEntry(fileManifest, dir, source, origin, options);
+          if (oop) loaded.push(oop);
           continue;
         }
 
@@ -208,12 +221,17 @@ export async function loadMcpToolLocalPluginEntries(
       }
 
       // manifestCheck.state === "missing": check package.json#agentx and installMeta BEFORE importing
-      const pkgCheck = inspectPackageJsonAgentx(join(dir, "package.json"), !installMeta);
+      const pkgCheck = inspectPackageJsonAgentx(join(dir, "package.json"), true);
       if (pkgCheck.state === "corrupt") continue;
 
       if (pkgCheck.state === "valid") {
         if (installMeta && installMeta.id !== pkgCheck.id) continue;
         if (options.disabledIds?.has(pkgCheck.id)) continue;
+        if (pkgCheck.manifest.mode === "out-of-process") {
+          const oop = buildOutOfProcessMcpEntry(pkgCheck.manifest, dir, source, origin, options);
+          if (oop) loaded.push(oop);
+          continue;
+        }
         if (!hasNonEmptyMcpToolsList(pkgCheck.manifest as unknown as Record<string, unknown>)) {
           continue;
         }
@@ -236,10 +254,17 @@ export async function loadMcpToolLocalPluginEntries(
       }
 
       if (pkgCheck.state === "hint") {
+        if (installMeta && installMeta.id !== pkgCheck.id) continue;
         if (options.disabledIds?.has(pkgCheck.id)) continue;
-        const target = resolveDirServerEntry(dir, pkgCheck.serverEntry);
+        const target = resolveDirServerEntry(
+          dir,
+          pkgCheck.serverEntry ?? installMeta?.manifest.entry?.server,
+        );
         if (!target) continue;
-        const plugin = await importValidatedMcpPlugin(target, { expectedId: pkgCheck.id });
+        const plugin = await importValidatedMcpPlugin(
+          target,
+          installMeta ? { declared: installMeta.manifest } : { expectedId: pkgCheck.id },
+        );
         if (plugin) {
           loaded.push({
             definition: plugin,
@@ -255,6 +280,11 @@ export async function loadMcpToolLocalPluginEntries(
       // Neither plugin.json nor package.json#agentx exists; check installMeta
       if (!installMeta) continue;
       if (options.disabledIds?.has(installMeta.id)) continue;
+      if (installMeta.manifest.mode === "out-of-process") {
+        const oop = buildOutOfProcessMcpEntry(installMeta.manifest, dir, source, origin, options);
+        if (oop) loaded.push(oop);
+        continue;
+      }
       if (!hasNonEmptyMcpToolsList(installMeta.manifest as unknown as Record<string, unknown>)) {
         continue;
       }
