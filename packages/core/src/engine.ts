@@ -14,13 +14,13 @@ import {
   type RegisteredPlugin,
   resolveDeadlineAt,
   resolveMinDeadline,
-  resolveShutdownOrder,
   settleCanceledOrFailedSetup,
   transitionPluginState,
 } from "./engine-helpers.ts";
 import {
   enqueuePluginOp,
   enqueueStopOperation,
+  executeShutdownPasses,
   resolveReloadStopOptions,
   resolveStartAllOrder,
   trySkipQueuedStart,
@@ -261,23 +261,14 @@ export class PluginEngine {
     const deadlineAt = resolveDeadlineAt(options);
     this.activeShutdownDeadlineAt = resolveMinDeadline(this.activeShutdownDeadlineAt, deadlineAt);
     try {
-      const orderedIds = resolveShutdownOrder(this.plugins, this.services);
       preparePluginsForShutdown(this.plugins, options, deadlineAt);
-
-      let firstErr: unknown;
-      for (const id of orderedIds) {
-        try {
-          await this.stopPlugin(id, {
-            ...options,
-            force: options.force ?? false,
-            cascade: false,
-            deadlineAt,
-          });
-        } catch (err) {
-          firstErr ??= err;
-        }
-      }
-      if (firstErr !== undefined) throw firstErr;
+      await executeShutdownPasses(
+        this.plugins,
+        this.services,
+        (id, opts) => this.stopPlugin(id, opts),
+        options,
+        deadlineAt,
+      );
     } finally {
       this.activeShutdowns--;
       if (this.activeShutdowns === 0) this.activeShutdownDeadlineAt = undefined;

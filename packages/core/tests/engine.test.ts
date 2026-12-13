@@ -3055,4 +3055,147 @@ describe("R15 global shutdown of queued stops", () => {
     expect(engine2.getSnapshot("consumer").state).toBe("stopped");
     expect(engine2.getSnapshot("independent").state).toBe("stopped");
   });
+
+  test("M3 Batch 8 R3 P1 #1 & P2 #1: host-owned service shadowing by disabled plugin never breaks shutdown, optional deps stop before providers with required precedence, and stuck live plugins are reclaimed", async () => {
+    // 1. P1 #1: disabled plugin shadows host-owned service "mcp" and forms spurious cycle
+    const engine1 = new PluginEngine({ logger: silentLogger });
+    engine1.services.provide("mcp", "__host__", { kind: "host-mcp" });
+    const stopOrder1: string[] = [];
+
+    engine1.register(
+      makePlugin(
+        { id: "disabled", provides: ["mcp"], inject: { required: ["child"], optional: [] } },
+        async () => {},
+      ),
+    );
+    engine1.register(
+      makePlugin(
+        { id: "provider", provides: ["svc"], inject: { required: ["mcp"], optional: [] } },
+        async (ctx) => {
+          ctx.provide("svc", { ok: true });
+          await ctx.effect(() => () => {
+            stopOrder1.push("provider");
+          });
+        },
+      ),
+    );
+    engine1.register(
+      makePlugin(
+        { id: "consumer", provides: ["child"], inject: { required: ["svc"], optional: [] } },
+        async (ctx) => {
+          ctx.provide("child", { ok: true });
+          await ctx.effect(() => () => {
+            expect(engine1.services.has("svc")).toBe(true);
+            stopOrder1.push("consumer");
+          });
+        },
+      ),
+    );
+
+    expect((await engine1.startAll({ skipIds: new Set(["disabled"]) })).failed).toEqual([]);
+    await engine1.shutdownAll();
+    expect(stopOrder1).toEqual(["consumer", "provider"]);
+    expect(engine1.getSnapshot("consumer").state).toBe("stopped");
+    expect(engine1.getSnapshot("provider").state).toBe("stopped");
+    expect(engine1.services.has("svc")).toBe(false);
+    expect(engine1.services.has("mcp")).toBe(true);
+
+    // 2. P2 #1: optional consumer registered before provider stops before provider so disposer can flush
+    const engine2 = new PluginEngine({ logger: silentLogger });
+    const log2: string[] = [];
+    engine2.register(
+      makePlugin({ id: "consumer", inject: { required: [], optional: ["svc"] } }, async (ctx) => {
+        log2.push(ctx.optionalService("svc") ? "seen" : "none");
+        await ctx.effect(() => () => {
+          log2.push("consumer-stopped");
+          const svc = ctx.optionalService("svc") as { write: () => void } | undefined;
+          if (svc) svc.write();
+          else log2.push("missing");
+        });
+      }),
+    );
+    engine2.register(
+      makePlugin({ id: "provider", provides: ["svc"] }, async (ctx) => {
+        ctx.provide("svc", {
+          write() {
+            log2.push("flush");
+          },
+        });
+        await ctx.effect(() => () => {
+          log2.push("provider-stopped");
+        });
+      }),
+    );
+
+    expect((await engine2.startAll()).failed).toEqual([]);
+    await engine2.shutdownAll();
+    expect(log2).toEqual(["seen", "consumer-stopped", "flush", "provider-stopped"]);
+
+    // 3. P2 #1: optional cycle yields to required dependency precedence (reqConsumer stops before provider)
+    const engine3 = new PluginEngine({ logger: silentLogger });
+    const stopOrder3: string[] = [];
+    engine3.register(
+      makePlugin(
+        {
+          id: "req-consumer",
+          provides: ["svcA"],
+          inject: { required: ["svcB"], optional: [] },
+        },
+        async (ctx) => {
+          ctx.provide("svcA", { ok: true });
+          await ctx.effect(() => () => {
+            expect(engine3.services.has("svcB")).toBe(true);
+            stopOrder3.push("req-consumer");
+          });
+        },
+      ),
+    );
+    engine3.register(
+      makePlugin(
+        {
+          id: "req-provider",
+          provides: ["svcB"],
+          inject: { required: [], optional: ["svcA"] },
+        },
+        async (ctx) => {
+          ctx.provide("svcB", { ok: true });
+          await ctx.effect(() => () => {
+            stopOrder3.push("req-provider");
+          });
+        },
+      ),
+    );
+    await engine3.startPlugin("req-provider");
+    await engine3.startPlugin("req-consumer");
+    await engine3.shutdownAll();
+    expect(stopOrder3).toEqual(["req-consumer", "req-provider"]);
+
+    // 4. P1 #1 fallback reclamation: even if a runtime required-dep cycle exists, shutdownAll reclaims all live plugins
+    const engine4 = new PluginEngine({ logger: silentLogger });
+    engine4.register(
+      makePlugin(
+        { id: "cyc-a", provides: ["sa"], inject: { required: ["sb"], optional: [] } },
+        async () => {},
+      ),
+    );
+    engine4.register(
+      makePlugin(
+        { id: "cyc-b", provides: ["sb"], inject: { required: ["sa"], optional: [] } },
+        async (ctx) => {
+          ctx.provide("sb", { ok: true });
+        },
+      ),
+    );
+    const disposeTmp = engine4.provideHostService("sa", { temp: true });
+    await engine4.startPlugin("cyc-b");
+    await engine4.startPlugin("cyc-a");
+    disposeTmp();
+    engine4.services.provide("sa", "cyc-a", { ok: true });
+    expect(engine4.getSnapshot("cyc-a").state).toBe("active");
+    expect(engine4.getSnapshot("cyc-b").state).toBe("active");
+
+    await expect(engine4.shutdownAll()).rejects.toThrow(/active dependents/);
+    expect(engine4.getSnapshot("cyc-a").state).toBe("stopped");
+    expect(engine4.getSnapshot("cyc-b").state).toBe("stopped");
+  });
 });

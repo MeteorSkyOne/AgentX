@@ -39,6 +39,164 @@ export function resolveStartAllOrder(
   return resolveStartOrder(pending, knownServices);
 }
 
+function isLiveLifecycleState(state: PluginLifecycleState): boolean {
+  return state === "active" || state === "starting" || state === "draining";
+}
+
+function hasGraphPath(
+  adj: ReadonlyMap<string, Set<string>>,
+  from: string,
+  target: string,
+): boolean {
+  if (from === target) return true;
+  const visited = new Set<string>([from]);
+  const stack = [from];
+  while (stack.length > 0) {
+    const cur = stack.pop();
+    if (!cur) continue;
+    for (const next of adj.get(cur) ?? []) {
+      if (next === target) return true;
+      if (!visited.has(next)) {
+        visited.add(next);
+        stack.push(next);
+      }
+    }
+  }
+  return false;
+}
+
+export function resolveShutdownOrder(
+  plugins: ReadonlyMap<string, RegisteredPlugin>,
+  services: ServiceRegistry,
+): string[] {
+  const liveIds = new Set<string>();
+  for (const [id, r] of plugins) {
+    if (isLiveLifecycleState(r.scope.getState())) liveIds.add(id);
+  }
+
+  const hostOwnedServices = new Set<string>();
+  const providerByService = new Map<string, string>();
+  const liveProvidedServices = new Set<string>();
+
+  // 1. Actual live service ownership from ServiceRegistry.
+  // Host-owned services (owner not in plugins, e.g. "__host__") can never be claimed by manifests.
+  for (const svcName of services.list()) {
+    const owner = services.ownerOf(svcName);
+    if (!owner) continue;
+    if (plugins.has(owner)) {
+      if (liveIds.has(owner)) {
+        providerByService.set(svcName, owner);
+        liveProvidedServices.add(svcName);
+      }
+    } else {
+      hostOwnedServices.add(svcName);
+    }
+  }
+
+  // 2. Allow only live plugins (e.g. still starting) to claim unclaimed non-host services.
+  // Inactive/disabled plugins never claim services or introduce edges into the shutdown graph.
+  for (const id of liveIds) {
+    const r = plugins.get(id);
+    if (!r) continue;
+    for (const svc of r.definition.manifest.provides) {
+      if (!hostOwnedServices.has(svc) && !providerByService.has(svc)) {
+        providerByService.set(svc, id);
+      }
+    }
+  }
+
+  const dependents = new Map<string, Set<string>>();
+  for (const id of plugins.keys()) dependents.set(id, new Set());
+
+  // Phase A: Required dependencies among live plugins take strict precedence.
+  for (const id of liveIds) {
+    const r = plugins.get(id);
+    if (!r) continue;
+    for (const req of r.definition.manifest.inject.required) {
+      const providerId = providerByService.get(req);
+      if (providerId && providerId !== id && liveIds.has(providerId)) {
+        dependents.get(providerId)?.add(id);
+      }
+    }
+  }
+
+  // Phase B: Optional dependencies whose services actually exist (or are starting), added only
+  // when they do not introduce a cycle (preserving required-dependency precedence).
+  for (const id of liveIds) {
+    const r = plugins.get(id);
+    if (!r) continue;
+    for (const opt of r.definition.manifest.inject.optional) {
+      const providerId = providerByService.get(opt);
+      if (!providerId || providerId === id || !liveIds.has(providerId)) continue;
+      const providerState = plugins.get(providerId)?.scope.getState();
+      if (!liveProvidedServices.has(opt) && providerState !== "starting") continue;
+      if (!hasGraphPath(dependents, id, providerId)) {
+        dependents.get(providerId)?.add(id);
+      }
+    }
+  }
+
+  const ordered: string[] = [];
+  const state = new Map<string, "visiting" | "done">();
+  const visit = (id: string): void => {
+    if (state.has(id)) return;
+    state.set(id, "visiting");
+    for (const depId of dependents.get(id) ?? []) {
+      visit(depId);
+    }
+    state.set(id, "done");
+    ordered.push(id);
+  };
+
+  for (const id of Array.from(plugins.keys()).reverse()) {
+    visit(id);
+  }
+  return ordered;
+}
+
+export async function executeShutdownPasses(
+  plugins: ReadonlyMap<string, RegisteredPlugin>,
+  services: ServiceRegistry,
+  stopOne: (id: string, opts: StopPluginOptions) => Promise<void>,
+  options: StopPluginOptions,
+  deadlineAt: number | undefined,
+): Promise<void> {
+  const unrecoveredErrors = new Map<string, unknown>();
+  const runPass = async (ids: string[], force: boolean, clearOnSuccess: boolean): Promise<void> => {
+    for (const id of ids) {
+      try {
+        await stopOne(id, { ...options, force, cascade: false, deadlineAt });
+        if (clearOnSuccess) unrecoveredErrors.delete(id);
+      } catch (err) {
+        if (!unrecoveredErrors.has(id)) unrecoveredErrors.set(id, err);
+      }
+    }
+  };
+
+  const initialForce = options.force ?? false;
+  await runPass(resolveShutdownOrder(plugins, services), initialForce, true);
+
+  let prevLiveCount = Number.POSITIVE_INFINITY;
+  for (;;) {
+    const liveRemaining = resolveShutdownOrder(plugins, services).filter((id) => {
+      const r = plugins.get(id);
+      return r !== undefined && isLiveLifecycleState(r.scope.getState());
+    });
+    if (liveRemaining.length === 0) break;
+    if (liveRemaining.length >= prevLiveCount) {
+      if (!initialForce) {
+        await runPass(liveRemaining, true, false);
+      }
+      break;
+    }
+    prevLiveCount = liveRemaining.length;
+    await runPass(liveRemaining, initialForce, true);
+  }
+
+  const firstErr = unrecoveredErrors.values().next();
+  if (!firstErr.done) throw firstErr.value;
+}
+
 export function resolveReloadStopOptions(
   stopOptions: StopPluginOptions | undefined,
   stopDeadlineAt: number | undefined,

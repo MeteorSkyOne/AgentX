@@ -1,8 +1,17 @@
 import { describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import type { PluginDefinition } from "@agentx/core";
+import { createOutOfProcessPlugin, type PluginManifest } from "@agentx/plugin-sdk";
 import { eq } from "drizzle-orm";
 import { organizations, orgMembers, pluginConfigs, plugins, users } from "../src/db/schema.ts";
 import { createKernel } from "../src/kernel.ts";
@@ -806,6 +815,81 @@ describe("PluginManagerService & /api/core/plugins management API (M3 Batch 8 TD
       }
     } finally {
       rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("R3 P1 #1: disabled plugin shadowing host mcp service never leaves out-of-process Python plugin or py_echo alive after kernel.shutdown()", async () => {
+    const pyDir = resolve(import.meta.dir, "../../../plugins/example-python-hello");
+    const pyManifest = JSON.parse(
+      readFileSync(join(pyDir, "plugin.json"), "utf8"),
+    ) as PluginManifest;
+    const kernel = createKernel({ dbPath: ":memory:" });
+    let pyPid = 0;
+
+    const oop = createOutOfProcessPlugin(pyManifest, { pluginDir: pyDir });
+    const wrappedPy: PluginDefinition = {
+      manifest: { ...oop.manifest, provides: ["svc"] },
+      async setup(ctx) {
+        await oop.setup(ctx);
+        ctx.provide("svc", { ok: true });
+      },
+    };
+    const disabledShadow: PluginDefinition = {
+      manifest: {
+        id: "disabled-shadow",
+        name: "Disabled Shadow",
+        version: "1.0.0",
+        engineVersion: "^2.0.0",
+        mode: "in-process",
+        provides: ["mcp"],
+        inject: { required: ["child"], optional: [] },
+        permissions: [],
+      },
+      setup() {},
+    };
+    const consumer: PluginDefinition = {
+      manifest: {
+        id: "consumer",
+        name: "Consumer",
+        version: "1.0.0",
+        engineVersion: "^2.0.0",
+        mode: "in-process",
+        provides: ["child"],
+        inject: { required: ["svc"], optional: [] },
+        permissions: [],
+      },
+      setup(ctx) {
+        ctx.provide("child", { ok: true });
+      },
+    };
+
+    kernel.pluginManager.registerPlugin(disabledShadow);
+    kernel.pluginManager.registerPlugin(wrappedPy);
+    kernel.pluginManager.registerPlugin(consumer);
+    kernel.pluginManager.syncWithDatabase();
+    await kernel.pluginManager.disablePlugin("disabled-shadow");
+
+    try {
+      const start = await kernel.start();
+      expect(start.failed).toEqual([]);
+      const healthRes = await kernel.httpApp.request("/api/plugins/example-python-hello/health");
+      expect(healthRes.status).toBe(200);
+      const health = (await healthRes.json()) as { pid: number };
+      pyPid = health.pid;
+      expect(pyPid).toBeGreaterThan(0);
+      expect(kernel.mcp.get("py_echo")).toBeDefined();
+
+      await kernel.shutdown();
+
+      expect(kernel.engine.getSnapshot("consumer").state).toBe("stopped");
+      expect(kernel.engine.getSnapshot("example-python-hello").state).toBe("stopped");
+      expect(kernel.mcp.get("py_echo")).toBeUndefined();
+      expect(existsSync(`/proc/${pyPid}`)).toBe(false);
+    } finally {
+      for (const p of kernel.engine.listPlugins()) {
+        await kernel.engine.stopPlugin(p.id, { force: true }).catch(() => {});
+      }
+      await kernel.shutdown().catch(() => {});
     }
   });
 });
