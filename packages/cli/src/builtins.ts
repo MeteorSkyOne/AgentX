@@ -1,6 +1,7 @@
 import { existsSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
+import diagramsPlugin from "@agentx/plugin-diagrams";
 import exampleNotesPlugin from "@agentx/plugin-example-notes";
 import metricsPlugin from "@agentx/plugin-metrics";
 import notificationsPlugin from "@agentx/plugin-notifications";
@@ -27,6 +28,7 @@ export function getBuiltinPlugins(): PluginDefinition<unknown>[] {
     scheduledTasksPlugin as PluginDefinition<unknown>,
     metricsPlugin as PluginDefinition<unknown>,
     notificationsPlugin as PluginDefinition<unknown>,
+    diagramsPlugin as PluginDefinition<unknown>,
     workspaceFilesPlugin as PluginDefinition<unknown>,
     terminalPlugin as PluginDefinition<unknown>,
   ];

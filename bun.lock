@@ -15,6 +15,7 @@
       "version": "2.0.0",
       "dependencies": {
         "@agentx/kernel": "workspace:*",
+        "@agentx/plugin-diagrams": "workspace:*",
         "@agentx/plugin-example-notes": "workspace:*",
         "@agentx/plugin-metrics": "workspace:*",
         "@agentx/plugin-notifications": "workspace:*",
@@ -93,6 +94,23 @@
         "@types/react-dom": "^19.1.0",
         "@vitejs/plugin-react": "^4.4.1",
         "vite": "^6.3.5",
+      },
+    },
+    "plugins/diagrams": {
+      "name": "@agentx/plugin-diagrams",
+      "version": "2.0.0",
+      "dependencies": {
+        "@agentx/plugin-sdk": "workspace:*",
+        "@agentx/protocol": "workspace:*",
+        "hono": "^4.7.10",
+        "zod": "^3.24.4",
+      },
+      "devDependencies": {
+        "@types/react": "^19.1.0",
+        "react": "^19.1.0",
+      },
+      "peerDependencies": {
+        "react": "^19.1.0",
       },
     },
     "plugins/example-notes": {
@@ -266,6 +284,8 @@
     "@agentx/core": ["@agentx/core@workspace:packages/core"],
 
     "@agentx/kernel": ["@agentx/kernel@workspace:packages/kernel"],
+
+    "@agentx/plugin-diagrams": ["@agentx/plugin-diagrams@workspace:plugins/diagrams"],
 
     "@agentx/plugin-example-notes": ["@agentx/plugin-example-notes@workspace:plugins/example-notes"],
 

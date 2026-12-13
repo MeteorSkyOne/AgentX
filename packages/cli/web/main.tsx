@@ -1,3 +1,4 @@
+import { registerDiagramsWebPlugin } from "@agentx/plugin-diagrams/web";
 import { registerExampleNotesWebPlugin } from "@agentx/plugin-example-notes/web";
 import { registerMetricsWebPlugin } from "@agentx/plugin-metrics/web";
 import { registerNotificationsWebPlugin } from "@agentx/plugin-notifications/web";
@@ -14,6 +15,7 @@ if (el) {
     registerScheduledTasksWebPlugin,
     registerMetricsWebPlugin,
     registerNotificationsWebPlugin,
+    registerDiagramsWebPlugin,
     registerWorkspaceFilesWebPlugin,
     registerTerminalWebPlugin,
     registerExampleNotesWebPlugin,

@@ -2069,6 +2069,263 @@ def main() -> None:
                 webhook_srv.shutdown()
                 webhook_srv.server_close()
 
+            # M3 Batch 5: @agentx/plugin-diagrams (SQLite p_diagrams_* persistence, org/project isolation,
+            # SVG XSS sandboxing via blob: <img>, malformed syntax fallback & recovery, zoom/modal preview,
+            # consecutive save/remount/switch/create/stale-GET races, and inline Chat markdown.codeBlocks)
+            page.get_by_role("button", name="Diagrams", exact=True).click()
+            page.get_by_test_id("diagrams-view").wait_for(timeout=5000)
+
+            # 1. Create a Mermaid flowchart -> renders sanitized SVG via blob: <img> with naturalWidth > 0
+            page.get_by_label("New diagram title").fill("Arch Diagram")
+            page.get_by_label("New diagram description").fill("Core architecture")
+            page.get_by_label("New diagram source").fill("flowchart LR\n  Kernel[Kernel] --> Plugin[Diagrams]")
+            page.get_by_role("button", name="Create Diagram", exact=True).click()
+            page.wait_for_function(
+                """
+                () => {
+                  const img = document.querySelector('[data-testid="diagram-studio-image"]');
+                  return Boolean(img && img.src.startsWith('blob:') && img.complete && img.naturalWidth > 0);
+                }
+                """,
+                timeout=8000,
+            )
+
+            # Verify zoom controls + fullscreen modal open & close
+            page.get_by_label("Zoom in diagram").click()
+            assert page.get_by_test_id("diagram-studio-zoom-label").inner_text() == "125%"
+            page.get_by_label("Expand diagram preview").click()
+            page.get_by_test_id("diagram-studio-modal").wait_for(timeout=5000)
+            page.get_by_role("button", name="Close", exact=True).click()
+            page.get_by_test_id("diagram-studio-modal").wait_for(state="detached", timeout=5000)
+            page.get_by_label("Reset diagram zoom").click()
+            assert page.get_by_test_id("diagram-studio-zoom-label").inner_text() == "100%"
+
+            # 2. XSS immunity: hostile labels render safely with 0 script execution and 0 console/page errors
+            page.get_by_label("New diagram title").fill("XSS Diagram")
+            page.get_by_label("New diagram source").fill(
+                'flowchart TD\n  A["<script>window.__dgmXss=1</script><img src=x onerror=window.__dgmXss=2>"] --> B["javascript:window.__dgmXss=3"]'
+            )
+            page.get_by_role("button", name="Create Diagram", exact=True).click()
+            page.wait_for_function(
+                """
+                () => {
+                  const h = document.querySelector('[data-testid="diagram-editor-heading"]');
+                  const img = document.querySelector('[data-testid="diagram-studio-image"]');
+                  return Boolean(h && h.textContent === 'XSS Diagram' && img && img.src.startsWith('blob:') && img.complete && img.naturalWidth > 0);
+                }
+                """,
+                timeout=8000,
+            )
+            assert page.evaluate("() => typeof window.__dgmXss === 'undefined'"), "XSS payload executed in diagram preview!"
+
+            # 3. Malformed Mermaid syntax -> graceful error fallback with raw source -> recover cleanly
+            assert not console_errors, f"Unexpected console errors before intentional diagram 400: {console_errors}"
+            page.get_by_test_id("diagram-source-editor").fill("not a valid mermaid header %%%")
+            page.get_by_test_id("diagram-studio-error").wait_for(timeout=5000)
+            assert "not a valid mermaid header" in page.get_by_test_id("diagram-studio-error").inner_text()
+            expected_dgm_400 = "Failed to load resource: the server responded with a status of 400 (Bad Request)"
+            if expected_dgm_400 in console_errors:
+                console_errors.remove(expected_dgm_400)
+
+            page.get_by_test_id("diagram-source-editor").fill("sequenceDiagram\n  Alice->>Bob: Safe")
+            page.wait_for_function(
+                """
+                () => {
+                  const err = document.querySelector('[data-testid="diagram-studio-error"]');
+                  const img = document.querySelector('[data-testid="diagram-studio-image"]');
+                  return !err && Boolean(img && img.src.startsWith('blob:') && img.complete && img.naturalWidth > 0);
+                }
+                """,
+                timeout=8000,
+            )
+
+            # 4. Persistence across page reload
+            page.reload(wait_until="networkidle")
+            page.get_by_role("button", name="Diagrams", exact=True).click()
+            page.get_by_test_id("diagrams-view").wait_for(timeout=5000)
+            page.wait_for_function(
+                "() => (document.querySelector('[data-testid=\"diagrams-count\"]')?.textContent || '').includes('2 diagram(s)')",
+                timeout=5000,
+            )
+
+            # 5. Edit & Save Races:
+            # 5a) Consecutive saves across unmount/remount (hold PATCH v1 -> unmount -> remount -> edit & Save v2 -> release v1 -> server has v2!)
+            page.get_by_test_id("diagrams-list").get_by_text("XSS Diagram").click()
+            page.wait_for_function(
+                "() => document.querySelector('[data-testid=\"diagram-editor-heading\"]')?.textContent === 'XSS Diagram'",
+                timeout=5000,
+            )
+            page.evaluate(
+                """
+                () => {
+                  const origFetch = window.fetch.bind(window);
+                  window.__dgmHoldFirstPatch = true;
+                  window.__dgmReleaseFirstPatch = null;
+                  window.__dgmPatchBodies = [];
+                  window.__dgmHoldNextPost = false;
+                  window.__dgmReleaseNextPost = null;
+                  window.__dgmHoldNextListGet = false;
+                  window.__dgmReleaseNextListGet = null;
+                  window.__restoreDgmFetch = () => { window.fetch = origFetch; };
+                  window.fetch = async (input, init) => {
+                    const url = typeof input === 'string' ? input : input.url;
+                    const method = (init?.method || 'GET').toUpperCase();
+                    if (method === 'PATCH' && url.includes('/api/plugins/diagrams/diagrams/')) {
+                      window.__dgmPatchBodies.push(typeof init?.body === 'string' ? init.body : '');
+                      if (window.__dgmHoldFirstPatch) {
+                        window.__dgmHoldFirstPatch = false;
+                        await new Promise((resolve) => { window.__dgmReleaseFirstPatch = resolve; });
+                      }
+                      return origFetch(input, init);
+                    }
+                    if (method === 'POST' && url.includes('/api/plugins/diagrams/projects/') && url.endsWith('/diagrams') && window.__dgmHoldNextPost) {
+                      window.__dgmHoldNextPost = false;
+                      const res = await origFetch(input, init);
+                      await new Promise((resolve) => { window.__dgmReleaseNextPost = resolve; });
+                      return res;
+                    }
+                    if (method === 'GET' && url.includes('/api/plugins/diagrams/projects/') && url.includes('/diagrams') && window.__dgmHoldNextListGet) {
+                      window.__dgmHoldNextListGet = false;
+                      const res = await origFetch(input, init);
+                      await new Promise((resolve) => { window.__dgmReleaseNextListGet = resolve; });
+                      return res;
+                    }
+                    return origFetch(input, init);
+                  };
+                }
+                """
+            )
+            page.get_by_test_id("diagram-source-editor").fill("flowchart TD\n  V1[Version 1] --> End")
+            page.get_by_test_id("diagram-save-btn").click()
+            page.wait_for_function("() => window.__dgmReleaseFirstPatch !== null", timeout=5000)
+
+            # Unmount DiagramsView while PATCH v1 is paused pre-send, then remount and save v2!
+            page.get_by_role("button", name="# alice-secret").click()
+            page.get_by_test_id("diagrams-view").wait_for(state="detached", timeout=5000)
+            page.get_by_role("button", name="Diagrams", exact=True).click()
+            page.get_by_test_id("diagrams-view").wait_for(timeout=5000)
+            page.get_by_test_id("diagrams-list").get_by_text("XSS Diagram").click()
+            page.wait_for_function(
+                "() => document.querySelector('[data-testid=\"diagram-editor-heading\"]')?.textContent === 'XSS Diagram'",
+                timeout=5000,
+            )
+            page.get_by_test_id("diagram-source-editor").fill("flowchart TD\n  V2[Version 2] --> End")
+            page.get_by_test_id("diagram-save-btn").click()
+            page.wait_for_timeout(120)
+            # v2 MUST wait in module queue behind v1 (only 1 PATCH sent so far!)
+            assert page.evaluate("() => window.__dgmPatchBodies.length") == 1
+            page.evaluate("() => { window.__dgmReleaseFirstPatch(); }")
+            page.wait_for_function(
+                "() => (document.querySelector('[data-testid=\"diagrams-status-banner\"]')?.textContent || '').includes('v3')",
+                timeout=5000,
+            )
+            dgm_list_after_seq = api_req(
+                base_url,
+                f"/api/plugins/diagrams/projects/{project_id}/diagrams",
+                alice_token,
+            )["diagrams"]
+            xss_dgm = next(d for d in dgm_list_after_seq if d["title"] == "XSS Diagram")
+            assert "V2[Version 2]" in xss_dgm["source"], f"Expected V2 persisted, got: {xss_dgm['source']!r}"
+            assert xss_dgm["version"] == 3
+
+            # 5b) Switch diagram during in-flight PATCH A -> B's editor & draft MUST NOT be overwritten
+            page.evaluate("() => { window.__dgmHoldFirstPatch = true; window.__dgmReleaseFirstPatch = null; }")
+            page.get_by_test_id("diagram-source-editor").fill("flowchart TD\n  V3[Version 3] --> End")
+            page.get_by_test_id("diagram-save-btn").click()
+            page.wait_for_function("() => window.__dgmReleaseFirstPatch !== null", timeout=5000)
+
+            page.get_by_test_id("diagrams-list").get_by_text("Arch Diagram").click()
+            page.wait_for_function(
+                "() => document.querySelector('[data-testid=\"diagram-editor-heading\"]')?.textContent === 'Arch Diagram'",
+                timeout=5000,
+            )
+            page.get_by_test_id("diagram-source-editor").fill("flowchart LR\n  B_Draft --> Keep")
+            page.evaluate("() => { window.__dgmReleaseFirstPatch(); }")
+            page.wait_for_timeout(200)
+            assert page.get_by_test_id("diagram-editor-heading").inner_text() == "Arch Diagram"
+            assert page.get_by_test_id("diagram-source-editor").input_value() == "flowchart LR\n  B_Draft --> Keep"
+
+            # 5c) Create form draft preservation across slow POST
+            page.evaluate("() => { window.__dgmHoldNextPost = true; window.__dgmReleaseNextPost = null; }")
+            page.get_by_label("New diagram title").fill("Draft One")
+            page.get_by_label("New diagram source").fill("flowchart TD\n  One --> Two")
+            page.get_by_role("button", name="Create Diagram", exact=True).click()
+            page.wait_for_function("() => window.__dgmReleaseNextPost !== null", timeout=5000)
+            page.get_by_label("New diagram title").fill("Draft Two Pending")
+            page.evaluate("() => { window.__dgmReleaseNextPost(); }")
+            page.wait_for_function(
+                "() => (document.querySelector('[data-testid=\"diagrams-list\"]')?.textContent || '').includes('Draft One')",
+                timeout=5000,
+            )
+            assert page.get_by_label("New diagram title").input_value() == "Draft Two Pending"
+
+            # 5d) Stale initial list GET must not wipe newly created diagram
+            page.get_by_role("button", name="# alice-secret").click()
+            page.get_by_test_id("diagrams-view").wait_for(state="detached", timeout=5000)
+            page.evaluate("() => { window.__dgmHoldNextListGet = true; window.__dgmReleaseNextListGet = null; }")
+            page.get_by_role("button", name="Diagrams", exact=True).click()
+            page.get_by_test_id("diagrams-view").wait_for(timeout=5000)
+            page.wait_for_function("() => window.__dgmReleaseNextListGet !== null", timeout=5000)
+            page.get_by_label("New diagram title").fill("Race Created")
+            page.get_by_label("New diagram source").fill("pie title Split\n  \"A\" : 50\n  \"B\" : 50")
+            page.get_by_role("button", name="Create Diagram", exact=True).click()
+            page.wait_for_function(
+                "() => (document.querySelector('[data-testid=\"diagrams-list\"]')?.textContent || '').includes('Race Created')",
+                timeout=5000,
+            )
+            page.evaluate("() => { window.__dgmReleaseNextListGet(); window.__restoreDgmFetch(); }")
+            page.wait_for_timeout(200)
+            assert "Race Created" in page.get_by_test_id("diagrams-list").inner_text()
+
+            # 6. Cross-org isolation over real HTTP (Bob in Org B gets 404 on Alice's project & diagram)
+            bob_login_req = urllib.request.Request(
+                f"{base_url}/api/core/auth/login",
+                data=json.dumps({"username": "bob", "password": "alicepass"}).encode("utf-8"),
+                headers={"content-type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(bob_login_req) as bob_login_resp:
+                bob_token_dgm = json.loads(bob_login_resp.read().decode("utf-8"))["token"]
+            for foreign_path in [
+                f"/api/plugins/diagrams/projects/{project_id}/diagrams",
+                f"/api/plugins/diagrams/diagrams/{xss_dgm['id']}",
+            ]:
+                foreign_req = urllib.request.Request(
+                    f"{base_url}{foreign_path}",
+                    headers={"authorization": f"Bearer {bob_token_dgm}"},
+                    method="GET",
+                )
+                try:
+                    urllib.request.urlopen(foreign_req)
+                    raise AssertionError(f"Expected 404 for Bob on {foreign_path}")
+                except urllib.error.HTTPError as http_err:
+                    assert http_err.code == 404, f"Expected 404 for Bob, got {http_err.code}"
+
+            # 7. Inline Chat markdown.codeBlocks rendering for ```mermaid blocks
+            page.get_by_role("button", name="# alice-secret").click()
+            page.get_by_test_id("diagrams-view").wait_for(state="detached", timeout=5000)
+            alice_channels = api_req(base_url, f"/api/core/projects/{project_id}/channels", alice_token)
+            alice_secret_ch = next(c for c in alice_channels if c["name"] == "alice-secret")
+            api_req(
+                base_url,
+                f"/api/core/conversations/channel/{alice_secret_ch['id']}/messages",
+                alice_token,
+                method="POST",
+                body={
+                    "body": "Inline diagram check:\n```mermaid\nflowchart LR\n  Chat[Chat] --> Slot[CodeBlock Slot]\n```"
+                },
+            )
+            page.wait_for_function(
+                """
+                () => {
+                  const img = document.querySelector('[data-testid="chat-diagram-mermaid-image"]');
+                  return Boolean(img && img.src.startsWith('blob:') && img.complete && img.naturalWidth > 0);
+                }
+                """,
+                timeout=8000,
+            )
+            print("[e2e] M3 Batch 5 PASSED: Diagrams plugin SQLite persistence across reload, XSS sandboxing, syntax error fallback & recovery, zoom/modal preview, consecutive/remount/switch/create/stale-GET races, org isolation, and inline Chat markdown.codeBlocks rendering")
+
             browser.close()
 
         assert not page_errors, f"Page errors: {page_errors}"
