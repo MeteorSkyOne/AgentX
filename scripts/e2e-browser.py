@@ -2028,6 +2028,8 @@ def main() -> None:
                             ):
                                 break
                             time.sleep(0.05)
+                        else:
+                            raise AssertionError("Silent scheduled agent reply was not observed")
                     finally:
                         api_req(
                             base_url,
