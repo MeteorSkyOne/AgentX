@@ -11,6 +11,7 @@ import {
   collectScopedTools,
   computeServerConfigSignature,
   createClientExitHandler,
+  createStoppedView,
   type DownstreamScopeFilter,
   finalizeInactiveServerState,
   formatDownstreamPublicView,
@@ -208,12 +209,7 @@ export class DownstreamMcpManager {
       if (!persisted) {
         await this.stopClientOnly(record.id);
         this.states.delete(record.id);
-        return formatDownstreamPublicView({
-          record,
-          status: "stopped",
-          lastError: null,
-          toolCount: 0,
-        });
+        return createStoppedView(record);
       }
       const target = persisted;
       const targetSig = computeServerConfigSignature(target);
@@ -234,37 +230,47 @@ export class DownstreamMcpManager {
 
       await this.stopClientOnly(target.id);
 
-      if (!this.options.enabled || this.stopped || !target.enabled) {
-        const status: DownstreamServerStatus = !target.enabled ? "disabled" : "stopped";
+      // Re-read SQLite AFTER async old-process teardown (which may wait killGraceMs) so
+      // disables, deletions, or newer updates committed during shutdown never spawn stale commands.
+      const postStop = hasStoreLookup ? this.options.store.getServerById(record.id) : target;
+      if (!postStop) {
+        this.states.delete(record.id);
+        return createStoppedView(target);
+      }
+      const active = postStop;
+      const activeSig = computeServerConfigSignature(active);
+
+      if (!this.options.enabled || this.stopped || !active.enabled) {
+        const status: DownstreamServerStatus = !active.enabled ? "disabled" : "stopped";
         const state: RuntimeServerState = {
-          record: target,
-          configSignature: targetSig,
+          record: active,
+          configSignature: activeSig,
           status,
           lastError: null,
           client: null,
           tools: [],
         };
-        this.states.set(target.id, state);
+        this.states.set(active.id, state);
         return this.toPublicView(state);
       }
 
       const starting: RuntimeServerState = {
-        record: target,
-        configSignature: targetSig,
+        record: active,
+        configSignature: activeSig,
         status: "starting",
         lastError: null,
         client: null,
         tools: [],
       };
-      this.states.set(target.id, starting);
+      this.states.set(active.id, starting);
 
       let cwd: string;
       try {
         cwd = resolveValidatedWorkspaceDir(
           this.options.chat,
-          target.orgId,
-          target.projectId,
-          target.workspaceId,
+          active.orgId,
+          active.projectId,
+          active.workspaceId,
         );
       } catch (err) {
         starting.status = "error";
@@ -273,10 +279,10 @@ export class DownstreamMcpManager {
       }
 
       const client = new StdioMcpClient({
-        command: target.command,
-        args: target.args,
+        command: active.command,
+        args: active.args,
         cwd,
-        env: target.env,
+        env: active.env,
         initTimeoutMs: this.options.initTimeoutMs,
         killGraceMs: this.options.killGraceMs,
       });
@@ -286,8 +292,8 @@ export class DownstreamMcpManager {
       try {
         const discovered = await client.connect(
           createClientExitHandler({
-            serverId: target.id,
-            serverEnv: target.env,
+            serverId: active.id,
+            serverEnv: active.env,
             client,
             states: this.states,
             liveClients: this.liveClients,
@@ -297,26 +303,26 @@ export class DownstreamMcpManager {
           this.options.startupSignal,
         );
 
-        const latestAfter = hasStoreLookup ? this.options.store.getServerById(target.id) : target;
+        const latestAfter = hasStoreLookup ? this.options.store.getServerById(active.id) : active;
         if (
           this.stopped ||
           !latestAfter ||
           !latestAfter.enabled ||
-          computeServerConfigSignature(latestAfter) !== targetSig
+          computeServerConfigSignature(latestAfter) !== activeSig
         ) {
           this.liveClients.delete(client);
           await client.close();
           return finalizeInactiveServerState({
             states: this.states,
             starting,
-            fallbackRecord: target,
+            fallbackRecord: active,
             latest: latestAfter,
             stopped: this.stopped,
           });
         }
 
         const tools = buildDownstreamProxyTools({
-          record: target,
+          record: active,
           client,
           discovered,
           store: this.options.store,
@@ -330,16 +336,16 @@ export class DownstreamMcpManager {
       } catch (err) {
         this.liveClients.delete(client);
         await client.close();
-        const latestOnErr = hasStoreLookup ? this.options.store.getServerById(target.id) : target;
+        const latestOnErr = hasStoreLookup ? this.options.store.getServerById(active.id) : active;
         return finalizeInactiveServerState({
           states: this.states,
           starting,
-          fallbackRecord: target,
+          fallbackRecord: active,
           latest: latestOnErr,
           stopped: this.stopped,
           errorText: redactDiagnosticText(
             err instanceof Error ? err.message : String(err),
-            target.env,
+            active.env,
           ),
         });
       }

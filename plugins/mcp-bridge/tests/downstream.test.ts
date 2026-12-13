@@ -1185,4 +1185,119 @@ while (true) {
       await h.host.close();
     }
   });
+
+  test("R4 P1 #1: re-checks DB config AFTER slow old-process teardown so disable, delete, or supersede never spawns stale v2", async () => {
+    const scriptDir = makeTempDir("agentx-mcp-r4-stop-");
+    const startsLog = join(scriptDir, "starts.log");
+    const closingFile = join(scriptDir, "closing.flag");
+    const stubbornScript = join(scriptDir, "stubborn-v1.ts");
+    writeFileSync(
+      stubbornScript,
+      `
+import { appendFileSync, writeFileSync } from "node:fs";
+const tag = process.argv[2] ?? "v1";
+appendFileSync(${JSON.stringify(startsLog)}, tag + "\\n");
+if (tag === "v1") {
+  process.on("SIGTERM", () => {});
+}
+const decoder = new TextDecoder();
+let buf = "";
+const reader = Bun.stdin.stream().getReader();
+const write = (obj: unknown) => process.stdout.write(JSON.stringify(obj) + "\\n");
+while (true) {
+  const { value, done } = await reader.read();
+  if (done) break;
+  buf += decoder.decode(value, { stream: true });
+  let nl = buf.indexOf("\\n");
+  while (nl !== -1) {
+    const line = buf.slice(0, nl).trim();
+    buf = buf.slice(nl + 1);
+    nl = buf.indexOf("\\n");
+    if (!line) continue;
+    const msg = JSON.parse(line);
+    if (msg.method === "initialize") {
+      write({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: "2025-11-25", capabilities: { tools: {} }, serverInfo: { name: "stub", version: "1.0.0" } } });
+    } else if (msg.method === "tools/list") {
+      write({ jsonrpc: "2.0", id: msg.id, result: { tools: [{ name: "echo_" + tag, description: "Echo", inputSchema: { type: "object" } }] } });
+    }
+  }
+}
+if (tag === "v1") {
+  writeFileSync(${JSON.stringify(closingFile)}, "closing");
+  await Bun.sleep(5_000);
+}
+`,
+    );
+
+    const h = createDownstreamHarness(true);
+    await h.host.start();
+    try {
+      const bridge = h.host.engine.getService("mcpBridge") as McpBridgeRuntimeService;
+
+      const runCase = async (action: "disable" | "delete" | "supersede", slug: string) => {
+        writeFileSync(startsLog, "");
+        if (existsSync(closingFile)) rmSync(closingFile);
+
+        const createRes = await h.app.request("/api/plugins/mcp-bridge/projects/prj_a1/servers", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            name: `Stub ${action}`,
+            slug,
+            command: process.execPath,
+            args: [stubbornScript, "v1"],
+            timeoutMs: 2_000,
+          }),
+        });
+        expect(createRes.status).toBe(201);
+        const { server } = (await createRes.json()) as { server: DownstreamServerPublicView };
+
+        // Update DB to v2 and trigger reconcileScope -> v1 receives stdin EOF & ignores SIGTERM for killGraceMs (150ms)
+        bridge.store.updateServer("org_a", server.id, { args: [stubbornScript, "v2"] });
+        const listPromise = h.app.request("/api/plugins/mcp-bridge/projects/prj_a1/rpc", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 20, method: "tools/list" }),
+        });
+
+        for (let i = 0; i < 100 && !existsSync(closingFile); i++) {
+          await Bun.sleep(5);
+        }
+        expect(existsSync(closingFile)).toBe(true);
+
+        // Mutate DB while stopClientOnly() is still waiting on stubborn v1!
+        if (action === "disable") {
+          bridge.store.updateServer("org_a", server.id, { enabled: false });
+        } else if (action === "delete") {
+          bridge.store.deleteServer("org_a", server.id);
+        } else {
+          bridge.store.updateServer("org_a", server.id, { args: [stubbornScript, "v3"] });
+        }
+
+        const listRes = await listPromise;
+        const tools = (
+          ((await listRes.json()) as { result: { tools: Array<{ name: string }> } }).result.tools ??
+          []
+        ).map((t) => t.name);
+        const startedTags = readFileSync(startsLog, "utf8").trim().split("\n").filter(Boolean);
+
+        // Obsolete v2 MUST NEVER have been spawned!
+        expect(startedTags).not.toContain("v2");
+        if (action === "supersede") {
+          expect(startedTags).toContain("v3");
+          expect(tools).toContain(`mcp.${slug}.echo_v3`);
+          expect(tools).not.toContain(`mcp.${slug}.echo_v2`);
+        } else {
+          expect(tools).not.toContain(`mcp.${slug}.echo_v1`);
+          expect(tools).not.toContain(`mcp.${slug}.echo_v2`);
+        }
+      };
+
+      await runCase("disable", "sdis");
+      await runCase("delete", "sdel");
+      await runCase("supersede", "ssup");
+    } finally {
+      await h.host.close();
+    }
+  });
 });

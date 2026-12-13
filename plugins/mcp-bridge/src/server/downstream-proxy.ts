@@ -210,6 +210,10 @@ export function isServerStateUpToDate(params: {
   );
 }
 
+export function createStoppedView(record: DownstreamServerRecord): DownstreamServerPublicView {
+  return formatDownstreamPublicView({ record, status: "stopped", lastError: null, toolCount: 0 });
+}
+
 export function createClientExitHandler(params: {
   serverId: string;
   serverEnv: Record<string, string>;
