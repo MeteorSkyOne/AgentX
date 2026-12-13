@@ -104,7 +104,7 @@ export class OutOfProcessTransport {
       responseTimeoutMs: this.defaultRequestTimeoutMs,
       isAliveForResponse: () => this.proc !== null && !this.isTransportClosed,
       isClosing: () => this.closing,
-      isBroken: () => this.broken || this.stdoutClosed,
+      isBroken: () => this.isTransportClosed,
       hasPendingHostRequests: () => this.pending.size > 0,
       scheduleWrite: () => this.writer.schedule(),
       onInFlightChanged: () => this.notifyInFlightWaiters(),

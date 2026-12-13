@@ -2067,4 +2067,151 @@ for line in sys.stdin:
       }
     }
   }, 20_000);
+
+  test("R6 P1 #1: blocks remaining buffered stdout Host RPCs after child exit across 256/257/258/300 overflow boundaries", async () => {
+    // 1. Direct OutOfProcessTransport: 32 blocking host calls + 258/300 queued KV calls + os._exit(7) -> 0 executions after exit
+    for (const qty of [256, 257, 258, 300]) {
+      const dir = mkdtempSync(join(tmpdir(), `agentx-oop-r6-late-${qty}-`));
+      try {
+        const py = `import json, os, sys, time
+def send(i, m):
+    print(json.dumps({"jsonrpc": "2.0", "id": i, "method": m, "params": {"i": i}}), flush=True)
+for i in range(32):
+    send(i, "host/events.emit")
+for i in range(32, 32 + ${qty}):
+    send(i, "host/storage.kv.increment")
+time.sleep(0.08)
+os._exit(7)
+`;
+        let releaseGate!: () => void;
+        const gate = new Promise<void>((r) => {
+          releaseGate = r;
+        });
+        let resolveExit!: (code: number | null) => void;
+        const exitedPromise = new Promise<number | null>((r) => {
+          resolveExit = r;
+        });
+        let postExitExecutions = 0;
+        const t = new OutOfProcessTransport({
+          pluginId: "r6-late",
+          cmd: ["python3", "-u", "-c", py],
+          cwd: dir,
+          env: buildBridgeChildEnv(),
+          gracefulKillTimeoutMs: 100,
+          defaultRequestTimeoutMs: 500,
+          onIncomingRequest: async (method) => {
+            if (method === "host/events.emit") {
+              await gate;
+              return true;
+            }
+            postExitExecutions++;
+            return true;
+          },
+          onUnexpectedExit: (code) => resolveExit(code),
+        });
+        try {
+          t.start();
+          const code = await Promise.race([exitedPromise, Bun.sleep(1_500).then(() => -1)]);
+          expect(code).toBe(7);
+          await Bun.sleep(15);
+          releaseGate();
+          await Bun.sleep(50);
+          expect(postExitExecutions).toBe(0);
+        } finally {
+          releaseGate();
+          await t.shutdown();
+        }
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    }
+
+    // 2. Host engine with delayed plugin.state_changed(active) listener: 300 buffered KV increments after os._exit(7) -> 0 persisted
+    const dir = mkdtempSync(join(tmpdir(), "agentx-oop-r6-host-"));
+    try {
+      const py = `import json, os, pathlib, sys, time
+def send(**m):
+    print(json.dumps({"jsonrpc": "2.0", **m}), flush=True)
+for line in sys.stdin:
+    m = json.loads(line)
+    name = m.get("method")
+    if name == "plugin/initialize":
+        send(id=m["id"], result={"protocolVersion": "2.0", "events": ["go"]})
+    elif name == "event/notify":
+        for i in range(32):
+            send(id=i, method="host/events.emit", params={"name": "wait", "payload": i})
+        for i in range(32, 332):
+            send(id=i, method="host/storage.kv.increment", params={"key": "count"})
+        time.sleep(0.05)
+        pathlib.Path("ready").touch()
+        os._exit(7)
+    elif name == "plugin/shutdown":
+        break
+`;
+      const host = createMemoryHostEngine();
+      host.engine.register(
+        createOutOfProcessPlugin(
+          {
+            id: "r6-kv-probe",
+            name: "R6 KV Probe",
+            version: "1.0.0",
+            engineVersion: "^2.0.0",
+            mode: "out-of-process",
+            process: { command: "python3", args: ["-u", "-c", py], requestTimeoutMs: 500 },
+            inject: { required: ["storage"], optional: [] },
+            provides: [],
+            permissions: ["storage:kv", "events:emit", "events:subscribe"],
+          },
+          { pluginDir: dir },
+        ),
+      );
+      let releaseGate!: () => void;
+      const gate = new Promise<void>((r) => {
+        releaseGate = r;
+      });
+      let resolveActive!: () => void;
+      const enteredActive = new Promise<void>((r) => {
+        resolveActive = r;
+      });
+      let waiting = 0;
+      const offWait = host.engine.events.subscribe("custom:wait", "observer", async () => {
+        waiting++;
+        await gate;
+      });
+      const offState = host.engine.events.subscribe(
+        "plugin.state_changed",
+        "observer",
+        async (raw) => {
+          const ev = raw as { pluginId?: string; state?: string };
+          if (ev.pluginId === "r6-kv-probe" && ev.state === "active") {
+            resolveActive();
+            await Bun.sleep(200);
+          }
+        },
+      );
+      try {
+        const started = host.engine.startAll();
+        await enteredActive;
+        await host.engine.events.emit("custom:go", {});
+        for (let i = 0; i < 500 && (!existsSync(join(dir, "ready")) || waiting < 32); i++) {
+          await Bun.sleep(1);
+        }
+        expect(waiting).toBe(32);
+        await Bun.sleep(20);
+        expect(host.storage.getKv("r6-kv-probe", "global", "count") ?? 0).toBe(0);
+        releaseGate();
+        await started;
+        await Bun.sleep(70);
+        expect(host.storage.getKv("r6-kv-probe", "global", "count") ?? 0).toBe(0);
+        expect(host.engine.getSnapshot("r6-kv-probe").state).toBe("failed");
+      } finally {
+        releaseGate();
+        offState();
+        offWait();
+        await host.engine.shutdownAll({ force: true });
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 20_000);
 });
