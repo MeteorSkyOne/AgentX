@@ -96,8 +96,10 @@ export function rejectAllPendingRequests(
   pending: Map<number, PendingHostRequest>,
   outbound: BridgeOutboundQueue,
   err: Error,
+  queuedOnly = false,
 ): void {
   for (const [id, entry] of Array.from(pending.entries())) {
+    if (queuedOnly && entry.state !== "queued") continue;
     pending.delete(id);
     clearTimeout(entry.timer);
     entry.cleanupAbort?.();

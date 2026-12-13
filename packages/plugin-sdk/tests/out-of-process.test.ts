@@ -1894,4 +1894,177 @@ for s in sys.stdin:
       rmSync(overloadDir, { recursive: true, force: true });
     }
   }, 20_000);
+
+  test("R5 P1 #1: synchronously freezes queued outbound tools and queued inbound Host RPCs on unexpected stdout EOF (zero post-EOF side-effects)", async () => {
+    // 1. Outbound queued MCP tool must NEVER be written/executed even if child resumes reading stdin immediately after stdout EOF
+    for (const closeStdout of [false, true]) {
+      const dir = mkdtempSync(join(tmpdir(), "agentx-oop-r5-out-"));
+      try {
+        const py = `import json, os, pathlib, sys, time
+def wait(key):
+    for _ in range(1500):
+        if pathlib.Path(key).exists():
+            return
+        time.sleep(0.001)
+    raise RuntimeError("missing " + key)
+def send(**m):
+    print(json.dumps({"jsonrpc": "2.0", **m}), flush=True)
+for line in sys.stdin:
+    m = json.loads(line)
+    name = m.get("method")
+    if name == "plugin/initialize":
+        send(id=m["id"], result={"protocolVersion": "2.0", "events": ["go"], "mcpTools": [{"name": "echo", "description": "echo", "inputJsonSchema": {}}]})
+    elif name == "event/notify" and not m["params"]["payload"]:
+        wait("queued")
+        if ${closeStdout ? "True" : "False"}:
+            os.close(1)
+        pathlib.Path("ready").touch()
+        wait("resume")
+    elif name == "mcp/callTool":
+        with open("sent", "a") as f:
+            f.write(str(m["params"]["arguments"]["id"]) + "\\n")
+        if not ${closeStdout ? "True" : "False"}:
+            send(id=m["id"], result="ok")
+    elif name == "plugin/drain" and not ${closeStdout ? "True" : "False"}:
+        send(id=m["id"], result={})
+    elif name == "plugin/shutdown":
+        break
+`;
+        const host = createMemoryHostEngine();
+        host.engine.register(
+          createOutOfProcessPlugin(
+            {
+              id: "r5-out-probe",
+              name: "R5 Outbound Probe",
+              version: "1.0.0",
+              engineVersion: "^2.0.0",
+              mode: "out-of-process",
+              process: { command: "python3", args: ["-u", "-c", py], requestTimeoutMs: 500 },
+              inject: { required: ["mcp"], optional: [] },
+              provides: [],
+              permissions: ["events:subscribe", "mcp:register"],
+            },
+            { pluginDir: dir },
+          ),
+        );
+        expect((await host.engine.startAll()).failed).toEqual([]);
+        try {
+          await host.engine.events.emit("custom:go", {});
+          await host.engine.events.emit("custom:go", { data: "x".repeat(1024 * 1024) });
+          await Bun.sleep(15);
+          const tool = host.mcp.get("echo");
+          if (!tool) throw new Error("expected echo tool to be registered");
+          const firstJob = tool.execute({ id: "first" }).catch((e: Error) => e.message);
+          await Bun.sleep(12);
+          writeFileSync(join(dir, "queued"), "");
+          for (let i = 0; i < 300 && !existsSync(join(dir, "ready")); i++) await Bun.sleep(1);
+          expect(existsSync(join(dir, "ready"))).toBe(true);
+          await Bun.sleep(3);
+          if (closeStdout) {
+            const secondErr = await tool.execute({ id: "second" }).catch((e: Error) => e.message);
+            expect(secondErr).toContain("not running");
+          }
+          writeFileSync(join(dir, "resume"), "");
+          const firstRes = await firstJob;
+          await Bun.sleep(100);
+          if (closeStdout) {
+            expect(existsSync(join(dir, "sent"))).toBe(false);
+            expect(String(firstRes)).toMatch(/transport failed|exited unexpectedly/i);
+            expect(host.engine.getSnapshot("r5-out-probe").state).toBe("failed");
+          } else {
+            expect(firstRes).toBe("ok");
+            expect(readFileSync(join(dir, "sent"), "utf8").trim()).toBe("first");
+            expect(host.engine.getSnapshot("r5-out-probe").state).toBe("active");
+          }
+        } finally {
+          await host.engine.shutdownAll({ force: true });
+        }
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    }
+
+    // 2. Queued inbound Host RPCs (32 kv increments behind 32 in-flight events) must NEVER execute when released 5ms after stdout EOF
+    for (const closeStdout of [false, true]) {
+      const dir = mkdtempSync(join(tmpdir(), "agentx-oop-r5-in-"));
+      try {
+        const py = `import json, os, pathlib, sys
+def send(**m):
+    print(json.dumps({"jsonrpc": "2.0", **m}), flush=True)
+for line in sys.stdin:
+    m = json.loads(line)
+    name = m.get("method")
+    if name == "plugin/initialize":
+        send(id=m["id"], result={"protocolVersion": "2.0", "events": ["go"], "mcpTools": [{"name": "echo", "description": "echo", "inputJsonSchema": {}}]})
+    elif name == "event/notify":
+        for i in range(32):
+            send(id=i, method="host/events.emit", params={"name": "wait", "payload": i})
+        for i in range(32, 64):
+            send(id=i, method="host/storage.kv.increment", params={"key": "count"})
+        if ${closeStdout ? "True" : "False"}:
+            os.close(1)
+        pathlib.Path("ready").touch()
+    elif name == "mcp/callTool":
+        if not ${closeStdout ? "True" : "False"}:
+            send(id=m["id"], result="ok")
+    elif name == "plugin/drain" and not ${closeStdout ? "True" : "False"}:
+        send(id=m["id"], result={})
+    elif name == "plugin/shutdown":
+        break
+`;
+        const host = createMemoryHostEngine();
+        host.engine.register(
+          createOutOfProcessPlugin(
+            {
+              id: "r5-in-probe",
+              name: "R5 Inbound Probe",
+              version: "1.0.0",
+              engineVersion: "^2.0.0",
+              mode: "out-of-process",
+              process: { command: "python3", args: ["-u", "-c", py], requestTimeoutMs: 500 },
+              inject: { required: ["mcp", "storage"], optional: [] },
+              provides: [],
+              permissions: ["storage:kv", "events:emit", "events:subscribe", "mcp:register"],
+            },
+            { pluginDir: dir },
+          ),
+        );
+        let releaseGate!: () => void;
+        const gate = new Promise<void>((resolve) => {
+          releaseGate = resolve;
+        });
+        let waiting = 0;
+        const off = host.engine.events.subscribe("custom:wait", "observer", async () => {
+          waiting++;
+          await gate;
+        });
+        try {
+          expect((await host.engine.startAll()).failed).toEqual([]);
+          await host.engine.events.emit("custom:go", {});
+          for (let i = 0; i < 500 && (!existsSync(join(dir, "ready")) || waiting < 32); i++) {
+            await Bun.sleep(1);
+          }
+          expect(waiting).toBe(32);
+          await Bun.sleep(5);
+          expect(host.storage.getKv("r5-in-probe", "global", "count") ?? 0).toBe(0);
+          releaseGate();
+          await Bun.sleep(120);
+          const count = host.storage.getKv("r5-in-probe", "global", "count") ?? 0;
+          if (closeStdout) {
+            expect(count).toBe(0);
+            expect(host.engine.getSnapshot("r5-in-probe").state).toBe("failed");
+          } else {
+            expect(count).toBe(32);
+            expect(host.engine.getSnapshot("r5-in-probe").state).toBe("active");
+          }
+        } finally {
+          releaseGate();
+          off();
+          await host.engine.shutdownAll({ force: true });
+        }
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    }
+  }, 20_000);
 });

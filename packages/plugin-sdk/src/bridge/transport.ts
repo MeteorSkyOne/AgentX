@@ -77,7 +77,7 @@ export class OutOfProcessTransport {
     this.outbound = new BridgeOutboundQueue(options.outboundLimits);
     this.writer = new BridgeOutboundWriter(this.outbound, {
       getProc: () => this.proc,
-      isExited: () => this.exited || this.broken,
+      isExited: () => this.isTransportClosed,
       beforeSendEntry: (entry) => {
         if (entry.kind !== "request" || entry.requestId === undefined) return true;
         const req = this.pending.get(entry.requestId);
@@ -94,16 +94,17 @@ export class OutOfProcessTransport {
         this.childRpc.notifyCapacity();
       },
       onWriteError: (err) => {
-        this.handleBrokenPipe(err);
+        const msg = err instanceof Error ? err.message : String(err);
+        this.handleBrokenTransport(`Broken stdin pipe: ${msg}`);
       },
     });
     this.childRpc = new BridgeChildRpcGate({
       outbound: this.outbound,
       maxConcurrent: options.maxConcurrentHostCalls ?? DEFAULT_BRIDGE_MAX_CONCURRENT_HOST_CALLS,
       responseTimeoutMs: this.defaultRequestTimeoutMs,
-      isAliveForResponse: () => this.proc !== null && !this.exited && !this.broken,
+      isAliveForResponse: () => this.proc !== null && !this.isTransportClosed,
       isClosing: () => this.closing,
-      isBroken: () => this.broken,
+      isBroken: () => this.broken || this.stdoutClosed,
       hasPendingHostRequests: () => this.pending.size > 0,
       scheduleWrite: () => this.writer.schedule(),
       onInFlightChanged: () => this.notifyInFlightWaiters(),
@@ -118,14 +119,13 @@ export class OutOfProcessTransport {
     return this.proc?.pid ?? null;
   }
 
+  private get isTransportClosed(): boolean {
+    return this.exited || this.broken || this.stdoutClosed;
+  }
+
   get isAlive(): boolean {
     return (
-      this.proc !== null &&
-      !this.closing &&
-      !this.exited &&
-      !this.broken &&
-      !this.stdoutClosed &&
-      this.proc.exitCode === null
+      this.proc !== null && !this.closing && !this.isTransportClosed && this.proc.exitCode === null
     );
   }
 
@@ -169,6 +169,13 @@ export class OutOfProcessTransport {
       async () => {
         if (this.closing || this.exited || this.broken) return;
         this.stdoutClosed = true;
+        this.freezeQueues(
+          new BridgeRpcError(
+            BRIDGE_SERVER_ERROR,
+            `Out-of-process plugin "${this.options.pluginId}" transport failed: Child stdout closed unexpectedly`,
+          ),
+          true,
+        );
         // Brief settle window so an immediately following process exit preserves exit code & stderr.
         await waitForProcessExit(proc, 25);
         if (!this.closing && !this.exited && !this.broken) {
@@ -181,9 +188,7 @@ export class OutOfProcessTransport {
     });
     void proc.exited.then((code) => {
       this.exited = true;
-      this.deferredCancels.clear();
-      this.outbound.clear();
-      this.rejectAllPending(
+      this.freezeQueues(
         new BridgeRpcError(
           BRIDGE_SERVER_ERROR,
           `Out-of-process plugin "${this.options.pluginId}" exited unexpectedly`,
@@ -196,8 +201,6 @@ export class OutOfProcessTransport {
         );
         this.options.onUnexpectedExit?.(code, this.stderrTail);
       }
-      this.notifyInFlightWaiters();
-      this.childRpc.clearPendingAndNotify();
     });
   }
 
@@ -278,7 +281,7 @@ export class OutOfProcessTransport {
   }
 
   notify(method: string, params?: unknown): boolean {
-    if (!this.proc || this.exited || this.broken) return false;
+    if (!this.proc || this.isTransportClosed) return false;
     if (
       method === "notifications/cancelled" ||
       method === "plugin/quiesce" ||
@@ -328,7 +331,10 @@ export class OutOfProcessTransport {
     if (prevState === "queued") {
       this.outbound.remove(entry.outboundEntry);
       this.flushDeferredCancels();
-    } else if (!this.enqueueControl("notifications/cancelled", { requestId: id, reason })) {
+    } else if (
+      !this.isTransportClosed &&
+      !this.enqueueControl("notifications/cancelled", { requestId: id, reason })
+    ) {
       this.deferredCancels.set(id, reason);
       this.writer.schedule();
     }
@@ -338,7 +344,7 @@ export class OutOfProcessTransport {
   }
 
   private flushDeferredCancels(): void {
-    if (this.deferredCancels.size === 0 || !this.proc || this.exited || this.broken) return;
+    if (this.deferredCancels.size === 0 || !this.proc || this.isTransportClosed) return;
     let enqueued = false;
     for (const [requestId, reason] of Array.from(this.deferredCancels.entries())) {
       if (!this.enqueueControl("notifications/cancelled", { requestId, reason })) {
@@ -373,7 +379,7 @@ export class OutOfProcessTransport {
         outbound: this.outbound,
         writer: this.writer,
         isExited: () => this.exited,
-        isBroken: () => this.broken,
+        isBroken: () => this.broken || this.stdoutClosed,
         hasDeferredCancels: () => this.deferredCancels.size > 0,
         cancelAllPending: (r) => this.cancelAllPending(r),
         flushDeferredCancels: () => this.flushDeferredCancels(),
@@ -388,24 +394,15 @@ export class OutOfProcessTransport {
     }
   }
 
-  private handleBrokenPipe(err: unknown): void {
-    const msg = err instanceof Error ? err.message : String(err);
-    this.handleBrokenTransport(`Broken stdin pipe: ${msg}`);
-  }
-
   private handleBrokenTransport(reason: string): void {
     if (this.broken) return;
     this.broken = true;
-    this.deferredCancels.clear();
-    this.outbound.clear();
-    this.rejectAllPending(
+    this.freezeQueues(
       new BridgeRpcError(
         BRIDGE_SERVER_ERROR,
         `Out-of-process plugin "${this.options.pluginId}" transport failed: ${reason}`,
       ),
     );
-    this.childRpc.clearPendingAndNotify();
-    this.notifyInFlightWaiters();
     const proc = this.proc;
     if (proc && !this.exited && !this.closing) {
       this.crashCleanupPromise ??= this.deadlineHub.reapProcessGroup(
@@ -416,8 +413,16 @@ export class OutOfProcessTransport {
     }
   }
 
+  private freezeQueues(err: Error, queuedOnly = false): void {
+    this.deferredCancels.clear();
+    this.outbound.clear();
+    rejectAllPendingRequests(this.pending, this.outbound, err, queuedOnly);
+    this.childRpc.clearPendingAndNotify();
+    this.notifyInFlightWaiters();
+  }
+
   private enqueueControl(method: string, params?: unknown, force = false): boolean {
-    if (!this.proc || this.exited || this.broken) return false;
+    if (!this.proc || this.isTransportClosed) return false;
     const entry = this.outbound.enqueueControl(
       encodeBridgeLine({
         jsonrpc: "2.0",
@@ -429,11 +434,6 @@ export class OutOfProcessTransport {
     if (!entry) return false;
     this.writer.schedule();
     return true;
-  }
-
-  private rejectAllPending(err: Error): void {
-    rejectAllPendingRequests(this.pending, this.outbound, err);
-    this.notifyInFlightWaiters();
   }
 
   private handleIncomingLine(trimmed: string): void | Promise<void> {
