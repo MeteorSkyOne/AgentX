@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -43,6 +43,28 @@ function isPidAlive(pid: number): boolean {
 }
 
 describe("@agentx/plugin-mcp-bridge full Kernel + SQLite + HTTP + CLI stdio + hot-reload integration (M3 Batch 6)", () => {
+  let bundledCliDir = "";
+  let bundledCliEntry = "";
+
+  beforeAll(async () => {
+    bundledCliDir = mkdtempSync(join(tmpdir(), "agentx-cli-bundle-"));
+    const buildRes = await Bun.build({
+      entrypoints: [join(import.meta.dir, "..", "src", "index.ts")],
+      outdir: bundledCliDir,
+      target: "bun",
+    });
+    if (!buildRes.success) {
+      throw new Error(`Failed to bundle CLI entrypoint: ${JSON.stringify(buildRes.logs)}`);
+    }
+    bundledCliEntry = join(bundledCliDir, "index.js");
+  });
+
+  afterAll(() => {
+    if (bundledCliDir && existsSync(bundledCliDir)) {
+      rmSync(bundledCliDir, { recursive: true, force: true });
+    }
+  });
+
   test("persists policies across hot-reload & kernel restart, cleans up downstream child on reload, isolates orgs, mounts UI slot, and serves `agentx mcp` over stdio", async () => {
     const dir = mkdtempSync(join(tmpdir(), "agentx-mcp-int-"));
     const dataDir = join(dir, "data");
@@ -1033,9 +1055,15 @@ export default {
     );
     writeFileSync(
       join(goodPluginDir, "index.mjs"),
-      `console.log("GOOD_PLUGIN_LOG_TO_STDERR");
+      `import { dir as namedDir, log as namedLog, table as namedTable } from "node:console";
+console.log("GOOD_PLUGIN_LOG_TO_STDERR");
 console.dir({ diagnostic: 1 });
 console.table([{ plugin: "good" }]);
+if (process.env.AGENTX_TEST_NAMED_CONSOLE === "1") {
+  namedLog("NAMED_CONSOLE_LOG");
+  namedDir({ namedDiag: 2 });
+  namedTable([{ namedPlugin: "good" }]);
+}
 export default {
   manifest: {
     id: "good-mcp",
@@ -1109,16 +1137,21 @@ export default {
       expect(outChunks.join("")).not.toContain("diagnostic");
       expect(outChunks.join("")).not.toContain("UNRELATED_STDOUT_POLLUTION");
 
-      // Also verify real subprocess stdout purity line-by-line (console.dir / console.table never leak to stdout)
-      const cliEntry = join(import.meta.dir, "..", "src", "index.ts");
+      // Also verify real subprocess stdout purity line-by-line (both global console.* AND named `node:console` imports never leak to stdout)
       const subProc = Bun.spawn(
-        [process.execPath, cliEntry, "mcp", "--db", dbPath, "--data-dir", dataDir],
-        { stdin: "pipe", stdout: "pipe", stderr: "pipe" },
+        [process.execPath, bundledCliEntry, "mcp", "--db", dbPath, "--data-dir", dataDir],
+        {
+          stdin: "pipe",
+          stdout: "pipe",
+          stderr: "pipe",
+          env: { ...process.env, AGENTX_TEST_NAMED_CONSOLE: "1" },
+        },
       );
       subProc.stdin.write(
         `${JSON.stringify({ jsonrpc: "2.0", id: 7, method: "tools/call", params: { name: "custom_hello", arguments: {} } })}\n`,
       );
-      subProc.stdin.end();
+      await subProc.stdin.flush();
+      await subProc.stdin.end();
       const [subExit, subOut, subErr] = await Promise.all([
         subProc.exited,
         new Response(subProc.stdout).text(),
@@ -1138,6 +1171,8 @@ export default {
       expect(subMsg.result?.content?.[0]?.text).toBe("HELLO_LOCAL_MCP");
       expect(subErr).toContain("GOOD_PLUGIN_LOG_TO_STDERR");
       expect(subErr).toContain("diagnostic");
+      expect(subErr).toContain("NAMED_CONSOLE_LOG");
+      expect(subErr).toContain("namedDiag");
     } finally {
       if (existsSync(dir)) rmSync(dir, { recursive: true, force: true });
     }
@@ -1468,11 +1503,10 @@ while (true) {
       if (existsSync(childPidFile)) rmSync(childPidFile);
       if (existsSync(gcPidFile)) rmSync(gcPidFile);
 
-      const cliEntry = join(import.meta.dir, "..", "src", "index.ts");
       const cliProc = Bun.spawn(
         [
           process.execPath,
-          cliEntry,
+          bundledCliEntry,
           "mcp",
           "--db",
           dbPath,
@@ -1633,7 +1667,6 @@ if (isCliChild) {
       });
       expect(createRes.status).toBe(201);
 
-      const cliEntry = join(import.meta.dir, "..", "src", "index.ts");
       for (const mode of ["eof-sigterm", "eof-sigint", "eof-double-sigterm"] as const) {
         for (const f of [childPidFile, gcPidFile, closingFile]) {
           if (existsSync(f)) rmSync(f);
@@ -1641,7 +1674,7 @@ if (isCliChild) {
         const proc = Bun.spawn(
           [
             process.execPath,
-            cliEntry,
+            bundledCliEntry,
             "mcp",
             "--db",
             dbPath,

@@ -1,4 +1,4 @@
-import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import diagramsPlugin from "@agentx/plugin-diagrams";
@@ -17,17 +17,15 @@ import type { PluginDefinition } from "@agentx/plugin-sdk";
 import terminalPlugin from "@agentx/plugin-terminal";
 import workspaceFilesPlugin from "@agentx/plugin-workspace-files";
 
+export {
+  getMcpCliBuiltinPlugins,
+  loadMcpToolLocalPlugins,
+  type McpCliBuiltinPluginsOptions,
+} from "./mcp-plugins.ts";
+
 export interface BuiltinPluginsOptions {
   dbPath?: string;
   dataDir?: string;
-}
-
-export interface McpCliBuiltinPluginsOptions extends BuiltinPluginsOptions {
-  scopeFilter?: {
-    orgId?: string;
-    projectId?: string;
-  };
-  startupSignal?: AbortSignal;
 }
 
 export function getBuiltinPlugins(
@@ -55,25 +53,6 @@ export function getBuiltinPlugins(
 }
 
 /**
- * Minimal built-in plugin assembly for `agentx mcp` CLI mode.
- * Deliberately excludes background schedulers, notification delivery workers,
- * metrics collectors, and agent runtimes so launching `agentx mcp` against a live
- * SQLite database never interferes with or fails active work owned by `agentx start`.
- */
-export function getMcpCliBuiltinPlugins(
-  options: McpCliBuiltinPluginsOptions = {},
-): PluginDefinition<unknown>[] {
-  return [
-    createMcpBridgePlugin({
-      dbPath: options.dbPath,
-      dataDir: options.dataDir,
-      scopeFilter: options.scopeFilter,
-      startupSignal: options.startupSignal,
-    }) as PluginDefinition<unknown>,
-  ];
-}
-
-/**
  * Dynamically imports local TypeScript/ESM plugins placed under `$AGENTX_DATA_DIR/plugins/`.
  * Works both in dev mode and inside `bun build --compile` single binaries.
  */
@@ -96,99 +75,6 @@ export async function loadLocalDirectoryPlugins(
     };
     if (mod.default?.manifest && typeof mod.default.setup === "function") {
       loaded.push(mod.default);
-    }
-  }
-  return loaded;
-}
-
-function readJsonFileSafe(filePath: string): Record<string, unknown> | null {
-  if (!existsSync(filePath)) return null;
-  try {
-    const parsed = JSON.parse(readFileSync(filePath, "utf8")) as unknown;
-    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
-      ? (parsed as Record<string, unknown>)
-      : null;
-  } catch {
-    return null;
-  }
-}
-
-function hasNonEmptyMcpToolsList(obj: Record<string, unknown> | null): boolean {
-  if (!obj) return false;
-  const contributes = obj.contributes;
-  if (contributes && typeof contributes === "object" && !Array.isArray(contributes)) {
-    const tools = (contributes as Record<string, unknown>).mcpTools;
-    if (Array.isArray(tools) && tools.some((t) => typeof t === "string" && t.trim().length > 0)) {
-      return true;
-    }
-  }
-  const agentxMeta = obj.agentx;
-  if (agentxMeta && typeof agentxMeta === "object" && !Array.isArray(agentxMeta)) {
-    return hasNonEmptyMcpToolsList(agentxMeta as Record<string, unknown>);
-  }
-  return false;
-}
-
-function resolveLocalPluginEntry(
-  pluginsDir: string,
-  entry: { name: string; isDirectory: () => boolean },
-): { target: string; manifestCandidates: string[] } | null {
-  if (entry.isDirectory()) {
-    const dir = join(pluginsDir, entry.name);
-    const entryFile = ["index.ts", "index.mjs", "index.js"]
-      .map((f) => join(dir, f))
-      .find((p) => existsSync(p));
-    if (!entryFile) return null;
-    return {
-      target: entryFile,
-      manifestCandidates: [join(dir, "plugin.json"), join(dir, "package.json")],
-    };
-  }
-  if (!/\.(ts|js|mjs)$/.test(entry.name)) return null;
-  const target = join(pluginsDir, entry.name);
-  if (!existsSync(target)) return null;
-  const base = entry.name.replace(/\.(ts|js|mjs)$/, "");
-  return {
-    target,
-    manifestCandidates: [
-      join(pluginsDir, `${entry.name}.plugin.json`),
-      join(pluginsDir, `${base}.plugin.json`),
-    ],
-  };
-}
-
-/**
- * Loads only third-party local plugins that declaratively advertise MCP tools in a
- * JSON manifest (`plugin.json`, `package.json#agentx`, or `<file>.plugin.json`) BEFORE
- * calling dynamic `import()`. Unrelated local plugins are never imported or executed,
- * guaranteeing pure stdout JSON-RPC 2.0 framing and zero unwanted side effects.
- */
-export async function loadMcpToolLocalPlugins(
-  pluginsDir: string,
-): Promise<PluginDefinition<unknown>[]> {
-  if (!existsSync(pluginsDir)) return [];
-  const loaded: PluginDefinition<unknown>[] = [];
-
-  for (const entry of readdirSync(pluginsDir, { withFileTypes: true })) {
-    const resolved = resolveLocalPluginEntry(pluginsDir, entry);
-    if (!resolved) continue;
-
-    const declaresMcpTools = resolved.manifestCandidates.some((candidate) =>
-      hasNonEmptyMcpToolsList(readJsonFileSafe(candidate)),
-    );
-    if (!declaresMcpTools) continue;
-
-    const mod = (await import(pathToFileURL(resolved.target).href)) as {
-      default?: PluginDefinition<unknown>;
-    };
-    const plugin = mod.default;
-    if (
-      plugin?.manifest &&
-      typeof plugin.setup === "function" &&
-      Array.isArray(plugin.manifest.contributes?.mcpTools) &&
-      plugin.manifest.contributes.mcpTools.length > 0
-    ) {
-      loaded.push(plugin);
     }
   }
   return loaded;

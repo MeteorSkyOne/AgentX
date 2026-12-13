@@ -133,10 +133,17 @@ export async function serveMcpStdio(
       server.cancelSession(sessionId, "Stdio transport closed");
     }
     if (pendingTasks.size > 0) {
-      await Promise.race([
-        Promise.allSettled(Array.from(pendingTasks)),
-        new Promise<void>((r) => setTimeout(r, drainTimeoutMs)),
-      ]);
+      let drainTimer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await Promise.race([
+          Promise.allSettled(Array.from(pendingTasks)),
+          new Promise<void>((r) => {
+            drainTimer = setTimeout(r, drainTimeoutMs);
+          }),
+        ]);
+      } finally {
+        if (drainTimer !== undefined) clearTimeout(drainTimer);
+      }
     }
     await writeChain;
   }
