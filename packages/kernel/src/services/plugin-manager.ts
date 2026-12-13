@@ -2,7 +2,9 @@ import { createHash, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { relative } from "node:path";
 import {
-  getLazyPluginResolver,
+  type DefinitionResolvedReason,
+  getLazyPluginMetadata,
+  type LazyPluginMetadata,
   type PluginDefinition,
   type PluginEngine,
   PluginLifecycleError,
@@ -82,37 +84,51 @@ export class PluginManagerService {
     meta: PluginRegistrationMeta = {},
   ): void {
     const id = plugin.manifest.id;
+    const attached = getLazyPluginMetadata(plugin as PluginDefinition<unknown>);
+    const pluginDir = meta.pluginDir ?? attached?.pluginDir;
+    const rawWebEntry = meta.webEntryPath ?? attached?.webEntryPath;
     const resolvedWebEntry =
-      meta.webEntryPath && meta.pluginDir
-        ? resolveSafeWebEntryPath(meta.pluginDir, relative(meta.pluginDir, meta.webEntryPath))
-        : resolveSafeWebEntryPath(meta.pluginDir, plugin.manifest.entry?.web);
+      rawWebEntry && pluginDir
+        ? resolveSafeWebEntryPath(pluginDir, relative(pluginDir, rawWebEntry))
+        : resolveSafeWebEntryPath(pluginDir, plugin.manifest.entry?.web);
     const stored: StoredPluginMeta = {
       manifest: plugin.manifest,
       source: meta.source ?? "builtin",
       origin: meta.origin,
-      pluginDir: meta.pluginDir,
+      pluginDir,
       webEntryPath: resolvedWebEntry,
-      isPlaceholderManifest: Boolean(meta.isPlaceholderManifest),
+      isPlaceholderManifest: Boolean(meta.isPlaceholderManifest ?? attached?.isPlaceholderManifest),
     };
-    const lazyResolver =
-      meta.resolveDefinition ?? getLazyPluginResolver(plugin as PluginDefinition<unknown>);
-    this.engine.register(
-      plugin,
-      lazyResolver
-        ? {
-            resolveDefinition: lazyResolver,
-            onDefinitionResolved: (resolvedManifest: PluginManifest) => {
-              stored.manifest = resolvedManifest;
-              stored.isPlaceholderManifest = false;
-              stored.webEntryPath = resolvedManifest.entry?.web
-                ? resolveSafeWebEntryPath(stored.pluginDir, resolvedManifest.entry.web)
-                : stored.webEntryPath;
-              const snap = this.findSnapshot(id);
-              if (snap) this.persistPluginRow(snap, undefined, Date.now());
-            },
+    const lazyResolver = meta.resolveDefinition ?? attached?.resolveDefinition;
+    this.engine.register(plugin, {
+      resolveDefinition: lazyResolver,
+      onDefinitionResolved: (
+        resolvedManifest: PluginManifest,
+        reason: DefinitionResolvedReason,
+        replacementMeta?: LazyPluginMetadata,
+      ) => {
+        if (reason === "replace") {
+          if (replacementMeta?.pluginDir !== undefined) {
+            stored.pluginDir = replacementMeta.pluginDir;
           }
-        : undefined,
-    );
+          stored.manifest = resolvedManifest;
+          stored.isPlaceholderManifest = Boolean(replacementMeta?.isPlaceholderManifest);
+          const nextWeb = replacementMeta?.webEntryPath;
+          stored.webEntryPath =
+            nextWeb && stored.pluginDir
+              ? resolveSafeWebEntryPath(stored.pluginDir, relative(stored.pluginDir, nextWeb))
+              : resolveSafeWebEntryPath(stored.pluginDir, resolvedManifest.entry?.web);
+        } else {
+          stored.manifest = resolvedManifest;
+          stored.isPlaceholderManifest = false;
+          stored.webEntryPath = resolvedManifest.entry?.web
+            ? resolveSafeWebEntryPath(stored.pluginDir, resolvedManifest.entry.web)
+            : stored.webEntryPath;
+        }
+        const snap = this.findSnapshot(id);
+        if (snap) this.persistPluginRow(snap, undefined, Date.now());
+      },
+    });
     this.metaById.set(id, stored);
   }
 

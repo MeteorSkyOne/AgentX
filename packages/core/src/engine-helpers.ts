@@ -9,7 +9,9 @@ import type { EventBus } from "./events.ts";
 import { DeadlineTracker, type PluginScope, runBounded } from "./scope.ts";
 import type { ServiceRegistry } from "./services.ts";
 import {
-  getLazyPluginResolver,
+  type DefinitionResolvedReason,
+  getLazyPluginMetadata,
+  type LazyPluginMetadata,
   type Logger,
   type PluginDefinition,
   type PluginSnapshot,
@@ -100,8 +102,12 @@ export interface RegisteredPlugin {
   stopRequestedDuringStart: boolean;
   /** Optional lazy definition resolver invoked on first start before dependency checks & setup(). */
   resolveDefinition?: (signal: AbortSignal) => Promise<PluginDefinition<unknown> | null>;
-  /** Optional callback notified once a lazy definition is promoted to its real manifest. */
-  onDefinitionResolved?: (manifest: PluginManifest) => void;
+  /** Optional callback notified once a plugin definition is promoted or explicitly replaced. */
+  onDefinitionResolved?: (
+    manifest: PluginManifest,
+    reason: DefinitionResolvedReason,
+    metadata?: LazyPluginMetadata,
+  ) => void;
   /** Independent deadline for in-flight `active` state_changed notification; never pollutes scope.shutdownDeadline. */
   activeNotificationDeadline?: DeadlineTracker;
 }
@@ -306,6 +312,7 @@ export function applyReloadReplacement<TConfig>(
   pluginId: string,
   record: RegisteredPlugin,
   replacement: PluginDefinition<TConfig>,
+  reason: DefinitionResolvedReason = "replace",
 ): void {
   const manifest = PluginManifestSchema.parse(replacement.manifest);
   if (manifest.id !== pluginId) {
@@ -314,13 +321,14 @@ export function applyReloadReplacement<TConfig>(
       `Replacement manifest id "${manifest.id}" does not match "${pluginId}"`,
     );
   }
+  const replacementMeta = getLazyPluginMetadata(replacement as PluginDefinition<unknown>);
   record.definition = {
     manifest,
     setup: replacement.setup as PluginDefinition<unknown>["setup"],
   };
   record.permissions = new Set(manifest.permissions);
-  record.resolveDefinition = getLazyPluginResolver(replacement as PluginDefinition<unknown>);
-  record.onDefinitionResolved?.(manifest);
+  record.resolveDefinition = replacementMeta?.resolveDefinition;
+  record.onDefinitionResolved?.(manifest, reason, replacementMeta);
 }
 
 export async function resolveLazyPluginDefinition(
@@ -337,7 +345,7 @@ export async function resolveLazyPluginDefinition(
       `Lazy plugin "${pluginId}" resolver returned no definition`,
     );
   }
-  applyReloadReplacement(pluginId, record, resolved);
+  applyReloadReplacement(pluginId, record, resolved, "lazy");
   return true;
 }
 

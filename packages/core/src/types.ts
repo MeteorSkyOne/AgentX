@@ -136,31 +136,66 @@ export interface PluginDefinition<TConfig = Record<string, unknown>> {
 
 export type LazyPluginResolver = (signal: AbortSignal) => Promise<PluginDefinition<unknown> | null>;
 
+export type DefinitionResolvedReason = "lazy" | "replace";
+
+export interface LazyPluginMetadata {
+  resolveDefinition?: LazyPluginResolver;
+  isPlaceholderManifest?: boolean;
+  pluginDir?: string;
+  webEntryPath?: string;
+}
+
 /**
- * Well-known global symbol used by compatibility loaders (e.g. `loadLocalDirectoryPlugins`)
- * to attach a deferred `resolveDefinition` callback onto a `PluginDefinition` so
- * `PluginEngine.register(plugin)` promotes the real manifest before dependency checks,
- * permission enforcement, and `setup(ctx)` run.
+ * Well-known global symbols used by compatibility loaders (e.g. `loadLocalDirectoryPlugins`)
+ * to attach deferred resolution & placeholder metadata onto a `PluginDefinition` so
+ * `PluginEngine.register(plugin)`, `PluginEngine.reloadPlugin(id, plugin)`, and
+ * `PluginManagerService.registerPlugin(plugin)` preserve full lazy promotion semantics.
  */
 export const LAZY_PLUGIN_RESOLVER = Symbol.for("agentx.plugin.lazyResolver");
+export const LAZY_PLUGIN_META = Symbol.for("agentx.plugin.lazyMeta");
+
+export function attachLazyPluginMetadata<TConfig>(
+  definition: PluginDefinition<TConfig>,
+  metadata: LazyPluginMetadata,
+): PluginDefinition<TConfig> {
+  Object.defineProperty(definition, LAZY_PLUGIN_META, {
+    value: metadata,
+    enumerable: false,
+    configurable: true,
+  });
+  if (metadata.resolveDefinition) {
+    Object.defineProperty(definition, LAZY_PLUGIN_RESOLVER, {
+      value: metadata.resolveDefinition,
+      enumerable: false,
+      configurable: true,
+    });
+  }
+  return definition;
+}
 
 export function attachLazyPluginResolver<TConfig>(
   definition: PluginDefinition<TConfig>,
   resolver: LazyPluginResolver,
 ): PluginDefinition<TConfig> {
-  Object.defineProperty(definition, LAZY_PLUGIN_RESOLVER, {
-    value: resolver,
-    enumerable: false,
-    configurable: true,
-  });
-  return definition;
+  return attachLazyPluginMetadata(definition, { resolveDefinition: resolver });
+}
+
+export function getLazyPluginMetadata(
+  definition: PluginDefinition<unknown>,
+): LazyPluginMetadata | undefined {
+  const bag = definition as unknown as Record<symbol, unknown>;
+  const meta = bag[LAZY_PLUGIN_META];
+  if (meta && typeof meta === "object") return meta as LazyPluginMetadata;
+  const resolver = bag[LAZY_PLUGIN_RESOLVER];
+  return typeof resolver === "function"
+    ? { resolveDefinition: resolver as LazyPluginResolver }
+    : undefined;
 }
 
 export function getLazyPluginResolver(
   definition: PluginDefinition<unknown>,
 ): LazyPluginResolver | undefined {
-  const candidate = (definition as unknown as Record<symbol, unknown>)[LAZY_PLUGIN_RESOLVER];
-  return typeof candidate === "function" ? (candidate as LazyPluginResolver) : undefined;
+  return getLazyPluginMetadata(definition)?.resolveDefinition;
 }
 
 export interface RegisterPluginOptions {
@@ -170,8 +205,12 @@ export interface RegisterPluginOptions {
    * permission enforcement, and setup() execute.
    */
   resolveDefinition?: LazyPluginResolver;
-  /** Invoked synchronously once `resolveDefinition` promotes the plugin's real manifest. */
-  onDefinitionResolved?: (manifest: PluginManifest) => void;
+  /** Invoked synchronously once a plugin's active definition is promoted or explicitly replaced. */
+  onDefinitionResolved?: (
+    manifest: PluginManifest,
+    reason: DefinitionResolvedReason,
+    metadata?: LazyPluginMetadata,
+  ) => void;
 }
 
 export interface PluginSnapshot {

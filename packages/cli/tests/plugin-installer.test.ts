@@ -3795,4 +3795,204 @@ export default {
       rmSync(dir, { recursive: true, force: true });
     }
   }, 45_000);
+
+  test("R8 P1 #3 & P1 #4: explicit replacement clears removed web entry, compat loader preserves placeholder metadata, and eager/lazy replacement reconciles pluginManager & SQLite", async () => {
+    const { loadLocalDirectoryPluginEntries, loadLocalDirectoryPlugins } = await import(
+      "../src/local-plugins.ts"
+    );
+    const dir = mkdtempSync(join(tmpdir(), "agentx-cli-r8-lifecycle-"));
+    try {
+      const m = {
+        id: "probe",
+        name: "probe",
+        version: "1.0.0",
+        engineVersion: "^2.0.0",
+        mode: "in-process" as const,
+        provides: [] as string[],
+        inject: { required: [] as string[], optional: [] as string[] },
+        permissions: [] as [],
+        contributes: { mcpTools: ["demo"] },
+        configJsonSchema: {
+          type: "object",
+          properties: { retries: { type: "integer", minimum: 0 } },
+        },
+        entry: { web: "web.js" },
+      };
+
+      // 1. P1 #3 & P1 #4A: replace / before / explicit / config-compat
+      for (const kind of ["replace", "before", "explicit", "config-compat"] as const) {
+        const sub = join(dir, `life-${kind}`);
+        const dbPath = join(sub, "db.sqlite");
+        const work = join(sub, "work");
+        const importedMark = join(sub, "imported");
+        mkdirSync(work, { recursive: true });
+        writeFileSync(
+          join(work, "plugin.json"),
+          JSON.stringify(kind === "config-compat" ? { id: m.id, contributes: m.contributes } : m),
+        );
+        writeFileSync(
+          join(work, "index.js"),
+          `import { writeFileSync as w } from "node:fs"; w(${JSON.stringify(importedMark)}, "1"); export default { manifest: ${JSON.stringify(m)}, setup() {} };\n`,
+        );
+        writeFileSync(join(work, "web.js"), "export const v=1");
+        writeFileSync(join(work, "new.js"), "export const v=2");
+
+        let k = createKernel({ dbPath });
+        try {
+          if (kind === "config-compat") {
+            k.pluginManager.registerPlugin({ manifest: m, setup() {} });
+            await k.start();
+            await k.pluginManager.disablePlugin("probe");
+            await k.shutdown();
+            k = createKernel({ dbPath });
+          }
+
+          const opt = { disabledIds: new Set(["probe"]) };
+          if (kind === "config-compat") {
+            const [plugin] = await loadLocalDirectoryPlugins(sub, opt);
+            if (!plugin) throw new Error("expected compat plugin");
+            k.pluginManager.registerPlugin(plugin, { source: "local" });
+          } else {
+            const [entry] = await loadLocalDirectoryPluginEntries(sub, opt);
+            if (!entry) throw new Error("expected plugin entry");
+            k.pluginManager.registerPlugin(entry.definition, entry);
+          }
+          k.pluginManager.syncWithDatabase();
+          await k.pluginManager.disablePlugin("probe");
+          await k.start();
+
+          if (kind === "config-compat") {
+            expect(existsSync(importedMark)).toBe(false);
+            expect(() =>
+              k.pluginManager.setConfig("probe", "global", "", { retries: -1 }),
+            ).toThrow();
+            expect(k.pluginManager.getConfig("probe", "global", "").config).toEqual({});
+            const db = new Database(dbPath, { readonly: true });
+            const row = db.query("select version from plugins where id='probe'").get() as {
+              version: string;
+            };
+            db.close();
+            expect(row.version).toBe("1.0.0");
+            continue;
+          }
+
+          const { token } = await k.auth.setupAdmin({
+            setupToken: k.auth.setupToken,
+            username: "alice",
+            displayName: "Alice",
+            password: "password123",
+            orgName: "Primary",
+          });
+          if (kind !== "before") {
+            await k.pluginManager.enablePlugin("probe");
+            expect(k.pluginManager.readWebEntry("probe")?.code).toBe("export const v=1");
+          }
+          await k.engine.reloadPlugin("probe", {
+            manifest: {
+              ...m,
+              version: "2.0.0",
+              entry: kind === "explicit" ? { web: "new.js" } : undefined,
+            },
+            setup() {},
+          });
+          if (kind === "before") {
+            await k.pluginManager.enablePlugin("probe");
+          }
+          const info = k.pluginManager.getPlugin("probe");
+          expect(info?.version).toBe("2.0.0");
+          expect(info?.state).toBe("active");
+          const res = await k.httpApp.request("/api/plugins/probe/web/entry.js", {
+            headers: { authorization: `Bearer ${token}` },
+          });
+          if (kind === "explicit") {
+            expect(info?.hasWebEntry).toBe(true);
+            expect(res.status).toBe(200);
+            expect(await res.text()).toBe("export const v=2");
+          } else {
+            expect(info?.hasWebEntry).toBe(false);
+            expect(res.status).toBe(404);
+          }
+        } finally {
+          await k.shutdown();
+        }
+      }
+
+      // 2. P1 #4B: replacing eager OR lazy v1 with lazy compat v2 updates PluginManager, web entry, configSchema, & SQLite
+      for (const mode of ["eager", "lazy"] as const) {
+        const sub = join(dir, `replace-${mode}`);
+        const dbPath = join(sub, "db.sqlite");
+        const work = join(sub, "work");
+        const entered = join(sub, "entered");
+        mkdirSync(work, { recursive: true });
+        const v1 = {
+          id: "probe",
+          name: "probe",
+          version: "1.0.0",
+          engineVersion: "^2.0.0",
+          mode: "in-process" as const,
+          provides: [] as string[],
+          inject: { required: [] as string[], optional: [] as string[] },
+          permissions: [] as [],
+          contributes: { mcpTools: ["demo"] },
+        };
+        const v2 = {
+          ...v1,
+          version: "2.0.0",
+          configJsonSchema: {
+            type: "object",
+            properties: { retries: { type: "integer", minimum: 0 } },
+          },
+          entry: { web: "new.js" },
+        };
+        writeFileSync(
+          join(work, "plugin.json"),
+          JSON.stringify({ id: "probe", contributes: v1.contributes }),
+        );
+        writeFileSync(
+          join(work, "index.js"),
+          `import { writeFileSync as w } from "node:fs"; export default { manifest: ${JSON.stringify(v2)}, setup(ctx) { w(${JSON.stringify(entered)}, ctx.manifest.version); } };\n`,
+        );
+        writeFileSync(join(work, "new.js"), "export const v=2");
+
+        const k = createKernel({ dbPath });
+        try {
+          k.pluginManager.registerPlugin(
+            { manifest: v1, setup() {} },
+            {
+              source: "local",
+              pluginDir: work,
+              ...(mode === "lazy"
+                ? { resolveDefinition: async () => ({ manifest: v1, setup() {} }) }
+                : {}),
+            },
+          );
+          await k.start();
+          const [replacement] = await loadLocalDirectoryPlugins(sub, {
+            disabledIds: new Set(["probe"]),
+          });
+          if (!replacement) throw new Error("expected replacement");
+          await k.engine.reloadPlugin("probe", replacement);
+
+          expect(readFileSync(entered, "utf8")).toBe("2.0.0");
+          const info = k.pluginManager.getPlugin("probe");
+          expect(info?.version).toBe("2.0.0");
+          expect(info?.state).toBe("active");
+          expect(k.pluginManager.readWebEntry("probe")?.code).toBe("export const v=2");
+          expect(() => k.pluginManager.setConfig("probe", "global", "", { retries: -1 })).toThrow();
+          expect(k.pluginManager.getConfig("probe", "global", "").config).toEqual({});
+
+          const db = new Database(dbPath, { readonly: true });
+          const row = db.query("select version from plugins where id='probe'").get() as {
+            version: string;
+          };
+          db.close();
+          expect(row.version).toBe("2.0.0");
+        } finally {
+          await k.shutdown();
+        }
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 30_000);
 });
