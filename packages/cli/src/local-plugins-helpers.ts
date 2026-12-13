@@ -1,5 +1,7 @@
 import { pathToFileURL } from "node:url";
+import { resolveSafeWebEntryPath } from "@agentx/kernel";
 import {
+  attachLazyPluginMetadata,
   type PluginDefinition,
   type PluginManifest,
   PluginManifestSchema,
@@ -131,7 +133,18 @@ export function createLazyLocalPluginEntry(
       );
     }
     if (signal.aborted) return null;
-    return { manifest: parsed, setup: mod.default.setup };
+    const concrete: PluginDefinition<unknown> = { manifest: parsed, setup: mod.default.setup };
+    const resolvedWeb = resolveSafeWebEntryPath(
+      options.pluginDir,
+      parsed.entry?.web ?? options.hint?.webEntry,
+    );
+    return options.pluginDir || resolvedWeb
+      ? attachLazyPluginMetadata(concrete, {
+          pluginDir: options.pluginDir,
+          webEntryPath: resolvedWeb,
+          isPlaceholderManifest: false,
+        })
+      : concrete;
   };
   return {
     definition: {

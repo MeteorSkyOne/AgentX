@@ -1,22 +1,18 @@
-import {
-  type Permission,
-  type PluginLifecycleState,
-  type PluginManifest,
-  PluginManifestSchema,
-} from "@agentx/protocol";
-import { PluginDependencyError, PluginLifecycleError } from "./errors.ts";
+import type { Permission, PluginLifecycleState, PluginManifest } from "@agentx/protocol";
+import { PluginDependencyError } from "./errors.ts";
 import type { EventBus } from "./events.ts";
 import { DeadlineTracker, type PluginScope, runBounded } from "./scope.ts";
 import type { ServiceRegistry } from "./services.ts";
-import {
-  type DefinitionResolvedReason,
-  getLazyPluginMetadata,
-  type LazyPluginMetadata,
-  type Logger,
-  type PluginDefinition,
-  type PluginSnapshot,
-  type StopPluginOptions,
+import type {
+  DefinitionResolvedReason,
+  LazyPluginMetadata,
+  Logger,
+  PluginDefinition,
+  PluginSnapshot,
+  StopPluginOptions,
 } from "./types.ts";
+
+export { applyReloadReplacement, resolveLazyPluginDefinition } from "./engine-lazy.ts";
 
 export interface CascadeTarget {
   readonly pluginId: string;
@@ -306,63 +302,6 @@ export async function transitionPluginState(
       record.activeNotificationDeadline = undefined;
     }
   }
-}
-
-export function applyReloadReplacement<TConfig>(
-  pluginId: string,
-  record: RegisteredPlugin,
-  replacement: PluginDefinition<TConfig>,
-  reason: DefinitionResolvedReason = "replace",
-): void {
-  const manifest = PluginManifestSchema.parse(replacement.manifest);
-  if (manifest.id !== pluginId) {
-    throw new PluginLifecycleError(
-      pluginId,
-      `Replacement manifest id "${manifest.id}" does not match "${pluginId}"`,
-    );
-  }
-  const replacementMeta = getLazyPluginMetadata(replacement as PluginDefinition<unknown>);
-  record.definition = {
-    manifest,
-    setup: replacement.setup as PluginDefinition<unknown>["setup"],
-  };
-  record.permissions = new Set(manifest.permissions);
-  record.resolveDefinition = replacementMeta?.resolveDefinition;
-  record.onDefinitionResolved?.(manifest, reason, replacementMeta);
-}
-
-const MAX_LAZY_RESOLVE_DEPTH = 8;
-
-export async function resolveLazyPluginDefinition(
-  record: RegisteredPlugin,
-  scope: PluginScope,
-): Promise<boolean> {
-  const pluginId = record.definition.manifest.id;
-  const seen = new Set<NonNullable<RegisteredPlugin["resolveDefinition"]>>();
-  for (let depth = 0; record.resolveDefinition; depth++) {
-    if (record.stopRequestedDuringStart || scope.isClosed) return false;
-    if (depth >= MAX_LAZY_RESOLVE_DEPTH) {
-      throw new PluginLifecycleError(
-        pluginId,
-        `Lazy plugin "${pluginId}" exceeded max resolution depth (${MAX_LAZY_RESOLVE_DEPTH})`,
-      );
-    }
-    const resolver = record.resolveDefinition;
-    if (seen.has(resolver)) {
-      throw new PluginLifecycleError(pluginId, `Lazy plugin "${pluginId}" resolver cycle detected`);
-    }
-    seen.add(resolver);
-    const resolved = await resolver(scope.signal);
-    if (record.stopRequestedDuringStart || scope.isClosed) return false;
-    if (!resolved) {
-      throw new PluginLifecycleError(
-        pluginId,
-        `Lazy plugin "${pluginId}" resolver returned no definition`,
-      );
-    }
-    applyReloadReplacement(pluginId, record, resolved, "lazy");
-  }
-  return true;
 }
 
 export function resolveDeadlineAt(options: StopPluginOptions): number | undefined {

@@ -104,36 +104,19 @@ export class PluginManagerService {
       resolveDefinition: lazyResolver,
       onDefinitionResolved: (
         resolvedManifest: PluginManifest,
-        reason: DefinitionResolvedReason,
+        _reason: DefinitionResolvedReason,
         replacementMeta?: LazyPluginMetadata,
       ) => {
-        const dirChanged =
-          replacementMeta?.pluginDir !== undefined &&
-          replacementMeta.pluginDir !== stored.pluginDir;
         if (replacementMeta?.pluginDir !== undefined) {
           stored.pluginDir = replacementMeta.pluginDir;
         }
         stored.manifest = resolvedManifest;
         stored.isPlaceholderManifest = Boolean(replacementMeta?.isPlaceholderManifest);
         const nextWeb = replacementMeta?.webEntryPath;
-        if (reason === "replace") {
-          stored.webEntryPath =
-            nextWeb && stored.pluginDir
-              ? resolveSafeWebEntryPath(stored.pluginDir, relative(stored.pluginDir, nextWeb))
-              : resolveSafeWebEntryPath(stored.pluginDir, resolvedManifest.entry?.web);
-        } else if (nextWeb && stored.pluginDir) {
-          stored.webEntryPath = resolveSafeWebEntryPath(
-            stored.pluginDir,
-            relative(stored.pluginDir, nextWeb),
-          );
-        } else if (resolvedManifest.entry?.web) {
-          stored.webEntryPath = resolveSafeWebEntryPath(
-            stored.pluginDir,
-            resolvedManifest.entry.web,
-          );
-        } else if (dirChanged) {
-          stored.webEntryPath = undefined;
-        }
+        stored.webEntryPath =
+          nextWeb && stored.pluginDir
+            ? resolveSafeWebEntryPath(stored.pluginDir, relative(stored.pluginDir, nextWeb))
+            : resolveSafeWebEntryPath(stored.pluginDir, resolvedManifest.entry?.web);
         const snap = this.findSnapshot(id);
         if (snap) this.persistPluginRow(snap, undefined, Date.now());
       },

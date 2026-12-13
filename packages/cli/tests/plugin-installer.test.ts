@@ -16,7 +16,11 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { createKernel } from "@agentx/kernel";
-import { createOutOfProcessPlugin, PluginManifestSchema } from "@agentx/plugin-sdk";
+import {
+  createOutOfProcessPlugin,
+  type PluginDefinition,
+  PluginManifestSchema,
+} from "@agentx/plugin-sdk";
 import { assembleAgentX, runCli } from "../src/cli.ts";
 import { classifyPluginSource, pluginIdToDirName } from "../src/plugin-installer.ts";
 
@@ -5019,6 +5023,208 @@ module.exports = {
         postDb.close();
         expect(postRow).toEqual({ version: "1.0.0", enabled: 0 });
         expect(cfgRows).toEqual([]);
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  test("R10 P1 #3 & P1 #4: chained lazy resolution commits atomically on full success, preserves retry/depth/cycle state, and clears stale same-dir web entries", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "agentx-cli-r10-p1-3-"));
+    try {
+      const { attachLazyPluginMetadata } = await import("@agentx/plugin-sdk");
+      const { loadLocalDirectoryPlugins } = await import("../src/local-plugins.ts");
+
+      const modes = [
+        "success",
+        "error",
+        "cancel",
+        "depth",
+        "cycle",
+        "same",
+        "different",
+        "explicit",
+      ] as const;
+
+      for (const mode of modes) {
+        const sub = join(dir, mode);
+        const root = join(sub, "plugins");
+        const work = join(root, "work");
+        const dbPath = join(sub, "db.sqlite");
+        mkdirSync(work, { recursive: true });
+
+        const m = PluginManifestSchema.parse({
+          id: "probe",
+          name: "probe",
+          version: "1.0.0",
+          engineVersion: "^2.0.0",
+          mode: "in-process",
+          provides: [],
+          inject: { required: [], optional: [] },
+          permissions: [],
+          contributes: { mcpTools: ["demo"] },
+          entry: { web: "web.js" },
+          configJsonSchema: {
+            type: "object",
+            properties: { retries: { type: "integer", minimum: 0 } },
+          },
+        });
+        const v2 = PluginManifestSchema.parse({
+          ...m,
+          version: "2.0.0",
+          entry: undefined,
+          configJsonSchema: undefined,
+        });
+        const v3 = PluginManifestSchema.parse({
+          ...m,
+          version: "3.0.0",
+          entry: undefined,
+        });
+
+        const executed: string[] = [];
+        const calls: Array<string | number> = [];
+        const finalDef = {
+          manifest: v3,
+          setup() {
+            executed.push("real");
+          },
+        };
+        const makeNode = (
+          next: (signal: AbortSignal) => Promise<PluginDefinition<unknown> | null>,
+          n = 2,
+        ): PluginDefinition<unknown> =>
+          attachLazyPluginMetadata(
+            {
+              manifest: { ...v2, version: `${n}.0.0` },
+              setup() {
+                executed.push("stub");
+              },
+            },
+            { resolveDefinition: next },
+          );
+
+        const entered = Promise.withResolvers<void>();
+        let second = false;
+        const step = async (signal: AbortSignal) => {
+          calls.push("inner");
+          entered.resolve();
+          if (mode === "error") throw new Error("unavailable");
+          if (mode === "cancel" && !second) {
+            await new Promise<void>((r) =>
+              signal.addEventListener("abort", () => r(), { once: true }),
+            );
+          }
+          return finalDef;
+        };
+        const deep = (n: number) => async (): Promise<PluginDefinition<unknown>> => {
+          calls.push(n);
+          return n === 9 ? finalDef : makeNode(deep(n + 1), n + 1);
+        };
+        const cycle = async (): Promise<PluginDefinition<unknown>> => {
+          calls.push("cycle");
+          return makeNode(cycle);
+        };
+        const getFromDir = async () => (await loadLocalDirectoryPlugins(root))[0] ?? null;
+        const first = async () => {
+          calls.push("outer");
+          if (second) return finalDef;
+          if (mode === "same" || mode === "different") return getFromDir();
+          return makeNode(step);
+        };
+
+        const oldDir = mode === "different" ? sub : work;
+        writeFileSync(join(oldDir, "web.js"), "export const v=1");
+        writeFileSync(
+          join(work, "index.js"),
+          `export default { manifest: ${JSON.stringify(v3)}, setup() {} };`,
+        );
+
+        const k = createKernel({ dbPath });
+        const pm = k.pluginManager;
+        try {
+          pm.registerPlugin(
+            { manifest: m, setup() {} },
+            {
+              source: "local",
+              pluginDir: oldDir,
+              resolveDefinition:
+                mode === "depth"
+                  ? deep(1)
+                  : mode === "cycle"
+                    ? cycle
+                    : mode === "explicit"
+                      ? undefined
+                      : first,
+            },
+          );
+          const starting = k.start();
+          if (mode === "cancel") {
+            await Promise.race([entered.promise, starting]);
+            await k.engine.stopPlugin("probe");
+          }
+          await starting;
+          if (mode === "explicit") {
+            const rep = await getFromDir();
+            expect(rep).not.toBeNull();
+            await k.engine.reloadPlugin("probe", rep ?? undefined);
+          }
+
+          const { token } = await k.auth.setupAdmin({
+            setupToken: k.auth.setupToken,
+            username: "alice",
+            displayName: "Alice",
+            password: "password123",
+            orgName: "Primary",
+          });
+
+          const assertSnap = async (tag: "" | "-retry") => {
+            const label = `${mode}${tag}`;
+            const active = [
+              "success",
+              "same",
+              "different",
+              "explicit",
+              "error-retry",
+              "cancel-retry",
+            ].includes(label);
+            const expectedState = active ? "active" : label === "cancel" ? "stopped" : "failed";
+            const expectedVer = active ? "3.0.0" : "1.0.0";
+
+            const info = pm.getPlugin("probe");
+            expect(info?.version).toBe(expectedVer);
+            expect(info?.state).toBe(expectedState);
+
+            const db = new Database(dbPath, { readonly: true });
+            const dbRow = db.query("SELECT version FROM plugins WHERE id = 'probe'").get() as {
+              version: string;
+            } | null;
+            db.close();
+            expect(dbRow?.version).toBe(expectedVer);
+
+            expect(() => pm.setConfig("probe", "global", "", { retries: -1 })).toThrow();
+            const http = await k.httpApp.request("/api/plugins/probe/web/entry.js", {
+              headers: { authorization: `Bearer ${token}` },
+            });
+            expect(http.status).toBe(404);
+            expect(executed).not.toContain("stub");
+            if (["success", "error-retry", "cancel-retry"].includes(label)) {
+              expect(executed).toEqual(["real"]);
+            }
+            if (["error-retry", "cancel-retry"].includes(label)) {
+              expect(calls).toEqual(["outer", "inner", "outer"]);
+            }
+          };
+
+          await assertSnap("");
+          if (["error", "cancel", "depth", "cycle"].includes(mode)) {
+            second = true;
+            await pm.enablePlugin("probe").catch(() => undefined);
+            await assertSnap("-retry");
+            entered.resolve();
+          }
+        } finally {
+          await k.shutdown();
+        }
       }
     } finally {
       rmSync(dir, { recursive: true, force: true });
