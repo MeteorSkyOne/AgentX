@@ -162,24 +162,8 @@ export async function cascadeFaultDependents(
   logger: Logger,
   stopPlugin: (depId: string, options: StopPluginOptions) => Promise<void>,
 ): Promise<void> {
-  const provided = new Set(services.list().filter((name) => services.ownerOf(name) === pluginId));
-  const activeDependents: string[] = [];
-  if (provided.size > 0) {
-    for (const [otherId, other] of plugins.entries()) {
-      if (otherId === pluginId) continue;
-      if (!other.definition.manifest.inject.required.some((req) => provided.has(req))) continue;
-      const otherState = other.scope.getState();
-      if (
-        otherState === "active" ||
-        otherState === "starting" ||
-        otherState === "draining" ||
-        findCascadeDependents(otherId, plugins, services).length > 0
-      ) {
-        activeDependents.push(otherId);
-      }
-    }
-  }
-  for (const depId of activeDependents) {
+  const cascadeTargets = findCascadeDependents(pluginId, plugins, services);
+  for (const depId of cascadeTargets) {
     const unsub = scope.shutdownDeadline.subscribe(() => {
       const depRec = plugins.get(depId);
       if (depRec) applyOrQueueStopDeadline(depRec, scope.shutdownDeadline.current);
@@ -257,22 +241,23 @@ export async function executePluginStop(
       );
     }
 
-    if (activeDependents.length > 0) {
-      if (options.cascade) {
+    if (options.cascade) {
+      const cascadeTargets = findCascadeDependents(pluginId, deps.plugins, deps.services);
+      if (cascadeTargets.length > 0) {
         await cascadeStopDependents(
           entry,
-          activeDependents,
+          cascadeTargets,
           options,
           requestedDeadlineAt,
           deps.plugins,
           deps.stopPlugin,
         );
-      } else {
-        deps.logger.warn(`Force-stopping plugin "${pluginId}" despite active dependents`, {
-          pluginId,
-          dependents: activeDependents,
-        });
       }
+    } else if (activeDependents.length > 0) {
+      deps.logger.warn(`Force-stopping plugin "${pluginId}" despite active dependents`, {
+        pluginId,
+        dependents: activeDependents,
+      });
     }
 
     // Stop request and dependent cascade succeeded: now commit deadline onto PluginScope.

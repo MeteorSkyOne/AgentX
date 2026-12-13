@@ -1244,4 +1244,160 @@ describe("PluginEngine lifecycle & topology", () => {
       }
     }
   });
+
+  test("R7 P2: multi-level cascade and fault cascade traverse draining/stopped intermediates while protecting other active owners", async () => {
+    // 1. 3-level reverse concurrent, draining, stopped, and fault matrix (src -> mid -> dep).
+    for (const mode of [
+      "control",
+      "upstream-first",
+      "mid-first",
+      "mid-draining",
+      "mid-stopped",
+      "direct",
+      "fault-draining",
+      "fault-stopped",
+      "fault-after-restart",
+    ] as const) {
+      const engine = new PluginEngine({ logger: silentLogger });
+      const trace: string[] = [];
+      let reportFault!: (err: string) => Promise<void>;
+      for (const [id, needs, provides] of [
+        ["src", [], ["svc"]],
+        ["mid", ["svc"], ["child"]],
+        ["dep", ["child"], []],
+      ] as const) {
+        engine.register(
+          makePlugin(
+            { id, provides: [...provides], inject: { required: [...needs], optional: [] } },
+            async (ctx) => {
+              if (id === "src") reportFault = (err) => ctx.reportFault(err);
+              if (provides[0]) ctx.provide(provides[0], { v: 1 });
+              ctx.onDrain(async () => {
+                if (id === "mid") await Bun.sleep(40);
+              });
+              await ctx.effect(() => () => {
+                trace.push(`dispose-${id}`);
+              });
+            },
+          ),
+        );
+      }
+      await engine.startAll();
+      try {
+        const strong = { cascade: true, force: true };
+        const root = () =>
+          mode.startsWith("fault")
+            ? reportFault("test")
+            : engine.stopPlugin(mode === "direct" ? "mid" : "src", strong);
+        const mid = () => engine.stopPlugin("mid", { force: true });
+        const first = mode === "upstream-first" ? root() : mode === "control" ? undefined : mid();
+        if (mode.endsWith("draining")) await Bun.sleep(10);
+        if (mode.endsWith("stopped") || mode === "direct" || mode.endsWith("restart")) await first;
+        if (mode.endsWith("restart")) await engine.startPlugin("mid");
+        const second = mode === "upstream-first" ? mid() : root();
+        const settled = await Promise.allSettled([first, second].filter(Boolean));
+        expect(settled.every((r) => r.status === "fulfilled")).toBe(true);
+        expect(engine.getSnapshot("dep").state).toBe("stopped");
+        expect(engine.isAcceptingWork("dep")).toBe(false);
+        expect(trace).toContain("dispose-dep");
+      } finally {
+        await engine.shutdownAll();
+      }
+    }
+
+    // 2. 4-level deep stopped intermediates (src -> mid[stopped] -> node[stopped] -> dep[active])
+    //    for both cascade stop and fault cascade.
+    for (const useFault of [false, true] as const) {
+      const engine = new PluginEngine({ logger: silentLogger });
+      let reportFault!: (err: string) => Promise<void>;
+      let depDisposed = 0;
+      for (const [id, needs, provides] of [
+        ["src", [], ["svc"]],
+        ["mid", ["svc"], ["middle"]],
+        ["node", ["middle"], ["child"]],
+        ["dep", ["child"], []],
+      ] as const) {
+        engine.register(
+          makePlugin(
+            { id, provides: [...provides], inject: { required: [...needs], optional: [] } },
+            async (ctx) => {
+              if (id === "src") reportFault = (err) => ctx.reportFault(err);
+              if (provides[0]) ctx.provide(provides[0], { id });
+              if (id === "dep") {
+                await ctx.effect(() => () => {
+                  depDisposed++;
+                });
+              }
+            },
+          ),
+        );
+      }
+      await engine.startAll();
+      try {
+        await engine.stopPlugin("node", { force: true });
+        await engine.stopPlugin("mid", { force: true });
+        expect(engine.getSnapshot("dep").state).toBe("active");
+
+        if (useFault) {
+          await reportFault("src fault");
+          expect(engine.getSnapshot("src").state).toBe("failed");
+        } else {
+          await engine.stopPlugin("src", { cascade: true });
+          expect(engine.getSnapshot("src").state).toBe("stopped");
+        }
+        expect(engine.getSnapshot("dep").state).toBe("stopped");
+        expect(engine.isAcceptingWork("dep")).toBe(false);
+        expect(depDisposed).toBe(1);
+      } finally {
+        await engine.shutdownAll();
+      }
+    }
+
+    // 3. Ownership protection: if another active provider owns "child", cascade through stopped mid1
+    //    must NOT touch dep or mid2; diamond dependencies still stop leaf once without cycles.
+    {
+      const engine = new PluginEngine({ logger: silentLogger });
+      let depDisposed = 0;
+      engine.register(
+        makePlugin({ id: "src", provides: ["svc"] }, (ctx) => {
+          ctx.provide("svc", { v: 1 });
+        }),
+      );
+      engine.register(
+        makePlugin(
+          { id: "mid1", provides: ["child"], inject: { required: ["svc"], optional: [] } },
+          (ctx) => {
+            ctx.provide("child", { owner: "mid1" });
+          },
+        ),
+      );
+      engine.register(
+        makePlugin({ id: "mid2", provides: ["child"] }, (ctx) => {
+          ctx.provide("child", { owner: "mid2" });
+        }),
+      );
+      engine.register(
+        makePlugin({ id: "dep", inject: { required: ["child"], optional: [] } }, async (ctx) => {
+          await ctx.effect(() => () => {
+            depDisposed++;
+          });
+        }),
+      );
+
+      await engine.startPlugin("src");
+      await engine.startPlugin("mid1");
+      await engine.stopPlugin("mid1", { force: true });
+      await engine.startPlugin("mid2");
+      await engine.startPlugin("dep");
+      try {
+        await engine.stopPlugin("src", { cascade: true });
+        expect(engine.getSnapshot("src").state).toBe("stopped");
+        expect(engine.getSnapshot("mid2").state).toBe("active");
+        expect(engine.getSnapshot("dep").state).toBe("active");
+        expect(depDisposed).toBe(0);
+      } finally {
+        await engine.shutdownAll();
+      }
+    }
+  });
 });

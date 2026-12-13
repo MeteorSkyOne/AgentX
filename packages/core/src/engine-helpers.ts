@@ -89,15 +89,11 @@ export function findActiveDependents(
   return dependents;
 }
 
-/**
- * Finds active/starting dependents of a provider's live OR manifest-declared services (when no other
- * active plugin owns the service), so a cascade stop still cleans up dependents orphaned by a force stop.
- */
-export function findCascadeDependents(
+function collectCascadeProvidedServices(
   pluginId: string,
   plugins: ReadonlyMap<string, RegisteredPlugin>,
   services: ServiceRegistry,
-): string[] {
+): Set<string> {
   const provided = new Set(services.list().filter((name) => services.ownerOf(name) === pluginId));
   const record = plugins.get(pluginId);
   if (record) {
@@ -106,17 +102,43 @@ export function findCascadeDependents(
       if (!owner || owner === pluginId) provided.add(svc);
     }
   }
-  if (provided.size === 0) return [];
+  return provided;
+}
 
-  const dependents: string[] = [];
-  for (const [otherId, other] of plugins.entries()) {
-    const otherState = other.scope.getState();
-    if (otherId === pluginId || (otherState !== "active" && otherState !== "starting")) continue;
-    if (other.definition.manifest.inject.required.some((req) => provided.has(req))) {
-      dependents.push(otherId);
+/**
+ * Recursively collects required dependents to stop during cascade or fault teardown in post-order
+ * (deepest leaves first). Traverses through draining/stopped/failed intermediate providers whose
+ * declared services are unowned, while protecting services owned by another active provider.
+ */
+export function findCascadeDependents(
+  pluginId: string,
+  plugins: ReadonlyMap<string, RegisteredPlugin>,
+  services: ServiceRegistry,
+): string[] {
+  const visited = new Set<string>([pluginId]);
+  const targets: string[] = [];
+
+  const visit = (providerId: string): void => {
+    const provided = collectCascadeProvidedServices(providerId, plugins, services);
+    if (provided.size === 0) return;
+
+    for (const [otherId, other] of plugins.entries()) {
+      if (visited.has(otherId)) continue;
+      const otherState = other.scope.getState();
+      if (otherState === "registered") continue;
+      if (!other.definition.manifest.inject.required.some((req) => provided.has(req))) {
+        continue;
+      }
+      visited.add(otherId);
+      visit(otherId);
+      if (otherState === "active" || otherState === "starting" || otherState === "draining") {
+        targets.push(otherId);
+      }
     }
-  }
-  return dependents;
+  };
+
+  visit(pluginId);
+  return targets;
 }
 
 export function isRequiredServiceAvailable(

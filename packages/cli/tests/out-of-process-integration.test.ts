@@ -1267,4 +1267,124 @@ for line in sys.stdin:
       }
     }
   }, 25_000);
+
+  test("R7 P2: 4-level cascade stop and fault cascade through stopped/draining intermediates terminate Python probe and revoke MCP tool", async () => {
+    const py = `import json, os, sys
+def send(**m):
+    print(json.dumps({"jsonrpc": "2.0", **m}), flush=True)
+for line in sys.stdin:
+    m = json.loads(line)
+    name = m.get("method")
+    if name == "plugin/initialize":
+        with open("pids", "a") as f:
+            f.write(f"{os.getpid()}\\n")
+        send(id=m["id"], result={"protocolVersion": "2.0", "mcpTools": [{"name": "echo", "description": "echo", "inputJsonSchema": {}}]})
+    elif name == "mcp/callTool":
+        send(id=m["id"], result="ok")
+    elif name == "plugin/drain":
+        send(id=m["id"], result={})
+    elif name == "plugin/shutdown":
+        break
+`;
+    const isNonZombieAlive = (pid: number): boolean => {
+      try {
+        return !readFileSync(`/proc/${pid}/stat`, "utf8").includes(") Z ");
+      } catch {
+        return false;
+      }
+    };
+
+    for (const mode of [
+      "root-first",
+      "mid-first",
+      "mid-wait",
+      "fault",
+      "cascade-deep",
+      "fault-deep",
+    ] as const) {
+      const dir = mkdtempSync(join(tmpdir(), `agentx-r7-long-${mode}-`));
+      const kernel = createKernel({ dbPath: join(dir, "store.db") });
+      let reportFault!: (err: string) => Promise<void>;
+
+      for (const [id, needs, provides] of [
+        ["src", [], ["svc"]],
+        ["mid", ["svc"], ["middle"]],
+        ["node", ["middle"], ["child"]],
+      ] as const) {
+        kernel.engine.register({
+          manifest: {
+            id,
+            name: id,
+            version: "1.0.0",
+            engineVersion: "^2.0.0",
+            mode: "in-process",
+            provides: [...provides],
+            inject: { required: [...needs], optional: [] },
+            permissions: [],
+          },
+          setup(ctx) {
+            if (id === "src") reportFault = (err) => ctx.reportFault(err);
+            ctx.provide(provides[0], { id });
+          },
+        });
+      }
+
+      kernel.engine.register(
+        createOutOfProcessPlugin(
+          {
+            id: "probe",
+            name: "Probe",
+            version: "2.0.0",
+            engineVersion: "^2.0.0",
+            mode: "out-of-process",
+            process: {
+              command: "python3",
+              args: ["-u", "-c", py],
+              requestTimeoutMs: 500,
+              gracefulKillTimeoutMs: 100,
+            },
+            inject: { required: ["mcp", "child"], optional: [] },
+            provides: [],
+            permissions: ["mcp:register"],
+          },
+          { pluginDir: dir },
+        ),
+      );
+
+      try {
+        expect((await kernel.start()).failed).toEqual([]);
+        const forceNode = () => kernel.engine.stopPlugin("node", { force: true });
+        const root = () =>
+          mode.startsWith("fault")
+            ? reportFault("src fault")
+            : kernel.engine.stopPlugin("src", { cascade: true });
+
+        if (mode.includes("deep")) {
+          await forceNode();
+          await kernel.engine.stopPlugin("mid", { force: true });
+        }
+        const a = mode === "root-first" ? root() : mode.includes("deep") ? undefined : forceNode();
+        if (mode === "mid-wait" || mode === "fault") await a;
+        const b = mode === "root-first" ? forceNode() : root();
+        const settled = await Promise.allSettled([a, b].filter(Boolean));
+        expect(settled.every((r) => r.status === "fulfilled")).toBe(true);
+        await Bun.sleep(50);
+
+        expect(kernel.engine.getSnapshot("probe").state).toBe("stopped");
+        expect(kernel.engine.isAcceptingWork("probe")).toBe(false);
+        const pids = readFileSync(join(dir, "pids"), "utf8")
+          .trim()
+          .split("\n")
+          .filter(Boolean)
+          .map(Number);
+        expect(pids.length).toBe(1);
+        expect(pids.filter((pid) => isNonZombieAlive(pid))).toEqual([]);
+        expect(kernel.mcp.get("echo")).toBeUndefined();
+      } finally {
+        await kernel.engine.stopPlugin("probe", { force: true, cascade: true });
+        await kernel.shutdown();
+        rmSync(dir, { recursive: true, force: true });
+      }
+    }
+  }, 25_000);
 });
