@@ -3995,4 +3995,145 @@ export default {
       rmSync(dir, { recursive: true, force: true });
     }
   }, 30_000);
+
+  test("R8 P2 #1: preserves inherited NPM_CONFIG_REGISTRY for npm and git installs when --registry is omitted", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "agentx-cli-r8-registry-"));
+    const pkgName = "agentx-r8-reg-fixture";
+    const m = {
+      id: "probe",
+      name: "probe",
+      version: "1.0.0",
+      engineVersion: "^2.0.0",
+      mode: "in-process",
+      provides: [] as string[],
+      inject: { required: [] as string[], optional: [] as string[] },
+      permissions: [] as string[],
+    };
+    const tarBase = join(dir, "tar-pkg");
+    const pkgDir = join(tarBase, "package");
+    mkdirSync(pkgDir, { recursive: true });
+    writeFileSync(
+      join(pkgDir, "package.json"),
+      JSON.stringify({ name: pkgName, version: "1.0.0", main: "index.js" }),
+    );
+    writeFileSync(join(pkgDir, "plugin.json"), JSON.stringify(m));
+    writeFileSync(
+      join(pkgDir, "index.js"),
+      `export default { manifest: ${JSON.stringify(m)}, setup() {} };\n`,
+    );
+    const tgzPath = join(dir, "fixture.tgz");
+    await runCmd(["tar", "-czf", tgzPath, "-C", tarBase, "package"]);
+    const raw = readFileSync(tgzPath);
+    const tgzBytes = new Uint8Array(new ArrayBuffer(raw.byteLength));
+    tgzBytes.set(raw);
+
+    const hits: Array<[string, string]> = [];
+    const serverA = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch(req) {
+        const url = new URL(req.url);
+        hits.push(["A", url.pathname]);
+        if (url.pathname.endsWith(".tgz")) {
+          return new Response(tgzBytes, { headers: { "content-type": "application/gzip" } });
+        }
+        return Response.json({
+          name: pkgName,
+          "dist-tags": { latest: "1.0.0" },
+          versions: {
+            "1.0.0": {
+              name: pkgName,
+              version: "1.0.0",
+              main: "index.js",
+              dist: { tarball: `${url.origin}/fixture.tgz` },
+            },
+          },
+        });
+      },
+    });
+    const serverB = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch(req) {
+        hits.push(["B", new URL(req.url).pathname]);
+        return new Response("not found", { status: 404 });
+      },
+    });
+
+    const prevHome = process.env.HOME;
+    const prevReg = process.env.NPM_CONFIG_REGISTRY;
+    try {
+      const regA = serverA.url.toString();
+      const regB = serverB.url.toString();
+      const fakeHome = join(dir, "home");
+      mkdirSync(fakeHome, { recursive: true });
+      writeFileSync(join(fakeHome, ".npmrc"), `registry=${regB}\n`);
+
+      process.env.HOME = fakeHome;
+      process.env.NPM_CONFIG_REGISTRY = regA;
+
+      // 1. npm install using inherited NPM_CONFIG_REGISTRY (no --registry flag)
+      hits.length = 0;
+      const npmDataDir = join(dir, "npm-data");
+      const npmRes = await execCli([
+        "plugin",
+        "install",
+        `npm:${pkgName}@1.0.0`,
+        "--data-dir",
+        npmDataDir,
+      ]);
+      expect(npmRes.code).toBe(0);
+      expect(hits.some(([k]) => k === "A")).toBe(true);
+      expect(hits.some(([k]) => k === "B")).toBe(false);
+
+      // 2. git install with production dependency using inherited NPM_CONFIG_REGISTRY
+      const repoDir = join(dir, "repo");
+      mkdirSync(repoDir, { recursive: true });
+      writeFileSync(
+        join(repoDir, "package.json"),
+        JSON.stringify({ name: "probe", version: "1.0.0", dependencies: { [pkgName]: "1.0.0" } }),
+      );
+      writeFileSync(join(repoDir, "plugin.json"), JSON.stringify(m));
+      writeFileSync(
+        join(repoDir, "index.js"),
+        `export default { manifest: ${JSON.stringify(m)}, setup() {} };\n`,
+      );
+      await runCmd(["git", "init"], repoDir);
+      await runCmd(["git", "add", "."], repoDir);
+      await runCmd(
+        [
+          "git",
+          "-c",
+          "user.name=Fixture",
+          "-c",
+          "user.email=fixture@example.invalid",
+          "commit",
+          "-m",
+          "init",
+        ],
+        repoDir,
+      );
+
+      hits.length = 0;
+      const gitDataDir = join(dir, "git-data");
+      const gitRes = await execCli([
+        "plugin",
+        "install",
+        `git+${pathToFileURL(repoDir).href}`,
+        "--data-dir",
+        gitDataDir,
+      ]);
+      expect(gitRes.code).toBe(0);
+      expect(hits.some(([k]) => k === "A")).toBe(true);
+      expect(hits.some(([k]) => k === "B")).toBe(false);
+    } finally {
+      if (prevHome === undefined) delete process.env.HOME;
+      else process.env.HOME = prevHome;
+      if (prevReg === undefined) delete process.env.NPM_CONFIG_REGISTRY;
+      else process.env.NPM_CONFIG_REGISTRY = prevReg;
+      serverA.stop(true);
+      serverB.stop(true);
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 30_000);
 });

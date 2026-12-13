@@ -349,11 +349,12 @@ export async function stageFromLocal(localPath: string, stageDir: string): Promi
 }
 
 function cloneProcessEnv(extra: Record<string, string | undefined> = {}): Record<string, string> {
-  return Object.fromEntries(
-    Object.entries({ ...process.env, ...extra }).filter(
-      (entry): entry is [string, string] => entry[1] !== undefined,
-    ),
-  );
+  const isDefined = (entry: [string, string | undefined]): entry is [string, string] =>
+    entry[1] !== undefined;
+  return Object.fromEntries([
+    ...Object.entries(process.env).filter(isDefined),
+    ...Object.entries(extra).filter(isDefined),
+  ]);
 }
 
 export async function stageFromGit(
