@@ -6,10 +6,13 @@ import {
   assertRequiredServicesAvailable,
   buildPluginSnapshot,
   cascadeFaultDependents,
+  cascadeStopDependents,
   DEFAULT_STATE_EVENT_TIMEOUT_MS,
   defaultLogger,
   findActiveDependents,
+  isStopStronger,
   type RegisteredPlugin,
+  resetStopState,
   resolveDeadlineAt,
   resolveShutdownOrder,
 } from "./engine-helpers.ts";
@@ -78,6 +81,7 @@ export class PluginEngine {
       permissions: new Set(manifest.permissions),
       opQueue: Promise.resolve(),
       stopAccepted: false,
+      stopCascading: false,
       stopRequestedDuringStart: false,
     });
   }
@@ -116,9 +120,21 @@ export class PluginEngine {
   stopPlugin(pluginId: string, options: StopPluginOptions = {}): Promise<void> {
     const record = this.requirePlugin(pluginId);
     const deadlineAt = resolveDeadlineAt(options);
+    const stopOptions = deadlineAt !== undefined ? { ...options, deadlineAt } : options;
 
     if (record.activeStop) {
       applyOrQueueStopDeadline(record, deadlineAt);
+      if (isStopStronger(options, record.activeStopOptions)) {
+        const prevStop = record.activeStop;
+        return prevStop.then(
+          () => {
+            const st = record.scope.getState();
+            if (st === "stopped" || st === "registered") return;
+            return this.stopPlugin(pluginId, stopOptions);
+          },
+          () => this.stopPlugin(pluginId, stopOptions),
+        );
+      }
       return record.activeStop;
     }
 
@@ -135,17 +151,20 @@ export class PluginEngine {
       void record.scope.quiesce({ timeoutMs: options.quiesceTimeoutMs, deadlineAt });
     }
 
-    const stopOptions = deadlineAt !== undefined ? { ...options, deadlineAt } : options;
     const stopPromise = this.enqueueOp(record, () =>
       this.doStopPlugin(record, stopOptions),
     ).finally(() => {
       if (record.activeStop === stopPromise) {
         record.activeStop = undefined;
-        record.stopAccepted = false;
-        record.pendingStopDeadlineAt = undefined;
+        record.activeStopOptions = undefined;
+        resetStopState(record);
       }
     });
     record.activeStop = stopPromise;
+    record.activeStopOptions = {
+      cascade: Boolean(options.cascade),
+      force: Boolean(options.force),
+    };
     return stopPromise;
   }
 
@@ -236,8 +255,7 @@ export class PluginEngine {
     const scope = new PluginScope(pluginId, this.logger);
     record.scope = scope;
     record.stopRequestedDuringStart = false;
-    record.stopAccepted = false;
-    record.pendingStopDeadlineAt = undefined;
+    resetStopState(record);
 
     try {
       assertRequiredServicesAvailable(record, this.plugins, this.services);
@@ -338,21 +356,17 @@ export class PluginEngine {
       );
     }
 
-    // Stop request passed dependency checks: mark unavailable and apply coalesced deadlines before cascading.
-    const deadlineAt = acceptStopAndTighten(record, resolveDeadlineAt(options));
+    const requestedDeadlineAt = resolveDeadlineAt(options);
     if (activeDependents.length > 0) {
       if (options.cascade) {
-        try {
-          for (const depId of activeDependents) {
-            await this.stopPlugin(depId, {
-              ...options,
-              deadlineAt: record.scope.shutdownDeadline.current ?? deadlineAt,
-            });
-          }
-        } catch (err) {
-          record.stopAccepted = false;
-          throw err;
-        }
+        await cascadeStopDependents(
+          record,
+          activeDependents,
+          options,
+          requestedDeadlineAt,
+          this.plugins,
+          (id, opts) => this.stopPlugin(id, opts),
+        );
       } else {
         this.logger.warn(`Force-stopping plugin "${pluginId}" despite active dependents`, {
           pluginId,
@@ -360,6 +374,9 @@ export class PluginEngine {
         });
       }
     }
+
+    // Stop request and dependent cascade succeeded: now commit deadline onto PluginScope.
+    const deadlineAt = acceptStopAndTighten(record, requestedDeadlineAt);
 
     // Three-phase shutdown: Quiesce (reject new work) -> Drain (finish in-flight) -> Dispose (LIFO).
     await this.transitionState(record, "draining");
@@ -381,8 +398,7 @@ export class PluginEngine {
       );
     }
     await this.transitionState(record, "stopped");
-    record.stopAccepted = false;
-    record.pendingStopDeadlineAt = undefined;
+    resetStopState(record);
   }
 
   private requirePlugin(pluginId: string): RegisteredPlugin {

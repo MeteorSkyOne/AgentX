@@ -858,4 +858,181 @@ describe("PluginEngine lifecycle & topology", () => {
     releaseSlow();
     await engine.shutdownAll();
   });
+
+  test("R5 P1 #2 & P2: rejected cascade never pollutes scope deadline and concurrent non-cascade stop never defeats fault/cascade stop", async () => {
+    const { mkdtempSync, writeFileSync, unlinkSync, rmSync } = await import("node:fs");
+    const { join } = await import("node:path");
+    const { tmpdir } = await import("node:os");
+
+    // 1. R5 P2: concurrent non-cascade stopPlugin('mid') cannot defeat src fault cascade or src cascade stop
+    for (const mode of ["normal", "before", "concurrent", "cascade", "prestop"] as const) {
+      const engine = new PluginEngine({ logger: silentLogger });
+      let reportFault!: (err: string) => Promise<void>;
+      let disposed = 0;
+
+      engine.register(
+        makePlugin({ id: "src", provides: ["svc"] }, async (ctx) => {
+          ctx.provide("svc", { v: 1 });
+          reportFault = (err) => ctx.reportFault(err);
+        }),
+      );
+      engine.register(
+        makePlugin(
+          { id: "mid", provides: ["child"], inject: { required: ["svc"], optional: [] } },
+          async (ctx) => {
+            ctx.provide("child", { v: 2 });
+            await ctx.effect(() => () => {
+              disposed++;
+            });
+          },
+        ),
+      );
+      engine.register(
+        makePlugin({ id: "dep", inject: { required: ["child"], optional: [] } }, async () => {}),
+      );
+
+      await engine.startAll();
+      try {
+        if (mode === "before") {
+          await expect(engine.stopPlugin("mid")).rejects.toThrow(/active dependents/);
+        }
+        const primary =
+          mode === "prestop"
+            ? engine.stopPlugin("src", { cascade: true, totalTimeoutMs: 200 })
+            : reportFault("test fault");
+        const secondary =
+          mode === "concurrent" || mode === "prestop"
+            ? engine.stopPlugin("mid").catch((e: Error) => e.message)
+            : mode === "cascade"
+              ? engine.stopPlugin("mid", { cascade: true })
+              : Promise.resolve(undefined);
+
+        await primary;
+        await secondary;
+
+        expect(engine.getSnapshot("src").state).toBe(mode === "prestop" ? "stopped" : "failed");
+        expect(engine.getSnapshot("mid").state).toBe("stopped");
+        expect(engine.getSnapshot("dep").state).toBe("stopped");
+        expect(disposed).toBe(1);
+        expect(engine.isAcceptingWork("mid")).toBe(false);
+      } finally {
+        await engine.shutdownAll();
+      }
+    }
+
+    // 2. R5 P1 #2A: concurrent stopPlugin('src', { cascade: true, totalTimeoutMs: 100 }) + stopPlugin('mid')
+    // followed by 130ms wait and reloadPlugin('src') preserves exclusive resource (peak === 1, no EEXIST)
+    const lockDir = mkdtempSync(join(tmpdir(), "agentx-core-r5-excl-"));
+    try {
+      const engine = new PluginEngine({ logger: silentLogger });
+      let active = 0;
+      let peak = 0;
+      let version = 0;
+      let getDeadline!: () => number | undefined;
+      const resourcePath = join(lockDir, "resource");
+
+      engine.register(
+        makePlugin({ id: "src", provides: ["svc"] }, async (ctx) => {
+          ctx.provide("svc", { v: 1 });
+          getDeadline = () => ctx.getShutdownDeadlineAt?.();
+          await ctx.effect(() => {
+            writeFileSync(resourcePath, "held", { flag: "wx" });
+            version++;
+            active++;
+            peak = Math.max(peak, active);
+            return async () => {
+              await Bun.sleep(80);
+              unlinkSync(resourcePath);
+              active--;
+            };
+          });
+        }),
+      );
+      engine.register(
+        makePlugin(
+          { id: "mid", provides: ["child"], inject: { required: ["svc"], optional: [] } },
+          async (ctx) => {
+            ctx.provide("child", { v: 2 });
+          },
+        ),
+      );
+      engine.register(
+        makePlugin({ id: "dep", inject: { required: ["child"], optional: [] } }, async () => {}),
+      );
+
+      await engine.startAll();
+      try {
+        await Promise.allSettled([
+          engine.stopPlugin("src", { cascade: true, totalTimeoutMs: 100 }),
+          engine.stopPlugin("mid"),
+        ]);
+        await Bun.sleep(130);
+        await engine.reloadPlugin("src", undefined, { cascade: true, totalTimeoutMs: 1_000 });
+        expect(engine.getSnapshot("src").state).toBe("active");
+        expect(version).toBe(2);
+        expect(active).toBe(1);
+        expect(peak).toBe(1);
+        expect(getDeadline()).toBeUndefined();
+      } finally {
+        await engine.shutdownAll();
+      }
+    } finally {
+      rmSync(lockDir, { recursive: true, force: true });
+    }
+
+    // 3. R5 P1 #2B: if a dependent stop throws during cascade, provider scope deadline stays unpolluted
+    {
+      const engine = new PluginEngine({ logger: silentLogger });
+      let active = 0;
+      let peak = 0;
+      let getDeadline!: () => number | undefined;
+
+      engine.register(
+        makePlugin({ id: "src", provides: ["svc"] }, async (ctx) => {
+          ctx.provide("svc", { v: 1 });
+          getDeadline = () => ctx.getShutdownDeadlineAt?.();
+          await ctx.effect(() => {
+            active++;
+            peak = Math.max(peak, active);
+            return async () => {
+              await Bun.sleep(80);
+              active--;
+            };
+          });
+        }),
+      );
+      engine.register(
+        makePlugin({ id: "dep", inject: { required: ["svc"], optional: [] } }, async () => {}),
+      );
+
+      await engine.startAll();
+      try {
+        const origStop = engine.stopPlugin.bind(engine);
+        let failOnce = true;
+        engine.stopPlugin = ((id: string, opts?: Parameters<typeof origStop>[1]) => {
+          if (id === "dep" && failOnce) {
+            failOnce = false;
+            return Promise.reject(new Error("simulated dependent stop failure"));
+          }
+          return origStop(id, opts);
+        }) as typeof engine.stopPlugin;
+
+        await expect(
+          engine.stopPlugin("src", { cascade: true, totalTimeoutMs: 50 }),
+        ).rejects.toThrow(/simulated dependent stop failure/);
+        expect(engine.getSnapshot("src").state).toBe("active");
+        expect(getDeadline()).toBeUndefined();
+
+        await Bun.sleep(80);
+        const t0 = Date.now();
+        await engine.reloadPlugin("src", undefined, { cascade: true, totalTimeoutMs: 1_000 });
+        expect(Date.now() - t0).toBeGreaterThanOrEqual(70);
+        expect(engine.getSnapshot("src").state).toBe("active");
+        expect(active).toBe(1);
+        expect(peak).toBe(1);
+      } finally {
+        await engine.shutdownAll();
+      }
+    }
+  });
 });
