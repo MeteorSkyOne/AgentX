@@ -103,7 +103,16 @@ export function computeOverviewStats(
       totalCostUsd += row.totalCostUsd;
       hasCost = true;
     }
-    if (typeof row.ttftMs === "number" && Number.isFinite(row.ttftMs)) {
+    if (grouped && typeof row.ttftSampleCount === "number") {
+      if (
+        row.ttftSampleCount > 0 &&
+        typeof row.ttftSumMs === "number" &&
+        Number.isFinite(row.ttftSumMs)
+      ) {
+        ttftSum += row.ttftSumMs;
+        ttftCount += row.ttftSampleCount;
+      }
+    } else if (typeof row.ttftMs === "number" && Number.isFinite(row.ttftMs)) {
       ttftSum += row.ttftMs;
       ttftCount += 1;
     }

@@ -8,6 +8,7 @@ import {
 import { createTestHost } from "@agentx/plugin-sdk/testing";
 import { Hono } from "hono";
 import { createMetricsPlugin, type MetricsRoutes } from "../src/server/index.ts";
+import { computeOverviewStats } from "../src/web/format.ts";
 
 function makeFixtureServices() {
   const userAlice: User = {
@@ -716,6 +717,255 @@ describe("@agentx/plugin-metrics (North Star #1 TDD)", () => {
       // Total output tokens still includes both runs (1100), while TPS stays accurate at 50 (not 550!)
       expect(data.metrics[0]?.outputTokens).toBe(1100);
       expect(data.metrics[0]?.tps).toBeCloseTo(50, 5);
+    } finally {
+      await host.close();
+    }
+  });
+
+  test("P1 #3 & P2 #1/#2: computes sample-weighted TTFT, full-scope overview independent of LIMIT, and distinguishes explicit zero cost/tokens from NULL", async () => {
+    const host = createTestHost();
+    const { userAlice, auth, chat } = makeFixtureServices();
+    host.engine.provideHostService("auth", auth);
+    host.engine.provideHostService("chat", chat);
+
+    let clock = 300_000;
+    const now = () => clock;
+
+    const app = new Hono<{ Variables: { user?: User } }>();
+    app.use("/api/plugins/*", async (c, next) => {
+      c.set("user", userAlice);
+      await next();
+    });
+    app.route("/api/plugins", host.routers.createDispatcher());
+
+    host.register(createMetricsPlugin({ now }));
+    await host.start();
+
+    const client = hc<MetricsRoutes>("http://localhost/api/plugins/metrics", {
+      fetch: (input: RequestInfo | URL, init?: RequestInit) =>
+        Promise.resolve(app.fetch(new Request(input, init))),
+    });
+
+    try {
+      const emitCompleted = async (params: {
+        runId: string;
+        agentId: string;
+        ttftMs: number;
+        totalTokens: number;
+        totalCostUsd: number;
+        inputTokens?: number;
+        outputTokens?: number;
+        cachedInputTokens?: number;
+      }) => {
+        const start = clock;
+        await host.engine.events.emit("run.started", {
+          orgId: "org_1",
+          conversationType: "channel",
+          conversationId: "ch_text",
+          runId: params.runId,
+          agentId: params.agentId,
+        });
+        clock = start + params.ttftMs;
+        await host.engine.events.emit("run.delta", {
+          orgId: "org_1",
+          conversationType: "channel",
+          conversationId: "ch_text",
+          runId: params.runId,
+          agentId: params.agentId,
+          text: "ok",
+        });
+        clock = start + params.ttftMs + 300;
+        await host.engine.events.emit("message.created", {
+          orgId: "org_1",
+          conversationType: "channel",
+          conversationId: "ch_text",
+          message: {
+            id: `msg_${params.runId}`,
+            orgId: "org_1",
+            conversationType: "channel",
+            conversationId: "ch_text",
+            senderType: "agent",
+            senderId: params.agentId,
+            kind: "text",
+            body: "ok",
+            content: {},
+            metadata: {
+              runId: params.runId,
+              usage: {
+                inputTokens: params.inputTokens ?? 20,
+                outputTokens: params.outputTokens ?? 10,
+                totalTokens: params.totalTokens,
+                totalCostUsd: params.totalCostUsd,
+                ...(params.cachedInputTokens !== undefined
+                  ? { cachedInputTokens: params.cachedInputTokens }
+                  : {}),
+              },
+            },
+            attachments: [],
+            replyToId: `usr_${params.runId}`,
+            createdAt: clock,
+            updatedAt: clock,
+          },
+        });
+        await host.engine.events.emit("run.completed", {
+          orgId: "org_1",
+          conversationType: "channel",
+          conversationId: "ch_text",
+          runId: params.runId,
+          agentId: params.agentId,
+          messageId: `msg_${params.runId}`,
+        });
+        clock += 1000;
+      };
+
+      // Agent A (claude): 1 completed run with TTFT=1000ms + 1 failed run with TTFT=null
+      await emitCompleted({
+        runId: "r_a_1",
+        agentId: "agt_claude",
+        ttftMs: 1000,
+        totalTokens: 30,
+        totalCostUsd: 0,
+        inputTokens: 0,
+        outputTokens: 0,
+        cachedInputTokens: 0,
+      });
+      await host.engine.events.emit("run.started", {
+        orgId: "org_1",
+        conversationType: "channel",
+        conversationId: "ch_text",
+        runId: "r_a_fail",
+        agentId: "agt_claude",
+      });
+      clock += 200;
+      await host.engine.events.emit("run.failed", {
+        orgId: "org_1",
+        conversationType: "channel",
+        conversationId: "ch_text",
+        runId: "r_a_fail",
+        agentId: "agt_claude",
+        error: "failed before first token",
+        persisted: false,
+      });
+      clock += 1000;
+
+      // Agent B (codex): 99 completed runs, each TTFT=10ms, 30 tokens, explicit $0 cost
+      for (let i = 0; i < 99; i++) {
+        await emitCompleted({
+          runId: `r_b_${i}`,
+          agentId: "agt_codex",
+          ttftMs: 10,
+          totalTokens: 30,
+          totalCostUsd: 0,
+        });
+      }
+
+      // Total: 101 runs (100 completed with TTFT samples, 1 failed without TTFT), 3000 tokens, explicit $0.0000 cost
+      const groupedRes = await client.projects[":projectId"].$get({
+        param: { projectId: "prj_1" },
+        query: { group: "agent", limit: "100" },
+      });
+      expect(groupedRes.status).toBe(200);
+      const groupedBody = (await groupedRes.json()) as {
+        metrics: Array<{
+          agentId: string;
+          runCount?: number;
+          ttftMs: number | null;
+          ttftSumMs?: number | null;
+          ttftSampleCount?: number;
+          inputTokens: number | null;
+          outputTokens: number | null;
+          cachedInputTokens: number | null;
+          totalTokens: number | null;
+          totalCostUsd: number | null;
+        }>;
+        overview?: {
+          totalRuns: number;
+          completedRuns: number;
+          failedRuns: number;
+          canceledRuns: number;
+          totalTokens: number | null;
+          totalCostUsd: number | null;
+          ttftSumMs: number | null;
+          ttftSampleCount: number;
+          avgTtftMs: number | null;
+        };
+      };
+
+      const rawRes = await client.projects[":projectId"].$get({
+        param: { projectId: "prj_1" },
+        query: { limit: "100" },
+      });
+      expect(rawRes.status).toBe(200);
+      const rawBody = (await rawRes.json()) as typeof groupedBody;
+
+      // P2 #1: Raw list is paginated to 100 rows, while overview reflects all 101 runs identically in both views
+      expect(rawBody.metrics).toHaveLength(100);
+      expect(groupedBody.overview).toEqual({
+        totalRuns: 101,
+        completedRuns: 100,
+        failedRuns: 1,
+        canceledRuns: 0,
+        totalTokens: 3000,
+        totalCostUsd: 0,
+        ttftSumMs: 1990,
+        ttftSampleCount: 100,
+        avgTtftMs: 20,
+      });
+      expect(rawBody.overview).toEqual(groupedBody.overview);
+
+      // P1 #3: Grouped agent rows expose exact TTFT sample sum & count (ignoring failed run without TTFT)
+      const claudeRow = groupedBody.metrics.find((m) => m.agentId === "agt_claude");
+      const codexRow = groupedBody.metrics.find((m) => m.agentId === "agt_codex");
+      expect(claudeRow?.runCount).toBe(2);
+      expect(claudeRow?.ttftSumMs).toBe(1000);
+      expect(claudeRow?.ttftSampleCount).toBe(1);
+      expect(codexRow?.runCount).toBe(99);
+      expect(codexRow?.ttftSumMs).toBe(990);
+      expect(codexRow?.ttftSampleCount).toBe(99);
+
+      // Client-side computeOverviewStats also uses ttftSumMs / ttftSampleCount -> 20ms (NOT 505ms!)
+      const clientOverview = computeOverviewStats(groupedBody.metrics as never, true);
+      expect(clientOverview.avgTtftMs).toBe(20);
+      expect(clientOverview.totalCostUsd).toBe(0);
+
+      // P2 #2: Explicit zero cost/tokens preserved as 0 (NOT null!)
+      expect(claudeRow?.totalCostUsd).toBe(0);
+      expect(claudeRow?.inputTokens).toBe(0);
+      expect(claudeRow?.outputTokens).toBe(0);
+      expect(claudeRow?.cachedInputTokens).toBe(0);
+      expect(codexRow?.totalCostUsd).toBe(0);
+
+      // Contrast: thread scope with a failed run having ALL NULL usage returns NULL (NOT 0!)
+      await host.engine.events.emit("run.started", {
+        orgId: "org_1",
+        conversationType: "thread",
+        conversationId: "thr_1",
+        runId: "r_null_usage",
+        agentId: "agt_claude",
+      });
+      clock += 50;
+      await host.engine.events.emit("run.failed", {
+        orgId: "org_1",
+        conversationType: "thread",
+        conversationId: "thr_1",
+        runId: "r_null_usage",
+        agentId: "agt_claude",
+        error: "no usage",
+        persisted: false,
+      });
+      const nullScopeRes = await client.conversations[":type"][":id"].$get({
+        param: { type: "thread", id: "thr_1" },
+        query: { group: "agent" },
+      });
+      expect(nullScopeRes.status).toBe(200);
+      const nullScopeBody = (await nullScopeRes.json()) as typeof groupedBody;
+      expect(nullScopeBody.metrics[0]?.totalCostUsd).toBeNull();
+      expect(nullScopeBody.metrics[0]?.inputTokens).toBeNull();
+      expect(nullScopeBody.metrics[0]?.totalTokens).toBeNull();
+      expect(nullScopeBody.overview?.totalCostUsd).toBeNull();
+      expect(nullScopeBody.overview?.totalTokens).toBeNull();
+      expect(nullScopeBody.overview?.avgTtftMs).toBeNull();
+      expect(nullScopeBody.overview?.ttftSampleCount).toBe(0);
     } finally {
       await host.close();
     }

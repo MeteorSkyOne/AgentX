@@ -161,6 +161,7 @@ export function createMetricsRouter(
       const filter = parseFilter(c.req.valid("query"));
       return c.json({
         metrics: store.listByProject(project.orgId, project.id, filter),
+        overview: store.overviewByProject(project.orgId, project.id, filter.provider),
       });
     })
     .get("/channels/:channelId", queryValidator, (c) => {
@@ -168,6 +169,7 @@ export function createMetricsRouter(
       const filter = parseFilter(c.req.valid("query"));
       return c.json({
         metrics: store.listByChannel(channel.orgId, channel.id, filter),
+        overview: store.overviewByChannel(channel.orgId, channel.id, filter.provider),
       });
     })
     .get("/conversations/:type/:id", queryValidator, (c) => {
@@ -175,6 +177,7 @@ export function createMetricsRouter(
       const filter = parseFilter(c.req.valid("query"));
       return c.json({
         metrics: store.listByConversation(conv.orgId, conv.type, conv.id, filter),
+        overview: store.overviewByConversation(conv.orgId, conv.type, conv.id, filter.provider),
       });
     });
 }

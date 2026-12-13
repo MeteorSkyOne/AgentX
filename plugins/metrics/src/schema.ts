@@ -52,11 +52,27 @@ export const AgentRunMetricSchema = z.object({
   completedRuns: z.number().int().nonnegative().optional(),
   failedRuns: z.number().int().nonnegative().optional(),
   canceledRuns: z.number().int().nonnegative().optional(),
+  ttftSumMs: z.number().int().nullable().optional(),
+  ttftSampleCount: z.number().int().nonnegative().optional(),
 });
 export type AgentRunMetric = z.infer<typeof AgentRunMetricSchema>;
 
+export const MetricsOverviewSchema = z.object({
+  totalRuns: z.number().int().nonnegative(),
+  completedRuns: z.number().int().nonnegative(),
+  failedRuns: z.number().int().nonnegative(),
+  canceledRuns: z.number().int().nonnegative(),
+  totalTokens: z.number().int().nullable(),
+  totalCostUsd: z.number().nullable(),
+  ttftSumMs: z.number().int().nullable(),
+  ttftSampleCount: z.number().int().nonnegative(),
+  avgTtftMs: z.number().int().nullable(),
+});
+export type MetricsOverview = z.infer<typeof MetricsOverviewSchema>;
+
 export const MetricsListResponseSchema = z.object({
   metrics: z.array(AgentRunMetricSchema),
+  overview: MetricsOverviewSchema,
 });
 export type MetricsListResponse = z.infer<typeof MetricsListResponseSchema>;
 

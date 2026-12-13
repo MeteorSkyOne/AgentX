@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
   AgentRunMetric,
   MetricsGroup,
+  MetricsOverview,
   MetricsProjectScopesResponse,
   MetricsScopeKind,
 } from "../schema.ts";
@@ -27,6 +28,7 @@ const BUILTIN_PROVIDERS = ["claude", "codex", "pi", "agy", "fake"] as const;
 interface OwnedMetricsState {
   ownerKey: string;
   rows: AgentRunMetric[];
+  overview: MetricsOverview | null;
 }
 
 export function MetricsView({ token, projectId }: MetricsViewProps) {
@@ -38,7 +40,11 @@ export function MetricsView({ token, projectId }: MetricsViewProps) {
   const [selectedChannelId, setSelectedChannelId] = useState("");
   const [selectedThreadId, setSelectedThreadId] = useState("");
   const [scopes, setScopes] = useState<MetricsProjectScopesResponse | null>(null);
-  const [ownedRows, setOwnedRows] = useState<OwnedMetricsState>({ ownerKey: "", rows: [] });
+  const [ownedRows, setOwnedRows] = useState<OwnedMetricsState>({
+    ownerKey: "",
+    rows: [],
+    overview: null,
+  });
   const [loading, setLoading] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [refreshTick, setRefreshTick] = useState(0);
@@ -53,7 +59,7 @@ export function MetricsView({ token, projectId }: MetricsViewProps) {
     setScope("project");
     setSelectedChannelId("");
     setSelectedThreadId("");
-    setOwnedRows({ ownerKey: "", rows: [] });
+    setOwnedRows({ ownerKey: "", rows: [], overview: null });
     setErrorMessage(null);
 
     if (!projectId || !token) return;
@@ -81,18 +87,18 @@ export function MetricsView({ token, projectId }: MetricsViewProps) {
   const loadMetrics = useCallback(async () => {
     const seq = ++metricsSeqRef.current;
     if (!projectId || !token) {
-      setOwnedRows({ ownerKey: "", rows: [] });
+      setOwnedRows({ ownerKey: "", rows: [], overview: null });
       setLoading(false);
       return;
     }
 
     if (scope === "channel" && !selectedChannelId) {
-      setOwnedRows({ ownerKey, rows: [] });
+      setOwnedRows({ ownerKey, rows: [], overview: null });
       setLoading(false);
       return;
     }
     if (scope === "conversation" && !selectedThreadId) {
-      setOwnedRows({ ownerKey, rows: [] });
+      setOwnedRows({ ownerKey, rows: [], overview: null });
       setLoading(false);
       return;
     }
@@ -128,9 +134,12 @@ export function MetricsView({ token, projectId }: MetricsViewProps) {
         setLoading(false);
         return;
       }
-      const data = (await res.json()) as { metrics: AgentRunMetric[] };
+      const data = (await res.json()) as {
+        metrics: AgentRunMetric[];
+        overview?: MetricsOverview;
+      };
       if (metricsSeqRef.current !== seq) return;
-      setOwnedRows({ ownerKey, rows: data.metrics });
+      setOwnedRows({ ownerKey, rows: data.metrics, overview: data.overview ?? null });
       setLoading(false);
     } catch (err) {
       if (metricsSeqRef.current !== seq) return;
@@ -154,9 +163,14 @@ export function MetricsView({ token, projectId }: MetricsViewProps) {
     void loadMetrics();
   }, [loadMetrics, refreshTick]);
 
-  const rows = ownedRows.ownerKey === ownerKey ? ownedRows.rows : [];
+  const isOwned = ownedRows.ownerKey === ownerKey;
+  const rows = isOwned ? ownedRows.rows : [];
   const grouped = group === "agent";
-  const overview = useMemo(() => computeOverviewStats(rows, grouped), [rows, grouped]);
+  const serverOverview = isOwned ? ownedRows.overview : null;
+  const overview = useMemo(
+    () => serverOverview ?? computeOverviewStats(rows, grouped),
+    [serverOverview, rows, grouped],
+  );
 
   const providerOptions = useMemo(() => {
     const set = new Set<string>(BUILTIN_PROVIDERS);
@@ -322,10 +336,26 @@ export function MetricsView({ token, projectId }: MetricsViewProps) {
           gap: 10,
         }}
       >
-        <StatCard label="Total Runs" value={formatInteger(overview.totalRuns)} />
-        <StatCard label="Total Tokens" value={formatInteger(overview.totalTokens)} />
-        <StatCard label="Avg TTFT" value={formatMilliseconds(overview.avgTtftMs)} />
-        <StatCard label="Total Cost" value={formatCost(overview.totalCostUsd)} />
+        <StatCard
+          label="Total Runs"
+          value={formatInteger(overview.totalRuns)}
+          testId="metrics-stat-total-runs"
+        />
+        <StatCard
+          label="Total Tokens"
+          value={formatInteger(overview.totalTokens)}
+          testId="metrics-stat-total-tokens"
+        />
+        <StatCard
+          label="Avg TTFT"
+          value={formatMilliseconds(overview.avgTtftMs)}
+          testId="metrics-stat-avg-ttft"
+        />
+        <StatCard
+          label="Total Cost"
+          value={formatCost(overview.totalCostUsd)}
+          testId="metrics-stat-total-cost"
+        />
       </div>
 
       {errorMessage ? (
@@ -359,9 +389,10 @@ export function MetricsView({ token, projectId }: MetricsViewProps) {
   );
 }
 
-function StatCard({ label, value }: { label: string; value: string }) {
+function StatCard({ label, value, testId }: { label: string; value: string; testId?: string }) {
   return (
     <div
+      data-testid={testId}
       style={{
         padding: 12,
         borderRadius: 8,

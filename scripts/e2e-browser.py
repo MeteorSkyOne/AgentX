@@ -1570,8 +1570,10 @@ def main() -> None:
             metrics_text = page.get_by_test_id("metrics-view").inner_text()
             assert "Fake" in metrics_text, f"Expected Fake provider in metrics view, got: {metrics_text}"
             assert "Completed" in metrics_text, f"Expected grouped Completed column header, got: {metrics_text}"
+            grouped_runs_kpi = page.get_by_test_id("metrics-stat-total-runs").inner_text()
+            grouped_ttft_kpi = page.get_by_test_id("metrics-stat-avg-ttft").inner_text()
 
-            # Switch to All Runs and verify individual completed runs appear
+            # Switch to All Runs and verify individual completed runs appear AND KPI totals/TTFT stay identical
             page.get_by_role("button", name="All Runs", exact=True).click()
             page.wait_for_function(
                 """
@@ -1583,6 +1585,12 @@ def main() -> None:
                 }
                 """,
                 timeout=5000,
+            )
+            assert page.get_by_test_id("metrics-stat-total-runs").inner_text() == grouped_runs_kpi, (
+                "Total Runs KPI drifted between By Agent and All Runs!"
+            )
+            assert page.get_by_test_id("metrics-stat-avg-ttft").inner_text() == grouped_ttft_kpi, (
+                "Avg TTFT KPI drifted between By Agent and All Runs!"
             )
 
             # Switch to Channel scope: #alice-secret has no agent runs, while #dual-agents has recorded runs
