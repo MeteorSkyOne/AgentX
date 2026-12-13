@@ -215,7 +215,14 @@ export class OrchestratorService {
   }
 
   respondToInputRequest(type: ConversationType, id: string, questionId: string, answer: string) {
-    return submitInputRequestAnswer(this.pendingQuestions, type, id, questionId, answer);
+    return submitInputRequestAnswer(
+      this.engine,
+      this.pendingQuestions,
+      type,
+      id,
+      questionId,
+      answer,
+    );
   }
 
   async cancelRun(type: ConversationType, id: string, agentId?: string): Promise<number> {

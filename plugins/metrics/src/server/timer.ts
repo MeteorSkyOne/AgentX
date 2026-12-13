@@ -30,7 +30,8 @@ export class TurnTimer {
   private accumulatedMs = 0;
   private readonly openTools = new Set<string>();
   private anonTools = 0;
-  private waitingInput = false;
+  private readonly openInputs = new Set<string>();
+  private anonInputs = 0;
   private finished = false;
 
   constructor(startedAt: number) {
@@ -66,6 +67,26 @@ export class TurnTimer {
       this.firstTokenAtMs = now;
     }
     this.ensureActiveStepForOutput(now);
+    if (this.stepFirstOutputAt === null) {
+      this.stepFirstOutputAt = now;
+    }
+  }
+
+  /**
+   * Records a plan/progress update without clearing active tool or input waits.
+   * Standalone plan updates while unpaused still establish TTFT and mark step output.
+   */
+  observePlanAt(now: number): void {
+    if (this.finished) return;
+    if (this.firstTokenAtMs === null) {
+      this.firstTokenAtMs = now;
+    }
+    if (this.isPaused()) {
+      return;
+    }
+    if (this.stepStartedAt === null) {
+      this.stepStartedAt = now;
+    }
     if (this.stepFirstOutputAt === null) {
       this.stepFirstOutputAt = now;
     }
@@ -116,7 +137,7 @@ export class TurnTimer {
     }
   }
 
-  inputWaitStartedAt(now: number): void {
+  inputWaitStartedAt(now: number, questionId = ""): void {
     if (this.finished) return;
     if (this.firstTokenAtMs === null) {
       this.firstTokenAtMs = now;
@@ -127,12 +148,24 @@ export class TurnTimer {
       }
       this.closeStep(now);
     }
-    this.waitingInput = true;
+    const id = questionId.trim();
+    if (id !== "") {
+      this.openInputs.add(id);
+    } else {
+      this.anonInputs += 1;
+    }
   }
 
-  inputWaitCompletedAt(now: number): void {
+  inputWaitCompletedAt(now: number, questionId = ""): void {
     if (this.finished) return;
-    this.waitingInput = false;
+    const id = questionId.trim();
+    if (id !== "") {
+      this.openInputs.delete(id);
+    } else if (this.anonInputs > 0) {
+      this.anonInputs -= 1;
+    } else if (this.openInputs.size > 0) {
+      this.openInputs.clear();
+    }
     if (!this.isPaused() && this.stepStartedAt === null) {
       this.stepStartedAt = now;
     }
@@ -143,7 +176,7 @@ export class TurnTimer {
     const process = obs.process ?? [];
     const subagentOnly = isSubagentOnlyProcess(process);
     if (obs.hasPlan) {
-      this.observeOutputAt(now);
+      this.observePlanAt(now);
     }
     if (!subagentOnly && !obs.clearText && (obs.thinking ?? "").trim() !== "") {
       this.observeOutputAt(now);
@@ -195,14 +228,20 @@ export class TurnTimer {
   }
 
   private isPaused(): boolean {
-    return this.openTools.size > 0 || this.anonTools > 0 || this.waitingInput;
+    return (
+      this.openTools.size > 0 ||
+      this.anonTools > 0 ||
+      this.openInputs.size > 0 ||
+      this.anonInputs > 0
+    );
   }
 
   private ensureActiveStepForOutput(now: number): void {
     if (this.isPaused()) {
       this.openTools.clear();
       this.anonTools = 0;
-      this.waitingInput = false;
+      this.openInputs.clear();
+      this.anonInputs = 0;
     }
     if (this.stepStartedAt === null) {
       this.stepStartedAt = now;

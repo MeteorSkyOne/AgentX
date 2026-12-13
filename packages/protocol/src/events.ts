@@ -70,6 +70,12 @@ export const KernelEventMapSchema = {
     team: TeamMetadataSchema.optional(),
   }),
   "run.input_request": InputRequestPayloadSchema,
+  "run.input_resolved": z.object({
+    runId: NonEmptyIdSchema,
+    agentId: NonEmptyIdSchema,
+    questionId: NonEmptyIdSchema,
+    team: TeamMetadataSchema.optional(),
+  }),
   "queue.added": z.object({
     queueId: NonEmptyIdSchema,
     messageId: NonEmptyIdSchema,

@@ -137,4 +137,59 @@ describe("@agentx/plugin-metrics TurnTimer multi-step generation timing (P1 #2 T
       }),
     ).toBeCloseTo(1.2, 6);
   });
+
+  test("R2 P1 #1: inputWaitCompletedAt resumes for short bursts, reply-only turns, and preserves open tools", () => {
+    // 1. Short stream (<250ms) after user answer counts full post-answer prefill + stream
+    const shortAfterAnswer = new TurnTimer(1000);
+    shortAfterAnswer.observeDelta({ text: "step1" }, 1050);
+    shortAfterAnswer.inputWaitStartedAt(1330, "q1"); // 280ms streamed
+    // 450ms user wait (1330..1780)
+    shortAfterAnswer.inputWaitCompletedAt(1780, "q1");
+    // 700ms post-answer prefill (1780..2480) + 50ms short stream (2480..2530) => 750ms stepTotal
+    shortAfterAnswer.observeDelta({ text: "ok" }, 2480);
+    expect(shortAfterAnswer.finishAt(2530)).toBe(280 + 750);
+
+    // 2. Final reply only (0 text deltas after answer)
+    const replyOnly = new TurnTimer(1000);
+    replyOnly.observeDelta({ text: "step1" }, 1050);
+    replyOnly.inputWaitStartedAt(1350, "q2"); // 300ms streamed
+    replyOnly.inputWaitCompletedAt(2000, "q2"); // 650ms user wait excluded
+    expect(replyOnly.observeCompleted("Final answer without deltas", false, 2600)).toBe(300 + 600);
+
+    // 3. Input resolved while main-agent tool is still running preserves tool pause
+    const toolPermission = new TurnTimer(1000);
+    toolPermission.observeDelta({ text: "running tool" }, 1100);
+    toolPermission.toolStartedAt("t1", 1600); // 500ms step 1
+    toolPermission.inputWaitStartedAt(1650, "q_perm");
+    toolPermission.inputWaitCompletedAt(2150, "q_perm"); // t1 still open!
+    toolPermission.toolCompletedAt("t1", 3150); // 1000ms tool exec after approval excluded
+    toolPermission.observeDelta({ text: "done" }, 3250);
+    expect(toolPermission.finishAt(3750)).toBe(500 + 500);
+  });
+
+  test("R2 P1 #2: observePlanAt preserves standalone plan TTFT without clearing open tools or input waits", () => {
+    // 1. Standalone plan while unpaused sets TTFT and step output
+    const standalone = new TurnTimer(1000);
+    standalone.observePlanAt(1200);
+    expect(standalone.firstTokenAt).toBe(1200);
+    expect(standalone.finishAt(1500)).toBe(500);
+
+    // 2. Plan emitted right after tool_call (like Pi update_plan split across run.delta + run.progress)
+    const withTool = new TurnTimer(1000);
+    withTool.observeDelta({ text: "step1" }, 1100);
+    withTool.toolStartedAt("plan_call", 1600); // 500ms step 1
+    withTool.observePlanAt(1600); // MUST NOT clear openTools!
+    withTool.toolCompletedAt("plan_call", 10600); // 9000ms tool duration excluded
+    withTool.observeDelta({ text: "step2" }, 10700);
+    expect(withTool.finishAt(11200)).toBe(1000);
+
+    // 3. Plan emitted while waiting for user input MUST NOT clear openInputs
+    const withInput = new TurnTimer(1000);
+    withInput.observeDelta({ text: "asking" }, 1100);
+    withInput.inputWaitStartedAt(1600, "q1"); // 500ms step 1
+    withInput.observePlanAt(2000); // MUST NOT unpause!
+    withInput.inputWaitCompletedAt(6000, "q1");
+    withInput.observeDelta({ text: "final" }, 6100);
+    expect(withInput.finishAt(6600)).toBe(1000);
+  });
 });

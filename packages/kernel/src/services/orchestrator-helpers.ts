@@ -330,6 +330,7 @@ export async function dispatchSlashCommand(deps: {
 }
 
 export async function submitInputRequestAnswer(
+  engine: PluginEngine,
   pendingQuestions: Map<string, PendingQuestion>,
   conversationType: ConversationType,
   conversationId: string,
@@ -356,6 +357,16 @@ export async function submitInputRequestAnswer(
     pending.submitting = false;
     throw err;
   }
+  const { orgId, runId, agentId, team } = pending;
+  await engine.events.emit("run.input_resolved", {
+    orgId,
+    conversationType,
+    conversationId,
+    runId,
+    agentId,
+    questionId,
+    ...(team ? { team } : {}),
+  });
 }
 
 export async function runTrackedAgentExecution(params: {
@@ -377,20 +388,8 @@ export async function runTrackedAgentExecution(params: {
   body: string;
   error?: string;
 }> {
-  const {
-    engine,
-    chat,
-    runtimes,
-    activeRuns,
-    pendingQuestions,
-    isDbClosed,
-    onSteerReady,
-    key,
-    message,
-    member,
-    options,
-    externalAbortSignal,
-  } = params;
+  const { activeRuns, pendingQuestions, key, message, member, options, externalAbortSignal } =
+    params;
   const activeRun = createActiveRun(message, member, options?.team);
   const { runId } = activeRun;
   activeRuns.set(key, activeRun);
@@ -410,7 +409,14 @@ export async function runTrackedAgentExecution(params: {
 
   try {
     await runAgentTurn(
-      { engine, chat, runtimes, pendingQuestions, isDbClosed, onSteerReady },
+      {
+        engine: params.engine,
+        chat: params.chat,
+        runtimes: params.runtimes,
+        pendingQuestions,
+        isDbClosed: params.isDbClosed,
+        onSteerReady: params.onSteerReady,
+      },
       key,
       message,
       member,

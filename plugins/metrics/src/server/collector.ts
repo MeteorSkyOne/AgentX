@@ -70,6 +70,9 @@ export class MetricsCollector {
     ctx.events.on("run.input_request", (payload) => {
       this.onRunInputRequest(payload);
     });
+    ctx.events.on("run.input_resolved", (payload) => {
+      this.onRunInputResolved(payload);
+    });
     ctx.events.on("message.created", (payload) => {
       this.onMessageCreated(payload);
     });
@@ -138,7 +141,7 @@ export class MetricsCollector {
     if (rec?.plan !== undefined && rec.plan !== null) {
       const ts = this.now();
       tracker.lastEventAt = Math.max(tracker.lastEventAt, ts);
-      tracker.timer.observeOutputAt(ts);
+      tracker.timer.observePlanAt(ts);
     }
   }
 
@@ -151,7 +154,19 @@ export class MetricsCollector {
     if (!tracker) return;
     const ts = this.now();
     tracker.lastEventAt = Math.max(tracker.lastEventAt, ts);
-    tracker.timer.inputWaitStartedAt(ts);
+    tracker.timer.inputWaitStartedAt(ts, readString(rec, "questionId"));
+  }
+
+  private onRunInputResolved(payload: unknown): void {
+    if (this.stopped) return;
+    const rec = asRecord(payload);
+    const runId = readString(rec, "runId");
+    if (!runId) return;
+    const tracker = this.activeTrackers.get(runId);
+    if (!tracker) return;
+    const ts = this.now();
+    tracker.lastEventAt = Math.max(tracker.lastEventAt, ts);
+    tracker.timer.inputWaitCompletedAt(ts, readString(rec, "questionId"));
   }
 
   private onMessageCreated(payload: unknown): void {
