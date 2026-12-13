@@ -639,4 +639,110 @@ describe("@agentx/plugin-diagrams pure editor state machine (R1-R5 invariants)",
     // Off-page diagram entering active filter (d2 -> mermaid while not in page 1)
     expect(didFilterMembershipChange([m1, m2], "d2", offPageToMermaid, "mermaid")).toBe(true);
   });
+
+  test("R8 P1 (newer / before-ack): edits made after op1 settles never revert to stale Intermediate draft on B->A or Refresh", () => {
+    for (const editTiming of ["before-ack", "after-ack"] as const) {
+      const entryA = createEmptyDiagramEntry();
+      const entryB = createEmptyDiagramEntry();
+      const recA1 = makeRecord({ id: "dgm_a", version: 1, source: "graph TD\nA --> B" });
+      const recA2 = makeRecord({ id: "dgm_a", version: 2, source: "graph TD\nSAVE --> THIS" });
+      const recB1 = makeRecord({ id: "dgm_b", title: "Diagram B", version: 1 });
+
+      let editor = selectDiagramInEditor(entryA, recA1);
+      editor = editEditorDraft(editor, { source: "graph TD\nSAVE --> THIS" }, entryA);
+      const op1 = submitEditorSave(entryA, editor, nextDiagramSaveOpId(), editor.draft);
+      editor = op1.nextEditor;
+
+      // Edit to Intermediate --> Draft while op1 is pending
+      editor = editEditorDraft(editor, { source: "graph TD\nIntermediate --> Draft" }, entryA);
+
+      if (editTiming === "before-ack") {
+        editor = editEditorDraft(editor, { source: "graph TD\nLatest --> Draft" }, entryA);
+      }
+
+      editor = requireEditor(
+        settleSaveSuccess(
+          entryA,
+          editor,
+          op1.op.opId,
+          op1.op.chainId,
+          1,
+          recA2,
+          op1.op.draftRevision,
+        ).nextEditor,
+      );
+
+      if (editTiming === "after-ack") {
+        editor = editEditorDraft(editor, { source: "graph TD\nLatest --> Draft" }, entryA);
+      }
+
+      const latestRev = editor.draftRevision;
+      expect(editor.draft.source).toBe("graph TD\nLatest --> Draft");
+      expect(editor.draftBaseVersion).toBe(2);
+
+      // Switch A -> B -> A and Refresh -> MUST keep Latest --> Draft (never Intermediate!)
+      editor = selectDiagramInEditor(entryB, recB1);
+      editor = selectDiagramInEditor(entryA, recA2);
+      expect(editor.draft.source).toBe("graph TD\nLatest --> Draft");
+      expect(editor.draftRevision).toBeGreaterThanOrEqual(latestRev);
+      expect(editor.draftBaseVersion).toBe(2);
+
+      editor = requireEditor(reconcileServerRecordInEditor(entryA, editor, recA2));
+      expect(editor.draft.source).toBe("graph TD\nLatest --> Draft");
+
+      // Saving Latest --> Draft clears tracked draft cleanly
+      const op2 = submitEditorSave(entryA, editor, nextDiagramSaveOpId(), editor.draft);
+      const recA3 = makeRecord({ id: "dgm_a", version: 3, source: "graph TD\nLatest --> Draft" });
+      editor = requireEditor(
+        settleSaveSuccess(
+          entryA,
+          op2.nextEditor,
+          op2.op.opId,
+          op2.op.chainId,
+          2,
+          recA3,
+          op2.op.draftRevision,
+        ).nextEditor,
+      );
+      expect(entryA.latestDraft).toBeNull();
+      expect(editor.dirty).toBe(false);
+    }
+  });
+
+  test("R8 P1 (undo-rename): reverting Intermediate back to SAVE --> THIS after op1 ack, reselecting A, and renaming preserves SAVE --> THIS", () => {
+    const entryA = createEmptyDiagramEntry();
+    const recA1 = makeRecord({ id: "dgm_a", version: 1, source: "graph TD\nA --> B" });
+    const recA2 = makeRecord({ id: "dgm_a", version: 2, source: "graph TD\nSAVE --> THIS" });
+
+    let editor = selectDiagramInEditor(entryA, recA1);
+    editor = editEditorDraft(editor, { source: "graph TD\nSAVE --> THIS" }, entryA);
+    const op1 = submitEditorSave(entryA, editor, nextDiagramSaveOpId(), editor.draft);
+    editor = op1.nextEditor;
+
+    // Intermediate edit before op1 ack
+    editor = editEditorDraft(editor, { source: "graph TD\nIntermediate --> Draft" }, entryA);
+    editor = requireEditor(
+      settleSaveSuccess(entryA, editor, op1.op.opId, op1.op.chainId, 1, recA2, op1.op.draftRevision)
+        .nextEditor,
+    );
+
+    // User undoes intermediate edit back to SAVE --> THIS after ack
+    editor = editEditorDraft(editor, { source: "graph TD\nSAVE --> THIS" }, entryA);
+    const undoRev = editor.draftRevision;
+
+    // Re-select A directly (and also Refresh) -> MUST keep SAVE --> THIS, never Intermediate!
+    editor = selectDiagramInEditor(entryA, recA2);
+    expect(editor.draft.source).toBe("graph TD\nSAVE --> THIS");
+    expect(editor.draftRevision).toBeGreaterThanOrEqual(undoRev);
+
+    editor = requireEditor(reconcileServerRecordInEditor(entryA, editor, recA2));
+    expect(editor.draft.source).toBe("graph TD\nSAVE --> THIS");
+
+    // Rename only title and submit -> sends SAVE --> THIS with expectedVersion=2
+    editor = editEditorDraft(editor, { title: "Renamed" }, entryA);
+    const op2 = submitEditorSave(entryA, editor, nextDiagramSaveOpId(), editor.draft);
+    expect(op2.op.effectiveExpectedVersion).toBe(2);
+    expect(op2.op.draft.title).toBe("Renamed");
+    expect(op2.op.draft.source).toBe("graph TD\nSAVE --> THIS");
+  });
 });

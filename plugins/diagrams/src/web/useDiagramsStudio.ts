@@ -10,6 +10,7 @@ import {
   mergeDiagramListMonotonic,
   projectSaveFailureToEditor,
   projectSaveSuccessToEditor,
+  reconcileServerRecordInEditor,
   reloadLatestInEditor,
   selectDiagramInEditor,
 } from "./diagram-machine.ts";
@@ -112,6 +113,10 @@ export function useDiagramsStudio(token: string | null, projectId: string | null
         return;
       }
       const entry = getOrCreateDiagramEntry(token, projectId, record.id);
+      if (editorRef.current?.diagramId === record.id) {
+        commitEditor(reconcileServerRecordInEditor(entry, editorRef.current, record));
+        return;
+      }
       commitEditor(selectDiagramInEditor(entry, record));
     },
     [commitEditor, projectId, token],

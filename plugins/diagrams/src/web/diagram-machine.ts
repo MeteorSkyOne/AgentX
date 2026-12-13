@@ -159,6 +159,7 @@ export function editEditorDraft(
   if (entry) {
     const hasFailureInChain = entry.unhandledFailure?.chainId === editor.draftChainId;
     const hasPendingInChain = entry.pendingOps.some((o) => o.chainId === editor.draftChainId);
+    const hasTrackedDraftInChain = entry.latestDraft?.chainId === editor.draftChainId;
     if (hasFailureInChain && entry.unhandledFailure) {
       entry.unhandledFailure = {
         ...entry.unhandledFailure,
@@ -167,7 +168,7 @@ export function editEditorDraft(
         baseVersion: editor.draftBaseVersion,
       };
     }
-    if (hasFailureInChain || hasPendingInChain) {
+    if (hasFailureInChain || hasPendingInChain || hasTrackedDraftInChain) {
       entry.latestDraft = {
         chainId: editor.draftChainId,
         draft: { ...nextDraft },
@@ -267,7 +268,7 @@ export function commitSaveSuccessToEntry(
   if (entry.latestDraft && entry.latestDraft.chainId === chainId) {
     if (opDraftRevision === undefined || entry.latestDraft.draftRevision <= opDraftRevision) {
       entry.latestDraft = null;
-    } else if (entry.latestDraft.baseVersion === sentExpectedVersion) {
+    } else {
       entry.latestDraft = {
         ...entry.latestDraft,
         baseVersion: Math.max(entry.latestDraft.baseVersion, updated.version),
