@@ -14,9 +14,125 @@ export {
   type ClassifiedStdioLine,
   ControlResponseBuffer,
   classifyIncomingStdioLine,
-  extractBufferedCancels,
   type PendingControlResponse,
+  typedRequestKey,
 } from "./stdio-classify.ts";
+
+import { typedRequestKey } from "./stdio-classify.ts";
+
+interface IndexedSlot<T> {
+  value: T;
+  key: string | null;
+  byteLength: number;
+  cancelled: boolean;
+}
+
+/**
+ * Amortized O(1) FIFO queue with O(1) typed request-ID cancellation lookup and exact byte accounting.
+ * Used both for admitted-pending ordinary requests and parse-once deferred input frames so
+ * incoming lines are never re-parsed or linearly scanned on backpressure wakeups.
+ */
+export class IndexedInputQueue<T> {
+  private slots: Array<IndexedSlot<T>> = [];
+  private head = 0;
+  private activeCount = 0;
+  private activeBytes = 0;
+  private readonly byKey = new Map<string, Array<IndexedSlot<T>>>();
+
+  get length(): number {
+    return this.activeCount;
+  }
+
+  get bytes(): number {
+    return this.activeBytes;
+  }
+
+  canAccept(byteLength: number, maxCount: number, maxBytes: number): boolean {
+    return (
+      this.activeCount < maxCount &&
+      (this.activeCount === 0 || this.activeBytes + byteLength <= maxBytes)
+    );
+  }
+
+  isFull(maxCount: number, maxBytes: number): boolean {
+    return this.activeCount >= maxCount || this.activeBytes >= maxBytes;
+  }
+
+  push(value: T, byteLength: number, requestId: string | number | null): void {
+    const key = requestId === null ? null : typedRequestKey(requestId);
+    const slot: IndexedSlot<T> = { value, key, byteLength, cancelled: false };
+    this.slots.push(slot);
+    this.activeCount++;
+    this.activeBytes += byteLength;
+    if (key !== null) {
+      let list = this.byKey.get(key);
+      if (!list) {
+        list = [];
+        this.byKey.set(key, list);
+      }
+      list.push(slot);
+    }
+  }
+
+  peek(): T | undefined {
+    this.skipCancelled();
+    return this.slots[this.head]?.value;
+  }
+
+  shift(): T | undefined {
+    this.skipCancelled();
+    const slot = this.slots[this.head];
+    if (!slot) return undefined;
+    this.head++;
+    this.activeCount = Math.max(0, this.activeCount - 1);
+    this.activeBytes = Math.max(0, this.activeBytes - slot.byteLength);
+    if (slot.key !== null) this.unlinkKey(slot.key, slot);
+    if (this.head >= 64 && this.head * 2 >= this.slots.length) {
+      this.slots = this.slots.slice(this.head);
+      this.head = 0;
+    }
+    return slot.value;
+  }
+
+  cancelById(requestId: string | number): boolean {
+    const key = typedRequestKey(requestId);
+    const list = this.byKey.get(key);
+    if (!list || list.length === 0) return false;
+    const slot = list.shift();
+    if (list.length === 0) this.byKey.delete(key);
+    if (!slot || slot.cancelled) return false;
+    slot.cancelled = true;
+    this.activeCount = Math.max(0, this.activeCount - 1);
+    this.activeBytes = Math.max(0, this.activeBytes - slot.byteLength);
+    return true;
+  }
+
+  clear(): void {
+    this.slots = [];
+    this.head = 0;
+    this.activeCount = 0;
+    this.activeBytes = 0;
+    this.byKey.clear();
+  }
+
+  private skipCancelled(): void {
+    while (this.head < this.slots.length && this.slots[this.head]?.cancelled) {
+      this.head++;
+    }
+    if (this.head >= 64 && this.head * 2 >= this.slots.length) {
+      this.slots = this.slots.slice(this.head);
+      this.head = 0;
+    }
+  }
+
+  private unlinkKey(key: string, target: IndexedSlot<T>): void {
+    const list = this.byKey.get(key);
+    if (!list) return;
+    const idx = list.indexOf(target);
+    if (idx !== -1) list.splice(idx, 1);
+    if (list.length === 0) this.byKey.delete(key);
+  }
+}
 
 /**
  * Waits until `isDone()` becomes true or `signal` aborts, guarded by a progress-resetting

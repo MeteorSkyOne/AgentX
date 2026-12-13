@@ -3091,4 +3091,229 @@ print(json.dumps(results))
       if (existsSync(dir)) rmSync(dir, { recursive: true, force: true });
     }
   }, 30_000);
+
+  test("R9 P1 & P2 #1: real CLI POSIX pipe cancels active tool across 288/289/290 overload pings, terminates safely at 600-ping saturation, and streams 1500 pings in O(n)", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "agentx-mcp-r9-pipe-"));
+    const dataDir = join(dir, "data");
+    const pluginsDir = join(dataDir, "plugins");
+    const pluginDir = join(pluginsDir, "r9-active");
+    const callsLog = join(dir, "active.calls");
+    mkdirSync(pluginDir, { recursive: true });
+
+    writeFileSync(
+      join(pluginDir, "plugin.json"),
+      JSON.stringify({ id: "r9-active", contributes: { mcpTools: ["r9_tool"] } }),
+    );
+    writeFileSync(
+      join(pluginDir, "index.mjs"),
+      `import { appendFileSync } from "node:fs";
+const BIG = "W".repeat(1024 * 1024);
+export default {
+  manifest: {
+    id: "r9-active",
+    name: "R9 Active",
+    version: "1.0.0",
+    engineVersion: "^2.0.0",
+    mode: "in-process",
+    inject: { required: ["mcp"], optional: [] },
+    provides: [],
+    permissions: ["mcp:register"],
+    contributes: { mcpTools: ["r9_tool"] },
+  },
+  async setup(ctx) {
+    await ctx.effect(() => ctx.service("mcp").register({
+      name: "r9_tool",
+      description: "Supports 1MiB backpressure and cancellable wait",
+      pluginId: "r9-active",
+      inputJsonSchema: { type: "object", properties: { wait: { type: "boolean" } } },
+      execute: async (args, callCtx) => {
+        if (!args?.wait) return BIG;
+        appendFileSync(${JSON.stringify(callsLog)}, "start;");
+        await new Promise((resolve) => {
+          const t = setTimeout(resolve, 700);
+          callCtx.signal.addEventListener("abort", () => {
+            clearTimeout(t);
+            appendFileSync(${JSON.stringify(callsLog)}, "aborted;");
+            resolve();
+          }, { once: true });
+        });
+        if (!callCtx.signal.aborted) {
+          appendFileSync(${JSON.stringify(callsLog)}, "commit;");
+        }
+        return "COMMITTED";
+      },
+    }));
+  },
+};
+`,
+    );
+
+    try {
+      const bundledCliEntry = await getBundledCliEntry();
+      const driver = join(dir, "r9-driver.py");
+      writeFileSync(
+        driver,
+        `
+import json, os, select, subprocess, sys, time
+from pathlib import Path
+
+base_cmd = json.loads(sys.argv[1])
+data_dir = sys.argv[2]
+calls_log = Path(sys.argv[3])
+
+def frame(**kwargs):
+    return (json.dumps(dict(jsonrpc="2.0", **kwargs)) + "\\n").encode()
+
+def call(i, wait=False):
+    return frame(id=i, method="tools/call", params=dict(name="r9_tool", arguments=dict(wait=wait)))
+
+def cancel(i):
+    return frame(method="notifications/cancelled", params=dict(requestId=i))
+
+results = {"active": {}, "combined": {}}
+
+# 1. Split & combined write across 288/289/290 overload pings + 600 full-saturation termination
+for mode in ["active", "combined"]:
+    for pings in [288, 289, 290, 600]:
+        calls_log.write_text("")
+        p = subprocess.Popen(
+            [*base_cmd, "--db", ":memory:", "--data-dir", data_dir],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        try:
+            p.stdin.write(call(1))
+            p.stdin.flush()
+            assert select.select([p.stdout], [], [], 4)[0]
+            time.sleep(0.05)
+            p.stdin.write(call(2, True))
+            p.stdin.flush()
+            for _ in range(120):
+                if calls_log.read_text():
+                    break
+                time.sleep(0.005)
+            assert calls_log.read_text() == "start;", calls_log.read_text()
+            p.stdin.write(b"".join(frame(id=i, method="ping") for i in range(500, 506)))
+            p.stdin.flush()
+            time.sleep(0.06)
+            flood = b"".join(frame(id=i, method="ping") for i in range(3, 3 + pings))
+            if mode == "active":
+                try:
+                    p.stdin.write(flood)
+                    p.stdin.flush()
+                except BrokenPipeError:
+                    pass
+                time.sleep(0.08)
+                try:
+                    p.stdin.write(cancel(2))
+                except BrokenPipeError:
+                    pass
+            else:
+                try:
+                    p.stdin.write(flood + cancel(2))
+                except BrokenPipeError:
+                    pass
+            try:
+                p.stdin.close()
+            except BrokenPipeError:
+                pass
+            time.sleep(0.8)
+            before_resume = calls_log.read_text()
+            raw_out = p.stdout.read()
+            err_txt = p.stderr.read().decode("utf-8", "replace")
+            rc = p.wait(timeout=5)
+            msgs = [json.loads(line) for line in raw_out.splitlines() if line.strip()] if rc == 0 else []
+            id2 = [m for m in msgs if m.get("id") == 2]
+            results[mode][str(pings)] = {
+                "beforeResume": before_resume,
+                "id2Code": id2[0].get("error", {}).get("code") if id2 and "error" in id2[0] else None,
+                "rc": rc,
+                "hasOverloadedErr": "overloaded" in err_txt,
+            }
+        finally:
+            if p.poll() is None:
+                p.kill()
+                p.wait()
+
+# 2. 1500-ping O(n) throughput check on real CLI subprocess
+p_perf = subprocess.Popen(
+    [*base_cmd, "--db", ":memory:", "--data-dir", data_dir],
+    stdin=subprocess.PIPE,
+    stdout=subprocess.PIPE,
+    stderr=subprocess.PIPE,
+)
+try:
+    p_perf.stdin.write(frame(id=9999, method="ping"))
+    p_perf.stdin.flush()
+    assert json.loads(p_perf.stdout.readline())["id"] == 9999
+    data = b"".join(frame(id=i, method="ping") for i in range(1500))
+    t0 = time.monotonic()
+    assert os.write(p_perf.stdin.fileno(), data) == len(data)
+    p_perf.stdin.close()
+    msgs = [json.loads(line) for line in p_perf.stdout]
+    rc_perf = p_perf.wait(timeout=5)
+    elapsed_ms = round((time.monotonic() - t0) * 1000)
+    results["perf1500"] = {"frames": len(msgs), "rc": rc_perf, "ms": elapsed_ms}
+finally:
+    if p_perf.poll() is None:
+        p_perf.kill()
+        p_perf.wait()
+
+print(json.dumps(results))
+`,
+      );
+
+      const py = Bun.spawn(
+        [
+          "python3",
+          "-u",
+          driver,
+          JSON.stringify([process.execPath, bundledCliEntry, "mcp"]),
+          dataDir,
+          callsLog,
+        ],
+        { stdout: "pipe", stderr: "pipe" },
+      );
+      const [code, out, err] = await Promise.all([
+        py.exited,
+        new Response(py.stdout).text(),
+        new Response(py.stderr).text(),
+      ]);
+      expect(err).toBe("");
+      expect(code).toBe(0);
+
+      const res = JSON.parse(out) as {
+        active: Record<
+          string,
+          { beforeResume: string; id2Code: number | null; rc: number; hasOverloadedErr: boolean }
+        >;
+        combined: Record<
+          string,
+          { beforeResume: string; id2Code: number | null; rc: number; hasOverloadedErr: boolean }
+        >;
+        perf1500: { frames: number; rc: number; ms: number };
+      };
+
+      for (const mode of ["active", "combined"] as const) {
+        for (const pings of ["288", "289", "290"]) {
+          expect(res[mode][pings]).toEqual({
+            beforeResume: "start;aborted;",
+            id2Code: -32000,
+            rc: 0,
+            hasOverloadedErr: false,
+          });
+        }
+        expect(res[mode]["600"]?.beforeResume).toBe("start;aborted;");
+        expect(res[mode]["600"]?.rc).toBe(1);
+        expect(res[mode]["600"]?.hasOverloadedErr).toBe(true);
+      }
+
+      expect(res.perf1500.frames).toBe(1500);
+      expect(res.perf1500.rc).toBe(0);
+      expect(res.perf1500.ms).toBeLessThan(500);
+    } finally {
+      if (existsSync(dir)) rmSync(dir, { recursive: true, force: true });
+    }
+  }, 30_000);
 });

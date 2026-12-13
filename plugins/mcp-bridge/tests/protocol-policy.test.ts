@@ -1149,7 +1149,13 @@ describe("serveMcpStdio concurrent NDJSON transport", () => {
       const input = new ReadableStream<Uint8Array>({
         start(c) {
           push = (s) => c.enqueue(encoder.encode(s));
-          close = () => c.close();
+          close = () => {
+            try {
+              c.close();
+            } catch {
+              // reader.cancel() already closed controller on overload abort
+            }
+          };
         },
       });
       const out: Array<Record<string, unknown>> = [];
@@ -1219,7 +1225,13 @@ describe("serveMcpStdio concurrent NDJSON transport", () => {
       const input = new ReadableStream<Uint8Array>({
         start(c) {
           push = (s) => c.enqueue(encoder.encode(s));
-          close = () => c.close();
+          close = () => {
+            try {
+              c.close();
+            } catch {
+              // reader.cancel() already closed controller on overload abort
+            }
+          };
         },
       });
       const out: Array<Record<string, unknown>> = [];
@@ -1291,7 +1303,13 @@ describe("serveMcpStdio concurrent NDJSON transport", () => {
         const input = new ReadableStream<Uint8Array>({
           start(c) {
             push = (s) => c.enqueue(encoder.encode(s));
-            close = () => c.close();
+            close = () => {
+              try {
+                c.close();
+              } catch {
+                // reader.cancel() already closed controller on overload abort
+              }
+            };
           },
         });
         const outIds: Array<unknown> = [];
@@ -1344,7 +1362,13 @@ describe("serveMcpStdio concurrent NDJSON transport", () => {
       const input = new ReadableStream<Uint8Array>({
         start(c) {
           push = (s) => c.enqueue(encoder.encode(s));
-          close = () => c.close();
+          close = () => {
+            try {
+              c.close();
+            } catch {
+              // reader.cancel() already closed controller on overload abort
+            }
+          };
         },
       });
       const out: Array<Record<string, unknown>> = [];
@@ -1399,6 +1423,189 @@ describe("serveMcpStdio concurrent NDJSON transport", () => {
           (m) => m.id === 998 && (m.error as { code?: number } | undefined)?.code === -32000,
         ),
       ).toBe(true);
+    }
+  });
+
+  test("R9 P1 & P2 #1/#2: handles split/combined overload-flood cancel, aborts active calls on full saturation, stays O(n) on 1500 pings, and enforces 256KiB control byte budget", async () => {
+    const encoder = new TextEncoder();
+
+    // 1. P1: Async tool lookup cancel across 294/295/296 pings (both combined & split) + 650 full-saturation overload termination
+    for (const split of [false, true]) {
+      for (const pings of [294, 295, 296, 650]) {
+        let starts = 0;
+        const gate = Promise.withResolvers<void>();
+        const writer = Promise.withResolvers<void>();
+        const entered = Promise.withResolvers<void>();
+        const tool: McpToolRegistration = {
+          name: "r9_lookup",
+          pluginId: "test",
+          description: "Must never execute",
+          inputJsonSchema: { type: "object" },
+          execute: async () => {
+            starts++;
+            return "EXECUTED";
+          },
+        };
+        const server = new McpProtocolServer({
+          mcp: createFakeMcpRegistry([]),
+          resolveScopedTools: async () => {
+            entered.resolve();
+            await gate.promise;
+            return [tool];
+          },
+        });
+        let push!: (s: string) => void;
+        let close!: () => void;
+        const input = new ReadableStream<Uint8Array>({
+          start(c) {
+            push = (s) => c.enqueue(encoder.encode(s));
+            close = () => {
+              try {
+                c.close();
+              } catch {
+                // reader.cancel() already closed controller on overload abort
+              }
+            };
+          },
+        });
+        const out: Array<Record<string, unknown>> = [];
+        const serve = serveMcpStdio(server, input, async (line, writeSignal) => {
+          await new Promise<void>((r) => {
+            writer.promise.then(r, r);
+            writeSignal?.addEventListener("abort", () => r(), { once: true });
+          });
+          if (!writeSignal?.aborted) out.push(JSON.parse(line) as Record<string, unknown>);
+        });
+        push(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" })}\n`);
+        await Bun.sleep(15);
+        push(
+          `${JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "r9_lookup" } })}\n`,
+        );
+        await entered.promise;
+        const batch = Array.from(
+          { length: pings },
+          (_, i) => `${JSON.stringify({ jsonrpc: "2.0", id: i + 10, method: "ping" })}\n`,
+        ).join("");
+        const cancel2 = `${JSON.stringify({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: 2 } })}\n`;
+        push(split ? batch : batch + cancel2);
+        if (split) {
+          await Bun.sleep(15);
+          if (pings < 600) push(cancel2);
+        }
+        await Bun.sleep(25);
+        expect(server.activeCallCount).toBe(0);
+        gate.resolve();
+        await Bun.sleep(25);
+        expect(starts).toBe(0);
+        close();
+        writer.resolve();
+        const res = await serve;
+        if (pings >= 600) {
+          expect(res.complete).toBe(false);
+          expect(res.reason).toContain("overloaded");
+        } else {
+          expect(res).toEqual({ complete: true, truncatedFrame: false });
+          const id2 = out.find((m) => m.id === 2);
+          expect((id2?.error as { code?: number } | undefined)?.code).toBe(-32000);
+        }
+      }
+    }
+
+    // 2. P2 #1: O(n) parse-once performance on 1500 pings (exact 1756 JSON.parse calls, fast event-loop tick)
+    {
+      const n = 1500;
+      const batch = encoder.encode(
+        Array.from(
+          { length: n },
+          (_, id) => `${JSON.stringify({ jsonrpc: "2.0", id, method: "ping" })}\n`,
+        ).join(""),
+      );
+      const input = new ReadableStream<Uint8Array>({
+        start(c) {
+          c.enqueue(batch);
+          c.close();
+        },
+      });
+      const mcp = new McpProtocolServer({ mcp: createFakeMcpRegistry([]) });
+      let frames = 0;
+      let parsed = 0;
+      const origParse = JSON.parse;
+      JSON.parse = ((...args: Parameters<typeof JSON.parse>) => {
+        parsed++;
+        return origParse(...args);
+      }) as typeof JSON.parse;
+      const t0 = performance.now();
+      const tickP = new Promise<number>((resolve) =>
+        setTimeout(() => resolve(performance.now() - t0), 0),
+      );
+      try {
+        const res = await serveMcpStdio(mcp, input, () => {
+          frames++;
+        });
+        expect(res).toEqual({ complete: true, truncatedFrame: false });
+      } finally {
+        JSON.parse = origParse;
+      }
+      const tickMs = await tickP;
+      expect(frames).toBe(n);
+      expect(parsed).toBe(n + 256);
+      expect(tickMs).toBeLessThan(250);
+    }
+
+    // 3. P2 #2: ControlResponseBuffer strictly respects 256 KiB byte budget for hard errors
+    const { ControlResponseBuffer } = await import("../src/server/stdio-classify.ts");
+    const origPush = ControlResponseBuffer.prototype.push;
+    let maxObservedBytes = 0;
+    ControlResponseBuffer.prototype.push = function (...args) {
+      const ok = origPush.apply(this, args);
+      if (this.bytes > maxObservedBytes) maxObservedBytes = this.bytes;
+      return ok;
+    };
+    try {
+      for (const kb of [120, 129, 160, 224]) {
+        maxObservedBytes = 0;
+        const gate = Promise.withResolvers<void>();
+        let push!: (s: string) => void;
+        let close!: () => void;
+        const input = new ReadableStream<Uint8Array>({
+          start(c) {
+            push = (s) => c.enqueue(encoder.encode(s));
+            close = () => {
+              try {
+                c.close();
+              } catch {
+                // reader.cancel() already closed controller on overload abort
+              }
+            };
+          },
+        });
+        const mcp = new McpProtocolServer({ mcp: createFakeMcpRegistry([]) });
+        let lines = 0;
+        const serve = serveMcpStdio(mcp, input, async (line) => {
+          await gate.promise;
+          JSON.parse(line);
+          lines++;
+        });
+        const req = (id: string | number) =>
+          `${JSON.stringify({ jsonrpc: "2.0", id, method: "ping" })}\n`;
+        push(Array.from({ length: 8 }, (_, i) => req(i)).join(""));
+        await Bun.sleep(20);
+        push(
+          Array.from({ length: 256 }, (_, i) => req(i + 10)).join("") +
+            req("a".repeat(kb * 1024)) +
+            req("b".repeat(kb * 1024)),
+        );
+        await Bun.sleep(25);
+        expect(maxObservedBytes).toBeLessThanOrEqual(256 * 1024);
+        close();
+        gate.resolve();
+        const res = await serve;
+        expect(res).toEqual({ complete: true, truncatedFrame: false });
+        expect(lines).toBe(266);
+        expect(maxObservedBytes).toBeLessThanOrEqual(256 * 1024);
+      }
+    } finally {
+      ControlResponseBuffer.prototype.push = origPush;
     }
   });
 });
