@@ -999,4 +999,112 @@ while (true) {
       if (existsSync(dir)) rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("R2 P2 #3: `agentx mcp` skips unrelated local plugins BEFORE import and keeps stdout pure JSON-RPC while loading declarative MCP plugins", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "agentx-mcp-r2-c4-"));
+    const dataDir = join(dir, "data");
+    const pluginsDir = join(dataDir, "plugins");
+    const dbPath = join(dataDir, "agentx.db");
+    const sentinelFile = join(dir, "unrelated-imported.txt");
+    mkdirSync(pluginsDir, { recursive: true });
+
+    // Unrelated local plugin with top-level side effect + console.log -> MUST NEVER be imported!
+    writeFileSync(
+      join(pluginsDir, "unrelated.mjs"),
+      `import { writeFileSync } from "node:fs";
+writeFileSync(${JSON.stringify(sentinelFile)}, "IMPORTED");
+console.log("UNRELATED_STDOUT_POLLUTION");
+export default {
+  manifest: { id: "unrelated", name: "Unrelated", version: "1.0.0", engineVersion: "^2.0.0", mode: "in-process", inject: { required: [], optional: [] }, provides: [], permissions: [], contributes: {} },
+  setup() {},
+};
+`,
+    );
+
+    // Valid declarative MCP local plugin with plugin.json -> SHOULD be imported & callable, and its console.log routed to stderr!
+    const goodPluginDir = join(pluginsDir, "good-mcp");
+    mkdirSync(goodPluginDir, { recursive: true });
+    writeFileSync(
+      join(goodPluginDir, "plugin.json"),
+      JSON.stringify({
+        id: "good-mcp",
+        contributes: { mcpTools: ["custom_hello"] },
+      }),
+    );
+    writeFileSync(
+      join(goodPluginDir, "index.mjs"),
+      `console.log("GOOD_PLUGIN_LOG_TO_STDERR");
+export default {
+  manifest: {
+    id: "good-mcp",
+    name: "Good MCP",
+    version: "1.0.0",
+    engineVersion: "^2.0.0",
+    mode: "in-process",
+    inject: { required: ["mcp"], optional: [] },
+    provides: [],
+    permissions: ["mcp:register"],
+    contributes: { mcpTools: ["custom_hello"] },
+  },
+  async setup(ctx) {
+    const mcp = ctx.service("mcp");
+    await ctx.effect(() => mcp.register({
+      name: "custom_hello",
+      description: "Custom declarative local MCP tool",
+      pluginId: "good-mcp",
+      inputJsonSchema: { type: "object", properties: {} },
+      execute: async () => ({ content: [{ type: "text", text: "HELLO_LOCAL_MCP" }] }),
+    }));
+  },
+};
+`,
+    );
+
+    try {
+      const encoder = new TextEncoder();
+      const input = new ReadableStream<Uint8Array>({
+        start(c) {
+          c.enqueue(
+            encoder.encode(
+              `${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" })}\n` +
+                `${JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "custom_hello", arguments: {} } })}\n`,
+            ),
+          );
+          c.close();
+        },
+      });
+      const outChunks: string[] = [];
+      const errChunks: string[] = [];
+      const code = await runCli(["mcp", "--db", dbPath, "--data-dir", dataDir], {
+        input,
+        writeOut: (s) => outChunks.push(s),
+        writeErr: (s) => errChunks.push(s),
+      });
+      expect(code).toBe(0);
+      // Unrelated plugin was NEVER imported!
+      expect(existsSync(sentinelFile)).toBe(false);
+      // stdout is 100% pure JSON-RPC 2.0 (only the 2 responses, zero console.log pollution)
+      const stdoutLines = outChunks
+        .join("")
+        .split("\n")
+        .map((l) => l.trim())
+        .filter(Boolean);
+      expect(stdoutLines).toHaveLength(2);
+      const msgs = stdoutLines.map((l) => JSON.parse(l) as Record<string, unknown>);
+      const byId = new Map(msgs.map((m) => [m.id, m]));
+      const toolNames = (
+        (byId.get(1)?.result as { tools?: Array<{ name: string }> })?.tools ?? []
+      ).map((t) => t.name);
+      expect(toolNames).toContain("custom_hello");
+      expect(
+        (byId.get(2)?.result as { content?: Array<{ text: string }> })?.content?.[0]?.text,
+      ).toBe("HELLO_LOCAL_MCP");
+      // Good plugin's console.log went to stderr, NOT stdout
+      expect(errChunks.join("")).toContain("GOOD_PLUGIN_LOG_TO_STDERR");
+      expect(outChunks.join("")).not.toContain("GOOD_PLUGIN_LOG_TO_STDERR");
+      expect(outChunks.join("")).not.toContain("UNRELATED_STDOUT_POLLUTION");
+    } finally {
+      if (existsSync(dir)) rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

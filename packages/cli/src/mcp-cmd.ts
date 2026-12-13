@@ -1,6 +1,7 @@
 import { existsSync, mkdirSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
+import { format } from "node:util";
 import { createKernel } from "@agentx/kernel";
 import {
   type McpBridgeRuntimeService,
@@ -127,8 +128,34 @@ export async function runMcpCommand(args: string[], io: McpCommandIO = {}): Prom
     mkdirSync(dirname(dbPath), { recursive: true });
   }
 
+  // Keep stdout 100% pure JSON-RPC 2.0 NDJSON: route kernel logger & console output to stderr.
+  const formatLog = (level: string, msg: string, meta?: Record<string, unknown>) => {
+    const suffix = meta && Object.keys(meta).length > 0 ? ` ${JSON.stringify(meta)}` : "";
+    writeErr(`[agentx-mcp:${level}] ${msg}${suffix}\n`);
+  };
+  const stderrLogger = {
+    debug: (msg: string, meta?: Record<string, unknown>) => formatLog("debug", msg, meta),
+    info: (msg: string, meta?: Record<string, unknown>) => formatLog("info", msg, meta),
+    warn: (msg: string, meta?: Record<string, unknown>) => formatLog("warn", msg, meta),
+    error: (msg: string, meta?: Record<string, unknown>) => formatLog("error", msg, meta),
+  };
+
+  const origConsole = {
+    log: console.log,
+    info: console.info,
+    warn: console.warn,
+    debug: console.debug,
+  };
+  const redirectConsole = (...items: unknown[]) => {
+    writeErr(`${format(...items)}\n`);
+  };
+  console.log = redirectConsole;
+  console.info = redirectConsole;
+  console.warn = redirectConsole;
+  console.debug = redirectConsole;
+
   // Open bare Kernel WITHOUT background workers (scheduled-tasks, notifications, metrics, runtimes).
-  const kernel = createKernel({ dbPath });
+  const kernel = createKernel({ dbPath, logger: stderrLogger });
 
   try {
     // Validate requested scope flags BEFORE registering/starting MCP bridge & downstream processes
@@ -249,5 +276,9 @@ export async function runMcpCommand(args: string[], io: McpCommandIO = {}): Prom
     return 0;
   } finally {
     await kernel.shutdown();
+    console.log = origConsole.log;
+    console.info = origConsole.info;
+    console.warn = origConsole.warn;
+    console.debug = origConsole.debug;
   }
 }
