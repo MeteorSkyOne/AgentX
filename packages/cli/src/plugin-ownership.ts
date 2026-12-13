@@ -1,8 +1,26 @@
 import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { isAbsolute, join, relative, resolve } from "node:path";
-import { pathToFileURL } from "node:url";
 import { type PluginManifest, PluginManifestSchema, type PluginSource } from "@agentx/plugin-sdk";
 import { PLUGIN_ID_RE, PLUGIN_INSTALL_META_FILE } from "./plugin-installer-stage.ts";
+import {
+  extractStaticModuleManifestId,
+  inspectDeclarationFile,
+  inspectManifestJson,
+  inspectPackageJsonAgentx,
+  inspectStandaloneSidecarManifest,
+} from "./plugin-manifest-inspect.ts";
+
+export {
+  createHintPlaceholderManifest,
+  type DeclarationFileInspection,
+  extractStaticModuleManifestId,
+  findManifestMismatch,
+  inspectDeclarationFile,
+  inspectManifestJson,
+  inspectPackageJsonAgentx,
+  inspectStandaloneSidecarManifest,
+  type ManifestFileInspection,
+} from "./plugin-manifest-inspect.ts";
 
 export interface PluginInstallMeta {
   id: string;
@@ -12,11 +30,6 @@ export interface PluginInstallMeta {
   installedAt: number;
   manifest: PluginManifest;
 }
-
-export type ManifestFileInspection =
-  | { state: "missing" }
-  | { state: "valid"; id: string; manifest: PluginManifest }
-  | { state: "corrupt"; reason: string };
 
 export type DirectoryOwnership =
   | { kind: "managed"; id: string }
@@ -46,19 +59,6 @@ export function readInstallMeta(dir: string): PluginInstallMeta | null {
     };
   } catch {
     return null;
-  }
-}
-
-export function inspectManifestJson(filePath: string): ManifestFileInspection {
-  if (!existsSync(filePath)) return { state: "missing" };
-  try {
-    const parsed = PluginManifestSchema.safeParse(JSON.parse(readFileSync(filePath, "utf8")));
-    if (!parsed.success) {
-      return { state: "corrupt", reason: "invalid plugin.json schema" };
-    }
-    return { state: "valid", id: parsed.data.id, manifest: parsed.data };
-  } catch {
-    return { state: "corrupt", reason: "malformed plugin.json" };
   }
 }
 
@@ -104,163 +104,6 @@ export function inspectPluginDirectoryOwnership(dir: string): DirectoryOwnership
   return { kind: "unmanaged", reason: "directory is not a CLI-managed plugin installation" };
 }
 
-export function inspectStandaloneSidecarManifest(
-  pluginsDir: string,
-  fileName: string,
-): { path: string; inspection: ManifestFileInspection } | null {
-  const base = fileName.replace(/\.(ts|js|mjs)$/, "");
-  const candidates = [
-    join(pluginsDir, `${fileName}.plugin.json`),
-    join(pluginsDir, `${base}.plugin.json`),
-  ];
-  for (const candidate of candidates) {
-    if (existsSync(candidate)) {
-      return { path: candidate, inspection: inspectManifestJson(candidate) };
-    }
-  }
-  return null;
-}
-
-export function inspectUnmanagedMcpHint(
-  filePath: string,
-): { id: string; mcpTools: string[]; serverEntry?: string } | null {
-  if (!existsSync(filePath)) return null;
-  try {
-    const raw = JSON.parse(readFileSync(filePath, "utf8")) as unknown;
-    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
-    const rec = raw as Record<string, unknown>;
-    if (typeof rec.id !== "string" || !PLUGIN_ID_RE.test(rec.id)) return null;
-    const contributes = rec.contributes;
-    if (!contributes || typeof contributes !== "object" || Array.isArray(contributes)) return null;
-    const tools = (contributes as Record<string, unknown>).mcpTools;
-    if (!Array.isArray(tools)) return null;
-    const validTools = tools.filter(
-      (t): t is string => typeof t === "string" && t.trim().length > 0,
-    );
-    if (validTools.length === 0) return null;
-    const entry = rec.entry;
-    const serverEntry =
-      entry &&
-      typeof entry === "object" &&
-      !Array.isArray(entry) &&
-      typeof (entry as Record<string, unknown>).server === "string"
-        ? ((entry as Record<string, unknown>).server as string)
-        : undefined;
-    return { id: rec.id, mcpTools: validTools, serverEntry };
-  } catch {
-    return null;
-  }
-}
-
-function canonicalizeJson(value: unknown): unknown {
-  if (Array.isArray(value)) return value.map(canonicalizeJson);
-  if (value && typeof value === "object") {
-    const out: Record<string, unknown> = {};
-    for (const key of Object.keys(value as Record<string, unknown>).sort()) {
-      const v = (value as Record<string, unknown>)[key];
-      if (v !== undefined) out[key] = canonicalizeJson(v);
-    }
-    return out;
-  }
-  return value;
-}
-
-function sortedUnique(items: readonly string[]): string[] {
-  return Array.from(new Set(items)).sort();
-}
-
-function normalizeContributes(contributes: PluginManifest["contributes"]): unknown {
-  const rec = (contributes ?? {}) as Record<string, unknown>;
-  const out: Record<string, unknown> = {};
-  for (const key of Object.keys(rec).sort()) {
-    const v = rec[key];
-    if (v === undefined) continue;
-    if (Array.isArray(v)) {
-      if (v.length === 0) continue;
-      if (v.every((item) => typeof item === "string")) {
-        out[key] = sortedUnique(v as string[]);
-      } else {
-        out[key] = v.map(canonicalizeJson);
-      }
-      continue;
-    }
-    out[key] = canonicalizeJson(v);
-  }
-  return out;
-}
-
-export function findManifestMismatch(
-  declared: PluginManifest,
-  exported: PluginManifest,
-  sourceLabel = "entrypoint",
-): string | null {
-  if (declared.id !== exported.id) {
-    return `Plugin manifest ID mismatch: declared "${declared.id}" but ${sourceLabel} exports "${exported.id}"`;
-  }
-  if (declared.mode !== exported.mode) {
-    return `Plugin manifest mode mismatch: declared "${declared.mode}" but ${sourceLabel} exports "${exported.mode}"`;
-  }
-  if (
-    JSON.stringify(sortedUnique(declared.provides)) !==
-    JSON.stringify(sortedUnique(exported.provides))
-  ) {
-    return `Plugin manifest provides mismatch between declared manifest and ${sourceLabel} for "${declared.id}"`;
-  }
-  if (
-    JSON.stringify(sortedUnique(declared.inject.required)) !==
-    JSON.stringify(sortedUnique(exported.inject.required))
-  ) {
-    return `Plugin manifest inject.required mismatch between declared manifest and ${sourceLabel} for "${declared.id}"`;
-  }
-  if (
-    JSON.stringify(sortedUnique(declared.inject.optional)) !==
-    JSON.stringify(sortedUnique(exported.inject.optional))
-  ) {
-    return `Plugin manifest inject.optional mismatch between declared manifest and ${sourceLabel} for "${declared.id}"`;
-  }
-  if (
-    JSON.stringify(sortedUnique(declared.permissions)) !==
-    JSON.stringify(sortedUnique(exported.permissions))
-  ) {
-    return `Plugin manifest permissions mismatch between declared manifest and ${sourceLabel} for "${declared.id}"`;
-  }
-  if (
-    JSON.stringify(normalizeContributes(declared.contributes)) !==
-    JSON.stringify(normalizeContributes(exported.contributes))
-  ) {
-    return `Plugin manifest contributes mismatch between declared manifest and ${sourceLabel} for "${declared.id}"`;
-  }
-  if (
-    JSON.stringify(canonicalizeJson(declared.configJsonSchema)) !==
-    JSON.stringify(canonicalizeJson(exported.configJsonSchema))
-  ) {
-    return `Plugin manifest configJsonSchema mismatch between declared manifest and ${sourceLabel} for "${declared.id}"`;
-  }
-  if ((declared.entry?.web ?? undefined) !== (exported.entry?.web ?? undefined)) {
-    return `Plugin manifest entry.web mismatch between declared manifest and ${sourceLabel} for "${declared.id}"`;
-  }
-  if (
-    exported.entry?.server &&
-    declared.entry?.server &&
-    declared.entry.server !== exported.entry.server
-  ) {
-    return `Plugin manifest entry.server mismatch between declared manifest and ${sourceLabel} for "${declared.id}"`;
-  }
-  return null;
-}
-
-async function readExportedModulePluginId(entryPath: string): Promise<string | null> {
-  try {
-    const mod = (await import(`${pathToFileURL(entryPath).href}?conflict=${Date.now()}`)) as {
-      default?: { manifest?: unknown };
-    };
-    const parsed = PluginManifestSchema.safeParse(mod.default?.manifest);
-    return parsed.success ? parsed.data.id : null;
-  } catch {
-    return null;
-  }
-}
-
 export async function assertNoForeignPluginIdConflict(
   pluginsDir: string,
   pluginId: string,
@@ -286,33 +129,46 @@ export async function assertNoForeignPluginIdConflict(
     }
 
     if (isDir) {
-      const manifestCheck = inspectManifestJson(join(candidate, "plugin.json"));
-      if (manifestCheck.state === "valid") {
-        if (manifestCheck.id === pluginId) {
-          throw new Error(
-            `Cannot install plugin "${pluginId}": another plugin directory at "${candidate}" already declares "${pluginId}"`,
-          );
-        }
-        continue;
-      }
       const installMeta = readInstallMeta(candidate);
-      if (installMeta) {
-        if (installMeta.id === pluginId) {
-          throw new Error(
-            `Cannot install plugin "${pluginId}": another managed directory at "${candidate}" already owns "${pluginId}"`,
-          );
-        }
-        continue;
+      const manifestCheck = inspectDeclarationFile(
+        join(candidate, "plugin.json"),
+        !installMeta,
+        "plugin.json",
+      );
+      const pkgCheck = inspectPackageJsonAgentx(join(candidate, "package.json"), !installMeta);
+
+      // Jointly check ALL declared identities so relocated directories with conflicting
+      // `.agentx-install.json` and `plugin.json` never slip past conflict detection.
+      const declaredIds = new Set<string>();
+      if (installMeta) declaredIds.add(installMeta.id);
+      if (manifestCheck.state === "valid" || manifestCheck.state === "hint") {
+        declaredIds.add(manifestCheck.id);
       }
-      if (manifestCheck.state === "missing") {
+      if (pkgCheck.state === "valid" || pkgCheck.state === "hint") {
+        declaredIds.add(pkgCheck.id);
+      }
+
+      if (declaredIds.has(pluginId)) {
+        throw new Error(
+          `Cannot install plugin "${pluginId}": another plugin directory at "${candidate}" already owns or declares "${pluginId}"`,
+        );
+      }
+      if (declaredIds.size > 0) continue;
+
+      if (manifestCheck.state === "missing" && !installMeta && pkgCheck.state === "missing") {
         const defaultEntry = ["index.ts", "index.mjs", "index.js"]
           .map((f) => join(candidate, f))
           .find((p) => existsSync(p));
         if (defaultEntry) {
-          const exportedId = await readExportedModulePluginId(defaultEntry);
-          if (exportedId === pluginId) {
+          const staticCheck = extractStaticModuleManifestId(defaultEntry);
+          if (staticCheck.kind === "id" && staticCheck.id === pluginId) {
             throw new Error(
               `Cannot install plugin "${pluginId}": local plugin directory at "${candidate}" already exports "${pluginId}"`,
+            );
+          }
+          if (staticCheck.kind === "dynamic") {
+            throw new Error(
+              `Cannot install plugin "${pluginId}": unable to statically verify plugin ID of unmanaged directory "${candidate}"; add a plugin.json manifest or remove it first`,
             );
           }
         }
@@ -321,8 +177,11 @@ export async function assertNoForeignPluginIdConflict(
     }
 
     if (isFile && /\.(ts|js|mjs)$/.test(entry.name)) {
-      const sidecar = inspectStandaloneSidecarManifest(pluginsDir, entry.name);
-      if (sidecar?.inspection.state === "valid") {
+      const sidecar = inspectStandaloneSidecarManifest(pluginsDir, entry.name, true);
+      if (
+        sidecar &&
+        (sidecar.inspection.state === "valid" || sidecar.inspection.state === "hint")
+      ) {
         if (sidecar.inspection.id === pluginId) {
           throw new Error(
             `Cannot install plugin "${pluginId}": standalone plugin sidecar "${sidecar.path}" already declares "${pluginId}"`,
@@ -330,10 +189,15 @@ export async function assertNoForeignPluginIdConflict(
         }
         continue;
       }
-      const exportedId = await readExportedModulePluginId(candidate);
-      if (exportedId === pluginId) {
+      const staticCheck = extractStaticModuleManifestId(candidate);
+      if (staticCheck.kind === "id" && staticCheck.id === pluginId) {
         throw new Error(
           `Cannot install plugin "${pluginId}": standalone plugin file "${candidate}" already exports "${pluginId}"`,
+        );
+      }
+      if (staticCheck.kind === "dynamic") {
+        throw new Error(
+          `Cannot install plugin "${pluginId}": unable to statically verify plugin ID of standalone file "${candidate}"; add a sidecar plugin.json manifest or remove it first`,
         );
       }
     }

@@ -1712,4 +1712,307 @@ export default {
       rmSync(dir, { recursive: true, force: true });
     }
   }, 30_000);
+
+  test("R4 P1 #3-#6 & P2: avoids executing unrelated/disabled modules on install, checks joint moved metadata, supports minimal sidecars and package.json#agentx isolation, and validates final entry.server", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "agentx-cli-r4-"));
+    try {
+      const makeMcpManifest = (id: string, version = "1.0.0") => ({
+        id,
+        name: id,
+        version,
+        engineVersion: "^2.0.0",
+        mode: "in-process",
+        provides: [] as string[],
+        inject: { required: ["mcp"], optional: [] as string[] },
+        permissions: ["mcp:register"],
+        contributes: { mcpTools: ["demo"] },
+      });
+      const makeMcpCode = (
+        manifest: Record<string, unknown>,
+        opts: { logPath: string; label?: string; prefix?: string },
+      ) => `import { writeFileSync as w, existsSync as e } from "node:fs";
+${opts.prefix ?? ""}
+export default {
+  manifest: ${JSON.stringify(manifest)},
+  async setup(ctx) {
+    w(${JSON.stringify(opts.logPath)}, "setup");
+    await ctx.effect(() => ctx.service("mcp").register({
+      name: "demo",
+      pluginId: ${JSON.stringify(manifest.id)},
+      description: "demo",
+      inputJsonSchema: { type: "object", properties: {} },
+      execute: async () => ({ content: [{ type: "text", text: ${JSON.stringify(opts.label ?? "MAIN")} }] }),
+    }));
+  }
+};\n`;
+
+      const callMcpDemo = async (dataDir: string) => {
+        let out = "";
+        const code = await runCli(["mcp", "--data-dir", dataDir], {
+          input: new ReadableStream<Uint8Array>({
+            start(c) {
+              c.enqueue(
+                new TextEncoder().encode(
+                  '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"demo","arguments":{}}}\n',
+                ),
+              );
+              c.close();
+            },
+          }),
+          writeOut: (s) => {
+            out += s;
+          },
+          writeErr: () => {},
+        });
+        return { code, out };
+      };
+
+      // 1. P1 #3: Installing "probe" never executes unrelated disabled bare work.js or work/index.js (even with 30s sleep & stdout log)
+      for (const variant of ["file", "dir", "file-delay", "dir-delay"] as const) {
+        const sub = join(dir, `p1-3-${variant}`);
+        const dataDir = join(sub, "data");
+        const dbPath = join(dataDir, "agentx.db");
+        const pluginsDir = join(dataDir, "plugins");
+        const src = join(sub, "src");
+        const logPath = join(sub, "setup.log");
+        const triggerPath = join(sub, "trigger");
+        const markPath = join(sub, "mark");
+        mkdirSync(pluginsDir, { recursive: true });
+        mkdirSync(src, { recursive: true });
+
+        const probeM = makeMcpManifest("probe");
+        writeFileSync(join(src, "plugin.json"), JSON.stringify(probeM));
+        writeFileSync(join(src, "index.js"), makeMcpCode(probeM, { logPath }));
+
+        const otherM = makeMcpManifest("other");
+        const extra = variant.endsWith("delay")
+          ? "await Bun.sleep(30000);"
+          : 'console.log("UNRELATED_STDOUT");';
+        const prefix = `if (e(${JSON.stringify(triggerPath)})) { w(${JSON.stringify(markPath)}, "entered"); ${extra} }`;
+        const otherCode = makeMcpCode(otherM, { logPath, prefix });
+        if (variant.startsWith("file")) {
+          writeFileSync(join(pluginsDir, "work.js"), otherCode);
+        } else {
+          mkdirSync(join(pluginsDir, "work"), { recursive: true });
+          writeFileSync(join(pluginsDir, "work/index.js"), otherCode);
+        }
+
+        const kInit = await assembleAgentX({ dbPath, dataDir, pluginsDir });
+        try {
+          expect((await kInit.start()).failed).toEqual([]);
+        } finally {
+          await kInit.shutdown();
+        }
+        expect((await execCli(["plugin", "disable", "other", "--data-dir", dataDir])).code).toBe(0);
+        writeFileSync(triggerPath, "1");
+
+        const t0 = Date.now();
+        const cliEntry = resolve(import.meta.dir, "../src/index.ts");
+        const proc = Bun.spawn(
+          [process.execPath, cliEntry, "plugin", "install", src, "--data-dir", dataDir, "--json"],
+          { stdout: "pipe", stderr: "pipe" },
+        );
+        const [exitCode, stdoutText] = await Promise.all([
+          proc.exited,
+          new Response(proc.stdout).text(),
+          new Response(proc.stderr).text(),
+        ]);
+        expect(Date.now() - t0).toBeLessThan(2000);
+        expect(exitCode).toBe(0);
+        expect(existsSync(markPath)).toBe(false);
+        expect(stdoutText).not.toContain("UNRELATED_STDOUT");
+        const parsedJson = JSON.parse(stdoutText) as { id: string };
+        expect(parsedJson.id).toBe("probe");
+      }
+
+      // 2. P1 #4: Relocated managed dir with conflicting plugin.json(id=other) & .agentx-install.json(id=probe) blocks installing probe
+      {
+        const sub = join(dir, "p1-4-moved-conflict");
+        const dataDir = join(sub, "data");
+        const dbPath = join(dataDir, "agentx.db");
+        const pluginsDir = join(dataDir, "plugins");
+        const src = join(sub, "src");
+        const logPath = join(sub, "setup.log");
+        mkdirSync(pluginsDir, { recursive: true });
+        mkdirSync(src, { recursive: true });
+
+        const probeM = makeMcpManifest("probe");
+        writeFileSync(join(src, "plugin.json"), JSON.stringify(probeM));
+        writeFileSync(join(src, "index.js"), makeMcpCode(probeM, { logPath }));
+        expect((await execCli(["plugin", "install", src, "--data-dir", dataDir])).code).toBe(0);
+        expect((await execCli(["plugin", "disable", "probe", "--data-dir", dataDir])).code).toBe(0);
+
+        const { renameSync } = await import("node:fs");
+        renameSync(join(pluginsDir, "probe"), join(pluginsDir, "work"));
+        writeFileSync(
+          join(pluginsDir, "work/plugin.json"),
+          JSON.stringify(makeMcpManifest("other")),
+        );
+
+        // Install must refuse due to .agentx-install.json still owning "probe"
+        const dup = await execCli(["plugin", "install", src, "--data-dir", dataDir]);
+        expect(dup.code).toBe(1);
+        expect(existsSync(join(pluginsDir, "probe"))).toBe(false);
+
+        const k = await assembleAgentX({ dbPath, dataDir, pluginsDir });
+        try {
+          expect((await k.start()).failed).toEqual([]);
+        } finally {
+          await k.shutdown();
+        }
+      }
+
+      // 3. P1 #5: Minimal unmanaged MCP sidecar works in BOTH start & mcp, and isolates when disabled
+      for (const sidecarName of ["work.plugin.json", "work.js.plugin.json"] as const) {
+        const sub = join(dir, `p1-5-${sidecarName}`);
+        const dataDir = join(sub, "data");
+        const dbPath = join(dataDir, "agentx.db");
+        const pluginsDir = join(dataDir, "plugins");
+        const logPath = join(sub, "setup.log");
+        const triggerPath = join(sub, "trigger");
+        const markPath = join(sub, "mark");
+        mkdirSync(pluginsDir, { recursive: true });
+
+        const probeM = makeMcpManifest("probe");
+        const prefix = `if (e(${JSON.stringify(triggerPath)})) { w(${JSON.stringify(markPath)}, "entered"); throw new Error("offline"); }`;
+        writeFileSync(join(pluginsDir, "work.js"), makeMcpCode(probeM, { logPath, prefix }));
+        writeFileSync(
+          join(pluginsDir, sidecarName),
+          JSON.stringify({ id: "probe", contributes: { mcpTools: ["demo"] } }),
+        );
+
+        const k1 = await assembleAgentX({ dbPath, dataDir, pluginsDir });
+        try {
+          expect((await k1.start()).failed).toEqual([]);
+          expect(existsSync(logPath)).toBe(true);
+        } finally {
+          await k1.shutdown();
+        }
+        const mcp1 = await callMcpDemo(dataDir);
+        expect(mcp1.code).toBe(0);
+        expect(mcp1.out).toContain('"text":"MAIN"');
+
+        // Disabled -> neither start nor mcp imports work.js
+        expect((await execCli(["plugin", "disable", "probe", "--data-dir", dataDir])).code).toBe(0);
+        writeFileSync(triggerPath, "1");
+        const k2 = await assembleAgentX({ dbPath, dataDir, pluginsDir });
+        try {
+          expect((await k2.start()).failed).toEqual([]);
+          expect(existsSync(markPath)).toBe(false);
+        } finally {
+          await k2.shutdown();
+        }
+        const mcp2 = await callMcpDemo(dataDir);
+        expect(mcp2.code).toBe(0);
+        expect(existsSync(markPath)).toBe(false);
+      }
+
+      // 4. P1 #6: package.json#agentx disabled plugin never executes top-level code on start OR mcp
+      for (const throwsTop of [false, true] as const) {
+        const sub = join(dir, `p1-6-pkg-${throwsTop}`);
+        const dataDir = join(sub, "data");
+        const dbPath = join(dataDir, "agentx.db");
+        const pluginsDir = join(dataDir, "plugins");
+        const workDir = join(pluginsDir, "work");
+        const logPath = join(sub, "setup.log");
+        const triggerPath = join(sub, "trigger");
+        const markPath = join(sub, "mark");
+        mkdirSync(workDir, { recursive: true });
+
+        const otherM = makeMcpManifest("other");
+        const extra = throwsTop ? 'throw new Error("offline");' : "";
+        const prefix = `if (e(${JSON.stringify(triggerPath)})) { w(${JSON.stringify(markPath)}, "entered"); ${extra} }`;
+        writeFileSync(join(workDir, "package.json"), JSON.stringify({ agentx: otherM }));
+        writeFileSync(join(workDir, "index.js"), makeMcpCode(otherM, { logPath, prefix }));
+
+        const k1 = await assembleAgentX({ dbPath, dataDir, pluginsDir });
+        try {
+          expect((await k1.start()).failed).toEqual([]);
+          expect(existsSync(logPath)).toBe(true);
+        } finally {
+          await k1.shutdown();
+        }
+        expect((await execCli(["plugin", "disable", "other", "--data-dir", dataDir])).code).toBe(0);
+        writeFileSync(triggerPath, "1");
+
+        const k2 = await assembleAgentX({ dbPath, dataDir, pluginsDir });
+        try {
+          expect((await k2.start()).failed).toEqual([]);
+          expect(existsSync(markPath)).toBe(false);
+        } finally {
+          await k2.shutdown();
+        }
+        const mcp2 = await callMcpDemo(dataDir);
+        expect(mcp2.code).toBe(0);
+        expect(existsSync(markPath)).toBe(false);
+        expect(mcp2.out).toContain("Unknown tool");
+      }
+
+      // 5. P2: Module-only --force update validates final entry.server & version/entry consistency, preserving v1 on error
+      for (const mode of ["valid", "missing", "different", "declared-diff"] as const) {
+        const sub = join(dir, `p2-entry-${mode}`);
+        const dataDir = join(sub, "data");
+        const dbPath = join(dataDir, "agentx.db");
+        const pluginsDir = join(dataDir, "plugins");
+        const src = join(sub, "src");
+        const logPath = join(sub, "setup.log");
+        mkdirSync(pluginsDir, { recursive: true });
+        mkdirSync(src, { recursive: true });
+
+        const v1 = makeMcpManifest("probe", "1.0.0");
+        writeFileSync(join(src, "plugin.json"), JSON.stringify(v1));
+        writeFileSync(join(src, "index.js"), makeMcpCode(v1, { logPath, label: "V1" }));
+        expect((await execCli(["plugin", "install", src, "--data-dir", dataDir])).code).toBe(0);
+
+        const v2 = { ...makeMcpManifest("probe", "2.0.0"), entry: { server: "main.js" } };
+        if (mode !== "declared-diff") {
+          rmSync(join(src, "plugin.json"), { force: true });
+        }
+        writeFileSync(join(src, "index.js"), makeMcpCode(v2, { logPath, label: "INDEX" }));
+        if (mode === "valid") {
+          writeFileSync(join(src, "main.js"), makeMcpCode(v2, { logPath, label: "VALID" }));
+        } else if (mode === "different") {
+          writeFileSync(
+            join(src, "main.js"),
+            makeMcpCode(
+              { ...makeMcpManifest("other", "2.0.0"), entry: { server: "main.js" } },
+              { logPath, label: "DIFFERENT" },
+            ),
+          );
+        }
+
+        const upd = await execCli([
+          "plugin",
+          "install",
+          src,
+          "--force",
+          "--data-dir",
+          dataDir,
+          "--json",
+        ]);
+        const meta = JSON.parse(
+          readFileSync(join(pluginsDir, "probe/.agentx-install.json"), "utf8"),
+        ) as { version: string };
+        const mcpRes = await callMcpDemo(dataDir);
+
+        if (mode === "valid") {
+          expect(upd.code).toBe(0);
+          expect(meta.version).toBe("2.0.0");
+          expect(mcpRes.out).toContain('"text":"VALID"');
+        } else {
+          expect(upd.code).toBe(1);
+          expect(meta.version).toBe("1.0.0");
+          expect(mcpRes.out).toContain('"text":"V1"');
+        }
+        const k = await assembleAgentX({ dbPath, dataDir, pluginsDir });
+        try {
+          expect((await k.start()).failed).toEqual([]);
+        } finally {
+          await k.shutdown();
+        }
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 45_000);
 });

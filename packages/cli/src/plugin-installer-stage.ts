@@ -244,6 +244,30 @@ export async function discoverAndValidateManifest(stageDir: string): Promise<Plu
       throw new Error(`Plugin entrypoint "${entryFile}" must default-export { manifest, setup }`);
     }
     manifest = PluginManifestSchema.parse(mod.default.manifest);
+    if (manifest.mode === "in-process" && manifest.entry?.server) {
+      const finalEntryAbs = assertConfinedFile(stageDir, manifest.entry.server, "entry.server");
+      if (finalEntryAbs !== entryAbs) {
+        const finalMod = (await import(
+          `${pathToFileURL(finalEntryAbs).href}?install=${Date.now()}`
+        )) as {
+          default?: Partial<PluginDefinition<unknown>>;
+        };
+        if (!finalMod.default?.manifest || typeof finalMod.default.setup !== "function") {
+          throw new Error(
+            `Plugin entrypoint "${manifest.entry.server}" must default-export { manifest, setup }`,
+          );
+        }
+        const finalManifest = PluginManifestSchema.parse(finalMod.default.manifest);
+        const mismatch = findManifestMismatch(
+          manifest,
+          finalManifest,
+          `"${manifest.entry.server}"`,
+        );
+        if (mismatch) {
+          throw new Error(mismatch);
+        }
+      }
+    }
   }
 
   if (manifest.entry?.web) {

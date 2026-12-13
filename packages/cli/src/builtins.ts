@@ -25,8 +25,10 @@ import {
 import terminalPlugin from "@agentx/plugin-terminal";
 import workspaceFilesPlugin from "@agentx/plugin-workspace-files";
 import {
+  createHintPlaceholderManifest,
   findManifestMismatch,
-  inspectManifestJson,
+  inspectDeclarationFile,
+  inspectPackageJsonAgentx,
   inspectStandaloneSidecarManifest,
   readInstallMeta,
   resolveConfinedServerEntry,
@@ -106,6 +108,7 @@ function createFailingPluginStub(manifest: PluginManifest, errorMessage: string)
 function createLazyLocalPlugin(
   declaredManifest: PluginManifest,
   targetPath: string,
+  options: { hintOnly?: boolean } = {},
 ): PluginDefinition {
   return {
     manifest: declaredManifest,
@@ -144,9 +147,17 @@ function createLazyLocalPlugin(
         );
       }
       const parsed = PluginManifestSchema.parse(mod.default.manifest);
-      const mismatch = findManifestMismatch(declaredManifest, parsed);
-      if (mismatch) {
-        throw new Error(mismatch);
+      if (options.hintOnly) {
+        if (parsed.id !== declaredManifest.id) {
+          throw new Error(
+            `Plugin manifest ID mismatch: declared "${declaredManifest.id}" but entrypoint exports "${parsed.id}"`,
+          );
+        }
+      } else {
+        const mismatch = findManifestMismatch(declaredManifest, parsed);
+        if (mismatch) {
+          throw new Error(mismatch);
+        }
       }
       if (ctx.signal.aborted) return;
       return mod.default.setup(ctx);
@@ -169,8 +180,9 @@ export async function loadLocalDirectoryPluginEntries(
       const source: Exclude<PluginSource, "builtin"> = installMeta?.source ?? "local";
       const origin = installMeta?.origin;
       const manifestPath = join(dir, "plugin.json");
-      const manifestCheck = inspectManifestJson(manifestPath);
+      const manifestCheck = inspectDeclarationFile(manifestPath, !installMeta, "plugin.json");
       let fileManifest: PluginManifest | undefined;
+      let hintDecl: { id: string; mcpTools: string[]; serverEntry?: string } | undefined;
 
       if (manifestCheck.state === "corrupt") {
         const msg = `Failed to parse plugin manifest "${manifestPath}": ${manifestCheck.reason}`;
@@ -187,6 +199,8 @@ export async function loadLocalDirectoryPluginEntries(
       }
       if (manifestCheck.state === "valid") {
         fileManifest = manifestCheck.manifest;
+      } else if (manifestCheck.state === "hint") {
+        hintDecl = manifestCheck;
       }
 
       if (installMeta && fileManifest && installMeta.id !== fileManifest.id) {
@@ -202,8 +216,22 @@ export async function loadLocalDirectoryPluginEntries(
         continue;
       }
 
+      if (!fileManifest && !hintDecl && !installMeta) {
+        const pkgCheck = inspectPackageJsonAgentx(join(dir, "package.json"), true);
+        if (pkgCheck.state === "corrupt") {
+          throw new Error(
+            `Failed to parse plugin manifest "${join(dir, "package.json")}": ${pkgCheck.reason}`,
+          );
+        }
+        if (pkgCheck.state === "valid") {
+          fileManifest = pkgCheck.manifest;
+        } else if (pkgCheck.state === "hint") {
+          hintDecl = pkgCheck;
+        }
+      }
+
       const declaredManifest = fileManifest ?? installMeta?.manifest;
-      const declaredId = declaredManifest?.id;
+      const declaredId = declaredManifest?.id ?? hintDecl?.id;
 
       if (fileManifest?.mode === "out-of-process") {
         loaded.push({
@@ -220,22 +248,28 @@ export async function loadLocalDirectoryPluginEntries(
         continue;
       }
 
-      const declaredServerEntry = declaredManifest?.entry?.server;
+      const declaredServerEntry = declaredManifest?.entry?.server ?? hintDecl?.serverEntry;
       const declaredWebEntry = declaredManifest?.entry?.web;
       const target = declaredServerEntry
         ? resolveConfinedServerEntry(dir, declaredServerEntry)
         : ["index.ts", "index.mjs", "index.js"].map((f) => join(dir, f)).find((p) => existsSync(p));
       if (!target) continue;
 
-      if (declaredManifest && declaredId && options.disabledIds?.has(declaredId)) {
-        loaded.push({
-          definition: createLazyLocalPlugin(declaredManifest, target),
-          source,
-          origin,
-          pluginDir: dir,
-          webEntryPath: resolveSafeWebEntryPath(dir, declaredWebEntry),
-        });
-        continue;
+      if (declaredId && options.disabledIds?.has(declaredId)) {
+        const lazyManifest =
+          declaredManifest ?? (hintDecl ? createHintPlaceholderManifest(hintDecl) : undefined);
+        if (lazyManifest) {
+          loaded.push({
+            definition: createLazyLocalPlugin(lazyManifest, target, {
+              hintOnly: !declaredManifest,
+            }),
+            source,
+            origin,
+            pluginDir: dir,
+            webEntryPath: resolveSafeWebEntryPath(dir, declaredWebEntry),
+          });
+          continue;
+        }
       }
 
       let mod: { default?: PluginDefinition<unknown> };
@@ -244,10 +278,12 @@ export async function loadLocalDirectoryPluginEntries(
           default?: PluginDefinition<unknown>;
         };
       } catch (err) {
-        if (declaredManifest) {
+        const stubManifest =
+          declaredManifest ?? (hintDecl ? createHintPlaceholderManifest(hintDecl) : undefined);
+        if (stubManifest) {
           loaded.push({
             definition: createFailingPluginStub(
-              declaredManifest,
+              stubManifest,
               `Failed to load plugin module "${target}": ${err instanceof Error ? err.message : String(err)}`,
             ),
             source,
@@ -273,6 +309,17 @@ export async function loadLocalDirectoryPluginEntries(
             });
             continue;
           }
+        } else if (hintDecl && parsedMod.id !== hintDecl.id) {
+          loaded.push({
+            definition: createFailingPluginStub(
+              createHintPlaceholderManifest(hintDecl),
+              `Plugin manifest ID mismatch: declared "${hintDecl.id}" but entrypoint exports "${parsedMod.id}"`,
+            ),
+            source,
+            origin,
+            pluginDir: dir,
+          });
+          continue;
         }
         const webRel = parsedMod.entry?.web ?? declaredWebEntry;
         loaded.push({
@@ -290,18 +337,25 @@ export async function loadLocalDirectoryPluginEntries(
     const target = join(pluginsDir, entry.name);
     if (!existsSync(target)) continue;
 
-    const sidecar = inspectStandaloneSidecarManifest(pluginsDir, entry.name);
+    const sidecar = inspectStandaloneSidecarManifest(pluginsDir, entry.name, true);
     if (sidecar) {
       if (sidecar.inspection.state === "corrupt") {
         throw new Error(
           `Failed to parse plugin manifest "${sidecar.path}": ${sidecar.inspection.reason}`,
         );
       }
-      if (sidecar.inspection.state === "valid") {
-        const declaredManifest = sidecar.inspection.manifest;
-        if (options.disabledIds?.has(declaredManifest.id)) {
+      if (sidecar.inspection.state === "valid" || sidecar.inspection.state === "hint") {
+        const fullManifest =
+          sidecar.inspection.state === "valid" ? sidecar.inspection.manifest : undefined;
+        const placeholderManifest =
+          sidecar.inspection.state === "valid"
+            ? sidecar.inspection.manifest
+            : createHintPlaceholderManifest(sidecar.inspection);
+        if (options.disabledIds?.has(sidecar.inspection.id)) {
           loaded.push({
-            definition: createLazyLocalPlugin(declaredManifest, target),
+            definition: createLazyLocalPlugin(placeholderManifest, target, {
+              hintOnly: !fullManifest,
+            }),
             source: "local",
           });
           continue;
@@ -314,7 +368,7 @@ export async function loadLocalDirectoryPluginEntries(
         } catch (err) {
           loaded.push({
             definition: createFailingPluginStub(
-              declaredManifest,
+              placeholderManifest,
               `Failed to load plugin module "${target}": ${err instanceof Error ? err.message : String(err)}`,
             ),
             source: "local",
@@ -323,10 +377,21 @@ export async function loadLocalDirectoryPluginEntries(
         }
         if (mod.default?.manifest && typeof mod.default.setup === "function") {
           const parsedMod = PluginManifestSchema.parse(mod.default.manifest);
-          const mismatch = findManifestMismatch(declaredManifest, parsedMod);
-          if (mismatch) {
+          if (fullManifest) {
+            const mismatch = findManifestMismatch(fullManifest, parsedMod);
+            if (mismatch) {
+              loaded.push({
+                definition: createFailingPluginStub(fullManifest, mismatch),
+                source: "local",
+              });
+              continue;
+            }
+          } else if (parsedMod.id !== sidecar.inspection.id) {
             loaded.push({
-              definition: createFailingPluginStub(declaredManifest, mismatch),
+              definition: createFailingPluginStub(
+                placeholderManifest,
+                `Plugin manifest ID mismatch: declared "${sidecar.inspection.id}" but entrypoint exports "${parsedMod.id}"`,
+              ),
               source: "local",
             });
             continue;
