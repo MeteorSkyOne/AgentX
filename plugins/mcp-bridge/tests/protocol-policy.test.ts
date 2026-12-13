@@ -781,4 +781,336 @@ describe("serveMcpStdio concurrent NDJSON transport", () => {
     expect(stallRes.complete).toBe(false);
     expect(stallRes.truncatedFrame).toBe(true);
   });
+
+  test("R7 P1 #1/#2 & P2 #1/#2: enforces output capacity on cancel/control frames, handles full-queue cancel & EOF stall, and validates JSON-RPC cancel envelope", async () => {
+    const encoder = new TextEncoder();
+
+    // 1. P1 #2: 128 rapid (call + cancel) pairs with 4KiB string IDs while writer is paused ->
+    //    active output queue MUST stay strictly within maxPendingOutputMessages & maxPendingOutputBytes,
+    //    tool starts MUST remain 0, and resuming drains all frames cleanly!
+    let starts1 = 0;
+    const recTool: McpToolRegistration = {
+      name: "record_r7",
+      pluginId: "test",
+      description: "Record execution",
+      inputJsonSchema: { type: "object" },
+      execute: async () => {
+        starts1++;
+        return "OK";
+      },
+    };
+    const server1 = new McpProtocolServer({ mcp: createFakeMcpRegistry([recTool]) });
+    let push1!: (text: string) => void;
+    let close1!: () => void;
+    const input1 = new ReadableStream<Uint8Array>({
+      start(c) {
+        push1 = (s) => c.enqueue(encoder.encode(s));
+        close1 = () => c.close();
+      },
+    });
+    let paused1 = true;
+    const wake1: { fn: (() => void) | null } = { fn: null };
+    let writtenCount1 = 0;
+    let errorCount1 = 0;
+    const serve1 = serveMcpStdio(
+      server1,
+      input1,
+      async (line, writeSignal) => {
+        while (paused1 && !writeSignal?.aborted) {
+          await new Promise<void>((r) => {
+            wake1.fn = r;
+            writeSignal?.addEventListener("abort", () => r(), { once: true });
+          });
+        }
+        if (writeSignal?.aborted) return;
+        writtenCount1++;
+        if ((JSON.parse(line) as { error?: { code?: number } }).error?.code === -32000) {
+          errorCount1++;
+        }
+      },
+      {
+        maxPendingOutputMessages: 4,
+        maxPendingOutputBytes: 64 * 1024,
+        maxControlOutputMessages: 8,
+        maxControlOutputBytes: 64 * 1024,
+        drainTimeoutMs: 2_000,
+      },
+    );
+    push1(`${JSON.stringify({ jsonrpc: "2.0", id: 0, method: "ping" })}\n`);
+    await Bun.sleep(15);
+    for (let i = 1; i <= 128; i++) {
+      const id = `${i}-${"k".repeat(4096)}`;
+      push1(
+        `${JSON.stringify({ jsonrpc: "2.0", id, method: "tools/call", params: { name: "record_r7" } })}\n` +
+          `${JSON.stringify({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: id } })}\n`,
+      );
+    }
+    await Bun.sleep(40);
+    expect(starts1).toBe(0);
+    close1();
+    paused1 = false;
+    wake1.fn?.();
+    const res1 = await serve1;
+    expect(res1).toEqual({ complete: true, truncatedFrame: false });
+    expect(starts1).toBe(0);
+    expect(writtenCount1).toBe(129);
+    expect(errorCount1).toBe(128);
+
+    // 2. P1 #1 & P2 #1: Full input queue (maxQueuedRequests = 4) with cancel at 4 AND 6 (over capacity),
+    //    plus EOF stall timeout when full with NO cancel!
+    for (const queuedCount of [3, 4, 6]) {
+      let execs = 0;
+      const tool2: McpToolRegistration = {
+        name: "side_effect",
+        pluginId: "test",
+        description: "Side effect",
+        inputJsonSchema: { type: "object" },
+        execute: async () => {
+          execs++;
+          return "DONE";
+        },
+      };
+      const server2 = new McpProtocolServer({ mcp: createFakeMcpRegistry([tool2]) });
+      let push2!: (text: string) => void;
+      let close2!: () => void;
+      const input2 = new ReadableStream<Uint8Array>({
+        start(c) {
+          push2 = (s) => c.enqueue(encoder.encode(s));
+          close2 = () => c.close();
+        },
+      });
+      let paused2 = true;
+      const wake2: { fn: (() => void) | null } = { fn: null };
+      const out2: Array<Record<string, unknown>> = [];
+      const serve2 = serveMcpStdio(
+        server2,
+        input2,
+        async (line, writeSignal) => {
+          while (paused2 && !writeSignal?.aborted) {
+            await new Promise<void>((r) => {
+              wake2.fn = r;
+              writeSignal?.addEventListener("abort", () => r(), { once: true });
+            });
+          }
+          if (writeSignal?.aborted) return;
+          out2.push(JSON.parse(line) as Record<string, unknown>);
+        },
+        {
+          maxInFlightRequests: 1,
+          maxPendingOutputMessages: 1,
+          maxQueuedRequests: 4,
+          maxControlOutputMessages: 8,
+          drainTimeoutMs: 1_500,
+        },
+      );
+      // Occupy the single in-flight/output slot with a ping
+      push2(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" })}\n`);
+      await Bun.sleep(15);
+      // Queue `queuedCount` requests with target tool at head (id=2)
+      let batch = `${JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "side_effect" } })}\n`;
+      for (let i = 3; i < 2 + queuedCount; i++) {
+        batch += `${JSON.stringify({ jsonrpc: "2.0", id: i, method: "ping" })}\n`;
+      }
+      push2(batch);
+      await Bun.sleep(20);
+      // Send cancellation for head tool (id=2) and close stdin
+      push2(
+        `${JSON.stringify({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: 2 } })}\n`,
+      );
+      close2();
+      await Bun.sleep(20);
+      expect(execs).toBe(0);
+      paused2 = false;
+      wake2.fn?.();
+      const res2 = await serve2;
+      expect(res2).toEqual({ complete: true, truncatedFrame: false });
+      expect(execs).toBe(0);
+      const id2Frame = out2.find((m) => m.id === 2);
+      expect((id2Frame?.error as { code?: number } | undefined)?.code).toBe(-32000);
+      if (queuedCount > 4) {
+        const overloaded = out2.filter((m) =>
+          String((m.error as { message?: string } | undefined)?.message ?? "").includes(
+            "overloaded",
+          ),
+        );
+        expect(overloaded).toHaveLength(queuedCount - 4);
+      }
+    }
+
+    // Full input queue + EOF + stalled stdout (no cancel) -> MUST exit at drainTimeoutMs (not hang!)
+    const serverEof = new McpProtocolServer({ mcp: createFakeMcpRegistry([]) });
+    const inputEof = new ReadableStream<Uint8Array>({
+      start(c) {
+        let s = "";
+        for (let i = 1; i <= 6; i++) {
+          s += `${JSON.stringify({ jsonrpc: "2.0", id: i, method: "ping" })}\n`;
+        }
+        c.enqueue(encoder.encode(s));
+        c.close();
+      },
+    });
+    const tEof = Date.now();
+    const resEof = await serveMcpStdio(
+      serverEof,
+      inputEof,
+      async (_line, writeSignal, onProgress) => {
+        onProgress?.(4);
+        await new Promise<void>((r) => {
+          writeSignal?.addEventListener("abort", () => r(), { once: true });
+        });
+      },
+      {
+        maxInFlightRequests: 1,
+        maxPendingOutputMessages: 1,
+        maxQueuedRequests: 4,
+        drainTimeoutMs: 100,
+      },
+    );
+    expect(Date.now() - tEof).toBeLessThan(600);
+    expect(resEof.complete).toBe(false);
+    expect(resEof.truncatedFrame).toBe(true);
+
+    // 3. P2 #2: Strict JSON-RPC 2.0 cancellation envelope validation
+    //    - Escaped `notifications\/cancelled` MUST cancel queued tool
+    //    - `jsonrpc: "1.0"` MUST NOT cancel
+    //    - `id: 99` MUST NOT cancel AND MUST produce a response for id: 99
+    for (const tc of [
+      {
+        label: "escaped-slash",
+        cancelRaw:
+          '{"jsonrpc":"2.0","method":"notifications\\/cancelled","params":{"requestId":9}}\n',
+        expectExec: 0,
+        expectId99: false,
+      },
+      {
+        label: "wrong-jsonrpc",
+        cancelRaw:
+          '{"jsonrpc":"1.0","method":"notifications/cancelled","params":{"requestId":9}}\n',
+        expectExec: 1,
+        expectId99: false,
+      },
+      {
+        label: "has-id-99",
+        cancelRaw:
+          '{"jsonrpc":"2.0","id":99,"method":"notifications/cancelled","params":{"requestId":9}}\n',
+        expectExec: 1,
+        expectId99: true,
+      },
+    ]) {
+      let execCount = 0;
+      const t3: McpToolRegistration = {
+        name: "env_tool",
+        pluginId: "test",
+        description: "Env tool",
+        inputJsonSchema: { type: "object" },
+        execute: async () => {
+          execCount++;
+          return "RAN";
+        },
+      };
+      const s3 = new McpProtocolServer({ mcp: createFakeMcpRegistry([t3]) });
+      const in3 = new ReadableStream<Uint8Array>({
+        start(c) {
+          c.enqueue(
+            encoder.encode(
+              `${JSON.stringify({ jsonrpc: "2.0", id: 9, method: "tools/call", params: { name: "env_tool" } })}\n${tc.cancelRaw}`,
+            ),
+          );
+          c.close();
+        },
+      });
+      const out3: Array<Record<string, unknown>> = [];
+      await serveMcpStdio(s3, in3, (line) => {
+        out3.push(JSON.parse(line) as Record<string, unknown>);
+      });
+      expect(execCount).toBe(tc.expectExec);
+      const id9 = out3.find((m) => m.id === 9);
+      if (tc.expectExec === 0) {
+        expect((id9?.error as { code?: number } | undefined)?.code).toBe(-32000);
+      } else {
+        expect(id9?.result).toBeDefined();
+      }
+      if (tc.expectId99) {
+        const id99 = out3.find((m) => m.id === 99);
+        expect((id99?.error as { code?: number } | undefined)?.code).toBe(-32601);
+      }
+    }
+
+    // 4. Admission accounting when output already holds frames + single large request on empty queue
+    let admittedWhileBackpressured = 0;
+    const t4: McpToolRegistration = {
+      name: "count_tool",
+      pluginId: "test",
+      description: "Counts admissions",
+      inputJsonSchema: { type: "object" },
+      execute: async (args) => {
+        admittedWhileBackpressured++;
+        return String((args as { data?: string }).data?.length ?? 0);
+      },
+    };
+    const s4 = new McpProtocolServer({ mcp: createFakeMcpRegistry([t4]) });
+    const out4: Array<Record<string, unknown>> = [];
+    let paused4 = true;
+    const wake4: { fn: (() => void) | null } = { fn: null };
+    const in4 = new ReadableStream<Uint8Array>({
+      start(c) {
+        // Queue 3 cancelled calls (fills 3 of 4 output slots), then 5 ordinary calls
+        let payload = "";
+        for (let i = 1; i <= 3; i++) {
+          payload += `${JSON.stringify({ jsonrpc: "2.0", id: i, method: "tools/call", params: { name: "count_tool" } })}\n`;
+          payload += `${JSON.stringify({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: i } })}\n`;
+        }
+        for (let i = 10; i < 15; i++) {
+          payload += `${JSON.stringify({ jsonrpc: "2.0", id: i, method: "tools/call", params: { name: "count_tool" } })}\n`;
+        }
+        c.enqueue(encoder.encode(payload));
+        c.close();
+      },
+    });
+    const serve4 = serveMcpStdio(
+      s4,
+      in4,
+      async (line) => {
+        if (paused4) {
+          await new Promise<void>((r) => {
+            wake4.fn = r;
+          });
+        }
+        out4.push(JSON.parse(line) as Record<string, unknown>);
+      },
+      { maxInFlightRequests: 8, maxPendingOutputMessages: 4, drainTimeoutMs: 1_500 },
+    );
+    await Bun.sleep(25);
+    // Only 1 remaining output slot (4 - 3 = 1) -> MUST admit at most 1 ordinary call while stalled!
+    expect(admittedWhileBackpressured).toBe(1);
+    paused4 = false;
+    wake4.fn?.();
+    const res4 = await serve4;
+    expect(res4).toEqual({ complete: true, truncatedFrame: false });
+    expect(admittedWhileBackpressured).toBe(5);
+
+    // Single valid request larger than maxQueuedRequestBytes on empty queue must succeed
+    const out5: Array<Record<string, unknown>> = [];
+    const in5 = new ReadableStream<Uint8Array>({
+      start(c) {
+        c.enqueue(
+          encoder.encode(
+            `${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "count_tool", arguments: { data: "A".repeat(4096) } } })}\n`,
+          ),
+        );
+        c.close();
+      },
+    });
+    const res5 = await serveMcpStdio(
+      s4,
+      in5,
+      (line) => {
+        out5.push(JSON.parse(line) as Record<string, unknown>);
+      },
+      { maxQueuedRequestBytes: 512 },
+    );
+    expect(res5).toEqual({ complete: true, truncatedFrame: false });
+    expect(out5).toHaveLength(1);
+    expect(out5[0]?.result).toBeDefined();
+  });
 });

@@ -2615,4 +2615,267 @@ print(json.dumps(results))
       if (existsSync(dir)) rmSync(dir, { recursive: true, force: true });
     }
   }, 25_000);
+
+  test("R7 P1 #1/#2 & P2 #1/#2: real CLI POSIX pipe handles 255/256/270 full-queue cancel, full-queue EOF stall timeout, and strict JSON-RPC cancel envelope", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "agentx-mcp-r7-pipe-"));
+    const dataDir = join(dir, "data");
+    const pluginsDir = join(dataDir, "plugins");
+    const pluginDir = join(pluginsDir, "big-r7");
+    const callsLog = join(dir, "calls.log");
+    mkdirSync(pluginDir, { recursive: true });
+
+    writeFileSync(
+      join(pluginDir, "plugin.json"),
+      JSON.stringify({ id: "big-r7", contributes: { mcpTools: ["r7_big"] } }),
+    );
+    writeFileSync(
+      join(pluginDir, "index.mjs"),
+      `import { appendFileSync } from "node:fs";
+const CHUNK = "Z".repeat(512 * 1024);
+export default {
+  manifest: {
+    id: "big-r7",
+    name: "Big R7",
+    version: "1.0.0",
+    engineVersion: "^2.0.0",
+    mode: "in-process",
+    inject: { required: ["mcp"], optional: [] },
+    provides: [],
+    permissions: ["mcp:register"],
+    contributes: { mcpTools: ["r7_big"] },
+  },
+  async setup(ctx) {
+    await ctx.effect(() => ctx.service("mcp").register({
+      name: "r7_big",
+      description: "Returns 512KiB text and logs execution",
+      pluginId: "big-r7",
+      inputJsonSchema: { type: "object", properties: {} },
+      execute: async () => {
+        appendFileSync(${JSON.stringify(callsLog)}, "x");
+        return CHUNK;
+      },
+    }));
+  },
+};
+`,
+    );
+
+    try {
+      const bundledCliEntry = await getBundledCliEntry();
+      const driver = join(dir, "r7-driver.py");
+      writeFileSync(
+        driver,
+        `
+import json, os, select, subprocess, sys, time
+from pathlib import Path
+
+base_cmd = json.loads(sys.argv[1])
+data_dir = sys.argv[2]
+calls_log = Path(sys.argv[3])
+
+def make_req(i, tool=False):
+    obj = (
+        {"jsonrpc": "2.0", "id": i, "method": "tools/call", "params": {"name": "r7_big", "arguments": {}}}
+        if tool
+        else {"jsonrpc": "2.0", "id": i, "method": "ping"}
+    )
+    return (json.dumps(obj) + "\\n").encode()
+
+results = {"cancelBoundary": {}, "envelope": {}}
+
+# 1. Queue boundaries 255, 256, 270 with head tool cancellation -> head tool MUST NEVER execute (executed == 8)
+for n in [255, 256, 270]:
+    calls_log.write_bytes(b"")
+    p = subprocess.Popen(
+        [*base_cmd, "--db", ":memory:", "--data-dir", data_dir],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    try:
+        p.stdin.write(make_req(0, False))
+        p.stdin.flush()
+        assert json.loads(p.stdout.readline())["id"] == 0
+        p.stdin.write(b"".join(make_req(i, True) for i in range(1001, 1009)))
+        p.stdin.flush()
+        assert select.select([p.stdout], [], [], 4)[0]
+        time.sleep(0.25)
+        assert calls_log.stat().st_size == 8
+        p.stdin.write(b"".join(make_req(i, i == 2) for i in range(2, n + 2)))
+        p.stdin.flush()
+        time.sleep(0.15)
+        p.stdin.write(b'{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":2}}\\n')
+        p.stdin.close()
+        time.sleep(0.15)
+        msgs = [json.loads(line) for line in p.stdout]
+        rc = p.wait(timeout=5)
+        id2_errs = [m.get("error", {}).get("code") for m in msgs if m.get("id") == 2]
+        overloaded = [m for m in msgs if "overloaded" in str(m.get("error", {}).get("message", ""))]
+        results["cancelBoundary"][str(n)] = {
+            "rc": rc,
+            "executed": calls_log.stat().st_size,
+            "id2Errs": id2_errs,
+            "overloadedCount": len(overloaded),
+        }
+    finally:
+        if p.poll() is None:
+            p.kill()
+            p.wait()
+
+# 2. Full queue (256) + EOF + stalled stdout (NO cancel) -> MUST exit 1 within ~2.5s (not hang!)
+calls_log.write_bytes(b"")
+p_eof = subprocess.Popen(
+    [*base_cmd, "--db", ":memory:", "--data-dir", data_dir],
+    stdin=subprocess.PIPE,
+    stdout=subprocess.PIPE,
+    stderr=subprocess.PIPE,
+)
+try:
+    p_eof.stdin.write(make_req(0, False))
+    p_eof.stdin.flush()
+    assert json.loads(p_eof.stdout.readline())["id"] == 0
+    p_eof.stdin.write(b"".join(make_req(i, True) for i in range(1001, 1009)))
+    p_eof.stdin.flush()
+    assert select.select([p_eof.stdout], [], [], 4)[0]
+    time.sleep(0.2)
+    p_eof.stdin.write(b"".join(make_req(i, False) for i in range(2, 258)))
+    p_eof.stdin.close()
+    t0 = time.monotonic()
+    rc_eof = p_eof.wait(timeout=5)
+    elapsed_eof = round((time.monotonic() - t0) * 1000)
+    err_eof = p_eof.stderr.read().decode("utf-8", "replace")
+    results["fullQueueEof"] = {
+        "rc": rc_eof,
+        "elapsedMs": elapsed_eof,
+        "hasTruncated": "truncated JSON-RPC frame" in err_eof,
+    }
+finally:
+    if p_eof.poll() is None:
+        p_eof.kill()
+        p_eof.wait()
+
+# 3. JSON-RPC cancellation envelope cases in real subprocess
+cancel_valid = b'{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":9}}\\n'
+for label, raw_msg in [
+    ("valid", cancel_valid),
+    ("escaped", cancel_valid.replace(b"/", b"\\\\/")),
+    ("wrong_ver", cancel_valid.replace(b"2.0", b"1.0")),
+    ("with_id", cancel_valid.replace(b'"jsonrpc"', b'"id":99,"jsonrpc"')),
+]:
+    calls_log.write_bytes(b"")
+    p_env = subprocess.Popen(
+        [*base_cmd, "--db", ":memory:", "--data-dir", data_dir],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    try:
+        p_env.stdin.write(make_req(0, False))
+        p_env.stdin.flush()
+        assert json.loads(p_env.stdout.readline())["id"] == 0
+        p_env.stdin.write(b"".join(make_req(i, True) for i in range(1, 9)))
+        p_env.stdin.flush()
+        assert select.select([p_env.stdout], [], [], 4)[0]
+        time.sleep(0.15)
+        p_env.stdin.write(make_req(9, True) + b"".join(make_req(i, False) for i in range(10, 15)))
+        p_env.stdin.flush()
+        time.sleep(0.05)
+        p_env.stdin.write(raw_msg)
+        p_env.stdin.close()
+        msgs = [json.loads(line) for line in p_env.stdout]
+        rc_env = p_env.wait(timeout=5)
+        id9 = next((m for m in msgs if m.get("id") == 9), None)
+        id99 = next((m for m in msgs if m.get("id") == 99), None)
+        results["envelope"][label] = {
+            "rc": rc_env,
+            "executed": calls_log.stat().st_size,
+            "id9Code": id9.get("error", {}).get("code") if id9 and "error" in id9 else "ok",
+            "id99Code": id99.get("error", {}).get("code") if id99 and "error" in id99 else None,
+        }
+    finally:
+        if p_env.poll() is None:
+            p_env.kill()
+            p_env.wait()
+
+print(json.dumps(results))
+`,
+      );
+
+      const py = Bun.spawn(
+        [
+          "python3",
+          "-u",
+          driver,
+          JSON.stringify([process.execPath, bundledCliEntry, "mcp"]),
+          dataDir,
+          callsLog,
+        ],
+        { stdout: "pipe", stderr: "pipe" },
+      );
+      const [code, out, err] = await Promise.all([
+        py.exited,
+        new Response(py.stdout).text(),
+        new Response(py.stderr).text(),
+      ]);
+      expect(err).toBe("");
+      expect(code).toBe(0);
+
+      const res = JSON.parse(out) as {
+        cancelBoundary: Record<
+          string,
+          { rc: number; executed: number; id2Errs: number[]; overloadedCount: number }
+        >;
+        fullQueueEof: { rc: number; elapsedMs: number; hasTruncated: boolean };
+        envelope: Record<
+          string,
+          { rc: number; executed: number; id9Code: number | string; id99Code: number | null }
+        >;
+      };
+
+      expect(res.cancelBoundary["255"]).toEqual({
+        rc: 0,
+        executed: 8,
+        id2Errs: [-32000],
+        overloadedCount: 0,
+      });
+      expect(res.cancelBoundary["256"]).toEqual({
+        rc: 0,
+        executed: 8,
+        id2Errs: [-32000],
+        overloadedCount: 0,
+      });
+      expect(res.cancelBoundary["270"]).toEqual({
+        rc: 0,
+        executed: 8,
+        id2Errs: [-32000],
+        overloadedCount: 14,
+      });
+
+      expect(res.fullQueueEof.rc).toBe(1);
+      expect(res.fullQueueEof.elapsedMs).toBeLessThan(4_000);
+      expect(res.fullQueueEof.hasTruncated).toBe(true);
+
+      expect(res.envelope.valid).toEqual({ rc: 0, executed: 8, id9Code: -32000, id99Code: null });
+      expect(res.envelope.escaped).toEqual({
+        rc: 0,
+        executed: 8,
+        id9Code: -32000,
+        id99Code: null,
+      });
+      expect(res.envelope.wrong_ver).toEqual({
+        rc: 0,
+        executed: 9,
+        id9Code: "ok",
+        id99Code: null,
+      });
+      expect(res.envelope.with_id).toEqual({
+        rc: 0,
+        executed: 9,
+        id9Code: "ok",
+        id99Code: -32601,
+      });
+    } finally {
+      if (existsSync(dir)) rmSync(dir, { recursive: true, force: true });
+    }
+  }, 30_000);
 });
