@@ -32,6 +32,80 @@ export interface TransportShutdownOptions {
   onDeadlineChange?: (cb: () => void) => () => void;
 }
 
+/**
+ * Shared reactive deadline hub for one transport instance so crash-triggered process-group
+ * reaping and subsequent disposer/shutdown calls share and dynamically tighten one deadline.
+ */
+export class BridgeShutdownDeadlineHub {
+  private readonly getters: Array<() => number | undefined> = [];
+  private readonly listeners = new Set<() => void>();
+  private readonly unsubs: Array<() => void> = [];
+
+  attach(options?: TransportShutdownOptions): void {
+    if (!options) return;
+    if (options.deadlineAt !== undefined) {
+      const fixed = options.deadlineAt;
+      this.getters.push(() => fixed);
+    }
+    if (options.getDeadlineAt) {
+      this.getters.push(options.getDeadlineAt);
+    }
+    if (options.onDeadlineChange) {
+      this.unsubs.push(options.onDeadlineChange(() => this.notify()));
+    }
+    this.notify();
+  }
+
+  getDeadlineAt(): number | undefined {
+    let min: number | undefined;
+    for (const get of this.getters) {
+      const v = get();
+      if (v !== undefined && (min === undefined || v < min)) min = v;
+    }
+    return min;
+  }
+
+  subscribe(listener: () => void): () => void {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+
+  notify(): void {
+    for (const listener of Array.from(this.listeners)) listener();
+  }
+
+  dispose(): void {
+    for (const unsub of this.unsubs) unsub();
+    this.unsubs.length = 0;
+    this.listeners.clear();
+  }
+
+  reapProcessGroup(pid: number, gracefulKillTimeoutMs: number): Promise<void> {
+    return reapBridgeProcessGroup(
+      pid,
+      gracefulKillTimeoutMs,
+      () => this.getDeadlineAt(),
+      (cb) => this.subscribe(cb),
+    );
+  }
+}
+
+export function rejectAllPendingRequests(
+  pending: Map<number, PendingHostRequest>,
+  outbound: BridgeOutboundQueue,
+  err: Error,
+): void {
+  for (const [id, entry] of Array.from(pending.entries())) {
+    pending.delete(id);
+    clearTimeout(entry.timer);
+    entry.cleanupAbort?.();
+    outbound.remove(entry.outboundEntry);
+    entry.reject(err);
+  }
+}
+
 export interface TransportShutdownContext {
   proc: Subprocess<"pipe", "pipe", "pipe">;
   reason: string;

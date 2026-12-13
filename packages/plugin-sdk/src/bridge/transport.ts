@@ -19,12 +19,14 @@ import {
   encodeBridgeLine,
   pumpBridgeStderr,
   pumpBridgeStdout,
-  reapBridgeProcessGroup,
+  waitForProcessExit,
 } from "./transport-io.ts";
 import {
+  BridgeShutdownDeadlineHub,
   dispatchBridgeIncomingLine,
   executeTransportShutdown,
   type PendingHostRequest,
+  rejectAllPendingRequests,
   type TransportShutdownOptions,
   waitForSignalOrCondition,
 } from "./transport-shutdown.ts";
@@ -52,12 +54,14 @@ export class OutOfProcessTransport {
   private readonly outbound: BridgeOutboundQueue;
   private readonly writer: BridgeOutboundWriter;
   private readonly childRpc: BridgeChildRpcGate;
+  private readonly deadlineHub = new BridgeShutdownDeadlineHub();
   private proc: Subprocess<"pipe", "pipe", "pipe"> | null = null;
   private nextId = 1;
   private stderrBuf = "";
   private closing = false;
   private exited = false;
   private broken = false;
+  private stdoutClosed = false;
   private shutdownPromise?: Promise<void>;
   private crashCleanupPromise?: Promise<void>;
 
@@ -120,6 +124,7 @@ export class OutOfProcessTransport {
       !this.closing &&
       !this.exited &&
       !this.broken &&
+      !this.stdoutClosed &&
       this.proc.exitCode === null
     );
   }
@@ -160,7 +165,17 @@ export class OutOfProcessTransport {
     });
     this.proc = proc;
     this.options.processTracker?.register(proc.pid);
-    void pumpBridgeStdout(proc.stdout, (line) => this.handleIncomingLine(line));
+    void pumpBridgeStdout(proc.stdout, (line) => this.handleIncomingLine(line)).finally(
+      async () => {
+        if (this.closing || this.exited || this.broken) return;
+        this.stdoutClosed = true;
+        // Brief settle window so an immediately following process exit preserves exit code & stderr.
+        await waitForProcessExit(proc, 25);
+        if (!this.closing && !this.exited && !this.broken) {
+          this.handleBrokenTransport("Child stdout closed unexpectedly");
+        }
+      },
+    );
     void pumpBridgeStderr(proc.stderr, (chunk) => {
       this.stderrBuf = appendBoundedStderr(this.stderrBuf, chunk);
     });
@@ -175,7 +190,10 @@ export class OutOfProcessTransport {
         ),
       );
       if (!this.closing && !this.broken) {
-        this.crashCleanupPromise = reapBridgeProcessGroup(proc.pid, this.gracefulKillTimeoutMs);
+        this.crashCleanupPromise = this.deadlineHub.reapProcessGroup(
+          proc.pid,
+          this.gracefulKillTimeoutMs,
+        );
         this.options.onUnexpectedExit?.(code, this.stderrTail);
       }
       this.notifyInFlightWaiters();
@@ -292,10 +310,11 @@ export class OutOfProcessTransport {
   }
 
   shutdown(reason = "Plugin stopped", options?: TransportShutdownOptions): Promise<void> {
+    this.deadlineHub.attach(options);
     if (this.shutdownPromise) return this.shutdownPromise;
     this.closing = true;
     this.childRpc.notifyCapacity();
-    this.shutdownPromise = this.performShutdown(reason, options);
+    this.shutdownPromise = this.performShutdown(reason);
     return this.shutdownPromise;
   }
 
@@ -340,36 +359,33 @@ export class OutOfProcessTransport {
     for (const check of Array.from(this.inFlightWaiters)) check();
   }
 
-  private async performShutdown(reason: string, options?: TransportShutdownOptions): Promise<void> {
+  private async performShutdown(reason: string): Promise<void> {
     if (!this.proc) return;
-    const getDeadlineAt = () => {
-      const live = options?.getDeadlineAt?.();
-      const fixed = options?.deadlineAt;
-      if (live === undefined) return fixed;
-      if (fixed === undefined) return live;
-      return Math.min(live, fixed);
-    };
-    await executeTransportShutdown({
-      proc: this.proc,
-      reason,
-      gracefulKillTimeoutMs: this.gracefulKillTimeoutMs,
-      getDeadlineAt,
-      onDeadlineChange: options?.onDeadlineChange,
-      crashCleanupPromise: this.crashCleanupPromise,
-      processTracker: this.options.processTracker,
-      outbound: this.outbound,
-      writer: this.writer,
-      isExited: () => this.exited,
-      isBroken: () => this.broken,
-      hasDeferredCancels: () => this.deferredCancels.size > 0,
-      cancelAllPending: (r) => this.cancelAllPending(r),
-      flushDeferredCancels: () => this.flushDeferredCancels(),
-      clearDeferredCancels: () => this.deferredCancels.clear(),
-      enqueueShutdownControl: (r) => {
-        this.enqueueControl("plugin/shutdown", { reason: r }, true);
-      },
-      clearChildRpc: () => this.childRpc.clearPendingAndNotify(),
-    });
+    try {
+      await executeTransportShutdown({
+        proc: this.proc,
+        reason,
+        gracefulKillTimeoutMs: this.gracefulKillTimeoutMs,
+        getDeadlineAt: () => this.deadlineHub.getDeadlineAt(),
+        onDeadlineChange: (cb) => this.deadlineHub.subscribe(cb),
+        crashCleanupPromise: this.crashCleanupPromise,
+        processTracker: this.options.processTracker,
+        outbound: this.outbound,
+        writer: this.writer,
+        isExited: () => this.exited,
+        isBroken: () => this.broken,
+        hasDeferredCancels: () => this.deferredCancels.size > 0,
+        cancelAllPending: (r) => this.cancelAllPending(r),
+        flushDeferredCancels: () => this.flushDeferredCancels(),
+        clearDeferredCancels: () => this.deferredCancels.clear(),
+        enqueueShutdownControl: (r) => {
+          this.enqueueControl("plugin/shutdown", { reason: r }, true);
+        },
+        clearChildRpc: () => this.childRpc.clearPendingAndNotify(),
+      });
+    } finally {
+      this.deadlineHub.dispose();
+    }
   }
 
   private handleBrokenPipe(err: unknown): void {
@@ -392,7 +408,7 @@ export class OutOfProcessTransport {
     this.notifyInFlightWaiters();
     const proc = this.proc;
     if (proc && !this.exited && !this.closing) {
-      this.crashCleanupPromise ??= reapBridgeProcessGroup(
+      this.crashCleanupPromise ??= this.deadlineHub.reapProcessGroup(
         proc.pid,
         Math.min(this.gracefulKillTimeoutMs, 200),
       );
@@ -416,13 +432,7 @@ export class OutOfProcessTransport {
   }
 
   private rejectAllPending(err: Error): void {
-    for (const [id, entry] of Array.from(this.pending.entries())) {
-      this.pending.delete(id);
-      clearTimeout(entry.timer);
-      entry.cleanupAbort?.();
-      this.outbound.remove(entry.outboundEntry);
-      entry.reject(err);
-    }
+    rejectAllPendingRequests(this.pending, this.outbound, err);
     this.notifyInFlightWaiters();
   }
 

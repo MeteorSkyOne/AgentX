@@ -929,4 +929,103 @@ while True:
       rmSync(stopDir, { recursive: true, force: true });
     }
   }, 20_000);
+
+  test("R4 P1 #3: unexpected leader crash with stubborn grandchild honors fault disposer deadline so reloadPlugin never leaves old process group alive", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "agentx-r4-crash-reap-"));
+    const py = `import json, os, pathlib, signal, sys, time
+if not os.fork():
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    with open("kid", "a") as f:
+        f.write(f"{os.getpid()}\\n")
+    time.sleep(12)
+    os._exit(0)
+with open("pid", "a") as f:
+    f.write(f"{os.getpid()}\\n")
+def send(**m):
+    print(json.dumps({"jsonrpc": "2.0", **m}), flush=True)
+for line in sys.stdin:
+    m = json.loads(line)
+    name = m.get("method")
+    if name == "plugin/initialize":
+        send(id=m["id"], result={"protocolVersion": "2.0"})
+    elif name == "plugin/drain":
+        send(id=m["id"], result={})
+    elif name == "plugin/shutdown":
+        pathlib.Path("closing").touch()
+`;
+    const isNonZombieAlive = (pid: number): boolean => {
+      try {
+        return !readFileSync(`/proc/${pid}/stat`, "utf8").includes(") Z ");
+      } catch {
+        return false;
+      }
+    };
+    const readIds = (file: string) =>
+      existsSync(join(dir, file))
+        ? readFileSync(join(dir, file), "utf8").trim().split("\n").filter(Boolean).map(Number)
+        : [];
+
+    const kernel = createKernel({
+      dbPath: join(dir, "store.db"),
+      shutdownPluginTimeoutMs: 400,
+    });
+    kernel.engine.register(
+      createOutOfProcessPlugin(
+        {
+          id: "probe",
+          name: "Probe",
+          version: "1.0.0",
+          engineVersion: "^2.0.0",
+          mode: "out-of-process",
+          inject: { required: [], optional: [] },
+          provides: [],
+          permissions: [],
+          process: {
+            command: "python3",
+            args: ["-u", "-c", py],
+            requestTimeoutMs: 300,
+            gracefulKillTimeoutMs: 5_200,
+          },
+        },
+        { pluginDir: dir },
+      ),
+    );
+
+    try {
+      expect((await kernel.start()).failed).toEqual([]);
+      for (let i = 0; i < 100 && !existsSync(join(dir, "kid")); i++) await Bun.sleep(5);
+      const oldLeader = readIds("pid")[0];
+      const oldKid = readIds("kid")[0];
+      expect(oldLeader).toBeGreaterThan(0);
+      expect(oldKid).toBeGreaterThan(0);
+
+      if (oldLeader !== undefined) process.kill(oldLeader, "SIGKILL");
+      for (let i = 0; i < 800 && kernel.engine.getSnapshot("probe").state !== "failed"; i++) {
+        await Bun.sleep(5);
+      }
+      expect(kernel.engine.getSnapshot("probe").state).toBe("failed");
+      // Stubborn grandchild must already be reaped BEFORE fault disposer completes.
+      expect(oldKid !== undefined && isNonZombieAlive(oldKid)).toBe(false);
+
+      await kernel.engine.reloadPlugin("probe");
+      await Bun.sleep(50);
+      const leaders = readIds("pid");
+      const kids = readIds("kid");
+      expect(leaders.length).toBe(2);
+      expect(kids.length).toBe(2);
+      expect(oldKid !== undefined && isNonZombieAlive(oldKid)).toBe(false);
+      expect(kernel.engine.getSnapshot("probe").state).toBe("active");
+    } finally {
+      await kernel.shutdown();
+      for (const pid of [...readIds("pid"), ...readIds("kid")]) {
+        if (pid > 1 && isNonZombieAlive(pid)) {
+          try {
+            process.kill(pid, "SIGKILL");
+          } catch {}
+        }
+      }
+      await Bun.sleep(50);
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 15_000);
 });

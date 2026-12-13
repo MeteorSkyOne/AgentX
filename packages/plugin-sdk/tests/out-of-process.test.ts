@@ -1771,4 +1771,127 @@ for line in sys.stdin:
       rmSync(duplexDir, { recursive: true, force: true });
     }
   }, 25_000);
+
+  test("R4 P1 #2 & P2 #2: faults transport on unexpected stdout EOF (zero post-EOF tool execution) and delivers/bounds large-ID overload error responses without silent drops", async () => {
+    // 1. R4 P1 #2: child closes stdout while continuing to read stdin -> must fault immediately, 0 tool executions
+    const stdoutDir = mkdtempSync(join(tmpdir(), "agentx-oop-r4-stdout-"));
+    try {
+      const stdoutPy = `import json, os, pathlib, sys, time
+def send(**m):
+    print(json.dumps({"jsonrpc": "2.0", **m}), flush=True)
+for line in sys.stdin:
+    m = json.loads(line)
+    name = m.get("method")
+    if name == "plugin/initialize":
+        send(id=m["id"], result={"protocolVersion": "2.0", "events": ["go"], "mcpTools": [{"name": "echo", "description": "echo", "inputJsonSchema": {}}]})
+    elif name == "event/notify":
+        os.close(1)
+        pathlib.Path("ready").touch()
+    elif name == "mcp/callTool":
+        with open("sent", "a") as f:
+            f.write(f"{time.time()}\\n")
+    elif name == "plugin/shutdown":
+        break
+`;
+      const host = createMemoryHostEngine();
+      host.engine.register(
+        createOutOfProcessPlugin(
+          {
+            id: "stdout-probe",
+            name: "Stdout Probe",
+            version: "1.0.0",
+            engineVersion: "^2.0.0",
+            mode: "out-of-process",
+            process: {
+              command: "python3",
+              args: ["-u", "-c", stdoutPy],
+              requestTimeoutMs: 500,
+              gracefulKillTimeoutMs: 100,
+            },
+            inject: { required: ["mcp"], optional: [] },
+            provides: [],
+            permissions: ["events:subscribe", "mcp:register"],
+          },
+          { pluginDir: stdoutDir },
+        ),
+      );
+      expect((await host.engine.startAll()).failed).toEqual([]);
+      try {
+        await host.engine.events.emit("custom:go", {});
+        for (let i = 0; i < 100 && !existsSync(join(stdoutDir, "ready")); i++) await Bun.sleep(5);
+        expect(existsSync(join(stdoutDir, "ready"))).toBe(true);
+        await Bun.sleep(200);
+
+        expect(host.engine.getSnapshot("stdout-probe").state).toBe("failed");
+        expect(host.mcp.get("echo")).toBeUndefined();
+        expect(existsSync(join(stdoutDir, "sent"))).toBe(false);
+      } finally {
+        await host.engine.shutdownAll({ force: true });
+      }
+    } finally {
+      rmSync(stdoutDir, { recursive: true, force: true });
+    }
+
+    // 2. R4 P2 #2: two 2112 KiB-ID overload errors while paused must both be delivered (290/290), never silently dropped
+    const overloadDir = mkdtempSync(join(tmpdir(), "agentx-oop-r4-overload-"));
+    try {
+      const overloadPy = `import json, sys, time
+def send(**msg):
+    print(json.dumps({"jsonrpc": "2.0", **msg}), flush=True)
+probe = json.loads(sys.stdin.readline())
+for i in range(288):
+    send(id=i, method="work")
+for tag in ["A", "B"]:
+    send(id=tag * (2112 * 1024), method="work")
+send(id=probe["id"], result=True)
+time.sleep(0.08)
+for s in sys.stdin:
+    m = json.loads(s)
+    if m.get("method") == "plugin/shutdown":
+        break
+    if m.get("method") == "check":
+        send(id=m["id"], result=True)
+    if "result" in m or "error" in m:
+        with open("replies", "a") as f:
+            f.write(str(m["id"])[0] if "error" in m else "s")
+`;
+      let releaseGate!: () => void;
+      const gate = new Promise<void>((resolve) => {
+        releaseGate = resolve;
+      });
+      let executed = 0;
+      const t = new OutOfProcessTransport({
+        pluginId: "overload-probe",
+        cmd: ["python3", "-u", "-c", overloadPy],
+        cwd: overloadDir,
+        env: buildBridgeChildEnv(),
+        gracefulKillTimeoutMs: 100,
+        defaultRequestTimeoutMs: 3_000,
+        onIncomingRequest: async () => {
+          executed++;
+          await gate;
+          return true;
+        },
+      });
+      try {
+        t.start();
+        const probe = t.request("probe");
+        t.notify("event/notify", { a: "a".repeat(1024 * 1024) });
+        await probe;
+        releaseGate();
+        await t.waitForInFlight(AbortSignal.timeout(2_500));
+        expect(await t.request("check")).toBe(true);
+        const replies = readFileSync(join(overloadDir, "replies"), "utf8");
+        expect(executed).toBe(288);
+        expect(replies.length).toBe(290);
+        expect(replies.replaceAll("s", "")).toBe("AB");
+        expect(t.isAlive).toBe(true);
+      } finally {
+        releaseGate();
+        await t.shutdown();
+      }
+    } finally {
+      rmSync(overloadDir, { recursive: true, force: true });
+    }
+  }, 20_000);
 });

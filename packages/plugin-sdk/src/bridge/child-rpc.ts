@@ -9,6 +9,8 @@ import { encodeBridgeLine, formatChildRpcErrorPayload } from "./transport-io.ts"
 
 const MAX_QUEUED_HOST_CALLS = 256;
 const MAX_QUEUED_HOST_CALL_BYTES = 2 * 1024 * 1024;
+const MAX_DEFERRED_ERRORS = 4;
+const MAX_DEFERRED_ERROR_BYTES = 4 * 1024 * 1024;
 
 interface QueuedHostCall {
   id: string | number | null;
@@ -44,6 +46,8 @@ export class BridgeChildRpcGate {
   private pendingHead = 0;
   private pendingBytes = 0;
   private inFlight = 0;
+  private deferredErrors = 0;
+  private deferredErrorBytes = 0;
 
   constructor(deps: ChildRpcGateDeps) {
     this.deps = deps;
@@ -191,10 +195,73 @@ export class BridgeChildRpcGate {
   }
 
   private rejectOverloaded(id: string | number | null): void {
-    if (this.deps.outbound.hasResponseHeadroom()) {
-      this.sendBestEffortError(id, BRIDGE_SERVER_ERROR, "Too many concurrent host calls");
-    } else if (this.deps.isAliveForResponse() && !this.deps.isClosing() && !this.deps.isBroken()) {
-      this.deps.onResponseSaturation("Inbound host RPC queue saturated");
+    if (!this.deps.isAliveForResponse() || this.deps.isBroken()) return;
+    const serialized = encodeBridgeLine({
+      jsonrpc: "2.0",
+      id,
+      error: { code: BRIDGE_SERVER_ERROR, message: "Too many concurrent host calls" },
+    });
+    const neededBytes = Buffer.byteLength(serialized, "utf8");
+    if (neededBytes > MAX_BRIDGE_LINE_BYTES) {
+      if (!this.deps.isClosing()) {
+        this.deps.onResponseSaturation(
+          "Overload error response exceeded maximum bridge frame size",
+        );
+      }
+      return;
+    }
+    const entry = this.deps.outbound.enqueueResponse(serialized);
+    if (entry) {
+      this.deps.scheduleWrite();
+      return;
+    }
+    if (
+      this.deferredErrors < MAX_DEFERRED_ERRORS &&
+      this.deferredErrorBytes + neededBytes <= MAX_DEFERRED_ERROR_BYTES
+    ) {
+      void this.deliverDeferredError(serialized, neededBytes);
+      return;
+    }
+    if (!this.deps.isClosing()) {
+      this.deps.onResponseSaturation("Outbound host RPC error response queue saturated");
+    }
+  }
+
+  private async deliverDeferredError(serialized: string, neededBytes: number): Promise<void> {
+    this.deferredErrors++;
+    this.deferredErrorBytes += neededBytes;
+    this.inFlight++;
+    this.deps.onInFlightChanged();
+    let released = false;
+    const release = () => {
+      if (released) return;
+      released = true;
+      this.deferredErrors = Math.max(0, this.deferredErrors - 1);
+      this.deferredErrorBytes = Math.max(0, this.deferredErrorBytes - neededBytes);
+      this.inFlight = Math.max(0, this.inFlight - 1);
+      this.deps.onInFlightChanged();
+      this.notifyCapacity();
+    };
+
+    try {
+      while (this.deps.isAliveForResponse() && !this.deps.isBroken()) {
+        const entry = this.deps.outbound.enqueueResponse(serialized, release);
+        if (entry) {
+          this.deps.scheduleWrite();
+          return;
+        }
+        const ready = await this.waitForCapacity(
+          () => this.deps.outbound.hasResponseHeadroom(neededBytes),
+          this.deps.responseTimeoutMs,
+        );
+        if (!ready) break;
+      }
+      release();
+      if (this.deps.isAliveForResponse() && !this.deps.isClosing() && !this.deps.isBroken()) {
+        this.deps.onResponseSaturation("Outbound host RPC error response queue saturated");
+      }
+    } catch {
+      release();
     }
   }
 
