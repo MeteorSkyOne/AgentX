@@ -86,3 +86,8 @@ export function clampTimeout(ms: number | undefined, fallback: number): number {
   const raw = typeof ms === "number" && Number.isFinite(ms) ? Math.floor(ms) : fallback;
   return Math.min(MAX_TOOL_CALL_TIMEOUT_MS, Math.max(MIN_TOOL_CALL_TIMEOUT_MS, raw));
 }
+
+/** Preserves JSON-RPC ID type so numeric `7` and string `"7"` never collide. */
+export function formatRequestIdKey(id: string | number): string {
+  return typeof id === "number" ? `n:${String(id)}` : `s:${id}`;
+}

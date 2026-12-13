@@ -1,18 +1,15 @@
-import type { McpToolAnnotations } from "@agentx/protocol";
 import { MCP_LATEST_PROTOCOL_VERSION } from "../schema.ts";
 import {
   buildIsolatedChildEnv,
+  type DownstreamDiscoveredTool,
   DownstreamPublicError,
+  isProcessGroupAlive,
+  parseDownstreamToolsPage,
   redactDiagnosticText,
+  signalGroup,
 } from "./downstream-security.ts";
 
-export interface DownstreamDiscoveredTool {
-  rawName: string;
-  title?: string;
-  description: string;
-  inputJsonSchema: Record<string, unknown>;
-  annotations?: McpToolAnnotations;
-}
+export type { DownstreamDiscoveredTool } from "./downstream-security.ts";
 
 export interface DownstreamClientOptions {
   command: string;
@@ -32,31 +29,11 @@ interface PendingRpc {
 
 const MAX_STDOUT_LINE_BYTES = 8 * 1024 * 1024;
 const MAX_STDERR_TAIL = 4096;
+const MAX_TOOL_LIST_PAGES = 50;
+const MAX_DISCOVERED_TOOLS = 500;
 
 function isRecord(v: unknown): v is Record<string, unknown> {
   return typeof v === "object" && v !== null && !Array.isArray(v);
-}
-
-function isProcessGroupAlive(pid: number): boolean {
-  try {
-    process.kill(-pid, 0);
-    return true;
-  } catch (err) {
-    const code = (err as NodeJS.ErrnoException).code;
-    return code === "EPERM";
-  }
-}
-
-function signalGroup(pid: number, sig: NodeJS.Signals): void {
-  try {
-    process.kill(-pid, sig);
-  } catch {
-    try {
-      process.kill(pid, sig);
-    } catch {
-      // already exited
-    }
-  }
 }
 
 export class StdioMcpClient {
@@ -122,6 +99,15 @@ export class StdioMcpClient {
     });
 
     try {
+      const initDeadline = Date.now() + this.initTimeoutMs;
+      const remainingInitMs = () => {
+        const left = initDeadline - Date.now();
+        if (left <= 0) {
+          throw new Error(`Downstream MCP handshake timed out after ${this.initTimeoutMs}ms`);
+        }
+        return left;
+      };
+
       await this.request(
         "initialize",
         {
@@ -129,11 +115,36 @@ export class StdioMcpClient {
           capabilities: {},
           clientInfo: { name: "agentx-mcp-bridge", version: "2.0.0" },
         },
-        this.initTimeoutMs,
+        remainingInitMs(),
       );
       this.notify("notifications/initialized", {});
-      const listRes = await this.request("tools/list", {}, this.initTimeoutMs);
-      return this.parseToolsList(listRes);
+
+      // Fetch all paginated `tools/list` pages within the shared handshake budget
+      const allTools: DownstreamDiscoveredTool[] = [];
+      const seenNames = new Set<string>();
+      const seenCursors = new Set<string>();
+      let cursor: string | null = null;
+
+      for (let page = 0; page < MAX_TOOL_LIST_PAGES; page++) {
+        const listRes = await this.request(
+          "tools/list",
+          cursor ? { cursor } : {},
+          remainingInitMs(),
+        );
+        const parsed = parseDownstreamToolsPage(listRes);
+        for (const tool of parsed.tools) {
+          if (seenNames.has(tool.rawName)) continue;
+          seenNames.add(tool.rawName);
+          allTools.push(tool);
+          if (allTools.length >= MAX_DISCOVERED_TOOLS) break;
+        }
+        if (allTools.length >= MAX_DISCOVERED_TOOLS || !parsed.nextCursor) break;
+        if (seenCursors.has(parsed.nextCursor)) break;
+        seenCursors.add(parsed.nextCursor);
+        cursor = parsed.nextCursor;
+      }
+
+      return allTools;
     } catch (err) {
       await this.close();
       throw err;
@@ -355,6 +366,16 @@ export class StdioMcpClient {
     })();
   }
 
+  private sendRawFrame(payload: Record<string, unknown>): void {
+    const proc = this.proc;
+    if (!proc || this.closed || !proc.stdin || typeof proc.stdin === "number") return;
+    try {
+      proc.stdin.write(`${JSON.stringify(payload)}\n`);
+    } catch {
+      // ignore write errors during shutdown
+    }
+  }
+
   private handleStdoutLine(line: string): void {
     let msg: unknown;
     try {
@@ -362,11 +383,43 @@ export class StdioMcpClient {
     } catch {
       return;
     }
-    if (!isRecord(msg) || typeof msg.id !== "number") return;
+    if (!isRecord(msg)) return;
+
+    const hasMethod = typeof msg.method === "string" && msg.method.length > 0;
+    const hasId = Object.hasOwn(msg, "id") && msg.id !== undefined;
+
+    // 1. Incoming JSON-RPC request from downstream server (e.g. reverse `ping`).
+    // MUST NOT collide with or settle our outgoing `this.pending` entries!
+    if (hasMethod && hasId) {
+      const reqId = msg.id as string | number | null;
+      if (msg.method === "ping") {
+        this.sendRawFrame({ jsonrpc: "2.0", id: reqId, result: {} });
+      } else {
+        this.sendRawFrame({
+          jsonrpc: "2.0",
+          id: reqId,
+          error: { code: -32601, message: `Method not found: ${msg.method}` },
+        });
+      }
+      return;
+    }
+
+    // 2. Incoming JSON-RPC notification from downstream server (no id) -> ignore silently.
+    if (hasMethod) {
+      return;
+    }
+
+    // 3. Response to one of our outgoing requests: must carry numeric id and result or error.
+    if (typeof msg.id !== "number") return;
+    const hasResult = Object.hasOwn(msg, "result");
+    const hasError = isRecord(msg.error);
+    if (!hasResult && !hasError) return;
+
     const entry = this.pending.get(msg.id);
     if (!entry) return;
-    if (isRecord(msg.error)) {
-      const errMsg = typeof msg.error.message === "string" ? msg.error.message : "MCP error";
+    if (hasError) {
+      const errObj = msg.error as Record<string, unknown>;
+      const errMsg = typeof errObj.message === "string" ? errObj.message : "MCP error";
       entry.reject(new Error(errMsg));
       return;
     }
@@ -378,40 +431,5 @@ export class StdioMcpClient {
       entry.reject(err);
     }
     this.pending.clear();
-  }
-
-  private parseToolsList(raw: unknown): DownstreamDiscoveredTool[] {
-    if (!isRecord(raw) || !Array.isArray(raw.tools)) return [];
-    const tools: DownstreamDiscoveredTool[] = [];
-    for (const item of raw.tools) {
-      if (!isRecord(item) || typeof item.name !== "string" || !item.name.trim()) continue;
-      const schema = isRecord(item.inputSchema)
-        ? item.inputSchema
-        : { type: "object", properties: {} };
-      const annotations = isRecord(item.annotations)
-        ? {
-            ...(typeof item.annotations.readOnlyHint === "boolean"
-              ? { readOnlyHint: item.annotations.readOnlyHint }
-              : {}),
-            ...(typeof item.annotations.destructiveHint === "boolean"
-              ? { destructiveHint: item.annotations.destructiveHint }
-              : {}),
-            ...(typeof item.annotations.idempotentHint === "boolean"
-              ? { idempotentHint: item.annotations.idempotentHint }
-              : {}),
-            ...(typeof item.annotations.openWorldHint === "boolean"
-              ? { openWorldHint: item.annotations.openWorldHint }
-              : {}),
-          }
-        : undefined;
-      tools.push({
-        rawName: item.name.trim(),
-        title: typeof item.title === "string" ? item.title : undefined,
-        description: typeof item.description === "string" ? item.description : "",
-        inputJsonSchema: schema,
-        annotations,
-      });
-    }
-    return tools;
   }
 }

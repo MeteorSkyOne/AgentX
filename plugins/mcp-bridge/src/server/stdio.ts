@@ -130,7 +130,7 @@ export async function serveMcpStdio(
       // ignore
     }
     if (options.signal?.aborted) {
-      server.cancelAll("Stdio transport closed");
+      server.cancelSession(sessionId, "Stdio transport closed");
     }
     if (pendingTasks.size > 0) {
       await Promise.race([

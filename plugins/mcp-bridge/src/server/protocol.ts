@@ -13,6 +13,7 @@ import {
 import { evaluateToolAccess } from "./policy.ts";
 import {
   clampTimeout,
+  formatRequestIdKey,
   isPlainRecord,
   JSONRPC_INVALID_PARAMS,
   JSONRPC_INVALID_REQUEST,
@@ -85,6 +86,16 @@ export class McpProtocolServer {
     this.accepting = false;
   }
 
+  cancelSession(sessionId: string, reason = "Session closed"): void {
+    const prefix = `${sessionId}:`;
+    for (const [key, controller] of this.inFlightByKey.entries()) {
+      if (key.startsWith(prefix)) {
+        controller.abort(new Error(reason));
+        this.inFlightByKey.delete(key);
+      }
+    }
+  }
+
   cancelAll(reason = "Server shutting down"): void {
     this.accepting = false;
     for (const controller of this.inFlightByKey.values()) {
@@ -147,17 +158,23 @@ export class McpProtocolServer {
       rawId === null ||
       typeof rawId === "string" ||
       (typeof rawId === "number" && Number.isFinite(rawId));
+    const validVersionAndMethod =
+      msg.jsonrpc === "2.0" && typeof msg.method === "string" && msg.method.length > 0;
 
-    // Notifications carry no `id` and MUST NEVER receive a JSON-RPC response.
+    // Validate JSON-RPC 2.0 envelope BEFORE treating an id-less object as a notification!
+    // `{}` is an Invalid Request (-32600), NOT a silent notification.
     if (!hasId) {
-      if (msg.jsonrpc === "2.0" && msg.method === "notifications/cancelled") {
+      if (!validVersionAndMethod) {
+        return rpcError(null, JSONRPC_INVALID_REQUEST, "Invalid Request");
+      }
+      if (msg.method === "notifications/cancelled") {
         this.handleCancelledNotification(msg.params, scope.sessionId ?? "default");
       }
       return null;
     }
 
     const id = validId ? (rawId as string | number | null) : null;
-    if (!validId || msg.jsonrpc !== "2.0" || typeof msg.method !== "string" || !msg.method) {
+    if (!validId || !validVersionAndMethod) {
       return rpcError(id, JSONRPC_INVALID_REQUEST, "Invalid Request");
     }
 
@@ -172,7 +189,7 @@ export class McpProtocolServer {
     if (!isPlainRecord(params)) return;
     const reqId = params.requestId;
     if (typeof reqId !== "string" && typeof reqId !== "number") return;
-    const key = `${sessionId}:id:${String(reqId)}`;
+    const key = `${sessionId}:${formatRequestIdKey(reqId)}`;
     const controller = this.inFlightByKey.get(key);
     if (controller) {
       const reason =
@@ -195,7 +212,7 @@ export class McpProtocolServer {
       : MCP_LATEST_PROTOCOL_VERSION;
     return {
       protocolVersion,
-      capabilities: { tools: { listChanged: true } },
+      capabilities: { tools: { listChanged: false } },
       serverInfo: { name: "agentx", version: this.serverVersion },
       instructions: MCP_SERVER_INSTRUCTIONS,
     };
@@ -283,7 +300,7 @@ export class McpProtocolServer {
     const sessionId = scope.sessionId ?? "default";
     const callKey =
       id !== null
-        ? `${sessionId}:id:${String(id)}`
+        ? `${sessionId}:${formatRequestIdKey(id)}`
         : `${sessionId}:anon:${this.anonymousCallSeq++}`;
     this.inFlightByKey.set(callKey, controller);
 

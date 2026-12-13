@@ -776,4 +776,122 @@ describe("@agentx/plugin-mcp-bridge (sandboxed built-in tools, isolation, RBAC &
       await h.host.close();
     }
   });
+
+  test("R1 P2 #1 & P2 #2: correlates HTTP Mcp-Session-Id cancellation, rejects malformed {} with -32600, and validates MCP-Protocol-Version header", async () => {
+    const dataDir = makeTempDir("agentx-mcp-http-r1-");
+    const h = createMcpHarness({ dataDir });
+    await h.host.start();
+
+    let started = false;
+    let aborted = false;
+    const disposeWait = h.mcpRegistry.register({
+      name: "slow_http",
+      pluginId: "test-http",
+      description: "Wait for cancel",
+      inputJsonSchema: { type: "object", properties: {} },
+      execute: async (_args, ctx) => {
+        started = true;
+        return new Promise<string>((resolve, reject) => {
+          const t = setTimeout(() => resolve("finished"), 2_000);
+          ctx?.signal?.addEventListener(
+            "abort",
+            () => {
+              aborted = true;
+              clearTimeout(t);
+              reject(new Error("aborted"));
+            },
+            { once: true },
+          );
+        });
+      },
+    });
+
+    try {
+      const rpcUrl = `/api/plugins/mcp-bridge/projects/${h.projA.id}/rpc`;
+
+      // initialize returns Mcp-Session-Id header and honest listChanged=false
+      const initRes = await h.app.request(rpcUrl, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "initialize",
+          params: { protocolVersion: "2025-11-25" },
+        }),
+      });
+      expect(initRes.status).toBe(200);
+      const sessionId = initRes.headers.get("Mcp-Session-Id");
+      expect(sessionId).toBeTruthy();
+      const initBody = (await initRes.json()) as {
+        result: { capabilities: { tools: { listChanged: boolean } } };
+      };
+      expect(initBody.result.capabilities.tools.listChanged).toBe(false);
+
+      // Start slow_http call and cancel it via separate HTTP POST notifications/cancelled
+      const callPromise = h.app.request(rpcUrl, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "Mcp-Session-Id": sessionId ?? "",
+          "MCP-Protocol-Version": "2025-11-25",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 2,
+          method: "tools/call",
+          params: { name: "slow_http", arguments: {} },
+        }),
+      });
+      for (let i = 0; i < 100 && !started; i++) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      expect(started).toBe(true);
+
+      const cancelRes = await h.app.request(rpcUrl, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "Mcp-Session-Id": sessionId ?? "",
+          "MCP-Protocol-Version": "2025-11-25",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          method: "notifications/cancelled",
+          params: { requestId: 2 },
+        }),
+      });
+      expect(cancelRes.status).toBe(202);
+
+      const callRes = await callPromise;
+      expect(callRes.status).toBe(200);
+      const callBody = (await callRes.json()) as { error?: { code: number; message: string } };
+      expect(callBody.error?.code).toBe(-32000);
+      expect(aborted).toBe(true);
+
+      // Malformed `{}` returns JSON-RPC -32600 (NOT HTTP 202 empty)
+      const emptyRes = await h.app.request(rpcUrl, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: "{}",
+      });
+      expect(emptyRes.status).toBe(200);
+      const emptyBody = (await emptyRes.json()) as { error?: { code: number } };
+      expect(emptyBody.error?.code).toBe(-32600);
+
+      // Unsupported MCP-Protocol-Version header returns HTTP 400
+      const badVerRes = await h.app.request(rpcUrl, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "MCP-Protocol-Version": "2000-01-01",
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 3, method: "ping" }),
+      });
+      expect(badVerRes.status).toBe(400);
+    } finally {
+      disposeWait();
+      await h.host.close();
+    }
+  });
 });

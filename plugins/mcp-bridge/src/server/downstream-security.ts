@@ -1,5 +1,80 @@
 import { existsSync, realpathSync, statSync } from "node:fs";
 import type { ChatServiceContract } from "@agentx/plugin-sdk";
+import type { McpToolAnnotations } from "@agentx/protocol";
+
+export interface DownstreamDiscoveredTool {
+  rawName: string;
+  title?: string;
+  description: string;
+  inputJsonSchema: Record<string, unknown>;
+  annotations?: McpToolAnnotations;
+}
+
+export function isProcessGroupAlive(pid: number): boolean {
+  try {
+    process.kill(-pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
+export function signalGroup(pid: number, sig: NodeJS.Signals): void {
+  try {
+    process.kill(-pid, sig);
+  } catch {
+    try {
+      process.kill(pid, sig);
+    } catch {
+      // already exited
+    }
+  }
+}
+
+function isPlainObject(v: unknown): v is Record<string, unknown> {
+  return typeof v === "object" && v !== null && !Array.isArray(v);
+}
+
+export function parseDownstreamToolsPage(raw: unknown): {
+  tools: DownstreamDiscoveredTool[];
+  nextCursor: string | null;
+} {
+  if (!isPlainObject(raw)) return { tools: [], nextCursor: null };
+  const nextCursor =
+    typeof raw.nextCursor === "string" && raw.nextCursor.length > 0 ? raw.nextCursor : null;
+  if (!Array.isArray(raw.tools)) return { tools: [], nextCursor };
+  const tools: DownstreamDiscoveredTool[] = [];
+  for (const item of raw.tools) {
+    if (!isPlainObject(item) || typeof item.name !== "string" || !item.name.trim()) continue;
+    const schema = isPlainObject(item.inputSchema)
+      ? item.inputSchema
+      : { type: "object", properties: {} };
+    const annotations = isPlainObject(item.annotations)
+      ? {
+          ...(typeof item.annotations.readOnlyHint === "boolean"
+            ? { readOnlyHint: item.annotations.readOnlyHint }
+            : {}),
+          ...(typeof item.annotations.destructiveHint === "boolean"
+            ? { destructiveHint: item.annotations.destructiveHint }
+            : {}),
+          ...(typeof item.annotations.idempotentHint === "boolean"
+            ? { idempotentHint: item.annotations.idempotentHint }
+            : {}),
+          ...(typeof item.annotations.openWorldHint === "boolean"
+            ? { openWorldHint: item.annotations.openWorldHint }
+            : {}),
+        }
+      : undefined;
+    tools.push({
+      rawName: item.name.trim(),
+      title: typeof item.title === "string" ? item.title : undefined,
+      description: typeof item.description === "string" ? item.description : "",
+      inputJsonSchema: schema,
+      annotations,
+    });
+  }
+  return { tools, nextCursor };
+}
 
 /**
  * Security helpers for external downstream stdio MCP servers:

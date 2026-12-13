@@ -119,9 +119,12 @@ describe("McpProtocolServer JSON-RPC 2.0 compliance & cancellation", () => {
     expect(parseErr?.error?.code).toBe(JSONRPC_PARSE_ERROR);
     expect(parseErr?.id).toBeNull();
 
-    // Invalid request
+    // Invalid request (both bad version with id AND malformed `{}` without id)
     const invalidReq = await server.handleMessage({ jsonrpc: "1.0", id: 1, method: "ping" });
     expect(invalidReq?.error?.code).toBe(JSONRPC_INVALID_REQUEST);
+    const emptyObjReq = await server.handleMessage({});
+    expect(emptyObjReq?.error?.code).toBe(JSONRPC_INVALID_REQUEST);
+    expect(emptyObjReq?.id).toBeNull();
 
     // Notification must never produce a response
     const notifResp = await server.handleMessage({
@@ -375,6 +378,62 @@ describe("serveMcpStdio concurrent NDJSON transport", () => {
     const byId = new Map(outputs.map((o) => [String(o.id), o]));
     expect((byId.get("1")?.error as { code?: number })?.code).toBe(JSONRPC_SERVER_ERROR);
     expect((byId.get("null")?.error as { code?: number })?.code).toBe(JSONRPC_PARSE_ERROR);
-    expect(byId.get("2")?.result).toEqual({});
+    expect((byId.get("2") as { result?: unknown })?.result).toEqual({});
+  });
+
+  test("R1 P2 #1: preserves numeric vs string request IDs and scopes cancelSession", async () => {
+    const registry = createFakeMcpRegistry([
+      {
+        name: "delay",
+        description: "Delay tool",
+        pluginId: "test-plugin",
+        inputJsonSchema: { type: "object", properties: {} },
+        execute: async (_args, ctx) =>
+          new Promise<string>((resolve, reject) => {
+            const t = setTimeout(() => resolve("ok"), 160);
+            ctx?.signal?.addEventListener(
+              "abort",
+              () => {
+                clearTimeout(t);
+                reject(new Error("aborted"));
+              },
+              { once: true },
+            );
+          }),
+      },
+    ]);
+    const server = new McpProtocolServer({ mcp: registry });
+    const scope = { sessionId: "typed-id-session" };
+    const numCall = server.handleMessage(
+      { jsonrpc: "2.0", id: 7, method: "tools/call", params: { name: "delay" } },
+      scope,
+    );
+    const strCall = server.handleMessage(
+      { jsonrpc: "2.0", id: "7", method: "tools/call", params: { name: "delay" } },
+      scope,
+    );
+    await new Promise((r) => setTimeout(r, 20));
+    await server.handleMessage(
+      { jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: 7 } },
+      scope,
+    );
+    const [numRes, strRes] = await Promise.all([numCall, strCall]);
+    expect(numRes?.error?.code).toBe(JSONRPC_SERVER_ERROR);
+    expect(strRes?.result).toEqual({ content: [{ type: "text", text: "ok" }] });
+
+    // cancelSession cancels only target session, leaving other session unaffected
+    const sessA = server.handleMessage(
+      { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "delay" } },
+      { sessionId: "sess-a" },
+    );
+    const sessB = server.handleMessage(
+      { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "delay" } },
+      { sessionId: "sess-b" },
+    );
+    await new Promise((r) => setTimeout(r, 20));
+    server.cancelSession("sess-a", "closed");
+    const [resA, resB] = await Promise.all([sessA, sessB]);
+    expect(resA?.error?.code).toBe(JSONRPC_SERVER_ERROR);
+    expect(resB?.result).toEqual({ content: [{ type: "text", text: "ok" }] });
   });
 });

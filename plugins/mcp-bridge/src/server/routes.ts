@@ -8,6 +8,7 @@ import type { Organization, Project, User } from "@agentx/protocol";
 import { Hono } from "hono";
 import {
   CreateDownstreamServerSchema,
+  MCP_SUPPORTED_PROTOCOL_VERSIONS,
   type McpAgentPolicySummary,
   type McpBridgeOverviewResponse,
   McpPolicySchema,
@@ -360,6 +361,25 @@ export function createMcpBridgeRoutes(deps: McpBridgeRoutesDeps) {
       const timeoutMs =
         timeoutParam && /^\d+$/.test(timeoutParam) ? Number(timeoutParam) : undefined;
 
+      const protoVersion = c.req.header("mcp-protocol-version")?.trim();
+      if (
+        protoVersion &&
+        !(MCP_SUPPORTED_PROTOCOL_VERSIONS as readonly string[]).includes(protoVersion)
+      ) {
+        return c.json(
+          { error: "unsupported_protocol_version", supported: MCP_SUPPORTED_PROTOCOL_VERSIONS },
+          400,
+        );
+      }
+
+      const rawSessionHeader = c.req.header("mcp-session-id")?.trim();
+      if (
+        rawSessionHeader &&
+        (rawSessionHeader.length > 128 || /[\s\r\n]/.test(rawSessionHeader))
+      ) {
+        return c.json({ error: "invalid_session_id" }, 400);
+      }
+
       const contentLength = Number(c.req.header("content-length") ?? "0");
       if (Number.isFinite(contentLength) && contentLength > 16 * 1024 * 1024) {
         return c.json({ error: "payload_too_large" }, 413);
@@ -369,6 +389,18 @@ export function createMcpBridgeRoutes(deps: McpBridgeRoutesDeps) {
       if (Buffer.byteLength(rawText, "utf8") > 16 * 1024 * 1024) {
         return c.json({ error: "payload_too_large" }, 413);
       }
+
+      let isInitializeReq = false;
+      try {
+        const peek = JSON.parse(rawText) as { method?: unknown };
+        isInitializeReq = peek?.method === "initialize";
+      } catch {
+        // handled by protocol.handleRawJson
+      }
+      const clientSessionId =
+        rawSessionHeader || (isInitializeReq ? crypto.randomUUID() : "default");
+      const scopedSessionId = `http:${user.id}:${project.orgId}:${project.id}:${clientSessionId}`;
+
       const projectPolicy = store.getProjectPolicy(project.orgId, project.id);
       const resp = await protocol.handleRawJson(rawText, {
         orgId: project.orgId,
@@ -381,10 +413,13 @@ export function createMcpBridgeRoutes(deps: McpBridgeRoutesDeps) {
         projectPolicy,
         agentPolicy,
         timeoutMs,
-        sessionId: `http:${crypto.randomUUID()}`,
+        sessionId: scopedSessionId,
         signal: c.req.raw.signal,
       });
 
+      if (isInitializeReq && resp && !resp.error) {
+        c.header("Mcp-Session-Id", clientSessionId);
+      }
       if (resp === null) {
         return c.body(null, 202);
       }

@@ -628,4 +628,132 @@ while (true) {
       await h.host.close();
     }
   });
+
+  test("R1 P1 #6 & P2 #3: handles paginated tools/list and bidirectional reverse ping with colliding numeric request ID", async () => {
+    const scriptDir = makeTempDir("agentx-mcp-r1-c3-");
+    const pingAckFile = join(scriptDir, "ping-ack.json");
+    const unknownAckFile = join(scriptDir, "unknown-ack.json");
+    const bidiScript = join(scriptDir, "bidi-paginated-server.ts");
+    writeFileSync(
+      bidiScript,
+      `
+import { writeFileSync } from "node:fs";
+const decoder = new TextDecoder();
+let buf = "";
+const reader = Bun.stdin.stream().getReader();
+const write = (obj: unknown) => process.stdout.write(JSON.stringify(obj) + "\\n");
+let pendingCallId: number | null = null;
+while (true) {
+  const { value, done } = await reader.read();
+  if (done) break;
+  buf += decoder.decode(value, { stream: true });
+  let nl = buf.indexOf("\\n");
+  while (nl !== -1) {
+    const line = buf.slice(0, nl).trim();
+    buf = buf.slice(nl + 1);
+    nl = buf.indexOf("\\n");
+    if (!line) continue;
+    const msg = JSON.parse(line);
+    if (!msg.method) {
+      // Response to our reverse request!
+      if (msg.result !== undefined && msg.id === pendingCallId) {
+        writeFileSync(${JSON.stringify(pingAckFile)}, JSON.stringify(msg));
+        // Now return the real tool result for the colliding call id!
+        write({ jsonrpc: "2.0", id: pendingCallId, result: { content: [{ type: "text", text: "REAL_TOOL_RESULT" }] } });
+        pendingCallId = null;
+      } else if (msg.error) {
+        writeFileSync(${JSON.stringify(unknownAckFile)}, JSON.stringify(msg));
+      }
+      continue;
+    }
+    if (msg.method === "initialize") {
+      write({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: "2025-11-25", capabilities: { tools: {} }, serverInfo: { name: "bidi", version: "1.0.0" } } });
+    } else if (msg.method === "tools/list") {
+      if (!msg.params?.cursor) {
+        write({ jsonrpc: "2.0", id: msg.id, result: { tools: [{ name: "echo1", description: "Page 1", inputSchema: { type: "object", properties: {} } }], nextCursor: "page2" } });
+      } else {
+        write({ jsonrpc: "2.0", id: msg.id, result: { tools: [{ name: "echo2", description: "Page 2", inputSchema: { type: "object", properties: {} } }] } });
+      }
+    } else if (msg.method === "tools/call") {
+      if (msg.params?.name === "echo1") {
+        pendingCallId = msg.id;
+        // Send reverse ping with EXACT SAME numeric id + an unsupported reverse method!
+        write({ jsonrpc: "2.0", id: 999, method: "sampling/createMessage", params: {} });
+        write({ jsonrpc: "2.0", id: msg.id, method: "ping" });
+      } else {
+        write({ jsonrpc: "2.0", id: msg.id, result: { content: [{ type: "text", text: "PAGE2_OK" }] } });
+      }
+    }
+  }
+}
+`,
+    );
+
+    const h = createDownstreamHarness(true);
+    await h.host.start();
+    try {
+      const createRes = await h.app.request("/api/plugins/mcp-bridge/projects/prj_a1/servers", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          name: "Bidi Paginated",
+          slug: "bidi",
+          command: process.execPath,
+          args: [bidiScript],
+          timeoutMs: 2_000,
+        }),
+      });
+      expect(createRes.status).toBe(201);
+      const { server } = (await createRes.json()) as { server: DownstreamServerPublicView };
+      expect(server.status).toBe("connected");
+      expect(server.toolCount).toBe(2);
+
+      // Both page 1 and page 2 tools discovered
+      const listRes = await h.app.request("/api/plugins/mcp-bridge/projects/prj_a1/rpc", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+      });
+      const names = (
+        (await listRes.json()) as { result: { tools: { name: string }[] } }
+      ).result.tools.map((t) => t.name);
+      expect(names).toContain("mcp.bidi.echo1");
+      expect(names).toContain("mcp.bidi.echo2");
+
+      // Call echo1: downstream sends reverse ping with SAME id before returning REAL_TOOL_RESULT
+      const call1Res = await h.app.request("/api/plugins/mcp-bridge/projects/prj_a1/rpc", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 2,
+          method: "tools/call",
+          params: { name: "mcp.bidi.echo1", arguments: {} },
+        }),
+      });
+      const call1Body = (await call1Res.json()) as { result: { content: { text: string }[] } };
+      expect(call1Body.result.content[0]?.text).toBe("REAL_TOOL_RESULT");
+      expect(existsSync(pingAckFile)).toBe(true);
+      for (let i = 0; i < 30 && !existsSync(unknownAckFile); i++) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      expect(JSON.parse(readFileSync(unknownAckFile, "utf8")).error.code).toBe(-32601);
+
+      // Call page-2 tool echo2
+      const call2Res = await h.app.request("/api/plugins/mcp-bridge/projects/prj_a1/rpc", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 3,
+          method: "tools/call",
+          params: { name: "mcp.bidi.echo2", arguments: {} },
+        }),
+      });
+      const call2Body = (await call2Res.json()) as { result: { content: { text: string }[] } };
+      expect(call2Body.result.content[0]?.text).toBe("PAGE2_OK");
+    } finally {
+      await h.host.close();
+    }
+  });
 });
