@@ -1,6 +1,6 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { IdPrefix, newId, type Organization, type User } from "@agentx/protocol";
-import { and, eq, gt } from "drizzle-orm";
+import { and, asc, eq, gt } from "drizzle-orm";
 import type { KernelDatabase } from "../db/database.ts";
 import { apiSessions, organizations, orgMembers, users } from "../db/schema.ts";
 
@@ -221,13 +221,37 @@ export class AuthService {
     };
   }
 
-  isOrgMember(userId: string, orgId: string): boolean {
+  getOrgRole(userId: string, orgId: string): Organization["role"] | null {
     const row = this.kdb.db
       .select({ role: orgMembers.role })
       .from(orgMembers)
       .where(and(eq(orgMembers.orgId, orgId), eq(orgMembers.userId, userId)))
       .get();
-    return Boolean(row);
+    return (row?.role as Organization["role"] | undefined) ?? null;
+  }
+
+  isOrgMember(userId: string, orgId: string): boolean {
+    return this.getOrgRole(userId, orgId) !== null;
+  }
+
+  isOrgAdmin(userId: string, orgId: string): boolean {
+    const role = this.getOrgRole(userId, orgId);
+    return role === "owner" || role === "admin";
+  }
+
+  /**
+   * Returns true only if the user holds owner/admin role in the primary (first-created)
+   * organization, preventing admins of secondary tenant orgs from mutating instance-wide plugins.
+   */
+  isInstanceAdmin(userId: string): boolean {
+    const primaryOrg = this.kdb.db
+      .select({ id: organizations.id })
+      .from(organizations)
+      .orderBy(asc(organizations.createdAt), asc(organizations.id))
+      .limit(1)
+      .get();
+    if (!primaryOrg) return false;
+    return this.isOrgAdmin(userId, primaryOrg.id);
   }
 
   listOrganizationsForUser(userId: string): Organization[] {

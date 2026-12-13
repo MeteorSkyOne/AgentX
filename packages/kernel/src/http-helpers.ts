@@ -1,6 +1,18 @@
-import type { Agent } from "@agentx/protocol";
+import {
+  type Agent,
+  BackgroundTaskNotFoundError,
+  BackgroundTaskOutputAccessError,
+  BackgroundTaskStopRejectedError,
+  BackgroundTaskTimeoutError,
+  RuntimeSteerUncertainError,
+} from "@agentx/protocol";
 import { validator } from "hono/validator";
 import { z } from "zod";
+import { mapPluginManagementError } from "./http-plugins.ts";
+import {
+  QueuedPromptNotFoundError,
+  QueuedPromptNotSteerableError,
+} from "./services/orchestrator.ts";
 
 export const SetupSchema = z.object({
   setupToken: z.string(),
@@ -105,4 +117,43 @@ export function zQuery<T extends z.ZodTypeAny>(schema: T) {
     }
     return parsed.data;
   });
+}
+
+export function mapKernelHttpError(err: unknown): {
+  status: 400 | 401 | 403 | 404 | 409 | 422 | 500 | 503 | 504;
+  body: Record<string, unknown>;
+} {
+  if (err instanceof HttpError) {
+    return { status: err.status, body: { error: err.message } };
+  }
+  const pluginErr = mapPluginManagementError(err);
+  if (pluginErr) return pluginErr;
+  if (err instanceof QueuedPromptNotFoundError || err instanceof BackgroundTaskNotFoundError) {
+    return { status: 404, body: { error: err.message } };
+  }
+  if (err instanceof BackgroundTaskOutputAccessError) {
+    return { status: 403, body: { error: err.message } };
+  }
+  if (
+    err instanceof QueuedPromptNotSteerableError ||
+    err instanceof BackgroundTaskStopRejectedError
+  ) {
+    return { status: 409, body: { error: err.message } };
+  }
+  if (err instanceof RuntimeSteerUncertainError || err instanceof BackgroundTaskTimeoutError) {
+    return { status: 504, body: { error: err.message } };
+  }
+  if (err instanceof z.ZodError) {
+    return { status: 400, body: { error: "validation_error", issues: err.issues } };
+  }
+  const message = err instanceof Error ? err.message : String(err);
+  const lower = message.toLowerCase();
+  const status = lower.includes("already set up")
+    ? 409
+    : lower.includes("shutting down")
+      ? 503
+      : lower.includes("invalid") || lower.includes("must be at least")
+        ? 400
+        : 500;
+  return { status, body: { error: message } };
 }

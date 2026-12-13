@@ -7,6 +7,7 @@ import { createKernelHttpApp, type KernelApiRoutes } from "./http.ts";
 import { AuthService } from "./services/auth.ts";
 import { ChatService } from "./services/chat.ts";
 import { OrchestratorService } from "./services/orchestrator.ts";
+import { PluginManagerService } from "./services/plugin-manager.ts";
 import { CommandRegistry, McpRegistry, RuntimeRegistry } from "./services/registries.ts";
 import { PluginStorageService } from "./services/storage.ts";
 
@@ -44,6 +45,7 @@ export interface AgentXKernel {
   readonly mcp: McpRegistry;
   readonly orchestrator: OrchestratorService;
   readonly pluginRouters: PluginRouterRegistry;
+  readonly pluginManager: PluginManagerService;
   readonly httpApp: KernelApiRoutes;
   start(): ReturnType<PluginEngine["startAll"]>;
   listen(port: number, hostname?: string): ReturnType<typeof Bun.serve>;
@@ -105,6 +107,7 @@ export function createKernel(options: CreateKernelOptions): AgentXKernel {
   const pluginRouters = new PluginRouterRegistry({
     isAcceptingWork: (pluginId) => engine.isAcceptingWork(pluginId),
   });
+  const pluginManager = new PluginManagerService({ db, engine, storage });
 
   // Expose stable core services to plugins via `ctx.service(...)`
   engine.provideHostService("auth", auth);
@@ -125,6 +128,7 @@ export function createKernel(options: CreateKernelOptions): AgentXKernel {
     runtimes,
     commands,
     pluginRouters,
+    pluginManager,
     staticHandler: options.staticHandler,
   });
 
@@ -185,9 +189,12 @@ export function createKernel(options: CreateKernelOptions): AgentXKernel {
     mcp,
     orchestrator,
     pluginRouters,
+    pluginManager,
     httpApp,
     start() {
-      return engine.startAll();
+      pluginManager.syncWithDatabase();
+      const skipIds = pluginManager.getDisabledPluginIds();
+      return engine.startAll({ skipIds });
     },
     listen(port: number, hostname = "127.0.0.1") {
       if (activeServer) {
@@ -274,6 +281,35 @@ export function createKernel(options: CreateKernelOptions): AgentXKernel {
       ];
       wsDisposers = broadcastEvents.map((evtName) =>
         engine.events.subscribe(evtName, "__ws_hub__", (payload) => {
+          if (evtName === "plugin.state_changed") {
+            const p = payload as { pluginId?: unknown; state?: unknown } | null;
+            if (!p || typeof p.pluginId !== "string" || typeof p.state !== "string") return;
+            const now = Date.now();
+            const serialized = JSON.stringify({
+              id: newId(IdPrefix.event),
+              type: evtName,
+              payload: { pluginId: p.pluginId, state: p.state },
+              createdAt: now,
+              ts: now,
+            });
+            for (const ws of Array.from(activeSockets)) {
+              if (ws.data.expiresAt <= now) {
+                untrackSocket(ws);
+                try {
+                  ws.close(4002, "session_expired");
+                } catch {
+                  // ignore
+                }
+                continue;
+              }
+              try {
+                ws.send(serialized);
+              } catch {
+                untrackSocket(ws);
+              }
+            }
+            return;
+          }
           const scope = extractEventScope(payload);
           if (!scope.orgId) return;
           const now = Date.now();

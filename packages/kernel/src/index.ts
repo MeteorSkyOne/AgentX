@@ -6,5 +6,7 @@ export * from "./migrate-v1.ts";
 export * from "./services/auth.ts";
 export * from "./services/chat.ts";
 export * from "./services/orchestrator.ts";
+export * from "./services/plugin-config-schema.ts";
+export * from "./services/plugin-manager.ts";
 export * from "./services/registries.ts";
 export * from "./services/storage.ts";

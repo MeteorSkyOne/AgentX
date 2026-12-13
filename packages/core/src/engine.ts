@@ -114,7 +114,9 @@ export class PluginEngine {
    * Starts all registered plugins in deterministic topological order.
    * Non-fatal plugin failures are isolated and rolled back without crashing unrelated plugins.
    */
-  async startAll(): Promise<{ started: string[]; failed: Array<{ id: string; error: string }> }> {
+  async startAll(options?: {
+    skipIds?: ReadonlySet<string>;
+  }): Promise<{ started: string[]; failed: Array<{ id: string; error: string }> }> {
     const startShutdownGen = this.shutdownGeneration;
     if (this.activeShutdowns > 0) {
       return { started: [], failed: [] };
@@ -129,6 +131,7 @@ export class PluginEngine {
     const failed: Array<{ id: string; error: string }> = [];
 
     for (const manifest of ordered) {
+      if (options?.skipIds?.has(manifest.id)) continue;
       if (this.activeShutdowns > 0 || this.shutdownGeneration !== startShutdownGen) {
         break;
       }

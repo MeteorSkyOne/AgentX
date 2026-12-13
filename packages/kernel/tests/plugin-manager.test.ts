@@ -1,0 +1,544 @@
+import { describe, expect, test } from "bun:test";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { PluginDefinition } from "@agentx/core";
+import { eq } from "drizzle-orm";
+import { organizations, orgMembers, pluginConfigs, plugins, users } from "../src/db/schema.ts";
+import { createKernel } from "../src/kernel.ts";
+import { resolveSafeWebEntryPath } from "../src/services/plugin-manager.ts";
+
+function makeManagedPlugin(
+  id: string,
+  opts: {
+    provides?: string[];
+    required?: string[];
+    configJsonSchema?: Record<string, unknown>;
+    entryWeb?: string;
+    onSetup?: () => void | Promise<void>;
+  } = {},
+): PluginDefinition {
+  return {
+    manifest: {
+      id,
+      name: `Plugin ${id}`,
+      version: "1.2.3",
+      description: `Test plugin ${id}`,
+      engineVersion: "^2.0.0",
+      mode: "in-process",
+      provides: opts.provides ?? [],
+      inject: { required: opts.required ?? [], optional: [] },
+      permissions: ["storage:kv"],
+      ...(opts.entryWeb ? { entry: { web: opts.entryWeb } } : {}),
+      ...(opts.configJsonSchema ? { configJsonSchema: opts.configJsonSchema } : {}),
+    },
+    async setup(ctx) {
+      for (const svc of opts.provides ?? []) {
+        ctx.provide(svc, {});
+      }
+      await opts.onSetup?.();
+    },
+  };
+}
+
+async function seedUsersAndOrgs(kernel: ReturnType<typeof createKernel>) {
+  const ownerRes = await kernel.auth.setupAdmin({
+    setupToken: kernel.auth.setupToken,
+    username: "alice",
+    displayName: "Alice Owner",
+    password: "password123",
+    orgName: "Primary Org",
+  });
+
+  const now = Date.now();
+  const pwHash = await Bun.password.hash("password123", { algorithm: "bcrypt", cost: 4 });
+
+  // Member in Primary Org
+  kernel.db.db
+    .insert(users)
+    .values({
+      id: "usr_member",
+      username: "charlie",
+      displayName: "Charlie Member",
+      passwordHash: pwHash,
+      passwordUpdatedAt: now,
+      createdAt: now,
+      updatedAt: now,
+    })
+    .run();
+  kernel.db.db
+    .insert(orgMembers)
+    .values({
+      orgId: ownerRes.org.id,
+      userId: "usr_member",
+      role: "member",
+      createdAt: now,
+    })
+    .run();
+
+  // Owner of Secondary Org (NOT instance admin)
+  kernel.db.db
+    .insert(users)
+    .values({
+      id: "usr_bob",
+      username: "bob",
+      displayName: "Bob OrgB Owner",
+      passwordHash: pwHash,
+      passwordUpdatedAt: now,
+      createdAt: now + 10,
+      updatedAt: now + 10,
+    })
+    .run();
+  kernel.db.db
+    .insert(organizations)
+    .values({
+      id: "org_secondary",
+      name: "Secondary Org",
+      createdAt: now + 10,
+      updatedAt: now + 10,
+    })
+    .run();
+  kernel.db.db
+    .insert(orgMembers)
+    .values({
+      orgId: "org_secondary",
+      userId: "usr_bob",
+      role: "owner",
+      createdAt: now + 10,
+    })
+    .run();
+
+  const memberLogin = await kernel.auth.login("charlie", "password123");
+  const bobLogin = await kernel.auth.login("bob", "password123");
+
+  return {
+    ownerToken: ownerRes.token,
+    primaryOrgId: ownerRes.org.id,
+    memberToken: memberLogin.token,
+    bobToken: bobLogin.token,
+    secondaryOrgId: "org_secondary",
+  };
+}
+
+describe("PluginManagerService & /api/core/plugins management API (M3 Batch 8 TDD)", () => {
+  test("persists enable/disable across restarts, enforces dependency/failure guards, and applies primary-org instance RBAC", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "agentx-pm-life-"));
+    const dbPath = join(dir, "agentx.db");
+
+    let providerStarts = 0;
+    let consumerStarts = 0;
+    let flakyShouldFail = false;
+
+    const registerAll = (kernel: ReturnType<typeof createKernel>) => {
+      kernel.pluginManager.registerPlugin(
+        makeManagedPlugin("alpha-provider", {
+          provides: ["alphaSvc"],
+          onSetup: () => {
+            providerStarts++;
+          },
+        }),
+        { source: "local" },
+      );
+      kernel.pluginManager.registerPlugin(
+        makeManagedPlugin("beta-consumer", {
+          required: ["alphaSvc"],
+          onSetup: () => {
+            consumerStarts++;
+          },
+        }),
+        { source: "git" },
+      );
+      kernel.pluginManager.registerPlugin(
+        makeManagedPlugin("flaky-plugin", {
+          onSetup: () => {
+            if (flakyShouldFail) throw new Error("boom during setup");
+          },
+        }),
+        { source: "npm" },
+      );
+    };
+
+    try {
+      const k1 = createKernel({ dbPath });
+      registerAll(k1);
+      expect((await k1.start()).failed).toEqual([]);
+      expect(providerStarts).toBe(1);
+      expect(consumerStarts).toBe(1);
+
+      const { ownerToken, memberToken, bobToken } = await seedUsersAndOrgs(k1);
+
+      // Unauthenticated -> 401
+      const unauth = await k1.httpApp.request("/api/core/plugins");
+      expect(unauth.status).toBe(401);
+
+      // Authenticated list includes source/mode/state/enabled
+      const listRes = await k1.httpApp.request("/api/core/plugins", {
+        headers: { authorization: `Bearer ${memberToken}` },
+      });
+      expect(listRes.status).toBe(200);
+      const list = (await listRes.json()) as Array<{
+        id: string;
+        source: string;
+        state: string;
+        enabled: boolean;
+      }>;
+      expect(list.find((p) => p.id === "alpha-provider")).toMatchObject({
+        source: "local",
+        state: "active",
+        enabled: true,
+      });
+      expect(list.find((p) => p.id === "beta-consumer")).toMatchObject({
+        source: "git",
+        state: "active",
+        enabled: true,
+      });
+
+      // Member & secondary-org owner CANNOT enable/disable/reload
+      for (const badToken of [memberToken, bobToken]) {
+        for (const action of ["disable", "enable", "reload"]) {
+          const res = await k1.httpApp.request(`/api/core/plugins/beta-consumer/${action}`, {
+            method: "POST",
+            headers: { authorization: `Bearer ${badToken}` },
+          });
+          expect(res.status).toBe(403);
+        }
+      }
+
+      // Disabling provider while consumer is active -> 409 Conflict, stays enabled=true
+      const blockedDisable = await k1.httpApp.request("/api/core/plugins/alpha-provider/disable", {
+        method: "POST",
+        headers: { authorization: `Bearer ${ownerToken}` },
+      });
+      expect(blockedDisable.status).toBe(409);
+      const providerRow = k1.db.db
+        .select()
+        .from(plugins)
+        .where(eq(plugins.id, "alpha-provider"))
+        .get();
+      expect(providerRow?.enabled).toBe(true);
+
+      // Disable consumer cleanly -> 200, state=stopped, enabled=false
+      const disableConsumer = await k1.httpApp.request("/api/core/plugins/beta-consumer/disable", {
+        method: "POST",
+        headers: { authorization: `Bearer ${ownerToken}` },
+      });
+      expect(disableConsumer.status).toBe(200);
+      expect(await disableConsumer.json()).toMatchObject({
+        id: "beta-consumer",
+        state: "stopped",
+        enabled: false,
+      });
+
+      // Disable flaky plugin, then make setup fail -> enable returns 422 and keeps enabled=false
+      const disableFlaky = await k1.httpApp.request("/api/core/plugins/flaky-plugin/disable", {
+        method: "POST",
+        headers: { authorization: `Bearer ${ownerToken}` },
+      });
+      expect(disableFlaky.status).toBe(200);
+      flakyShouldFail = true;
+      const failedEnable = await k1.httpApp.request("/api/core/plugins/flaky-plugin/enable", {
+        method: "POST",
+        headers: { authorization: `Bearer ${ownerToken}` },
+      });
+      expect(failedEnable.status).toBe(422);
+      const flakyRow = k1.db.db.select().from(plugins).where(eq(plugins.id, "flaky-plugin")).get();
+      expect(flakyRow?.enabled).toBe(false);
+
+      // Reload active provider -> 200, increments starts
+      const reloadRes = await k1.httpApp.request("/api/core/plugins/alpha-provider/reload", {
+        method: "POST",
+        headers: { authorization: `Bearer ${ownerToken}` },
+      });
+      expect(reloadRes.status).toBe(200);
+      expect(providerStarts).toBe(2);
+
+      await k1.shutdown();
+
+      // Restart Kernel on same DB: disabled plugins MUST remain skipped
+      flakyShouldFail = false;
+      const k2 = createKernel({ dbPath });
+      registerAll(k2);
+      const start2 = await k2.start();
+      expect(start2.failed).toEqual([]);
+      expect(start2.started).toEqual(["alpha-provider"]);
+      expect(providerStarts).toBe(3);
+      expect(consumerStarts).toBe(1);
+      expect(k2.engine.getSnapshot("beta-consumer").state).toBe("registered");
+      expect(k2.engine.getSnapshot("flaky-plugin").state).toBe("registered");
+
+      // Re-enable beta-consumer after restart -> active & enabled=true
+      const reEnable = await k2.httpApp.request("/api/core/plugins/beta-consumer/enable", {
+        method: "POST",
+        headers: { authorization: `Bearer ${ownerToken}` },
+      });
+      expect(reEnable.status).toBe(200);
+      expect(await reEnable.json()).toMatchObject({
+        id: "beta-consumer",
+        state: "active",
+        enabled: true,
+      });
+      expect(consumerStarts).toBe(2);
+      await k2.shutdown();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("validates scoped plugin config against configJsonSchema, enforces org isolation, and preserves secretsJson", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "agentx-pm-cfg-"));
+    const kernel = createKernel({ dbPath: join(dir, "agentx.db") });
+
+    const schema = {
+      type: "object",
+      additionalProperties: false,
+      required: ["apiUrl"],
+      properties: {
+        apiUrl: { type: "string", minLength: 5 },
+        retries: { type: "integer", minimum: 0, maximum: 5 },
+        mode: { type: "string", enum: ["fast", "safe"] },
+        enabledFeature: { type: "boolean" },
+      },
+    };
+    kernel.pluginManager.registerPlugin(
+      makeManagedPlugin("cfg-plugin", { configJsonSchema: schema }),
+      { source: "local" },
+    );
+
+    try {
+      await kernel.start();
+      const { ownerToken, primaryOrgId, memberToken, bobToken, secondaryOrgId } =
+        await seedUsersAndOrgs(kernel);
+
+      // Pre-seed a secret on global scope to ensure PUT /config never clobbers or leaks secrets
+      kernel.db.db
+        .insert(pluginConfigs)
+        .values({
+          pluginId: "cfg-plugin",
+          scopeType: "global",
+          scopeId: "",
+          configJson: "{}",
+          secretsJson: JSON.stringify({ apiKey: "super-secret" }),
+          updatedAt: Date.now(),
+        })
+        .run();
+
+      // Invalid global config (missing required apiUrl) -> 400
+      const badGlobal = await kernel.httpApp.request("/api/core/plugins/cfg-plugin/config", {
+        method: "PUT",
+        headers: {
+          authorization: `Bearer ${ownerToken}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ scopeType: "global", config: { retries: 2 } }),
+      });
+      expect(badGlobal.status).toBe(400);
+
+      // Invalid global config (unknown field / out-of-range) -> 400
+      const badField = await kernel.httpApp.request("/api/core/plugins/cfg-plugin/config", {
+        method: "PUT",
+        headers: {
+          authorization: `Bearer ${ownerToken}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          scopeType: "global",
+          config: { apiUrl: "https://ok.test", retries: 99, extra: true },
+        }),
+      });
+      expect(badField.status).toBe(400);
+
+      // Valid global config -> 200 & secrets preserved
+      const saveGlobal = await kernel.httpApp.request("/api/core/plugins/cfg-plugin/config", {
+        method: "PUT",
+        headers: {
+          authorization: `Bearer ${ownerToken}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          scopeType: "global",
+          config: { apiUrl: "https://global.test", retries: 2, mode: "safe" },
+        }),
+      });
+      expect(saveGlobal.status).toBe(200);
+      const savedGlobalBody = (await saveGlobal.json()) as {
+        config: Record<string, unknown>;
+        effectiveConfig: Record<string, unknown>;
+      };
+      expect(savedGlobalBody.config).toEqual({
+        apiUrl: "https://global.test",
+        retries: 2,
+        mode: "safe",
+      });
+      expect(JSON.stringify(savedGlobalBody)).not.toContain("super-secret");
+      const rawRow = kernel.db.db
+        .select()
+        .from(pluginConfigs)
+        .where(eq(pluginConfigs.pluginId, "cfg-plugin"))
+        .get();
+      expect(rawRow?.secretsJson).toContain("super-secret");
+
+      // Bob (owner of Org B) cannot read/write global or Org A config -> 403
+      expect(
+        (
+          await kernel.httpApp.request("/api/core/plugins/cfg-plugin/config?scopeType=global", {
+            headers: { authorization: `Bearer ${bobToken}` },
+          })
+        ).status,
+      ).toBe(403);
+      expect(
+        (
+          await kernel.httpApp.request(
+            `/api/core/plugins/cfg-plugin/config?scopeType=org&scopeId=${primaryOrgId}`,
+            { headers: { authorization: `Bearer ${bobToken}` } },
+          )
+        ).status,
+      ).toBe(403);
+
+      // Member in Org A can read Org A config, cannot write Org A config
+      expect(
+        (
+          await kernel.httpApp.request(
+            `/api/core/plugins/cfg-plugin/config?scopeType=org&scopeId=${primaryOrgId}`,
+            { headers: { authorization: `Bearer ${memberToken}` } },
+          )
+        ).status,
+      ).toBe(200);
+      expect(
+        (
+          await kernel.httpApp.request("/api/core/plugins/cfg-plugin/config", {
+            method: "PUT",
+            headers: {
+              authorization: `Bearer ${memberToken}`,
+              "content-type": "application/json",
+            },
+            body: JSON.stringify({
+              scopeType: "org",
+              scopeId: primaryOrgId,
+              config: { retries: 4 },
+            }),
+          })
+        ).status,
+      ).toBe(403);
+
+      // Bob CAN write partial override on Org B (inherits apiUrl from global)
+      const bobSave = await kernel.httpApp.request("/api/core/plugins/cfg-plugin/config", {
+        method: "PUT",
+        headers: {
+          authorization: `Bearer ${bobToken}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          scopeType: "org",
+          scopeId: secondaryOrgId,
+          config: { retries: 4, mode: "fast", enabledFeature: true },
+        }),
+      });
+      expect(bobSave.status).toBe(200);
+      expect(await bobSave.json()).toMatchObject({
+        scopeType: "org",
+        scopeId: secondaryOrgId,
+        config: { retries: 4, mode: "fast", enabledFeature: true },
+        effectiveConfig: {
+          apiUrl: "https://global.test",
+          retries: 4,
+          mode: "fast",
+          enabledFeature: true,
+        },
+      });
+    } finally {
+      await kernel.shutdown();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("serves confined external plugin web/entry.js (including scoped IDs), blocks unauthenticated/disabled/escaped paths", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "agentx-pm-web-"));
+    const pluginDir = join(dir, "ext-widget");
+    const scopedDir = join(dir, "scoped-widget");
+    const escapeDir = join(dir, "escape-widget");
+    const outsideFile = join(dir, "secret.js");
+    mkdirSync(join(pluginDir, "web"), { recursive: true });
+    mkdirSync(join(scopedDir, "web"), { recursive: true });
+    mkdirSync(join(escapeDir, "web"), { recursive: true });
+
+    writeFileSync(
+      join(pluginDir, "web", "entry.js"),
+      "export function setupWeb() { return () => {}; }\n",
+    );
+    writeFileSync(
+      join(scopedDir, "web", "entry.js"),
+      "export function setupWeb() { return () => {}; }\n",
+    );
+    writeFileSync(outsideFile, "export const stolen = true;\n");
+    symlinkSync(outsideFile, join(escapeDir, "web", "entry.js"));
+
+    // Direct containment helper rejects traversal, symlink escape, and non-js files
+    writeFileSync(join(pluginDir, "web", "readme.txt"), "hello");
+    expect(resolveSafeWebEntryPath(pluginDir, "../secret.js")).toBeUndefined();
+    expect(resolveSafeWebEntryPath(escapeDir, "web/entry.js")).toBeUndefined();
+    expect(resolveSafeWebEntryPath(pluginDir, "web/readme.txt")).toBeUndefined();
+    expect(resolveSafeWebEntryPath(pluginDir, "web/entry.js")).toBeDefined();
+
+    const kernel = createKernel({ dbPath: join(dir, "agentx.db") });
+    kernel.pluginManager.registerPlugin(
+      makeManagedPlugin("ext-widget", { entryWeb: "web/entry.js" }),
+      { source: "local", pluginDir },
+    );
+    kernel.pluginManager.registerPlugin(
+      makeManagedPlugin("@acme/scoped-widget", { entryWeb: "web/entry.js" }),
+      { source: "npm", pluginDir: scopedDir },
+    );
+    kernel.pluginManager.registerPlugin(
+      makeManagedPlugin("escape-widget", { entryWeb: "web/entry.js" }),
+      { source: "local", pluginDir: escapeDir },
+    );
+
+    try {
+      await kernel.start();
+      const { ownerToken } = await seedUsersAndOrgs(kernel);
+
+      // Unauthenticated -> 401
+      const unauth = await kernel.httpApp.request("/api/plugins/ext-widget/web/entry.js");
+      expect(unauth.status).toBe(401);
+
+      // Active plugin -> 200 text/javascript + nosniff + no-store
+      const okRes = await kernel.httpApp.request("/api/plugins/ext-widget/web/entry.js", {
+        headers: { authorization: `Bearer ${ownerToken}` },
+      });
+      expect(okRes.status).toBe(200);
+      expect(okRes.headers.get("content-type")).toContain("text/javascript");
+      expect(okRes.headers.get("x-content-type-options")).toBe("nosniff");
+      expect(okRes.headers.get("cache-control")).toBe("no-store");
+      expect(await okRes.text()).toContain("setupWeb");
+
+      // Scoped plugin ID works via encoded URL
+      const scopedUrl = `/api/plugins/${encodeURIComponent("@acme/scoped-widget")}/web/entry.js`;
+      const scopedRes = await kernel.httpApp.request(scopedUrl, {
+        headers: { authorization: `Bearer ${ownerToken}` },
+      });
+      expect(scopedRes.status).toBe(200);
+      expect(await scopedRes.text()).toContain("setupWeb");
+
+      // Symlink-escaped plugin -> hasWebEntry=false and 404
+      expect(kernel.pluginManager.getPlugin("escape-widget")?.hasWebEntry).toBe(false);
+      const escapeRes = await kernel.httpApp.request("/api/plugins/escape-widget/web/entry.js", {
+        headers: { authorization: `Bearer ${ownerToken}` },
+      });
+      expect(escapeRes.status).toBe(404);
+
+      // Disabling ext-widget immediately revokes web entry -> 404
+      const disableRes = await kernel.httpApp.request("/api/core/plugins/ext-widget/disable", {
+        method: "POST",
+        headers: { authorization: `Bearer ${ownerToken}` },
+      });
+      expect(disableRes.status).toBe(200);
+      const afterDisable = await kernel.httpApp.request("/api/plugins/ext-widget/web/entry.js", {
+        headers: { authorization: `Bearer ${ownerToken}` },
+      });
+      expect(afterDisable.status).toBe(404);
+    } finally {
+      await kernel.shutdown();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});

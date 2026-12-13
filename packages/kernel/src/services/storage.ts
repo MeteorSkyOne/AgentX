@@ -180,6 +180,32 @@ export class PluginStorageService {
       .run();
   }
 
+  getScopeConfig(
+    pluginId: string,
+    scopeType: PluginConfigScopeType,
+    scopeId: string,
+  ): Record<string, unknown> {
+    this.assertOpen();
+    const row = this.kdb.db
+      .select({ configJson: pluginConfigs.configJson })
+      .from(pluginConfigs)
+      .where(
+        and(
+          eq(pluginConfigs.pluginId, pluginId),
+          eq(pluginConfigs.scopeType, scopeType),
+          eq(pluginConfigs.scopeId, scopeId),
+        ),
+      )
+      .get();
+    if (!row) return {};
+    try {
+      const parsed: unknown = JSON.parse(row.configJson);
+      return isPlainObject(parsed) ? parsed : {};
+    } catch {
+      return {};
+    }
+  }
+
   getMergedConfig(pluginId: string, scope?: PluginConfigScope): Record<string, unknown> {
     this.assertOpen();
     const layers: Array<[PluginConfigScopeType, string]> = [["global", ""]];
@@ -206,4 +232,8 @@ export class PluginStorageService {
     }
     return merged;
   }
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
 }

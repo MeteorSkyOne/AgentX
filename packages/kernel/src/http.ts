@@ -1,16 +1,7 @@
 import type { PluginEngine } from "@agentx/core";
 import type { PluginRouterRegistry } from "@agentx/plugin-sdk";
-import {
-  BackgroundTaskNotFoundError,
-  BackgroundTaskOutputAccessError,
-  BackgroundTaskStopRejectedError,
-  BackgroundTaskTimeoutError,
-  ConversationTypeSchema,
-  RuntimeSteerUncertainError,
-  type User,
-} from "@agentx/protocol";
+import { ConversationTypeSchema, type User } from "@agentx/protocol";
 import { Hono, type MiddlewareHandler } from "hono";
-import { z } from "zod";
 import {
   AgentCreateSchema,
   CancelBodySchema,
@@ -23,6 +14,7 @@ import {
   MembersUpdateSchema,
   MessageCreateSchema,
   MessageQuerySchema,
+  mapKernelHttpError,
   ProjectCreateSchema,
   SetupSchema,
   sanitizeAgentForApi,
@@ -31,13 +23,11 @@ import {
   zJson,
   zQuery,
 } from "./http-helpers.ts";
+import { createPluginManagementRoutes, createPluginWebEntryMiddleware } from "./http-plugins.ts";
 import type { AuthService } from "./services/auth.ts";
 import type { ChatService } from "./services/chat.ts";
-import {
-  type OrchestratorService,
-  QueuedPromptNotFoundError,
-  QueuedPromptNotSteerableError,
-} from "./services/orchestrator.ts";
+import type { OrchestratorService } from "./services/orchestrator.ts";
+import type { PluginManagerService } from "./services/plugin-manager.ts";
 import type { CommandRegistry, RuntimeRegistry } from "./services/registries.ts";
 
 export interface KernelHttpDeps {
@@ -48,14 +38,23 @@ export interface KernelHttpDeps {
   runtimes: RuntimeRegistry;
   commands: CommandRegistry;
   pluginRouters: PluginRouterRegistry;
+  pluginManager: PluginManagerService;
   staticHandler?: (req: Request) => Promise<Response | null> | Response | null;
 }
 
 type KernelEnv = { Variables: { user: User } };
 
 export function createKernelHttpApp(deps: KernelHttpDeps) {
-  const { engine, auth, chat, orchestrator, runtimes, commands, pluginRouters, staticHandler } =
-    deps;
+  const {
+    auth,
+    chat,
+    orchestrator,
+    runtimes,
+    commands,
+    pluginRouters,
+    pluginManager,
+    staticHandler,
+  } = deps;
 
   const requireOrgMember = (userId: string, orgId: string): void => {
     if (!auth.isOrgMember(userId, orgId)) {
@@ -370,12 +369,16 @@ export function createKernelHttpApp(deps: KernelHttpDeps) {
     })
     .get("/commands", (c) => c.json(commands.list()))
     .get("/runtimes", (c) => c.json(runtimes.list()))
-    .get("/plugins", (c) => c.json(engine.listPlugins()));
+    .route("/plugins", createPluginManagementRoutes({ auth, chat, pluginManager }));
 
   const app = new Hono()
     .get("/healthz", (c) => c.json({ status: "ok", version: "2.0.0" }))
     .route("/api/core/auth", authRoutes)
     .route("/api/core", authed)
+    .use(
+      "/api/plugins/*",
+      createPluginWebEntryMiddleware(pluginManager, authMiddleware as MiddlewareHandler),
+    )
     .route("/api/plugins", pluginRouters.createDispatcher(authMiddleware as MiddlewareHandler));
 
   if (staticHandler) {
@@ -390,37 +393,8 @@ export function createKernelHttpApp(deps: KernelHttpDeps) {
   }
 
   app.onError((err, c) => {
-    if (err instanceof HttpError) {
-      return c.json({ error: err.message }, err.status);
-    }
-    if (err instanceof QueuedPromptNotFoundError || err instanceof BackgroundTaskNotFoundError) {
-      return c.json({ error: err.message }, 404);
-    }
-    if (err instanceof BackgroundTaskOutputAccessError) {
-      return c.json({ error: err.message }, 403);
-    }
-    if (
-      err instanceof QueuedPromptNotSteerableError ||
-      err instanceof BackgroundTaskStopRejectedError
-    ) {
-      return c.json({ error: err.message }, 409);
-    }
-    if (err instanceof RuntimeSteerUncertainError || err instanceof BackgroundTaskTimeoutError) {
-      return c.json({ error: err.message }, 504);
-    }
-    if (err instanceof z.ZodError) {
-      return c.json({ error: "validation_error", issues: err.issues }, 400);
-    }
-    const message = err instanceof Error ? err.message : String(err);
-    const lower = message.toLowerCase();
-    const status = lower.includes("already set up")
-      ? 409
-      : lower.includes("shutting down")
-        ? 503
-        : lower.includes("invalid") || lower.includes("must be at least")
-          ? 400
-          : 500;
-    return c.json({ error: message }, status);
+    const mapped = mapKernelHttpError(err);
+    return c.json(mapped.body, mapped.status);
   });
 
   return app;
