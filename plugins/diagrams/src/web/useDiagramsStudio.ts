@@ -63,6 +63,7 @@ export function useDiagramsStudio(token: string | null, projectId: string | null
   const listSeqRef = useRef(0);
   const mutationGenRef = useRef(0);
   const hasLoadedListRef = useRef(false);
+  const pendingFilterChangeRef = useRef(false);
   const selectionSeqRef = useRef(0);
   const editRevRef = useRef(0);
   const loadedLimitRef = useRef(DEFAULT_DIAGRAMS_LIMIT);
@@ -210,12 +211,18 @@ export function useDiagramsStudio(token: string | null, projectId: string | null
       if (
         !mountedRef.current ||
         ownerKeyRef.current !== expectedOwner ||
-        listSeqRef.current !== seq ||
-        mutationGenRef.current !== startGen
+        listSeqRef.current !== seq
       ) {
         return;
       }
+      if (mutationGenRef.current !== startGen) {
+        // R6 P2 #3: A concurrent write invalidated this latest list request (e.g., format filter
+        // switch interleaved with PATCH). Re-fetch so the active filter/list never stalls stale.
+        return fetchDiagrams();
+      }
 
+      const filterChanged = targetFilter !== undefined || pendingFilterChangeRef.current;
+      pendingFilterChangeRef.current = false;
       const upgraded = data.diagrams.map((d) => upgradeDiagramWithKnownServer(token, projectId, d));
       hasLoadedListRef.current = true;
       setDiagrams(upgraded);
@@ -227,7 +234,7 @@ export function useDiagramsStudio(token: string | null, projectId: string | null
         startGen,
         upgraded,
         data.hasMore,
-        targetFilter !== undefined,
+        filterChanged,
       );
     },
     [client, projectId, reconcileSelectionWithPage, token],
@@ -250,9 +257,13 @@ export function useDiagramsStudio(token: string | null, projectId: string | null
       if (
         !mountedRef.current ||
         ownerKeyRef.current !== expectedOwner ||
-        listSeqRef.current !== seq ||
-        mutationGenRef.current !== startGen
+        listSeqRef.current !== seq
       ) {
+        return;
+      }
+      if (mutationGenRef.current !== startGen) {
+        loadedLimitRef.current = nextLimit;
+        await fetchDiagrams();
         return;
       }
       loadedLimitRef.current = nextLimit;
@@ -269,12 +280,13 @@ export function useDiagramsStudio(token: string | null, projectId: string | null
     } finally {
       if (mountedRef.current && ownerKeyRef.current === expectedOwner) setLoadingMore(false);
     }
-  }, [client, hasMore, loadingMore, projectId, reconcileSelectionWithPage, token]);
+  }, [client, fetchDiagrams, hasMore, loadingMore, projectId, reconcileSelectionWithPage, token]);
 
   useEffect(() => {
     syncDiagramsAuthScope(token);
     listSeqRef.current += 1;
     hasLoadedListRef.current = false;
+    pendingFilterChangeRef.current = false;
     loadedLimitRef.current = DEFAULT_DIAGRAMS_LIMIT;
     selectionSeqRef.current += 1;
     editRevRef.current += 1;
@@ -376,6 +388,7 @@ export function useDiagramsStudio(token: string | null, projectId: string | null
 
   const changeFilter = (next: "" | DiagramFormat) => {
     formatFilterRef.current = next;
+    pendingFilterChangeRef.current = true;
     setFormatFilter(next);
     void fetchDiagrams(next).catch((err) => {
       setViewError(err instanceof Error ? err.message : "Failed to filter diagrams");

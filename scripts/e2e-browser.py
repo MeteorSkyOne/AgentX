@@ -3161,6 +3161,150 @@ def main() -> None:
                 "R5 P2 #1: Cross-mount save_succeeded left totalCount at 0!"
             )
 
+            # 5f-viii) R6 P1 #1 (active / active-net / retry): Failure while A is selected -> switch B -> A ->
+            # MUST restore failed draft & alert, B stays unpolluted; retry failure also persists across B -> A!
+            page.get_by_test_id("diagrams-list").get_by_text("Arch Diagram Twice Safe").click()
+            page.wait_for_function(
+                "() => document.querySelector('[data-testid=\"diagram-editor-heading\"]')?.textContent === 'Arch Diagram Twice Safe'",
+                timeout=5000,
+            )
+            r6_srv = api_req(
+                base_url,
+                f"/api/plugins/diagrams/diagrams/{arch_dgm['id']}",
+                alice_token,
+            )["diagram"]
+            api_req(
+                base_url,
+                f"/api/plugins/diagrams/diagrams/{arch_dgm['id']}",
+                alice_token,
+                method="PATCH",
+                body={
+                    "source": "flowchart LR\n  External --> Active409",
+                    "expectedVersion": r6_srv["version"],
+                },
+            )
+            page.get_by_test_id("diagram-source-editor").fill("flowchart LR\n  ACTIVE_409 --> TRY1")
+            page.get_by_test_id("diagram-save-btn").click()
+            page.get_by_test_id("diagram-conflict-banner").wait_for(timeout=5000)
+            if expected_dgm_409 in console_errors:
+                console_errors.remove(expected_dgm_409)
+            # Switch A -> B -> A while keeping component mounted
+            page.get_by_test_id("diagrams-list").get_by_text("XSS Diagram").click()
+            assert page.get_by_test_id("diagrams-error-banner").count() == 0
+            page.get_by_test_id("diagrams-list").get_by_text("Arch Diagram Twice Safe").click()
+            page.get_by_test_id("diagram-conflict-banner").wait_for(timeout=5000)
+            assert (
+                page.get_by_test_id("diagram-source-editor").input_value()
+                == "flowchart LR\n  ACTIVE_409 --> TRY1"
+            ), "R6 P1 #1: Active 409 draft lost on A->B->A switch!"
+            # Edit to TRY2 and fail again -> switch A -> B -> A MUST keep TRY2!
+            page.get_by_test_id("diagram-source-editor").fill("flowchart LR\n  ACTIVE_409 --> TRY2")
+            page.get_by_test_id("diagram-save-btn").click()
+            page.wait_for_timeout(200)
+            if expected_dgm_409 in console_errors:
+                console_errors.remove(expected_dgm_409)
+            page.get_by_test_id("diagrams-list").get_by_text("XSS Diagram").click()
+            page.get_by_test_id("diagrams-list").get_by_text("Arch Diagram Twice Safe").click()
+            page.get_by_test_id("diagram-conflict-banner").wait_for(timeout=5000)
+            assert (
+                page.get_by_test_id("diagram-source-editor").input_value()
+                == "flowchart LR\n  ACTIVE_409 --> TRY2"
+            ), "R6 P1 #1: Retry 409 draft TRY2 lost on A->B->A switch!"
+            page.get_by_role("button", name="Reload latest", exact=True).click()
+            page.wait_for_function(
+                "() => document.querySelector('[data-testid=\"diagram-source-editor\"]')?.value === 'flowchart LR\\n  External --> Active409'",
+                timeout=5000,
+            )
+
+            # 5f-ix) R6 P2 #2 (queued-net.py): op1 fails with network error, op2 succeeds -> clears superseded error banner!
+            page.evaluate(
+                """
+                () => {
+                  const origFetch = window.fetch.bind(window);
+                  window.__r6NetCount = 0;
+                  window.__r6ReleaseNetFail = null;
+                  window.__restoreR6Net = () => { window.fetch = origFetch; };
+                  window.fetch = async (input, init) => {
+                    const url = typeof input === 'string' ? input : input.url;
+                    const method = (init?.method || 'GET').toUpperCase();
+                    if (method === 'PATCH' && url.includes('/api/plugins/diagrams/diagrams/')) {
+                      window.__r6NetCount += 1;
+                      if (window.__r6NetCount === 1) {
+                        await new Promise((resolve) => { window.__r6ReleaseNetFail = resolve; });
+                        throw new TypeError('Simulated queued failure');
+                      }
+                    }
+                    return origFetch(input, init);
+                  };
+                }
+                """
+            )
+            page.get_by_test_id("diagram-source-editor").fill("flowchart LR\n  QUEUED_OP1 --> FAIL")
+            page.get_by_test_id("diagram-save-btn").click()
+            page.wait_for_function("() => window.__r6ReleaseNetFail !== null", timeout=5000)
+            page.get_by_test_id("diagram-source-editor").fill("flowchart LR\n  QUEUED_OP2 --> OK")
+            page.get_by_test_id("diagram-save-btn").click()
+            page.evaluate("() => { window.__r6ReleaseNetFail(); window.__restoreR6Net(); }")
+            page.wait_for_function(
+                "() => (document.querySelector('[data-testid=\"diagrams-status-banner\"]')?.textContent || '').includes('Saved')",
+                timeout=5000,
+            )
+            assert page.get_by_test_id("diagrams-error-banner").count() == 0, (
+                "R6 P2 #2: Superseded op1 network error banner survived op2 success!"
+            )
+
+            # 5f-x) R6 P2 #3 (filter.py): Format filter switch to D2 interleaved with in-flight PATCH
+            # MUST settle on D2 filter results (0 Mermaid items), never stall on old Mermaid list!
+            page.evaluate(
+                """
+                () => {
+                  const origFetch = window.fetch.bind(window);
+                  window.__r6FilterHoldPatch = true;
+                  window.__r6FilterReleasePatch = null;
+                  window.__r6FilterHoldGet = true;
+                  window.__r6FilterReleaseGet = null;
+                  window.__r6FilterPatchDone = false;
+                  window.__restoreR6Filter = () => { window.fetch = origFetch; };
+                  window.fetch = async (input, init) => {
+                    const url = typeof input === 'string' ? input : input.url;
+                    const method = (init?.method || 'GET').toUpperCase();
+                    if (window.__r6FilterHoldPatch && method === 'PATCH' && url.includes('/api/plugins/diagrams/diagrams/')) {
+                      window.__r6FilterHoldPatch = false;
+                      await new Promise((resolve) => { window.__r6FilterReleasePatch = resolve; });
+                      const res = await origFetch(input, init);
+                      window.__r6FilterPatchDone = true;
+                      return res;
+                    }
+                    if (window.__r6FilterHoldGet && method === 'GET' && url.includes('format=d2')) {
+                      window.__r6FilterHoldGet = false;
+                      const res = await origFetch(input, init);
+                      await new Promise((resolve) => { window.__r6FilterReleaseGet = resolve; });
+                      return res;
+                    }
+                    return origFetch(input, init);
+                  };
+                }
+                """
+            )
+            page.get_by_test_id("diagram-source-editor").fill("flowchart LR\n  FILTER_RACE --> OK")
+            page.get_by_test_id("diagram-save-btn").click()
+            page.wait_for_function("() => window.__r6FilterReleasePatch !== null", timeout=5000)
+            page.get_by_label("Filter diagram format").select_option("d2")
+            page.wait_for_function("() => window.__r6FilterReleaseGet !== null", timeout=5000)
+            page.evaluate("() => { window.__r6FilterReleasePatch(); }")
+            page.wait_for_function("() => window.__r6FilterPatchDone === true", timeout=5000)
+            page.evaluate("() => { window.__r6FilterReleaseGet(); window.__restoreR6Filter(); }")
+            page.wait_for_function(
+                "() => (document.querySelector('[data-testid=\"diagrams-view\"]')?.textContent || '').includes('0 diagram(s)') && document.querySelectorAll('[data-testid^=\"diagram-item-\"]').length === 0",
+                timeout=5000,
+            )
+            # Restore filter back to All formats for subsequent checks
+            page.get_by_label("Filter diagram format").select_option("")
+            page.wait_for_function(
+                "() => document.querySelectorAll('[data-testid^=\"diagram-item-\"]').length >= 2",
+                timeout=5000,
+            )
+
             # 5g) R2 P2 #1 (XML-illegal control char rejected + DiagramPreview onError decode fallback & recovery)
             #     AND R2 P2 #4 (Nested loop/alt sequence SVG getBBox() non-overlapping header geometry)
             page.get_by_role("button", name="Refresh", exact=True).click()
