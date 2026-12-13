@@ -1,5 +1,12 @@
 import { MAX_DIAGRAM_SVG_BYTES } from "../schema.ts";
-import { assertLegalXmlCharacters, assertWellFormedSvgXml } from "./svg-xml.ts";
+import {
+  assertLegalXmlCharacters,
+  assertWellFormedSvgXml,
+  findTagCloseIndex,
+  isXmlWhitespace,
+  parseXmlTagAttributes,
+  transformSvgTags,
+} from "./svg-xml.ts";
 
 export class DiagramRenderError extends Error {
   readonly status: 400 | 413 | 503 | 504;
@@ -174,23 +181,31 @@ function sanitizeTagAttributes(rawTag: string): string {
   }
   const selfClosing = rawTag.endsWith("/>");
   const inner = rawTag.slice(1, selfClosing ? -2 : -1);
-  const nameMatch = /^\s*([A-Za-z][A-Za-z0-9_.:-]*)/.exec(inner);
-  if (!nameMatch?.[1]) return "";
+  const nameMatch = /^([A-Za-z_:][A-Za-z0-9_.:-]*)/.exec(inner);
+  if (!nameMatch?.[1]) {
+    throw new DiagramRenderError(400, "invalid_svg_xml", "SVG contains invalid XML tag name");
+  }
   const tagName = nameMatch[1];
-  let rest = inner.slice(nameMatch[0].length);
+  const attrSection = inner.slice(tagName.length);
+  if (attrSection.length > 0 && !isXmlWhitespace(attrSection[0])) {
+    throw new DiagramRenderError(
+      400,
+      "invalid_svg_xml",
+      `SVG tag <${tagName}> has invalid attribute boundary`,
+    );
+  }
 
+  // Validate raw XML 1.0 attribute syntax BEFORE stripping or rewriting any attribute
+  const parsedAttrs = attrSection.length > 0 ? parseXmlTagAttributes(attrSection) : [];
   const safeAttrs: string[] = [];
-  const attrRe =
-    /\s+([A-Za-z_:][A-Za-z0-9_.:-]*)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g;
 
-  for (const m of rest.matchAll(attrRe)) {
-    const rawName = m[1];
-    if (!rawName) continue;
+  for (const attr of parsedAttrs) {
+    const rawName = attr.name;
+    const value = attr.value;
     const lowerName = rawName.toLowerCase();
     const localName = lowerName.includes(":")
       ? (lowerName.split(":").pop() ?? lowerName)
       : lowerName;
-    const value = m[2] ?? m[3] ?? m[4] ?? "";
 
     // Strip all event handlers (onload, onerror, onclick, svg:onload, etc.)
     if (localName.startsWith("on")) continue;
@@ -226,27 +241,31 @@ function sanitizeTagAttributes(rawTag: string): string {
       continue;
     }
 
-    if (m[2] !== undefined || m[3] !== undefined || m[4] !== undefined) {
-      const escapedVal = value
-        .replaceAll('"', "&quot;")
-        .replaceAll("<", "&lt;")
-        .replaceAll(">", "&gt;");
-      safeAttrs.push(`${rawName}="${escapedVal}"`);
-    } else {
-      // Preserve valueless token so assertWellFormedSvgXml rejects invalid XML attributes
-      safeAttrs.push(rawName);
-    }
+    const escapedVal = value.replaceAll('"', "&quot;").replaceAll(">", "&gt;");
+    safeAttrs.push(`${rawName}="${escapedVal}"`);
   }
 
-  rest = safeAttrs.length > 0 ? ` ${safeAttrs.join(" ")}` : "";
+  const rest = safeAttrs.length > 0 ? ` ${safeAttrs.join(" ")}` : "";
   return `<${tagName}${rest}${selfClosing ? "/>" : ">"}`;
 }
 
 function ensureSvgNamespace(svg: string): string {
-  return svg.replace(/^<svg\b([^>]*)>/i, (full, attrs: string) => {
-    if (/\bxmlns\s*=/i.test(attrs)) return full;
-    return `<svg xmlns="http://www.w3.org/2000/svg"${attrs}>`;
-  });
+  if (!/^<svg(?:\s|\/|>)/i.test(svg)) return svg;
+  const closeIdx = findTagCloseIndex(svg, 0);
+  if (closeIdx === -1) return svg;
+  const openTag = svg.slice(0, closeIdx + 1);
+  const selfClosing = openTag.endsWith("/>");
+  const inner = openTag.slice(1, selfClosing ? -2 : -1);
+  const nameMatch = /^([A-Za-z_:][A-Za-z0-9_.:-]*)/.exec(inner);
+  if (!nameMatch?.[1]) return svg;
+  const tagName = nameMatch[1];
+  const attrSection = inner.slice(tagName.length);
+  const attrs = attrSection.length > 0 ? parseXmlTagAttributes(attrSection) : [];
+  if (attrs.some((a) => a.name.toLowerCase() === "xmlns")) return svg;
+  return (
+    `<${tagName} xmlns="http://www.w3.org/2000/svg"${attrSection}${selfClosing ? "/>" : ">"}` +
+    svg.slice(closeIdx + 1)
+  );
 }
 
 export function sanitizeSvg(rawSvg: string, maxSvgBytes = MAX_DIAGRAM_SVG_BYTES): string {
@@ -287,7 +306,7 @@ export function sanitizeSvg(rawSvg: string, maxSvgBytes = MAX_DIAGRAM_SVG_BYTES)
   }
 
   current = sanitizeStyleBlocks(current);
-  current = current.replace(/<[^>]+>/g, (tag) => sanitizeTagAttributes(tag));
+  current = transformSvgTags(current, sanitizeTagAttributes);
   current = ensureSvgNamespace(current.trim());
 
   if (!/^<svg\b/i.test(current) || !/<\/svg>\s*$/i.test(current)) {

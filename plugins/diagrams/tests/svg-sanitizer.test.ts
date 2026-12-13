@@ -71,6 +71,7 @@ describe("@agentx/plugin-diagrams SVG sanitizer security (TDD)", () => {
       <rect fill="url(https://evil.example/paint.svg#p)" stroke="url('http://evil.example/s.svg#x')" filter="url(//evil.example/f.svg#f)" clip-path="url(/external.svg#c)" mask="&#x75;rl(https://evil.example/m.svg#m)" marker-end="url(https://evil.example/a.svg#a)" width="40" height="40" />
       <rect fill="url(#grad1)" marker-end="url(#arrow-ok)" style="stroke: &#x75;rl(https://evil.example/css.svg#p); fill: url(#grad1)" width="40" height="40" />
       <rect fill="url(&quot;#grad1&quot;)" stroke="url(&apos;#grad1&apos;)" width="20" height="20" />
+      <text title="A > B">Hello</text>
     </svg>`;
 
     const clean = sanitizeSvg(withPresentationUris);
@@ -78,10 +79,16 @@ describe("@agentx/plugin-diagrams SVG sanitizer security (TDD)", () => {
     expect(clean).toContain('fill="url(&quot;#grad1&quot;)"');
     expect(clean).toContain('stroke="url(&apos;#grad1&apos;)"');
     expect(clean).toContain('marker-end="url(#arrow-ok)"');
+    expect(clean).toContain("Hello");
     expect(clean.toLowerCase()).not.toContain("evil.example");
     expect(clean.toLowerCase()).not.toContain("/external.svg");
 
-    // Illegal XML 1.0 control characters, duplicate attributes, unescaped '&' in attrs, and broken structure MUST be rejected with 400
+    // Quoted '>' inside root <svg> attribute and nested tags must be accepted as valid XML 1.0
+    const gtSvg = sanitizeSvg(`<svg title="Root > Child"><text title="A > B">Hello</text></svg>`);
+    expect(gtSvg).toContain('xmlns="http://www.w3.org/2000/svg"');
+    expect(gtSvg).toContain("Hello");
+
+    // Illegal XML 1.0 control characters, duplicate/malformed attributes, unescaped '&'/'<' in attrs, and broken structure MUST be rejected with 400
     for (const invalid of [
       `<svg xmlns="http://www.w3.org/2000/svg"><text>bad\u0007bell</text></svg>`,
       `<svg xmlns="http://www.w3.org/2000/svg"><text>bad\u0000nul</text></svg>`,
@@ -91,6 +98,9 @@ describe("@agentx/plugin-diagrams SVG sanitizer security (TDD)", () => {
       `<svg xmlns="http://www.w3.org/2000/svg"><g><rect /></svg>`,
       `<svg xmlns="http://www.w3.org/2000/svg"><text>raw & ampersand</text></svg>`,
       `<svg xmlns="http://www.w3.org/2000/svg"><rect width="5" width="6"/></svg>`,
+      `<svg xmlns="http://www.w3.org/2000/svg"><rect width="5"height="6"/></svg>`,
+      `<svg xmlns="http://www.w3.org/2000/svg"><rect width=5/></svg>`,
+      `<svg xmlns="http://www.w3.org/2000/svg"><text title="A < B">Hello</text></svg>`,
       `<svg xmlns="http://www.w3.org/2000/svg"><text title="A & B">Hello</text></svg>`,
     ]) {
       let caught: unknown;

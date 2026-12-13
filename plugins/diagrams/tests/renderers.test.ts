@@ -511,30 +511,58 @@ describe("@agentx/plugin-diagrams Mermaid & D2 renderers (TDD)", () => {
         disposeAbortAll();
       }
 
-      // 7. P2 #1 (R3): Invalid XML from D2 CLI (duplicate attribute) is rejected 400 on every call and NEVER cached
-      const dupAttrScript = createFakeD2Script(
+      // 7. P2 #1 (R3/R4): Invalid XML from D2 CLI (duplicate/glued/unquoted/unescaped-'<' attrs)
+      // is rejected 400 on every call and NEVER cached; valid quoted '>' attribute succeeds and caches
+      const badXmlPayloads = [
+        '<svg xmlns="http://www.w3.org/2000/svg"><rect width="5" width="6"/></svg>',
+        '<svg xmlns="http://www.w3.org/2000/svg"><rect width="5"height="6"/></svg>',
+        '<svg xmlns="http://www.w3.org/2000/svg"><rect width=5/></svg>',
+        '<svg xmlns="http://www.w3.org/2000/svg"><text title="A < B">Hello</text></svg>',
+      ];
+      for (const [idx, payload] of badXmlPayloads.entries()) {
+        const badScript = createFakeD2Script(
+          dir,
+          `
+          cat >/dev/null
+          printf '%s' '${payload}'
+          `,
+        );
+        const badService = new DiagramRenderService({ d2Command: badScript });
+        const disposeBad = badService.arm();
+        try {
+          for (let attempt = 0; attempt < 2; attempt++) {
+            let caught: unknown;
+            try {
+              await badService.render("d2", `bad_${idx} -> attr`);
+            } catch (err) {
+              caught = err;
+            }
+            expect(caught).toBeInstanceOf(DiagramRenderError);
+            expect((caught as DiagramRenderError).status).toBe(400);
+            expect((caught as DiagramRenderError).code).toBe("invalid_svg_xml");
+          }
+        } finally {
+          disposeBad();
+        }
+      }
+
+      const validGtScript = createFakeD2Script(
         dir,
         `
         cat >/dev/null
-        printf '<svg xmlns="http://www.w3.org/2000/svg"><rect width="5" width="6"/></svg>'
+        printf '%s' '<svg xmlns="http://www.w3.org/2000/svg"><text title="A > B">Hello</text></svg>'
         `,
       );
-      const dupAttrService = new DiagramRenderService({ d2Command: dupAttrScript });
-      const disposeDup = dupAttrService.arm();
+      const validGtService = new DiagramRenderService({ d2Command: validGtScript });
+      const disposeValidGt = validGtService.arm();
       try {
-        for (let attempt = 0; attempt < 2; attempt++) {
-          let caught: unknown;
-          try {
-            await dupAttrService.render("d2", "dup -> attr");
-          } catch (err) {
-            caught = err;
-          }
-          expect(caught).toBeInstanceOf(DiagramRenderError);
-          expect((caught as DiagramRenderError).status).toBe(400);
-          expect((caught as DiagramRenderError).code).toBe("invalid_svg_xml");
-        }
+        const first = await validGtService.render("d2", "gt -> ok");
+        const second = await validGtService.render("d2", "gt -> ok");
+        expect(first.cached).toBe(false);
+        expect(second.cached).toBe(true);
+        expect(first.svg).toContain("Hello");
       } finally {
-        disposeDup();
+        disposeValidGt();
       }
     } finally {
       rmSync(dir, { recursive: true, force: true });

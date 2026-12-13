@@ -4,7 +4,13 @@ const NUMERIC_CHAR_REF_RE = /&#(?:x([0-9a-f]+)|([0-9]+));/gi;
 const VALID_XML_ENTITY_RE = /^&(?:amp|lt|gt|quot|apos|#[0-9]+|#x[0-9a-fA-F]+);/;
 const XML_NAME_START_RE = /^[A-Za-z_:][A-Za-z0-9_.:-]*/;
 
-function isXmlWhitespace(ch: string | undefined): boolean {
+export interface XmlTagAttribute {
+  name: string;
+  value: string;
+  quote: '"' | "'";
+}
+
+export function isXmlWhitespace(ch: string | undefined): boolean {
   return ch === " " || ch === "\t" || ch === "\r" || ch === "\n";
 }
 
@@ -71,7 +77,8 @@ export function assertLegalXmlCharacters(input: string): void {
   }
 }
 
-function validateXmlTagAttributes(attrSection: string): void {
+export function parseXmlTagAttributes(attrSection: string): XmlTagAttribute[] {
+  const attrs: XmlTagAttribute[] = [];
   const seenAttrs = new Set<string>();
   let pos = 0;
   let needsWhitespace = false;
@@ -126,10 +133,12 @@ function validateXmlTagAttributes(attrSection: string): void {
     }
     pos += 1;
 
+    const valueStart = pos;
     let closed = false;
     while (pos < attrSection.length) {
       const ch = attrSection[pos];
       if (ch === quote) {
+        attrs.push({ name: attrName, value: attrSection.slice(valueStart, pos), quote });
         pos += 1;
         closed = true;
         break;
@@ -163,9 +172,11 @@ function validateXmlTagAttributes(attrSection: string): void {
     }
     needsWhitespace = true;
   }
+
+  return attrs;
 }
 
-function findTagCloseIndex(svg: string, openIdx: number): number {
+export function findTagCloseIndex(svg: string, openIdx: number): number {
   let quote: '"' | "'" | null = null;
   for (let j = openIdx + 1; j < svg.length; j++) {
     const ch = svg[j];
@@ -185,6 +196,28 @@ function findTagCloseIndex(svg: string, openIdx: number): number {
   return -1;
 }
 
+export function transformSvgTags(svg: string, transformTag: (rawTag: string) => string): string {
+  const parts: string[] = [];
+  let cursor = 0;
+  let i = 0;
+  while (i < svg.length) {
+    if (svg[i] !== "<") {
+      i += 1;
+      continue;
+    }
+    if (i > cursor) parts.push(svg.slice(cursor, i));
+    const closeIdx = findTagCloseIndex(svg, i);
+    if (closeIdx === -1) {
+      throw new DiagramRenderError(400, "invalid_svg_xml", "SVG contains unclosed XML tag");
+    }
+    parts.push(transformTag(svg.slice(i, closeIdx + 1)));
+    i = closeIdx + 1;
+    cursor = i;
+  }
+  if (cursor < svg.length) parts.push(svg.slice(cursor));
+  return parts.join("");
+}
+
 export function assertWellFormedSvgXml(svg: string): void {
   const stack: string[] = [];
   let rootCount = 0;
@@ -198,13 +231,14 @@ export function assertWellFormedSvgXml(svg: string): void {
       }
       const rawTag = svg.slice(i + 1, closeIdx);
       if (rawTag.startsWith("/")) {
-        const closeName = rawTag.slice(1).trim();
+        const closeMatch = /^([A-Za-z_:][A-Za-z0-9_.:-]*)\s*$/.exec(rawTag.slice(1));
+        const closeName = closeMatch?.[1] ?? "";
         const expected = stack.pop();
         if (!closeName || expected !== closeName) {
           throw new DiagramRenderError(
             400,
             "invalid_svg_xml",
-            `Mismatched closing XML tag </${closeName}>`,
+            `Mismatched closing XML tag </${rawTag.slice(1).trim()}>`,
           );
         }
       } else if (!rawTag.startsWith("!") && !rawTag.startsWith("?")) {
@@ -224,7 +258,7 @@ export function assertWellFormedSvgXml(svg: string): void {
               `SVG tag <${tagName}> has invalid attribute boundary`,
             );
           }
-          validateXmlTagAttributes(attrSection);
+          parseXmlTagAttributes(attrSection);
         }
         if (stack.length === 0) {
           rootCount += 1;
