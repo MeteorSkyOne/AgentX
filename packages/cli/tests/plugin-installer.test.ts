@@ -4616,4 +4616,146 @@ module.exports = {
       rmSync(dir, { recursive: true, force: true });
     }
   }, 45_000);
+
+  test("R9 P1 #4: chained lazy resolution and cross-directory lazy/direct promotion preserve pluginDir, web entry, config schema, and dependency checks", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "agentx-cli-r9-p1-4-"));
+    try {
+      const { loadLocalDirectoryPlugins } = await import("../src/local-plugins.ts");
+      const modes = [
+        "direct",
+        "delayed",
+        "nested",
+        "missing",
+        "same-dir",
+        "direct-lazy",
+        "cross-dir-no-web",
+      ] as const;
+
+      for (const mode of modes) {
+        const sub = join(dir, mode);
+        const oldDir = join(sub, "prior");
+        const newRoot = join(sub, "next");
+        const workDir = join(newRoot, "work");
+        const dbPath = join(sub, "db.sqlite");
+        const seenPath = join(sub, "seen.txt");
+        mkdirSync(oldDir, { recursive: true });
+        mkdirSync(workDir, { recursive: true });
+
+        const m = {
+          id: "probe",
+          name: "probe",
+          version: "1.0.0",
+          engineVersion: "^2.0.0",
+          mode: "in-process" as const,
+          provides: [] as string[],
+          inject: { required: [] as string[], optional: [] as string[] },
+          permissions: [] as string[],
+          contributes: { mcpTools: ["demo"] },
+          entry: { web: "web.js" },
+        };
+        const v2 = {
+          ...m,
+          version: "2.0.0",
+          inject: { required: mode === "missing" ? ["absent"] : [], optional: [] as string[] },
+          configJsonSchema: {
+            type: "object",
+            properties: { retries: { type: "integer", minimum: 0 } },
+          },
+          ...(mode === "cross-dir-no-web" ? { entry: undefined } : {}),
+        };
+
+        writeFileSync(join(oldDir, "web.js"), "export const v=1");
+        writeFileSync(
+          join(workDir, "plugin.json"),
+          JSON.stringify({ id: "probe", contributes: m.contributes }),
+        );
+        writeFileSync(
+          join(workDir, "index.js"),
+          `import { writeFileSync as w } from "node:fs"; export default { manifest: ${JSON.stringify(v2)}, setup(ctx) { w(${JSON.stringify(seenPath)}, ctx.manifest.version); } };`,
+        );
+        if (mode !== "cross-dir-no-web") {
+          writeFileSync(join(workDir, "web.js"), "export const v=2");
+        }
+
+        const k = createKernel({ dbPath });
+        const pm = k.pluginManager;
+        const loadNext = async () => {
+          const list = await loadLocalDirectoryPlugins(newRoot, {
+            disabledIds: new Set(
+              ["nested", "missing", "direct-lazy"].includes(mode) ? ["probe"] : [],
+            ),
+          });
+          return list[0] ?? null;
+        };
+
+        try {
+          const isDirect = mode.startsWith("direct");
+          pm.registerPlugin(
+            {
+              manifest: PluginManifestSchema.parse(m),
+              setup() {},
+            },
+            {
+              source: "local",
+              pluginDir: mode === "same-dir" ? workDir : oldDir,
+              ...(isDirect ? {} : { resolveDefinition: loadNext }),
+            },
+          );
+          await k.start();
+          if (isDirect) {
+            const rep = await loadNext();
+            expect(rep).not.toBeNull();
+            await k.engine.reloadPlugin("probe", rep ?? undefined);
+          }
+
+          const info = pm.getPlugin("probe");
+          expect(info).not.toBeNull();
+          const { token } = await k.auth.setupAdmin({
+            setupToken: k.auth.setupToken,
+            username: "alice",
+            displayName: "Alice",
+            password: "password123",
+            orgName: "Primary",
+          });
+          const http = await k.httpApp.request("/api/plugins/probe/web/entry.js", {
+            headers: { authorization: `Bearer ${token}` },
+          });
+
+          if (mode === "missing") {
+            expect(info?.state).toBe("failed");
+            expect(k.engine.isAcceptingWork("probe")).toBe(false);
+            expect(existsSync(seenPath)).toBe(false);
+            expect(http.status).toBe(404);
+            continue;
+          }
+
+          expect(existsSync(seenPath)).toBe(true);
+          expect(readFileSync(seenPath, "utf8")).toBe("2.0.0");
+          expect(info?.version).toBe("2.0.0");
+          expect(info?.state).toBe("active");
+          expect(k.engine.isAcceptingWork("probe")).toBe(true);
+          expect(() => pm.setConfig("probe", "global", "", { retries: -1 })).toThrow();
+          expect(pm.getConfig("probe", "global", "").config).toEqual({});
+
+          const db = new Database(dbPath, { readonly: true });
+          const dbRow = db.query("SELECT version FROM plugins WHERE id = 'probe'").get() as {
+            version: string;
+          } | null;
+          db.close();
+          expect(dbRow?.version).toBe("2.0.0");
+
+          if (mode === "cross-dir-no-web") {
+            expect(http.status).toBe(404);
+          } else {
+            expect(http.status).toBe(200);
+            expect(await http.text()).toBe("export const v=2");
+          }
+        } finally {
+          await k.shutdown();
+        }
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 30_000);
 });

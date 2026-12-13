@@ -331,21 +331,37 @@ export function applyReloadReplacement<TConfig>(
   record.onDefinitionResolved?.(manifest, reason, replacementMeta);
 }
 
+const MAX_LAZY_RESOLVE_DEPTH = 8;
+
 export async function resolveLazyPluginDefinition(
   record: RegisteredPlugin,
   scope: PluginScope,
 ): Promise<boolean> {
-  if (!record.resolveDefinition) return true;
   const pluginId = record.definition.manifest.id;
-  const resolved = await record.resolveDefinition(scope.signal);
-  if (record.stopRequestedDuringStart || scope.isClosed) return false;
-  if (!resolved) {
-    throw new PluginLifecycleError(
-      pluginId,
-      `Lazy plugin "${pluginId}" resolver returned no definition`,
-    );
+  const seen = new Set<NonNullable<RegisteredPlugin["resolveDefinition"]>>();
+  for (let depth = 0; record.resolveDefinition; depth++) {
+    if (record.stopRequestedDuringStart || scope.isClosed) return false;
+    if (depth >= MAX_LAZY_RESOLVE_DEPTH) {
+      throw new PluginLifecycleError(
+        pluginId,
+        `Lazy plugin "${pluginId}" exceeded max resolution depth (${MAX_LAZY_RESOLVE_DEPTH})`,
+      );
+    }
+    const resolver = record.resolveDefinition;
+    if (seen.has(resolver)) {
+      throw new PluginLifecycleError(pluginId, `Lazy plugin "${pluginId}" resolver cycle detected`);
+    }
+    seen.add(resolver);
+    const resolved = await resolver(scope.signal);
+    if (record.stopRequestedDuringStart || scope.isClosed) return false;
+    if (!resolved) {
+      throw new PluginLifecycleError(
+        pluginId,
+        `Lazy plugin "${pluginId}" resolver returned no definition`,
+      );
+    }
+    applyReloadReplacement(pluginId, record, resolved, "lazy");
   }
-  applyReloadReplacement(pluginId, record, resolved, "lazy");
   return true;
 }
 

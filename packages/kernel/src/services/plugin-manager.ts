@@ -107,23 +107,32 @@ export class PluginManagerService {
         reason: DefinitionResolvedReason,
         replacementMeta?: LazyPluginMetadata,
       ) => {
+        const dirChanged =
+          replacementMeta?.pluginDir !== undefined &&
+          replacementMeta.pluginDir !== stored.pluginDir;
+        if (replacementMeta?.pluginDir !== undefined) {
+          stored.pluginDir = replacementMeta.pluginDir;
+        }
+        stored.manifest = resolvedManifest;
+        stored.isPlaceholderManifest = Boolean(replacementMeta?.isPlaceholderManifest);
+        const nextWeb = replacementMeta?.webEntryPath;
         if (reason === "replace") {
-          if (replacementMeta?.pluginDir !== undefined) {
-            stored.pluginDir = replacementMeta.pluginDir;
-          }
-          stored.manifest = resolvedManifest;
-          stored.isPlaceholderManifest = Boolean(replacementMeta?.isPlaceholderManifest);
-          const nextWeb = replacementMeta?.webEntryPath;
           stored.webEntryPath =
             nextWeb && stored.pluginDir
               ? resolveSafeWebEntryPath(stored.pluginDir, relative(stored.pluginDir, nextWeb))
               : resolveSafeWebEntryPath(stored.pluginDir, resolvedManifest.entry?.web);
-        } else {
-          stored.manifest = resolvedManifest;
-          stored.isPlaceholderManifest = false;
-          stored.webEntryPath = resolvedManifest.entry?.web
-            ? resolveSafeWebEntryPath(stored.pluginDir, resolvedManifest.entry.web)
-            : stored.webEntryPath;
+        } else if (nextWeb && stored.pluginDir) {
+          stored.webEntryPath = resolveSafeWebEntryPath(
+            stored.pluginDir,
+            relative(stored.pluginDir, nextWeb),
+          );
+        } else if (resolvedManifest.entry?.web) {
+          stored.webEntryPath = resolveSafeWebEntryPath(
+            stored.pluginDir,
+            resolvedManifest.entry.web,
+          );
+        } else if (dirChanged) {
+          stored.webEntryPath = undefined;
         }
         const snap = this.findSnapshot(id);
         if (snap) this.persistPluginRow(snap, undefined, Date.now());

@@ -1,9 +1,11 @@
 import { describe, expect, test } from "bun:test";
 import type { Logger, PluginDefinition } from "../src/index.ts";
 import {
+  attachLazyPluginMetadata,
   PluginCycleError,
   PluginDependencyError,
   PluginEngine,
+  PluginLifecycleError,
   PluginPermissionError,
 } from "../src/index.ts";
 
@@ -3247,6 +3249,86 @@ describe("R15 global shutdown of queued stops", () => {
         expect(ran).toEqual(["setup2"]);
         expect(calls).toBe(mode === "lazy-replace" ? 0 : 1);
       }
+      await engine.shutdownAll();
+    }
+  });
+
+  test("resolves chained lazy plugins iteratively and rejects cycles and excessive depth without activating placeholder setup", async () => {
+    // 1. Multi-hop lazy chain resolves to final concrete plugin and runs its setup
+    {
+      const engine = new PluginEngine({ logger: silentLogger });
+      const ran: string[] = [];
+      const finalDef = makePlugin({ id: "chain", version: "3.0.0" }, () => {
+        ran.push("v3");
+      });
+      const hop2 = attachLazyPluginMetadata(
+        makePlugin({ id: "chain", version: "2.0.0" }, () => {
+          ran.push("v2-stub");
+        }),
+        { resolveDefinition: async () => finalDef },
+      );
+      engine.register(
+        makePlugin({ id: "chain", version: "1.0.0" }, () => {
+          ran.push("v1-stub");
+        }),
+        { resolveDefinition: async () => hop2 },
+      );
+
+      await engine.startPlugin("chain");
+      expect(engine.getSnapshot("chain").version).toBe("3.0.0");
+      expect(engine.getSnapshot("chain").state).toBe("active");
+      expect(ran).toEqual(["v3"]);
+      await engine.shutdownAll();
+    }
+
+    // 2. Self-referential resolver cycle fails cleanly with PluginLifecycleError
+    {
+      const engine = new PluginEngine({ logger: silentLogger });
+      let ranStub = false;
+      const selfResolver = async (): Promise<PluginDefinition> =>
+        attachLazyPluginMetadata(
+          makePlugin({ id: "cyc", version: "0.0.0" }, () => {
+            ranStub = true;
+          }),
+          { resolveDefinition: selfResolver },
+        );
+      engine.register(
+        makePlugin({ id: "cyc", version: "1.0.0" }, () => {
+          ranStub = true;
+        }),
+        { resolveDefinition: selfResolver },
+      );
+
+      await expect(engine.startPlugin("cyc")).rejects.toBeInstanceOf(PluginLifecycleError);
+      expect(ranStub).toBe(false);
+      expect(engine.getSnapshot("cyc").state).toBe("failed");
+      expect(engine.isAcceptingWork("cyc")).toBe(false);
+      await engine.shutdownAll();
+    }
+
+    // 3. Infinite fresh-closure chain hits depth limit and fails cleanly
+    {
+      const engine = new PluginEngine({ logger: silentLogger });
+      let ranStub = false;
+      let hop = 0;
+      const makeNext = (): PluginDefinition =>
+        attachLazyPluginMetadata(
+          makePlugin({ id: "deep", version: `0.0.${++hop}` }, () => {
+            ranStub = true;
+          }),
+          { resolveDefinition: async () => makeNext() },
+        );
+      engine.register(
+        makePlugin({ id: "deep", version: "0.0.0" }, () => {
+          ranStub = true;
+        }),
+        { resolveDefinition: async () => makeNext() },
+      );
+
+      await expect(engine.startPlugin("deep")).rejects.toBeInstanceOf(PluginLifecycleError);
+      expect(ranStub).toBe(false);
+      expect(hop).toBeLessThanOrEqual(10);
+      expect(engine.getSnapshot("deep").state).toBe("failed");
       await engine.shutdownAll();
     }
   });
