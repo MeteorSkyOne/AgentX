@@ -10,45 +10,13 @@ export type StdioWriteLineFn = (
   onProgress?: (bytesWritten: number) => void,
 ) => void | Promise<void>;
 
-export type ClassifiedStdioLine =
-  | { kind: "cancel"; requestId: string | number; raw: string; byteLength: number }
-  | { kind: "ordinary"; id: string | number | null; raw: string; byteLength: number };
-
-/**
- * Classifies an incoming NDJSON frame using parsed JSON-RPC 2.0 envelope semantics.
- * Only strict JSON-RPC 2.0 `notifications/cancelled` notifications (no `id` member, valid
- * string/number `params.requestId`, handling JSON string escapes like `\/`) enter the
- * priority cancellation path; all other frames route through ordinary protocol handling.
- */
-export function classifyIncomingStdioLine(trimmed: string): ClassifiedStdioLine {
-  const byteLength = Buffer.byteLength(trimmed, "utf8");
-  try {
-    const parsed = JSON.parse(trimmed) as unknown;
-    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-      const rec = parsed as Record<string, unknown>;
-      const hasId = Object.hasOwn(rec, "id");
-      if (
-        !hasId &&
-        rec.jsonrpc === "2.0" &&
-        rec.method === "notifications/cancelled" &&
-        rec.params &&
-        typeof rec.params === "object" &&
-        !Array.isArray(rec.params)
-      ) {
-        const reqId = (rec.params as Record<string, unknown>).requestId;
-        if (typeof reqId === "string" || typeof reqId === "number") {
-          return { kind: "cancel", requestId: reqId, raw: trimmed, byteLength };
-        }
-      }
-      const id =
-        hasId && (typeof rec.id === "string" || typeof rec.id === "number") ? rec.id : null;
-      return { kind: "ordinary", id, raw: trimmed, byteLength };
-    }
-  } catch {
-    // Malformed JSON -> route to ordinary protocol server for standard -32700 Parse error
-  }
-  return { kind: "ordinary", id: null, raw: trimmed, byteLength };
-}
+export {
+  type ClassifiedStdioLine,
+  ControlResponseBuffer,
+  classifyIncomingStdioLine,
+  extractBufferedCancels,
+  type PendingControlResponse,
+} from "./stdio-classify.ts";
 
 /**
  * Waits until `isDone()` becomes true or `signal` aborts, guarded by a progress-resetting

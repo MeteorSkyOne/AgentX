@@ -2878,4 +2878,217 @@ print(json.dumps(results))
       if (existsSync(dir)) rmSync(dir, { recursive: true, force: true });
     }
   }, 30_000);
+
+  test("R8 P1 & P2 #2: real CLI POSIX pipe aborts active tool after 39/40 control-buffer cancel pairs and emits -32700/-32600 under full 256 queue", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "agentx-mcp-r8-pipe-"));
+    const dataDir = join(dir, "data");
+    const pluginsDir = join(dataDir, "plugins");
+    const pluginDir = join(pluginsDir, "r8-active");
+    const callsLog = join(dir, "active.calls");
+    mkdirSync(pluginDir, { recursive: true });
+
+    writeFileSync(
+      join(pluginDir, "plugin.json"),
+      JSON.stringify({ id: "r8-active", contributes: { mcpTools: ["r8_tool"] } }),
+    );
+    writeFileSync(
+      join(pluginDir, "index.mjs"),
+      `import { appendFileSync } from "node:fs";
+const BIG = "Y".repeat(1024 * 1024);
+export default {
+  manifest: {
+    id: "r8-active",
+    name: "R8 Active",
+    version: "1.0.0",
+    engineVersion: "^2.0.0",
+    mode: "in-process",
+    inject: { required: ["mcp"], optional: [] },
+    provides: [],
+    permissions: ["mcp:register"],
+    contributes: { mcpTools: ["r8_tool"] },
+  },
+  async setup(ctx) {
+    await ctx.effect(() => ctx.service("mcp").register({
+      name: "r8_tool",
+      description: "Supports 1MiB backpressure and cancellable wait",
+      pluginId: "r8-active",
+      inputJsonSchema: { type: "object", properties: { wait: { type: "boolean" } } },
+      execute: async (args, callCtx) => {
+        if (!args?.wait) return BIG;
+        appendFileSync(${JSON.stringify(callsLog)}, "start;");
+        await new Promise((resolve) => {
+          const t = setTimeout(resolve, 700);
+          callCtx.signal.addEventListener("abort", () => {
+            clearTimeout(t);
+            appendFileSync(${JSON.stringify(callsLog)}, "aborted;");
+            resolve();
+          }, { once: true });
+        });
+        if (!callCtx.signal.aborted) {
+          appendFileSync(${JSON.stringify(callsLog)}, "commit;");
+        }
+        return "COMMITTED";
+      },
+    }));
+  },
+};
+`,
+    );
+
+    try {
+      const bundledCliEntry = await getBundledCliEntry();
+      const driver = join(dir, "r8-driver.py");
+      writeFileSync(
+        driver,
+        `
+import json, select, subprocess, sys, time
+from pathlib import Path
+
+base_cmd = json.loads(sys.argv[1])
+data_dir = sys.argv[2]
+calls_log = Path(sys.argv[3])
+
+def frame(**kwargs):
+    return (json.dumps(dict(jsonrpc="2.0", **kwargs)) + "\\n").encode()
+
+def call(i, wait=False):
+    return frame(id=i, method="tools/call", params=dict(name="r8_tool", arguments=dict(wait=wait)))
+
+def cancel(i):
+    return frame(method="notifications/cancelled", params=dict(requestId=i))
+
+results = {"active": {}, "combined": {}, "invalid": {}}
+
+# 1. Separate-write & combined-write active tool cancel across 38/39/40 control-buffer pairs
+for mode in ["active", "combined"]:
+    for pairs in [38, 39, 40]:
+        calls_log.write_text("")
+        p = subprocess.Popen(
+            [*base_cmd, "--db", ":memory:", "--data-dir", data_dir],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        try:
+            p.stdin.write(call(1))
+            p.stdin.flush()
+            assert select.select([p.stdout], [], [], 4)[0]
+            time.sleep(0.05)
+            p.stdin.write(call(2, True))
+            p.stdin.flush()
+            for _ in range(120):
+                if calls_log.read_text():
+                    break
+                time.sleep(0.005)
+            assert calls_log.read_text() == "start;", calls_log.read_text()
+            flood = b"".join(call(i) + cancel(i) for i in range(3, 3 + pairs))
+            if mode == "active":
+                p.stdin.write(flood)
+                p.stdin.flush()
+                time.sleep(0.08)
+                p.stdin.write(cancel(2))
+            else:
+                p.stdin.write(flood + cancel(2))
+            p.stdin.close()
+            time.sleep(0.8)
+            before_resume = calls_log.read_text()
+            msgs = [json.loads(line) for line in p.stdout]
+            rc = p.wait(timeout=5)
+            id2 = [m for m in msgs if m.get("id") == 2]
+            results[mode][str(pairs)] = {
+                "beforeResume": before_resume,
+                "id2Code": id2[0].get("error", {}).get("code") if id2 and "error" in id2[0] else "ok",
+                "rc": rc,
+            }
+        finally:
+            if p.poll() is None:
+                p.kill()
+                p.wait()
+
+# 2. Full 256 ordinary queue: malformed JSON (-32700), {} (-32600), silent notification, overloaded ping (-32000)
+for n in [253, 256]:
+    p = subprocess.Popen(
+        [*base_cmd, "--db", ":memory:", "--data-dir", data_dir],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    try:
+        p.stdin.write(b"".join(call(i) for i in range(1001, 1009)))
+        p.stdin.flush()
+        assert select.select([p.stdout], [], [], 4)[0]
+        time.sleep(0.18)
+        p.stdin.write(b"".join(frame(id=i, method="ping") for i in range(n)))
+        p.stdin.flush()
+        time.sleep(0.05)
+        p.stdin.write(
+            b"{invalid-json\\n{}\\n"
+            + frame(method="notifications/initialized")
+            + frame(method="ping", id=998)
+        )
+        p.stdin.close()
+        time.sleep(0.05)
+        msgs = [json.loads(line) for line in p.stdout]
+        rc = p.wait(timeout=5)
+        errs = [(m.get("id"), m.get("error", {}).get("code")) for m in msgs if "error" in m]
+        results["invalid"][str(n)] = {"rc": rc, "errs": errs}
+    finally:
+        if p.poll() is None:
+            p.kill()
+            p.wait()
+
+print(json.dumps(results))
+`,
+      );
+
+      const py = Bun.spawn(
+        [
+          "python3",
+          "-u",
+          driver,
+          JSON.stringify([process.execPath, bundledCliEntry, "mcp"]),
+          dataDir,
+          callsLog,
+        ],
+        { stdout: "pipe", stderr: "pipe" },
+      );
+      const [code, out, err] = await Promise.all([
+        py.exited,
+        new Response(py.stdout).text(),
+        new Response(py.stderr).text(),
+      ]);
+      expect(err).toBe("");
+      expect(code).toBe(0);
+
+      const res = JSON.parse(out) as {
+        active: Record<string, { beforeResume: string; id2Code: number | string; rc: number }>;
+        combined: Record<string, { beforeResume: string; id2Code: number | string; rc: number }>;
+        invalid: Record<string, { rc: number; errs: Array<[string | number | null, number]> }>;
+      };
+
+      for (const mode of ["active", "combined"] as const) {
+        for (const pairs of ["38", "39", "40"]) {
+          expect(res[mode][pairs]).toEqual({
+            beforeResume: "start;aborted;",
+            id2Code: -32000,
+            rc: 0,
+          });
+        }
+      }
+
+      expect(res.invalid["253"]?.rc).toBe(0);
+      expect(res.invalid["253"]?.errs).toEqual([
+        [null, -32700],
+        [null, -32600],
+      ]);
+      expect(res.invalid["256"]?.rc).toBe(0);
+      expect(res.invalid["256"]?.errs).toEqual([
+        [null, -32700],
+        [null, -32600],
+        [998, -32000],
+      ]);
+    } finally {
+      if (existsSync(dir)) rmSync(dir, { recursive: true, force: true });
+    }
+  }, 30_000);
 });

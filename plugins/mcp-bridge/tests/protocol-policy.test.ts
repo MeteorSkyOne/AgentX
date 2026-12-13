@@ -853,8 +853,11 @@ describe("serveMcpStdio concurrent NDJSON transport", () => {
     const res1 = await serve1;
     expect(res1).toEqual({ complete: true, truncatedFrame: false });
     expect(starts1).toBe(0);
-    expect(writtenCount1).toBe(129);
-    expect(errorCount1).toBe(128);
+    // Bounded output (4) + control buffer (8) -> at most 1 ping + 11 queued-cancel responses;
+    // excess queued-cancel responses are suppressed per MCP Cancellation spec so stdin never stalls.
+    expect(writtenCount1).toBeGreaterThanOrEqual(2);
+    expect(writtenCount1).toBeLessThanOrEqual(12);
+    expect(errorCount1).toBe(writtenCount1 - 1);
 
     // 2. P1 #1 & P2 #1: Full input queue (maxQueuedRequests = 4) with cancel at 4 AND 6 (over capacity),
     //    plus EOF stall timeout when full with NO cancel!
@@ -1112,5 +1115,290 @@ describe("serveMcpStdio concurrent NDJSON transport", () => {
     expect(res5).toEqual({ complete: true, truncatedFrame: false });
     expect(out5).toHaveLength(1);
     expect(out5[0]?.result).toBeDefined();
+  });
+
+  test("R8 P1 & P2 #1/#2: decouples active/lookup cancel from control buffer capacity, enforces strict output bounds in reverse order, and emits -32700/-32600 under full queue", async () => {
+    const encoder = new TextEncoder();
+
+    // 1. P1 (lookup cancel past control buffer capacity): 38/39/40/60 (call, cancel) pairs + cancel(2)
+    for (const pairs of [38, 39, 40, 60]) {
+      let execStarts = 0;
+      const lookupGate = Promise.withResolvers<void>();
+      const enteredLookup = Promise.withResolvers<void>();
+      const writeGate = Promise.withResolvers<void>();
+      const tool: McpToolRegistration = {
+        name: "lookup_target",
+        pluginId: "test",
+        description: "Must not execute after cancel",
+        inputJsonSchema: { type: "object" },
+        execute: async () => {
+          execStarts++;
+          return "EXECUTED";
+        },
+      };
+      const server = new McpProtocolServer({
+        mcp: createFakeMcpRegistry([]),
+        resolveScopedTools: async () => {
+          enteredLookup.resolve();
+          await lookupGate.promise;
+          return [tool];
+        },
+      });
+      let push!: (s: string) => void;
+      let close!: () => void;
+      const input = new ReadableStream<Uint8Array>({
+        start(c) {
+          push = (s) => c.enqueue(encoder.encode(s));
+          close = () => c.close();
+        },
+      });
+      const out: Array<Record<string, unknown>> = [];
+      const serve = serveMcpStdio(server, input, async (line) => {
+        await writeGate.promise;
+        out.push(JSON.parse(line) as Record<string, unknown>);
+      });
+      push(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" })}\n`);
+      await Bun.sleep(15);
+      push(
+        `${JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "lookup_target" } })}\n`,
+      );
+      await enteredLookup.promise;
+      let flood = "";
+      for (let i = 0; i < pairs; i++) {
+        const id = i + 10;
+        flood += `${JSON.stringify({ jsonrpc: "2.0", id, method: "tools/call", params: { name: "lookup_target" } })}\n`;
+        flood += `${JSON.stringify({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: id } })}\n`;
+      }
+      flood += `${JSON.stringify({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: 2 } })}\n`;
+      push(flood);
+      await Bun.sleep(25);
+      expect(server.activeCallCount).toBe(0);
+      lookupGate.resolve();
+      await Bun.sleep(25);
+      expect(execStarts).toBe(0);
+      close();
+      writeGate.resolve();
+      const res = await serve;
+      expect(res).toEqual({ complete: true, truncatedFrame: false });
+      const id2 = out.find((m) => m.id === 2);
+      expect((id2?.error as { code?: number } | undefined)?.code).toBe(-32000);
+    }
+
+    // 2. P1 (active executing tool cancel past control buffer capacity): separate write after 50 pairs
+    {
+      let aborted = false;
+      let committed = false;
+      const started = Promise.withResolvers<void>();
+      const writeGate = Promise.withResolvers<void>();
+      const tool: McpToolRegistration = {
+        name: "slow_commit",
+        pluginId: "test",
+        description: "Commits unless aborted",
+        inputJsonSchema: { type: "object" },
+        execute: async (_args, ctx) => {
+          started.resolve();
+          await new Promise<void>((r) => {
+            const t = setTimeout(r, 400);
+            ctx?.signal?.addEventListener(
+              "abort",
+              () => {
+                clearTimeout(t);
+                aborted = true;
+                r();
+              },
+              { once: true },
+            );
+          });
+          if (!ctx?.signal?.aborted) committed = true;
+          return "COMMITTED";
+        },
+      };
+      const server = new McpProtocolServer({ mcp: createFakeMcpRegistry([tool]) });
+      let push!: (s: string) => void;
+      let close!: () => void;
+      const input = new ReadableStream<Uint8Array>({
+        start(c) {
+          push = (s) => c.enqueue(encoder.encode(s));
+          close = () => c.close();
+        },
+      });
+      const out: Array<Record<string, unknown>> = [];
+      const serve = serveMcpStdio(server, input, async (line) => {
+        await writeGate.promise;
+        out.push(JSON.parse(line) as Record<string, unknown>);
+      });
+      push(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" })}\n`);
+      await Bun.sleep(10);
+      push(
+        `${JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "slow_commit" } })}\n`,
+      );
+      await started.promise;
+      let flood = "";
+      for (let i = 0; i < 50; i++) {
+        const id = i + 10;
+        flood += `${JSON.stringify({ jsonrpc: "2.0", id, method: "tools/call", params: { name: "slow_commit" } })}\n`;
+        flood += `${JSON.stringify({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: id } })}\n`;
+      }
+      push(flood);
+      await Bun.sleep(20);
+      push(
+        `${JSON.stringify({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: 2 } })}\n`,
+      );
+      close();
+      await Bun.sleep(30);
+      expect(aborted).toBe(true);
+      expect(committed).toBe(false);
+      writeGate.resolve();
+      const res = await serve;
+      expect(res).toEqual({ complete: true, truncatedFrame: false });
+      const id2 = out.find((m) => m.id === 2);
+      expect((id2?.error as { code?: number } | undefined)?.code).toBe(-32000);
+    }
+
+    // 3. P2 #1: Reverse order (8 ordinary admitted FIRST, then 8 control responses fill output,
+    //    AND 8x 1 MiB ordinary responses with 0 control) MUST stay strictly within (8 msgs, 4 MiB).
+    const { StdioOutputQueue } = await import("../src/server/stdio-queue.ts");
+    const origEnqueueSerialized = StdioOutputQueue.prototype.enqueueSerialized;
+    let measuredQueue: InstanceType<typeof StdioOutputQueue> | null = null;
+    StdioOutputQueue.prototype.enqueueSerialized = function (...args) {
+      measuredQueue = this;
+      return origEnqueueSerialized.apply(this, args);
+    };
+    try {
+      for (const [size, ctrl] of [
+        [50, 8],
+        [1024 * 1024, 8],
+        [1024 * 1024, 0],
+        [50, 0],
+      ] as const) {
+        measuredQueue = null;
+        const execGate = Promise.withResolvers<void>();
+        const writeGate = Promise.withResolvers<void>();
+        const payload = "x".repeat(size);
+        const tool: McpToolRegistration = {
+          name: "rev_cap",
+          pluginId: "test",
+          description: "Returns sized payload",
+          inputJsonSchema: { type: "object" },
+          execute: async () => {
+            await execGate.promise;
+            return payload;
+          },
+        };
+        const server = new McpProtocolServer({ mcp: createFakeMcpRegistry([tool]) });
+        let push!: (s: string) => void;
+        let close!: () => void;
+        const input = new ReadableStream<Uint8Array>({
+          start(c) {
+            push = (s) => c.enqueue(encoder.encode(s));
+            close = () => c.close();
+          },
+        });
+        const outIds: Array<unknown> = [];
+        const serve = serveMcpStdio(server, input, async (line) => {
+          await writeGate.promise;
+          outIds.push((JSON.parse(line) as { id?: unknown }).id);
+        });
+        push(
+          Array.from(
+            { length: 8 },
+            (_, i) =>
+              `${JSON.stringify({ jsonrpc: "2.0", id: i + 1, method: "tools/call", params: { name: "rev_cap" } })}\n`,
+          ).join(""),
+        );
+        await Bun.sleep(20);
+        if (ctrl > 0) {
+          push(
+            Array.from(
+              { length: ctrl },
+              (_, i) =>
+                `${JSON.stringify({ jsonrpc: "2.0", id: i + 10, method: "tools/call", params: { name: "rev_cap" } })}\n` +
+                `${JSON.stringify({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: i + 10 } })}\n`,
+            ).join(""),
+          );
+          await Bun.sleep(20);
+        }
+        execGate.resolve();
+        await Bun.sleep(40);
+        const q = measuredQueue as InstanceType<typeof StdioOutputQueue> | null;
+        expect(q).not.toBeNull();
+        expect(q?.pendingCount ?? 999).toBeLessThanOrEqual(8);
+        expect(q?.pendingBytes ?? Number.MAX_SAFE_INTEGER).toBeLessThanOrEqual(4 * 1024 * 1024);
+        close();
+        writeGate.resolve();
+        const res = await serve;
+        expect(res).toEqual({ complete: true, truncatedFrame: false });
+        expect(outIds).toHaveLength(8 + ctrl);
+      }
+    } finally {
+      StdioOutputQueue.prototype.enqueueSerialized = origEnqueueSerialized;
+    }
+
+    // 4. P2 #2: Full ordinary queue still emits -32700 (parse error), -32600 ({} invalid request),
+    //    -32000 (overloaded request), and keeps valid notifications silent — even after 40 droppable cancels!
+    {
+      const writeGate = Promise.withResolvers<void>();
+      const server = new McpProtocolServer({ mcp: createFakeMcpRegistry([]) });
+      let push!: (s: string) => void;
+      let close!: () => void;
+      const input = new ReadableStream<Uint8Array>({
+        start(c) {
+          push = (s) => c.enqueue(encoder.encode(s));
+          close = () => c.close();
+        },
+      });
+      const out: Array<Record<string, unknown>> = [];
+      const serve = serveMcpStdio(
+        server,
+        input,
+        async (line) => {
+          await writeGate.promise;
+          out.push(JSON.parse(line) as Record<string, unknown>);
+        },
+        {
+          maxInFlightRequests: 1,
+          maxPendingOutputMessages: 1,
+          maxQueuedRequests: 4,
+          maxControlOutputMessages: 6,
+          drainTimeoutMs: 1_500,
+        },
+      );
+      push(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" })}\n`);
+      await Bun.sleep(10);
+      // Fill ordinary queue (4) + flood 10 droppable cancels to fill control buffer
+      let batch = "";
+      for (let i = 2; i <= 5; i++) {
+        batch += `${JSON.stringify({ jsonrpc: "2.0", id: i, method: "ping" })}\n`;
+      }
+      for (let i = 100; i < 110; i++) {
+        batch += `${JSON.stringify({ jsonrpc: "2.0", id: i, method: "ping" })}\n`;
+        batch += `${JSON.stringify({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: i } })}\n`;
+      }
+      push(batch);
+      await Bun.sleep(15);
+      push(
+        `{invalid-json\n{}\n${JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" })}\n${JSON.stringify({ jsonrpc: "2.0", id: 998, method: "ping" })}\n`,
+      );
+      close();
+      writeGate.resolve();
+      const res = await serve;
+      expect(res).toEqual({ complete: true, truncatedFrame: false });
+      const errs = out.filter((m) => "error" in m);
+      expect(
+        errs.some(
+          (m) => m.id === null && (m.error as { code?: number } | undefined)?.code === -32700,
+        ),
+      ).toBe(true);
+      expect(
+        errs.some(
+          (m) => m.id === null && (m.error as { code?: number } | undefined)?.code === -32600,
+        ),
+      ).toBe(true);
+      expect(
+        errs.some(
+          (m) => m.id === 998 && (m.error as { code?: number } | undefined)?.code === -32000,
+        ),
+      ).toBe(true);
+    }
   });
 });
