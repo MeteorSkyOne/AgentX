@@ -1,5 +1,6 @@
 import {
   type Agent,
+  type AgentMcpConfig,
   type Channel,
   type ChannelType,
   type ConversationType,
@@ -22,6 +23,11 @@ import {
   resolveConversationChannelRecord,
   updateChannelSettingsRecord,
 } from "./chat-channels.ts";
+import {
+  getAttachmentRecord,
+  type StoredAttachmentRecord,
+  updateAgentMcpConfigRecord,
+} from "./chat-extras.ts";
 import {
   type AgentSessionRecord,
   createAgentRecord,
@@ -396,6 +402,14 @@ export class ChatService {
       )
       .get(messageId);
     return Boolean(row);
+  }
+
+  getAttachment(id: string): StoredAttachmentRecord | null {
+    return getAttachmentRecord(this.kdb, id);
+  }
+
+  updateAgentMcpConfig(agentId: string, mcpConfig: AgentMcpConfig): Agent {
+    return updateAgentMcpConfigRecord(this.kdb, agentId, mcpConfig);
   }
 
   getAgentSession(

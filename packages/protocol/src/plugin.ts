@@ -105,10 +105,21 @@ export const SlashCommandDescriptorSchema = z.object({
 });
 export type SlashCommandDescriptor = z.infer<typeof SlashCommandDescriptorSchema>;
 
+export const McpToolAnnotationsSchema = z.object({
+  readOnlyHint: z.boolean().optional(),
+  destructiveHint: z.boolean().optional(),
+  idempotentHint: z.boolean().optional(),
+  openWorldHint: z.boolean().optional(),
+});
+export type McpToolAnnotations = z.infer<typeof McpToolAnnotationsSchema>;
+
 export const McpToolDescriptorSchema = z.object({
   name: z.string().regex(/^[a-zA-Z0-9_.-]+$/),
+  title: z.string().optional(),
   description: z.string(),
   inputJsonSchema: z.record(z.unknown()),
   pluginId: z.string(),
+  annotations: McpToolAnnotationsSchema.optional(),
+  requiredRole: z.enum(["member", "admin"]).optional(),
 });
 export type McpToolDescriptor = z.infer<typeof McpToolDescriptorSchema>;

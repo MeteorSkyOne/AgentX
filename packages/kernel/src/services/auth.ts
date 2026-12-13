@@ -209,6 +209,18 @@ export class AuthService {
     }
   }
 
+  getUser(userId: string): User | null {
+    const row = this.kdb.db.select().from(users).where(eq(users.id, userId)).get();
+    if (!row) return null;
+    return {
+      id: row.id,
+      username: row.username,
+      displayName: row.displayName,
+      createdAt: row.createdAt,
+      updatedAt: row.updatedAt,
+    };
+  }
+
   isOrgMember(userId: string, orgId: string): boolean {
     const row = this.kdb.db
       .select({ role: orgMembers.role })

@@ -1,4 +1,5 @@
 import type { Disposer } from "@agentx/core";
+import type { McpToolExecutionContext } from "@agentx/plugin-sdk";
 import type {
   Agent,
   AgentRuntimeProvider,
@@ -23,7 +24,7 @@ export interface RegisteredSlashCommand extends SlashCommandDescriptor {
 }
 
 export interface RegisteredMcpTool extends McpToolDescriptor {
-  execute(args: Record<string, unknown>): Promise<unknown>;
+  execute(args: Record<string, unknown>, context?: McpToolExecutionContext): Promise<unknown>;
 }
 
 export type BackgroundTurnHandler = (
@@ -300,6 +301,10 @@ export class McpRegistry {
         this.tools.delete(tool.name);
       }
     };
+  }
+
+  list(): McpToolDescriptor[] {
+    return this.listForAgent();
   }
 
   listForAgent(agent?: Pick<Agent, "mcpConfig">): McpToolDescriptor[] {

@@ -1,7 +1,9 @@
 import type { Disposer } from "@agentx/core";
 import type {
   Agent,
+  AgentMcpConfig,
   AgentRuntimeProvider,
+  Attachment,
   Channel,
   ConversationType,
   McpToolDescriptor,
@@ -12,6 +14,7 @@ import type {
   Project,
   SlashCommandDescriptor,
   Thread,
+  User,
   Workspace,
 } from "@agentx/protocol";
 import type { PluginRouterRegistry } from "./http.ts";
@@ -44,13 +47,26 @@ export interface CommandRegistryContract {
   list(): SlashCommandDescriptor[];
 }
 
+export interface McpToolExecutionContext {
+  orgId?: string;
+  projectId?: string;
+  agentId?: string;
+  userId?: string;
+  userRole?: Organization["role"];
+  workspaceId?: string;
+  workspacePath?: string;
+  signal?: AbortSignal;
+}
+
 export interface McpToolRegistration extends McpToolDescriptor {
-  execute(args: Record<string, unknown>): Promise<unknown>;
+  execute(args: Record<string, unknown>, context?: McpToolExecutionContext): Promise<unknown>;
 }
 
 export interface McpRegistryContract {
   register(tool: McpToolRegistration): Disposer;
   get(name: string): McpToolRegistration | undefined;
+  list?(): McpToolDescriptor[];
+  listForAgent?(agent?: Pick<Agent, "mcpConfig">): McpToolDescriptor[];
 }
 
 export interface PluginStorageContract {
@@ -80,6 +96,12 @@ export interface PluginStorageContract {
 export interface AuthServiceContract {
   isOrgMember(userId: string, orgId: string): boolean;
   listOrganizationsForUser(userId: string): Organization[];
+  getUser?(userId: string): User | null;
+}
+
+export interface StoredAttachmentContract extends Attachment {
+  orgId: string;
+  storagePath: string;
 }
 
 export interface ResolvedConversationMemberContract {
@@ -130,6 +152,13 @@ export interface ChatServiceContract {
     status: string;
   }): void;
   getMessage?(id: string): Message | null;
+  listMessages?(
+    conversationType: ConversationType,
+    conversationId: string,
+    limitOrOptions?: number | { limit?: number; beforeId?: string },
+  ): Message[];
+  getAttachment?(id: string): StoredAttachmentContract | null;
+  updateAgentMcpConfig?(agentId: string, mcpConfig: AgentMcpConfig): Agent;
   updateMessage?(id: string, patch: { body?: string; metadata?: Record<string, unknown> }): Message;
 }
 
