@@ -31,6 +31,30 @@ export type BridgeIncomingRequestHandler = (
 
 export type BridgeIncomingNotificationHandler = (method: string, params: unknown) => void;
 
+export interface OutboundQueueLimits {
+  maxBytes?: number;
+  maxMessages?: number;
+  maxEventBytes?: number;
+  maxEventMessages?: number;
+  maxControlMessages?: number;
+}
+
+export interface OutOfProcessTransportOptions {
+  pluginId: string;
+  cmd: string[];
+  cwd?: string;
+  env: Record<string, string>;
+  secretsToRedact?: readonly string[];
+  defaultRequestTimeoutMs?: number;
+  gracefulKillTimeoutMs?: number;
+  maxConcurrentHostCalls?: number;
+  maxPendingRequests?: number;
+  outboundLimits?: OutboundQueueLimits;
+  onIncomingRequest: BridgeIncomingRequestHandler;
+  onIncomingNotification?: BridgeIncomingNotificationHandler;
+  onUnexpectedExit?: (code: number | null, stderrTail: string) => void;
+}
+
 export const BridgeCommandDeclarationSchema = z.object({
   name: z.string().regex(/^[a-z0-9][a-z0-9_-]*$/),
   description: z.string().min(1),

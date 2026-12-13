@@ -79,11 +79,15 @@ export class BridgeOutboundWriter {
         if (!entry) break;
         if (entry.cancelled || !this.callbacks.beforeSendEntry(entry)) {
           entry.serialized = "";
+          const cb = entry.onSettled;
+          entry.onSettled = undefined;
+          cb?.();
           continue;
         }
         const payload = entry.serialized;
         entry.serialized = "";
         this.sendingEntry = entry;
+        let wrote = false;
         try {
           const written = proc.stdin.write(payload);
           if (written instanceof Promise) {
@@ -94,13 +98,19 @@ export class BridgeOutboundWriter {
           if (flushed instanceof Promise) {
             await flushed;
           }
+          wrote = true;
         } catch {
           // Broken pipe / child exit is handled by proc.exited.
           break;
         } finally {
           this.sendingEntry = null;
+          const cb = entry.onSettled;
+          entry.onSettled = undefined;
+          cb?.();
         }
-        this.callbacks.afterSendEntry(entry);
+        if (wrote) {
+          this.callbacks.afterSendEntry(entry);
+        }
       }
     } finally {
       this.sendingEntry = null;

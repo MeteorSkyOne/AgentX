@@ -1149,4 +1149,179 @@ for line in sys.stdin:
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("R2 P1 #1 & #2: delivers >64 burst cancellations reliably with zero side-effects, enforces strict global outbound budgets, and never drops executed host RPC responses", async () => {
+    // 1. Strict global BridgeOutboundQueue budgets across responses & controls
+    const q = new BridgeOutboundQueue();
+    const big3MiB = `${JSON.stringify({ jsonrpc: "2.0", id: 1, result: "x".repeat(3 * 1024 * 1024) })}\n`;
+    expect(q.enqueueResponse(big3MiB)).not.toBeNull();
+    expect(q.enqueueResponse(big3MiB)).toBeNull(); // 6 MiB > 4 MiB global cap
+    expect(q.count).toBe(1);
+    q.clear();
+
+    for (let i = 0; i < 321; i++) {
+      q.enqueueResponse(`${JSON.stringify({ jsonrpc: "2.0", id: i, result: "x" })}\n`);
+    }
+    expect(q.count).toBe(256);
+    for (let i = 0; i < 65; i++) {
+      q.enqueueControl(
+        `${JSON.stringify({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: i } })}\n`,
+      );
+    }
+    expect(q.count).toBe(256);
+    q.clear();
+    for (let i = 0; i < 512; i++) {
+      q.enqueueControl(
+        `${JSON.stringify({ jsonrpc: "2.0", method: "plugin/shutdown", params: { reason: "bye" } })}\n`,
+        true,
+      );
+    }
+    expect(q.count).toBe(1);
+    q.clear();
+
+    // 2. P1 #1: Burst cancellations (63, 64, 65, 96, 128 via AbortController + 96 via cancelAllPending)
+    const cancelChild = `
+import json, pathlib, sys, threading
+live = set()
+def finish():
+    ids = sorted(live)
+    if ids:
+        pathlib.Path("committed").write_text(json.dumps(ids))
+    pathlib.Path("finished").touch()
+for line in sys.stdin:
+    m = json.loads(line)
+    meth = m.get("method")
+    if meth == "plugin/shutdown":
+        break
+    if meth == "work":
+        live.add(m["id"])
+        if len(live) == m["params"]["n"]:
+            pathlib.Path("all").touch()
+            threading.Timer(0.2, finish).start()
+    elif meth == "notifications/cancelled":
+        live.discard(m["params"]["requestId"])
+`;
+    for (const { n, useCancelAll } of [
+      { n: 63, useCancelAll: false },
+      { n: 64, useCancelAll: false },
+      { n: 65, useCancelAll: false },
+      { n: 96, useCancelAll: false },
+      { n: 128, useCancelAll: false },
+      { n: 96, useCancelAll: true },
+    ]) {
+      const dir = mkdtempSync(join(tmpdir(), `agentx-oop-cancel-${n}-`));
+      const t = new OutOfProcessTransport({
+        pluginId: "cancel-probe",
+        cmd: ["python3", "-u", "-c", cancelChild],
+        cwd: dir,
+        env: buildBridgeChildEnv(undefined, process.env),
+        gracefulKillTimeoutMs: 150,
+        onIncomingRequest: () => null,
+      });
+      t.start();
+      try {
+        const ctl = new AbortController();
+        const jobs = Array.from({ length: n }, () =>
+          t
+            .request("work", { n }, useCancelAll ? undefined : { signal: ctl.signal })
+            .catch((e: Error) => e.message),
+        );
+        for (let i = 0; i < 200 && !existsSync(join(dir, "all")); i++) await Bun.sleep(5);
+        expect(existsSync(join(dir, "all"))).toBe(true);
+        if (useCancelAll) t.cancelAllPending("bulk stop");
+        else ctl.abort();
+        expect(t.outboundQueuedCount).toBeLessThanOrEqual(64);
+        const results = await Promise.all(jobs);
+        expect(results.length).toBe(n);
+        for (let i = 0; i < 200 && !existsSync(join(dir, "finished")); i++) await Bun.sleep(5);
+        expect(existsSync(join(dir, "finished"))).toBe(true);
+        expect(existsSync(join(dir, "committed"))).toBe(false);
+      } finally {
+        await t.shutdown("done");
+        rmSync(dir, { recursive: true, force: true });
+      }
+    }
+
+    // 3. P1 #2: 330 child->host KV increments while child pauses stdin must backpressure cleanly
+    // and deliver EVERY response with zero missing IDs once child resumes reading
+    const respDir = mkdtempSync(join(tmpdir(), "agentx-oop-resp-"));
+    try {
+      const n = 330;
+      writeFileSync(
+        join(respDir, "resp_probe.py"),
+        `import json, pathlib, sys, time
+def send(**m):
+    print(json.dumps({"jsonrpc": "2.0", **m}), flush=True)
+got = []
+err = []
+for line in sys.stdin:
+    m = json.loads(line)
+    meth = m.get("method")
+    if meth == "plugin/initialize":
+        send(id=m["id"], result={"protocolVersion": "2.0", "events": ["probe.block", "probe.finish"]})
+    elif meth == "event/notify" and m["params"]["name"] == "probe.block":
+        if m["params"]["payload"] == "start":
+            time.sleep(0.03)
+            for i in range(${n}):
+                send(id=i, method="host/storage.kv.increment", params={"key": "count"})
+                time.sleep(0.001)
+            pathlib.Path("sent").touch()
+            time.sleep(0.08)
+    elif meth == "event/notify" and m["params"]["name"] == "probe.finish":
+        missing = sorted(set(range(${n})) - set(got) - set(err))
+        pathlib.Path("got").write_text(json.dumps({"got": len(got), "err": len(err), "missing": missing}))
+    elif not meth and isinstance(m.get("id"), int):
+        (got if "result" in m else err).append(m["id"])
+    elif meth == "plugin/drain":
+        send(id=m["id"], result={})
+    elif meth == "plugin/shutdown":
+        break
+`,
+      );
+      const host = createMemoryHostEngine();
+      host.engine.register(
+        createOutOfProcessPlugin(
+          {
+            id: "resp-probe",
+            name: "Resp Probe",
+            version: "1.0.0",
+            engineVersion: "^2.0.0",
+            mode: "out-of-process",
+            process: { command: "python3", args: ["-u", "resp_probe.py"] },
+            inject: { required: ["storage"], optional: [] },
+            provides: [],
+            permissions: ["events:subscribe", "storage:kv"],
+          },
+          { pluginDir: respDir },
+        ),
+      );
+      expect((await host.engine.startAll()).failed).toEqual([]);
+      try {
+        await host.engine.events.emit("custom:probe.block", "start");
+        await host.engine.events.emit("custom:probe.block", "x".repeat(1024 * 1024));
+        for (let i = 0; i < 400 && !existsSync(join(respDir, "sent")); i++) await Bun.sleep(5);
+        expect(existsSync(join(respDir, "sent"))).toBe(true);
+        // While paused, backpressure caps concurrent executed calls at <= 32
+        const persistedWhilePaused = Number(
+          host.storage.getKv("resp-probe", "global", "count") ?? 0,
+        );
+        expect(persistedWhilePaused).toBeLessThanOrEqual(32);
+
+        await Bun.sleep(250);
+        await host.engine.events.emit("custom:probe.finish", {});
+        for (let i = 0; i < 400 && !existsSync(join(respDir, "got")); i++) await Bun.sleep(5);
+        const summary = JSON.parse(readFileSync(join(respDir, "got"), "utf8")) as {
+          got: number;
+          err: number;
+          missing: number[];
+        };
+        expect(summary).toEqual({ got: n, err: 0, missing: [] });
+        expect(host.storage.getKv("resp-probe", "global", "count")).toBe(n);
+      } finally {
+        await host.engine.shutdownAll({ force: true });
+      }
+    } finally {
+      rmSync(respDir, { recursive: true, force: true });
+    }
+  }, 20_000);
 });

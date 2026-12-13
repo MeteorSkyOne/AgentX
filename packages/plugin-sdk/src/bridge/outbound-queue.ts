@@ -5,7 +5,10 @@ import {
   DEFAULT_BRIDGE_MAX_OUTBOUND_BYTES,
   DEFAULT_BRIDGE_MAX_OUTBOUND_MESSAGES,
   MAX_BRIDGE_LINE_BYTES,
+  type OutboundQueueLimits,
 } from "./protocol.ts";
+
+export type { OutboundQueueLimits };
 
 export type OutboundMessageKind = "control" | "response" | "request" | "event";
 
@@ -17,16 +20,10 @@ export interface OutboundEntry {
   cancelled: boolean;
   inQueue: boolean;
   priority: boolean;
+  forced: boolean;
+  onSettled?: () => void;
   prev: OutboundEntry | null;
   next: OutboundEntry | null;
-}
-
-export interface OutboundQueueLimits {
-  maxBytes?: number;
-  maxMessages?: number;
-  maxEventBytes?: number;
-  maxEventMessages?: number;
-  maxControlMessages?: number;
 }
 
 interface DoublyLinkedList {
@@ -34,11 +31,17 @@ interface DoublyLinkedList {
   tail: OutboundEntry | null;
 }
 
+function settleEntry(entry: OutboundEntry): void {
+  const cb = entry.onSettled;
+  entry.onSettled = undefined;
+  cb?.();
+}
+
 /**
  * O(1) bounded FIFO outbound queue with priority control lane and physical memory release.
- * Supports O(1) arbitrary removal for cancelled/timed-out requests before they hit stdin,
- * strict byte/message budgets for events/requests/responses, and automatic event shedding
- * so event floods can never starve requests, cancellations, or shutdown.
+ * Enforces one unified global `maxBytes` / `maxMessages` budget across all lanes
+ * (request, response, control, event), plus stricter per-lane caps for events and controls,
+ * and automatic event shedding so event floods never starve requests, responses, or cancels.
  */
 export class BridgeOutboundQueue {
   private readonly maxBytes: number;
@@ -55,6 +58,7 @@ export class BridgeOutboundQueue {
   private eventBytes = 0;
   private eventCount = 0;
   private controlCount = 0;
+  private forcedControlQueued = false;
   private droppedEvents = 0;
 
   constructor(limits: OutboundQueueLimits = {}) {
@@ -68,7 +72,10 @@ export class BridgeOutboundQueue {
       limits.maxEventMessages ?? DEFAULT_BRIDGE_MAX_EVENT_MESSAGES,
       this.maxMessages,
     );
-    this.maxControlMessages = limits.maxControlMessages ?? DEFAULT_BRIDGE_MAX_CONTROL_MESSAGES;
+    this.maxControlMessages = Math.min(
+      limits.maxControlMessages ?? DEFAULT_BRIDGE_MAX_CONTROL_MESSAGES,
+      this.maxMessages,
+    );
   }
 
   get bytes(): number {
@@ -83,22 +90,24 @@ export class BridgeOutboundQueue {
     return this.droppedEvents;
   }
 
+  hasResponseHeadroom(minBytes = 1024): boolean {
+    const nonEventCount = this.totalCount - this.eventCount;
+    const nonEventBytes = this.totalBytes - this.eventBytes;
+    return nonEventCount < this.maxMessages && nonEventBytes + minBytes <= this.maxBytes;
+  }
+
   enqueueRequest(requestId: number, serialized: string): OutboundEntry | null {
     const byteLength = Buffer.byteLength(serialized, "utf8");
     if (byteLength > MAX_BRIDGE_LINE_BYTES) return null;
-    if (!this.canFitNormal(byteLength)) {
-      this.evictEventsToFit(byteLength);
-    }
-    if (!this.canFitNormal(byteLength)) {
-      // Allow a single valid frame <= MAX_BRIDGE_LINE_BYTES when the queue is completely empty.
-      if (this.totalCount > 0) return null;
-    }
+    if (!this.canFitGlobal(byteLength)) this.evictEventsToFit(byteLength);
+    if (!this.canFitGlobal(byteLength)) return null;
     return this.appendToList(this.normalList, {
       kind: "request",
       requestId,
       serialized,
       byteLength,
       priority: false,
+      forced: false,
     });
   }
 
@@ -108,8 +117,7 @@ export class BridgeOutboundQueue {
       byteLength > this.maxEventBytes ||
       this.eventBytes + byteLength > this.maxEventBytes ||
       this.eventCount >= this.maxEventMessages ||
-      this.totalBytes + byteLength > this.maxBytes ||
-      this.totalCount >= this.maxMessages
+      !this.canFitGlobal(byteLength)
     ) {
       this.droppedEvents++;
       return null;
@@ -119,42 +127,42 @@ export class BridgeOutboundQueue {
       serialized,
       byteLength,
       priority: false,
+      forced: false,
     });
   }
 
-  enqueueResponse(serialized: string): OutboundEntry | null {
+  enqueueResponse(serialized: string, onSettled?: () => void): OutboundEntry | null {
     const byteLength = Buffer.byteLength(serialized, "utf8");
     if (byteLength > MAX_BRIDGE_LINE_BYTES) return null;
-    if (!this.canFitNormal(byteLength)) {
-      this.evictEventsToFit(byteLength);
-    }
-    // Responses to child host/* RPCs are concurrency-bounded by maxConcurrentHostCalls;
-    // allow up to 2x maxBytes hard ceiling (or single frame on empty queue) to avoid deadlock.
-    if (
-      this.totalCount > 0 &&
-      (this.totalBytes + byteLength > this.maxBytes * 2 ||
-        this.totalCount >= this.maxMessages + this.maxControlMessages)
-    ) {
-      return null;
-    }
+    if (!this.canFitGlobal(byteLength)) this.evictEventsToFit(byteLength);
+    if (!this.canFitGlobal(byteLength)) return null;
     return this.appendToList(this.normalList, {
       kind: "response",
       serialized,
       byteLength,
       priority: false,
+      forced: false,
+      onSettled,
     });
   }
 
   enqueueControl(serialized: string, force = false): OutboundEntry | null {
     const byteLength = Buffer.byteLength(serialized, "utf8");
-    if (!force && this.controlCount >= this.maxControlMessages) {
+    if (byteLength > MAX_BRIDGE_LINE_BYTES) return null;
+    if (force) {
+      if (this.forcedControlQueued) return null;
+    } else if (this.controlCount >= this.maxControlMessages) {
       return null;
     }
+    if (!this.canFitGlobal(byteLength)) this.evictEventsToFit(byteLength);
+    if (!this.canFitGlobal(byteLength)) return null;
+    if (force) this.forcedControlQueued = true;
     return this.appendToList(this.priorityList, {
       kind: "control",
       serialized,
       byteLength,
       priority: true,
+      forced: force,
     });
   }
 
@@ -170,6 +178,7 @@ export class BridgeOutboundQueue {
     this.unlink(entry);
     entry.cancelled = true;
     entry.serialized = "";
+    settleEntry(entry);
     return true;
   }
 
@@ -182,6 +191,7 @@ export class BridgeOutboundQueue {
         this.unlink(cursor);
         cursor.cancelled = true;
         cursor.serialized = "";
+        settleEntry(cursor);
         this.droppedEvents++;
         dropped++;
       }
@@ -191,6 +201,7 @@ export class BridgeOutboundQueue {
   }
 
   clear(): void {
+    const toSettle: OutboundEntry[] = [];
     for (const list of [this.priorityList, this.normalList]) {
       let cursor = list.head;
       while (cursor) {
@@ -200,6 +211,7 @@ export class BridgeOutboundQueue {
         cursor.inQueue = false;
         cursor.cancelled = true;
         cursor.serialized = "";
+        toSettle.push(cursor);
         cursor = next;
       }
       list.head = null;
@@ -210,20 +222,24 @@ export class BridgeOutboundQueue {
     this.eventBytes = 0;
     this.eventCount = 0;
     this.controlCount = 0;
+    this.forcedControlQueued = false;
+    for (const entry of toSettle) settleEntry(entry);
   }
 
-  private canFitNormal(byteLength: number): boolean {
+  private canFitGlobal(byteLength: number): boolean {
+    if (this.totalCount === 0) return byteLength <= MAX_BRIDGE_LINE_BYTES;
     return this.totalBytes + byteLength <= this.maxBytes && this.totalCount + 1 <= this.maxMessages;
   }
 
   private evictEventsToFit(neededBytes: number): void {
     let cursor = this.normalList.head;
-    while (cursor && !this.canFitNormal(neededBytes)) {
+    while (cursor && !this.canFitGlobal(neededBytes)) {
       const next = cursor.next;
       if (cursor.kind === "event") {
         this.unlink(cursor);
         cursor.cancelled = true;
         cursor.serialized = "";
+        settleEntry(cursor);
         this.droppedEvents++;
       }
       cursor = next;
@@ -238,6 +254,8 @@ export class BridgeOutboundQueue {
       serialized: string;
       byteLength: number;
       priority: boolean;
+      forced: boolean;
+      onSettled?: () => void;
     },
   ): OutboundEntry {
     const entry: OutboundEntry = {
@@ -248,6 +266,8 @@ export class BridgeOutboundQueue {
       cancelled: false,
       inQueue: true,
       priority: init.priority,
+      forced: init.forced,
+      onSettled: init.onSettled,
       prev: list.tail,
       next: null,
     };
@@ -290,6 +310,7 @@ export class BridgeOutboundQueue {
       this.eventCount = Math.max(0, this.eventCount - 1);
     } else if (entry.kind === "control") {
       this.controlCount = Math.max(0, this.controlCount - 1);
+      if (entry.forced) this.forcedControlQueued = false;
     }
   }
 }

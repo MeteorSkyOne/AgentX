@@ -64,7 +64,7 @@ function mergeChunks(chunks: Uint8Array[], totalBytes: number): Uint8Array {
  */
 export async function pumpBridgeStdout(
   stream: ReadableStream<Uint8Array>,
-  onLine: (trimmed: string) => void,
+  onLine: (trimmed: string) => unknown,
 ): Promise<void> {
   const reader = stream.getReader();
   const decoder = new TextDecoder("utf-8");
@@ -72,7 +72,7 @@ export async function pumpBridgeStdout(
   let lineBytes = 0;
   let droppingOversized = false;
 
-  const emitLine = (finalSeg?: Uint8Array) => {
+  const emitLine = async (finalSeg?: Uint8Array) => {
     const segLen = finalSeg?.byteLength ?? 0;
     const total = lineBytes + segLen;
     if (droppingOversized || total > MAX_BRIDGE_LINE_BYTES) {
@@ -91,7 +91,10 @@ export async function pumpBridgeStdout(
     chunks = [];
     lineBytes = 0;
     const trimmed = decoder.decode(merged).trim();
-    if (trimmed) onLine(trimmed);
+    if (trimmed) {
+      const res = onLine(trimmed);
+      if (res instanceof Promise) await res;
+    }
   };
 
   try {
@@ -117,12 +120,12 @@ export async function pumpBridgeStdout(
           break;
         }
         const seg = value.subarray(start, nl);
-        emitLine(seg);
+        await emitLine(seg);
         start = nl + 1;
       }
     }
     if (!droppingOversized && lineBytes > 0) {
-      emitLine();
+      await emitLine();
     }
   } catch {
     // Stream closed on shutdown.
