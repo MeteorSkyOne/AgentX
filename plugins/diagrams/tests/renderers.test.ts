@@ -510,6 +510,32 @@ describe("@agentx/plugin-diagrams Mermaid & D2 renderers (TDD)", () => {
       } finally {
         disposeAbortAll();
       }
+
+      // 7. P2 #1 (R3): Invalid XML from D2 CLI (duplicate attribute) is rejected 400 on every call and NEVER cached
+      const dupAttrScript = createFakeD2Script(
+        dir,
+        `
+        cat >/dev/null
+        printf '<svg xmlns="http://www.w3.org/2000/svg"><rect width="5" width="6"/></svg>'
+        `,
+      );
+      const dupAttrService = new DiagramRenderService({ d2Command: dupAttrScript });
+      const disposeDup = dupAttrService.arm();
+      try {
+        for (let attempt = 0; attempt < 2; attempt++) {
+          let caught: unknown;
+          try {
+            await dupAttrService.render("d2", "dup -> attr");
+          } catch (err) {
+            caught = err;
+          }
+          expect(caught).toBeInstanceOf(DiagramRenderError);
+          expect((caught as DiagramRenderError).status).toBe(400);
+          expect((caught as DiagramRenderError).code).toBe("invalid_svg_xml");
+        }
+      } finally {
+        disposeDup();
+      }
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
