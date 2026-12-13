@@ -3821,6 +3821,46 @@ def main() -> None:
                 timeout=5000,
             )
 
+            # R2 P1 #1: Per-Agent MCP Policy toggle on real Kernel -> HTTP 200 + scoped tools/list enforcement
+            agent_select = page.get_by_test_id("mcp-agent-select")
+            agent_select.wait_for(timeout=5000)
+            target_agent_id = page.evaluate(
+                """
+                () => {
+                  const sel = document.querySelector('[data-testid="mcp-agent-select"]');
+                  if (!sel) return "";
+                  const opt = Array.from(sel.options).find((o) => o.value);
+                  return opt ? opt.value : "";
+                }
+                """
+            )
+            assert target_agent_id, "Expected at least one agent option in mcp-agent-select"
+            agent_select.select_option(target_agent_id)
+            agent_toggle = page.get_by_test_id("mcp-agent-tool-toggle-search_post")
+            agent_toggle.wait_for(timeout=5000)
+            agent_toggle.click()
+            page.wait_for_function(
+                "() => (document.querySelector('[data-testid=\"mcp-agent-tool-toggle-search_post\"]')?.textContent || '').includes('blocked')",
+                timeout=5000,
+            )
+            agent_scoped_list = api_req(
+                base_url,
+                f"/api/plugins/mcp-bridge/projects/{project_id}/rpc?agentId={target_agent_id}",
+                alice_token,
+                method="POST",
+                body={"jsonrpc": "2.0", "id": 31, "method": "tools/list"},
+            )
+            agent_scoped_names = [t["name"] for t in agent_scoped_list["result"]["tools"]]
+            assert "search_post" not in agent_scoped_names, (
+                f"Agent-blocked search_post still listed: {agent_scoped_names}"
+            )
+            # Re-enable for agent
+            agent_toggle.click()
+            page.wait_for_function(
+                "() => (document.querySelector('[data-testid=\"mcp-agent-tool-toggle-search_post\"]')?.textContent || '').includes('allowed')",
+                timeout=5000,
+            )
+
             # R1 P1 #3: Cross-mount consecutive policy toggle race -> BOTH search_post and get_post stay disabled!
             page.evaluate(
                 """

@@ -3,6 +3,7 @@ import type { PluginSqlHandle } from "@agentx/plugin-sdk";
 import {
   type CreateDownstreamServerInput,
   type DownstreamServerRecord,
+  MAX_POLICY_ITEMS,
   MAX_SERVERS_PER_PROJECT,
   type McpPolicy,
   McpPolicySchema,
@@ -42,6 +43,13 @@ export class McpServerLimitError extends Error {
 export class McpServerSlugConflictError extends Error {
   constructor(slug: string) {
     super(`MCP server slug "${slug}" already exists in this project`);
+  }
+}
+
+export class McpPolicyLimitError extends Error {
+  readonly maxItems = MAX_POLICY_ITEMS;
+  constructor(field: "disabledTools" | "disabledPlugins" | "allowlist" = "disabledTools") {
+    super(`MCP policy ${field} cannot exceed ${MAX_POLICY_ITEMS} items`);
   }
 }
 
@@ -88,23 +96,70 @@ function mapServerRow(row: ServerRow): DownstreamServerRecord {
   };
 }
 
+function sanitizePolicyNameList(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const out: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== "string") continue;
+    const trimmed = item.trim();
+    if (trimmed.length > 0 && trimmed.length <= 160) {
+      out.push(trimmed);
+    }
+  }
+  return out;
+}
+
+/**
+ * Safely parses a persisted policy without throwing on legacy/external rows that
+ * exceed MAX_POLICY_ITEMS, while preserving every valid restriction.
+ */
+export function parseStoredPolicySafe(raw: unknown): McpPolicy {
+  const strict = McpPolicySchema.safeParse(raw ?? {});
+  if (strict.success) {
+    return normalizePolicy(strict.data);
+  }
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return McpPolicySchema.parse({});
+  }
+  const obj = raw as Record<string, unknown>;
+  const allowlist = sanitizePolicyNameList(obj.allowlist);
+  return normalizePolicy({
+    ...(allowlist.length > 0 ? { allowlist } : {}),
+    disabledTools: sanitizePolicyNameList(obj.disabledTools),
+    disabledPlugins: sanitizePolicyNameList(obj.disabledPlugins),
+  });
+}
+
 export function applyToolToggleToPolicy(
   current: McpPolicy | null | undefined,
   toolName: string,
   enabled: boolean,
 ): McpPolicy {
-  const base = normalizePolicy(McpPolicySchema.parse(current ?? {}));
+  const base = parseStoredPolicySafe(current);
   const nextDisabled = new Set(base.disabledTools);
   if (enabled) {
     nextDisabled.delete(toolName);
   } else {
     nextDisabled.add(toolName);
   }
-  return normalizePolicy({
+  const candidate = normalizePolicy({
     disabledTools: Array.from(nextDisabled),
     disabledPlugins: [...base.disabledPlugins],
     ...(base.allowlist !== undefined ? { allowlist: [...base.allowlist] } : {}),
   });
+
+  if (!enabled && candidate.disabledTools.length > MAX_POLICY_ITEMS) {
+    throw new McpPolicyLimitError("disabledTools");
+  }
+  if (
+    candidate.disabledTools.length <= MAX_POLICY_ITEMS &&
+    candidate.disabledPlugins.length <= MAX_POLICY_ITEMS &&
+    (candidate.allowlist === undefined || candidate.allowlist.length <= MAX_POLICY_ITEMS)
+  ) {
+    return normalizePolicy(McpPolicySchema.parse(candidate));
+  }
+  // Allow shrinking/recovering an already over-limit legacy row via enabled=true
+  return candidate;
 }
 
 export class McpBridgeStore {
@@ -117,7 +172,7 @@ export class McpBridgeStore {
       orgId,
     );
     if (!row) return McpPolicySchema.parse({});
-    return normalizePolicy(McpPolicySchema.parse(parseJsonSafe(row.policy_json, {})));
+    return parseStoredPolicySafe(parseJsonSafe(row.policy_json, {}));
   }
 
   setProjectPolicy(orgId: string, projectId: string, policy: McpPolicy): McpPolicy {
@@ -155,7 +210,7 @@ export class McpBridgeStore {
         orgId,
       );
       const current = row
-        ? normalizePolicy(McpPolicySchema.parse(parseJsonSafe(row.policy_json, {})))
+        ? parseStoredPolicySafe(parseJsonSafe(row.policy_json, {}))
         : McpPolicySchema.parse({});
       const next = applyToolToggleToPolicy(current, toolName, enabled);
       const now = Date.now();

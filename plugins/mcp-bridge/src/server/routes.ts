@@ -30,6 +30,7 @@ import {
 import {
   applyToolToggleToPolicy,
   type McpBridgeStore,
+  McpPolicyLimitError,
   McpServerLimitError,
   McpServerSlugConflictError,
 } from "./store.ts";
@@ -145,13 +146,23 @@ export function createMcpBridgeRoutes(deps: McpBridgeRoutesDeps) {
       if (!parsed.success) {
         return c.json({ error: "validation_failed", details: parsed.error.flatten() }, 400);
       }
-      const policy = store.toggleProjectTool(
-        access.project.orgId,
-        access.project.id,
-        parsed.data.toolName,
-        parsed.data.enabled,
-      );
-      return c.json({ policy }, 200);
+      try {
+        const policy = store.toggleProjectTool(
+          access.project.orgId,
+          access.project.id,
+          parsed.data.toolName,
+          parsed.data.enabled,
+        );
+        return c.json({ policy }, 200);
+      } catch (err) {
+        if (err instanceof McpPolicyLimitError) {
+          return c.json(
+            { error: "policy_limit_exceeded", message: err.message, maxItems: err.maxItems },
+            400,
+          );
+        }
+        throw err;
+      }
     })
     .put("/projects/:projectId/agents/:agentId/policy", async (c) => {
       const access = resolveProjectAccess(readHostUser(c.env), c.req.param("projectId"));
@@ -190,7 +201,7 @@ export function createMcpBridgeRoutes(deps: McpBridgeRoutesDeps) {
       if (!chat.updateAgentMcpConfig) {
         return c.json({ error: "agent_policy_update_unsupported" }, 501);
       }
-      const updateAgent = chat.updateAgentMcpConfig;
+      const updateAgent = chat.updateAgentMcpConfig.bind(chat);
       let raw: unknown;
       try {
         raw = await c.req.json();
@@ -201,18 +212,28 @@ export function createMcpBridgeRoutes(deps: McpBridgeRoutesDeps) {
       if (!parsed.success) {
         return c.json({ error: "validation_failed", details: parsed.error.flatten() }, 400);
       }
-      const result = await withAgentLock(agentId, () => {
-        const latest = chat.getAgent?.(agentId) ?? null;
-        if (!latest || latest.orgId !== access.project.orgId) return null;
-        const nextPolicy = applyToolToggleToPolicy(
-          latest.mcpConfig,
-          parsed.data.toolName,
-          parsed.data.enabled,
-        );
-        return updateAgent(latest.id, nextPolicy);
-      });
-      if (!result) return c.json({ error: "agent_not_found" }, 404);
-      return c.json({ agentId: result.id, mcpConfig: result.mcpConfig }, 200);
+      try {
+        const result = await withAgentLock(agentId, () => {
+          const latest = chat.getAgent?.(agentId) ?? null;
+          if (!latest || latest.orgId !== access.project.orgId) return null;
+          const nextPolicy = applyToolToggleToPolicy(
+            latest.mcpConfig,
+            parsed.data.toolName,
+            parsed.data.enabled,
+          );
+          return updateAgent(latest.id, nextPolicy);
+        });
+        if (!result) return c.json({ error: "agent_not_found" }, 404);
+        return c.json({ agentId: result.id, mcpConfig: result.mcpConfig }, 200);
+      } catch (err) {
+        if (err instanceof McpPolicyLimitError) {
+          return c.json(
+            { error: "policy_limit_exceeded", message: err.message, maxItems: err.maxItems },
+            400,
+          );
+        }
+        throw err;
+      }
     })
     .post("/projects/:projectId/servers", async (c) => {
       const access = resolveProjectAccess(readHostUser(c.env), c.req.param("projectId"));

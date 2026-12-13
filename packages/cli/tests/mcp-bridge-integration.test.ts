@@ -781,4 +781,208 @@ while (true) {
       if (existsSync(dir)) rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("R2 P1 #1/#2: real-Kernel Agent PATCH binding, MAX_POLICY_ITEMS boundary (200/201 -> 400), and legacy over-limit row recovery", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "agentx-mcp-r2-c1-"));
+    const dataDir = join(dir, "data");
+    const dbPath = join(dataDir, "agentx.db");
+    const wsDir = join(dir, "ws");
+    mkdirSync(join(dataDir, "attachments"), { recursive: true });
+    mkdirSync(wsDir, { recursive: true });
+
+    const kernel = createKernel({ dbPath, setupToken: "setup-r2-c1" });
+    kernel.engine.register(
+      createMcpBridgePlugin({
+        dataDir,
+        dbPath,
+        externalServersEnabled: false,
+      }) as PluginDefinition<unknown>,
+    );
+    let srv: ReturnType<typeof kernel.listen> | null = null;
+
+    try {
+      const started = await kernel.start();
+      expect(started.failed).toEqual([]);
+      srv = kernel.listen(0, "127.0.0.1");
+      const base = `http://127.0.0.1:${srv.port}/api/plugins/${MCP_BRIDGE_PLUGIN_ID}`;
+
+      const admin = await kernel.auth.setupAdmin({
+        setupToken: "setup-r2-c1",
+        username: "admin",
+        displayName: "Admin",
+        password: "password123",
+        orgName: "Org R2C1",
+      });
+      const headers = {
+        Authorization: `Bearer ${admin.token}`,
+        "Content-Type": "application/json",
+      };
+      const ws = kernel.chat.createWorkspace({
+        orgId: admin.org.id,
+        name: "WS",
+        path: wsDir,
+        createdBy: admin.user.id,
+      });
+      const proj = kernel.chat.createProject({
+        orgId: admin.org.id,
+        name: "Proj",
+        workspaceId: ws.id,
+        createdBy: admin.user.id,
+      });
+      const agent = kernel.chat.createAgent({
+        orgId: admin.org.id,
+        kind: "fake",
+        name: "Coder",
+        handle: "coder",
+        configWorkspaceId: ws.id,
+        defaultWorkspaceId: ws.id,
+      });
+
+      // P1 #1: Real-Kernel Agent single-tool PATCH (no detached `this.kdb` 500) + concurrent toggles
+      const [p1, p2] = await Promise.all([
+        fetch(`${base}/projects/${proj.id}/agents/${agent.id}/policy/tools`, {
+          method: "PATCH",
+          headers,
+          body: JSON.stringify({ toolName: "search_post", enabled: false }),
+        }),
+        fetch(`${base}/projects/${proj.id}/agents/${agent.id}/policy/tools`, {
+          method: "PATCH",
+          headers,
+          body: JSON.stringify({ toolName: "get_attachment", enabled: false }),
+        }),
+      ]);
+      expect(p1.status).toBe(200);
+      expect(p2.status).toBe(200);
+
+      const rpcAgent = await fetch(`${base}/projects/${proj.id}/rpc?agentId=${agent.id}`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+      });
+      expect(rpcAgent.status).toBe(200);
+      const agentTools = (
+        ((await rpcAgent.json()) as { result: { tools: Array<{ name: string }> } }).result.tools ??
+        []
+      ).map((t) => t.name);
+      expect(agentTools).toContain("get_post");
+      expect(agentTools).not.toContain("search_post");
+      expect(agentTools).not.toContain("get_attachment");
+
+      // Re-enable one tool on the agent
+      const reEnableAgent = await fetch(
+        `${base}/projects/${proj.id}/agents/${agent.id}/policy/tools`,
+        {
+          method: "PATCH",
+          headers,
+          body: JSON.stringify({ toolName: "get_attachment", enabled: true }),
+        },
+      );
+      expect(reEnableAgent.status).toBe(200);
+      const reEnableAgentBody = (await reEnableAgent.json()) as {
+        mcpConfig: { disabledTools: string[] };
+      };
+      expect(reEnableAgentBody.mcpConfig.disabledTools).toEqual(["search_post"]);
+
+      // P1 #2: Project & Agent MAX_POLICY_ITEMS (200) boundary -> 201st returns 400, policy stays valid
+      const twoHundred = Array.from({ length: 200 }, (_, i) => `tool_${i + 1}`);
+      const putProj = await fetch(`${base}/projects/${proj.id}/policy`, {
+        method: "PUT",
+        headers,
+        body: JSON.stringify({ disabledTools: twoHundred, disabledPlugins: [] }),
+      });
+      expect(putProj.status).toBe(200);
+
+      const overProj = await fetch(`${base}/projects/${proj.id}/policy/tools`, {
+        method: "PATCH",
+        headers,
+        body: JSON.stringify({ toolName: "tool_201", enabled: false }),
+      });
+      expect(overProj.status).toBe(400);
+      const overProjBody = (await overProj.json()) as { error: string; maxItems: number };
+      expect(overProjBody.error).toBe("policy_limit_exceeded");
+      expect(overProjBody.maxItems).toBe(200);
+
+      // Overview, tools/list, and re-enabling stay 200 and intact
+      const ovAfterOver = await fetch(`${base}/projects/${proj.id}/overview`, { headers });
+      expect(ovAfterOver.status).toBe(200);
+      const ovJson = (await ovAfterOver.json()) as { projectPolicy: { disabledTools: string[] } };
+      expect(ovJson.projectPolicy.disabledTools).toHaveLength(200);
+
+      const shrinkProj = await fetch(`${base}/projects/${proj.id}/policy/tools`, {
+        method: "PATCH",
+        headers,
+        body: JSON.stringify({ toolName: "tool_1", enabled: true }),
+      });
+      expect(shrinkProj.status).toBe(200);
+      expect(
+        ((await shrinkProj.json()) as { policy: { disabledTools: string[] } }).policy.disabledTools,
+      ).toHaveLength(199);
+
+      // Same 200/201 boundary on Agent PATCH
+      const putAgent = await fetch(`${base}/projects/${proj.id}/agents/${agent.id}/policy`, {
+        method: "PUT",
+        headers,
+        body: JSON.stringify({ disabledTools: twoHundred, disabledPlugins: [] }),
+      });
+      expect(putAgent.status).toBe(200);
+
+      const overAgent = await fetch(`${base}/projects/${proj.id}/agents/${agent.id}/policy/tools`, {
+        method: "PATCH",
+        headers,
+        body: JSON.stringify({ toolName: "tool_201", enabled: false }),
+      });
+      expect(overAgent.status).toBe(400);
+      expect(((await overAgent.json()) as { error: string }).error).toBe("policy_limit_exceeded");
+
+      // Legacy over-limit persisted row (202 items including search_post):
+      // overview & tools/list MUST succeed (200) while enforcing ALL 202 restrictions, and enabled:true MUST shrink safely
+      const legacy202 = ["search_post", ...Array.from({ length: 201 }, (_, i) => `legacy_${i}`)];
+      kernel.db.sqlite
+        .query("UPDATE p_mcp_bridge_project_policies SET policy_json = ? WHERE project_id = ?")
+        .run(JSON.stringify({ disabledTools: legacy202, disabledPlugins: [] }), proj.id);
+
+      const legacyOv = await fetch(`${base}/projects/${proj.id}/overview`, { headers });
+      expect(legacyOv.status).toBe(200);
+      const legacyOvBody = (await legacyOv.json()) as {
+        projectPolicy: { disabledTools: string[] };
+      };
+      expect(legacyOvBody.projectPolicy.disabledTools).toHaveLength(202);
+      expect(legacyOvBody.projectPolicy.disabledTools).toContain("search_post");
+
+      const legacyRpc = await fetch(`${base}/projects/${proj.id}/rpc`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list" }),
+      });
+      expect(legacyRpc.status).toBe(200);
+      const legacyTools = (
+        ((await legacyRpc.json()) as { result: { tools: Array<{ name: string }> } }).result.tools ??
+        []
+      ).map((t) => t.name);
+      expect(legacyTools).not.toContain("search_post");
+
+      const legacyDisableMore = await fetch(`${base}/projects/${proj.id}/policy/tools`, {
+        method: "PATCH",
+        headers,
+        body: JSON.stringify({ toolName: "legacy_extra", enabled: false }),
+      });
+      expect(legacyDisableMore.status).toBe(400);
+
+      const legacyRecover = await fetch(`${base}/projects/${proj.id}/policy/tools`, {
+        method: "PATCH",
+        headers,
+        body: JSON.stringify({ toolName: "search_post", enabled: true }),
+      });
+      expect(legacyRecover.status).toBe(200);
+      const recoveredBody = (await legacyRecover.json()) as {
+        policy: { disabledTools: string[] };
+      };
+      expect(recoveredBody.policy.disabledTools).toHaveLength(201);
+      expect(recoveredBody.policy.disabledTools).not.toContain("search_post");
+    } finally {
+      srv?.stop(true);
+      await kernel.shutdown();
+      if (existsSync(dir)) rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
