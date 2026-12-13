@@ -14,6 +14,7 @@ import { evaluateToolAccess } from "./policy.ts";
 import {
   clampTimeout,
   formatRequestIdKey,
+  InFlightSessionTracker,
   isPlainRecord,
   JSONRPC_INVALID_PARAMS,
   JSONRPC_INVALID_REQUEST,
@@ -75,10 +76,9 @@ export class McpProtocolServer {
   private readonly serverVersion: string;
   private readonly defaultTimeoutMs: number;
   private readonly maxConcurrentCalls: number;
-  private readonly inFlightByKey = new Map<string, AbortController>();
+  private readonly inFlight = new InFlightSessionTracker();
   private readonly inFlightPromises = new Set<Promise<void>>();
   private accepting = true;
-  private anonymousCallSeq = 1;
 
   constructor(options: McpProtocolServerOptions) {
     this.mcp = options.mcp;
@@ -93,26 +93,21 @@ export class McpProtocolServer {
     return this.inFlightPromises.size;
   }
 
+  activeCallCountForSession(sessionId: string): number {
+    return this.inFlight.activeCount(sessionId);
+  }
+
   quiesce(): void {
     this.accepting = false;
   }
 
   cancelSession(sessionId: string, reason = "Session closed"): void {
-    const prefix = `${sessionId}:`;
-    for (const [key, controller] of this.inFlightByKey.entries()) {
-      if (key.startsWith(prefix)) {
-        controller.abort(new Error(reason));
-        this.inFlightByKey.delete(key);
-      }
-    }
+    this.inFlight.cancelSession(sessionId, reason);
   }
 
   cancelAll(reason = "Server shutting down"): void {
     this.accepting = false;
-    for (const controller of this.inFlightByKey.values()) {
-      controller.abort(new Error(reason));
-    }
-    this.inFlightByKey.clear();
+    this.inFlight.cancelAll(reason);
   }
 
   async drain(timeoutMs = 2_000): Promise<void> {
@@ -208,16 +203,12 @@ export class McpProtocolServer {
   private handleCancelledNotification(params: unknown, sessionId: string): void {
     if (!isPlainRecord(params)) return;
     const reqId = params.requestId;
-    if (typeof reqId !== "string" && typeof reqId !== "number") return;
-    const key = `${sessionId}:${formatRequestIdKey(reqId)}`;
-    const controller = this.inFlightByKey.get(key);
-    if (controller) {
-      const reason =
-        typeof params.reason === "string" && params.reason.trim()
-          ? params.reason.trim()
-          : "Cancelled by client";
-      controller.abort(new Error(reason));
-    }
+    if (typeof reqId !== "string" && (typeof reqId !== "number" || !Number.isFinite(reqId))) return;
+    const reason =
+      typeof params.reason === "string" && params.reason.trim()
+        ? params.reason.trim()
+        : "Cancelled by client";
+    this.inFlight.cancelByRequestKey(sessionId, formatRequestIdKey(reqId), reason);
   }
 
   private handleInitialize(params: unknown): Record<string, unknown> {
@@ -243,7 +234,9 @@ export class McpProtocolServer {
     for (const tool of this.mcp.list ? this.mcp.list() : []) {
       byName.set(tool.name, tool);
     }
-    const scopedTools = (await this.resolveScopedTools?.(scope)) ?? [];
+    const scopedTools = this.resolveScopedTools
+      ? ((await raceWithAbort(Promise.resolve(this.resolveScopedTools(scope)), scope.signal)) ?? [])
+      : [];
     for (const scoped of scopedTools) {
       if (!byName.has(scoped.name)) {
         const { execute: _, ...descriptor } = scoped;
@@ -259,7 +252,9 @@ export class McpProtocolServer {
   ): Promise<McpToolRegistration | undefined> {
     const globalTool = this.mcp.get(name);
     if (globalTool) return globalTool;
-    const scopedTools = (await this.resolveScopedTools?.(scope)) ?? [];
+    const scopedTools = this.resolveScopedTools
+      ? ((await raceWithAbort(Promise.resolve(this.resolveScopedTools(scope)), scope.signal)) ?? [])
+      : [];
     return scopedTools.find((t) => t.name === name);
   }
 
@@ -319,11 +314,8 @@ export class McpProtocolServer {
     const timeoutMs = clampTimeout(scope.timeoutMs, this.defaultTimeoutMs);
     const controller = new AbortController();
     const sessionId = scope.sessionId ?? "default";
-    const callKey =
-      id !== null
-        ? `${sessionId}:${formatRequestIdKey(id)}`
-        : `${sessionId}:anon:${this.anonymousCallSeq++}`;
-    this.inFlightByKey.set(callKey, controller);
+    const requestKey = id !== null ? formatRequestIdKey(id) : null;
+    this.inFlight.register(sessionId, requestKey, controller);
 
     let timedOut = false;
     const onParentAbort = () => {
@@ -436,9 +428,7 @@ export class McpProtocolServer {
     } finally {
       clearTimeout(timer);
       scope.signal?.removeEventListener("abort", onParentAbort);
-      if (this.inFlightByKey.get(callKey) === controller) {
-        this.inFlightByKey.delete(callKey);
-      }
+      this.inFlight.unregister(sessionId, requestKey, controller);
       this.inFlightPromises.delete(trackPromise);
       finishTrack();
     }

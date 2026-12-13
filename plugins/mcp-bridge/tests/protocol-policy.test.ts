@@ -1800,4 +1800,271 @@ describe("serveMcpStdio concurrent NDJSON transport", () => {
       IndexedInputQueue.prototype.push = origPush;
     }
   });
+
+  test("R10 P1 #2: isolates stdio session identity, exact session cancellation, per-session overload, and transport abort signal", async () => {
+    const encoder = new TextEncoder();
+    const mkLine = (obj: Record<string, unknown>) =>
+      `${JSON.stringify({ jsonrpc: "2.0", ...obj })}\n`;
+    const toolCallReq = mkLine({ id: 2, method: "tools/call", params: { name: "record" } });
+    const flood650 = Array.from({ length: 650 }, (_, i) =>
+      mkLine({ id: i + 10, method: "ping" }),
+    ).join("");
+
+    // 1. Exact session matching in McpProtocolServer (no string-prefix bleed between "alpha" and "alpha:other")
+    {
+      const executed: string[] = [];
+      const gate = Promise.withResolvers<void>();
+      let lookups = 0;
+      const allEntered = Promise.withResolvers<void>();
+      const server = new McpProtocolServer({
+        mcp: createFakeMcpRegistry([]),
+        resolveScopedTools: async (scope) => {
+          lookups++;
+          if (lookups === 4) allEntered.resolve();
+          await gate.promise;
+          return [
+            {
+              pluginId: "r10",
+              name: "record",
+              description: "Record tool",
+              inputJsonSchema: { type: "object" },
+              execute: async () => {
+                executed.push(scope.sessionId ?? "");
+                return `OK:${scope.sessionId}`;
+              },
+            },
+          ];
+        },
+      });
+
+      const pAlpha = server.handleRawJson(toolCallReq, { sessionId: "alpha" });
+      const pPrefix = server.handleRawJson(toolCallReq, { sessionId: "alpha:other" });
+      const pNested = server.handleRawJson(toolCallReq, { sessionId: "alpha:n:2" });
+      const pBeta = server.handleRawJson(toolCallReq, { sessionId: "beta" });
+      await allEntered.promise;
+
+      expect(server.activeCallCount).toBe(4);
+      expect(server.activeCallCountForSession("alpha")).toBe(1);
+      expect(server.activeCallCountForSession("alpha:other")).toBe(1);
+      expect(server.activeCallCountForSession("alpha:n:2")).toBe(1);
+      expect(server.activeCallCountForSession("beta")).toBe(1);
+
+      server.cancelSession("alpha", "alpha closed");
+      await Bun.sleep(15);
+      expect(server.activeCallCount).toBe(3);
+      expect(server.activeCallCountForSession("alpha")).toBe(0);
+      expect(server.activeCallCountForSession("alpha:other")).toBe(1);
+      expect(server.activeCallCountForSession("alpha:n:2")).toBe(1);
+      expect(server.activeCallCountForSession("beta")).toBe(1);
+
+      gate.resolve();
+      const [rAlpha, rPrefix, rNested, rBeta] = await Promise.all([
+        pAlpha,
+        pPrefix,
+        pNested,
+        pBeta,
+      ]);
+      expect(rAlpha?.error?.code).toBe(-32000);
+      expect((rPrefix?.result as { content: Array<{ text: string }> })?.content[0]?.text).toBe(
+        "OK:alpha:other",
+      );
+      expect((rNested?.result as { content: Array<{ text: string }> })?.content[0]?.text).toBe(
+        "OK:alpha:n:2",
+      );
+      expect((rBeta?.result as { content: Array<{ text: string }> })?.content[0]?.text).toBe(
+        "OK:beta",
+      );
+      expect(executed.sort()).toEqual(["alpha:n:2", "alpha:other", "beta"]);
+      expect(server.activeCallCount).toBe(0);
+    }
+
+    // 2. serveMcpStdio across static scope, dynamic resolveScope (fixed & drifting sessionId),
+    //    shared server unrelated/prefix sessions, and simultaneous active prefix sessions
+    for (const mode of [
+      "scope",
+      "resolve",
+      "resolve_drifting",
+      "none",
+      "unrelated",
+      "prefix",
+      "prefix_both_active",
+    ] as const) {
+      let stdioStarts = 0;
+      let siblingStarts = 0;
+      let dynamicSeq = 0;
+      const enteredStdio = Promise.withResolvers<void>();
+      const enteredSibling = Promise.withResolvers<void>();
+      const gate = Promise.withResolvers<void>();
+      const writeGate = Promise.withResolvers<void>();
+
+      const server = new McpProtocolServer({
+        mcp: createFakeMcpRegistry([]),
+        resolveScopedTools: async (scope) => {
+          const isSibling = scope.sessionId === "beta" || scope.sessionId === "alpha:other";
+          if (isSibling) enteredSibling.resolve();
+          else enteredStdio.resolve();
+          await gate.promise;
+          return [
+            {
+              pluginId: "r10",
+              name: "record",
+              description: "Record tool",
+              inputJsonSchema: { type: "object" },
+              execute: async () => {
+                if (isSibling) siblingStarts++;
+                else stdioStarts++;
+                return "EXECUTED";
+              },
+            },
+          ];
+        },
+      });
+
+      let push!: (s: string) => void;
+      let close!: () => void;
+      const input = new ReadableStream<Uint8Array>({
+        start(c) {
+          push = (s) => c.enqueue(encoder.encode(s));
+          close = () => {
+            try {
+              c.close();
+            } catch {
+              // already cancelled on overload abort
+            }
+          };
+        },
+      });
+
+      let frames = 0;
+      const stdioOptions =
+        mode === "resolve"
+          ? { resolveScope: () => ({ sessionId: "alpha" }) }
+          : mode === "resolve_drifting"
+            ? { resolveScope: () => ({ sessionId: `dyn-${++dynamicSeq}` }) }
+            : { scope: { sessionId: "alpha" } };
+
+      const serve = serveMcpStdio(
+        server,
+        input,
+        async (_line, writeSignal) => {
+          await writeGate.promise;
+          if (!writeSignal?.aborted) frames++;
+        },
+        stdioOptions,
+      );
+
+      let siblingPromise: Promise<unknown> | undefined;
+      if (mode === "unrelated" || mode === "prefix" || mode === "prefix_both_active") {
+        siblingPromise = server.handleRawJson(toolCallReq, {
+          sessionId: mode === "unrelated" ? "beta" : "alpha:other",
+        });
+        await enteredSibling.promise;
+      }
+      if (
+        mode === "scope" ||
+        mode === "resolve" ||
+        mode === "resolve_drifting" ||
+        mode === "prefix_both_active"
+      ) {
+        push(toolCallReq);
+        await enteredStdio.promise;
+      }
+
+      push(flood650);
+      close();
+      await Bun.sleep(25);
+
+      const activeBeforeRelease = server.activeCallCount;
+      writeGate.resolve();
+      const result = await serve;
+      const stdioStartsBeforeRelease = stdioStarts;
+      gate.resolve();
+      const siblingResult = (await siblingPromise) as {
+        result?: { content?: Array<{ text?: string }> };
+      } | null;
+      await Bun.sleep(25);
+
+      if (mode === "scope" || mode === "resolve" || mode === "resolve_drifting") {
+        expect(result.complete).toBe(false);
+        expect(result.reason).toContain("overloaded");
+        expect(activeBeforeRelease).toBe(0);
+        expect(stdioStartsBeforeRelease).toBe(0);
+        expect(stdioStarts).toBe(0);
+        expect(frames).toBe(0);
+      } else if (mode === "prefix_both_active") {
+        // Transport "alpha" aborts its own tool call without affecting sibling "alpha:other"
+        expect(result.complete).toBe(false);
+        expect(result.reason).toContain("overloaded");
+        expect(activeBeforeRelease).toBe(1);
+        expect(stdioStarts).toBe(0);
+        expect(siblingStarts).toBe(1);
+        expect(siblingResult?.result?.content?.[0]?.text).toBe("EXECUTED");
+      } else {
+        // none / unrelated / prefix: transport has 0 active calls -> streams all 650 pings intact
+        expect(result).toEqual({ complete: true, truncatedFrame: false });
+        expect(frames).toBe(650);
+        expect(stdioStarts).toBe(0);
+        if (siblingPromise) {
+          expect(siblingStarts).toBe(1);
+          expect(siblingResult?.result?.content?.[0]?.text).toBe("EXECUTED");
+        }
+      }
+      expect(server.activeCallCount).toBe(0);
+    }
+
+    // 3. Drifting resolveScope still routes notifications/cancelled to the transport's unified sessionId
+    {
+      let seq = 0;
+      let starts = 0;
+      const entered = Promise.withResolvers<void>();
+      const gate = Promise.withResolvers<void>();
+      const server = new McpProtocolServer({
+        mcp: createFakeMcpRegistry([]),
+        resolveScopedTools: async () => {
+          entered.resolve();
+          await gate.promise;
+          return [
+            {
+              pluginId: "r10",
+              name: "record",
+              description: "Record tool",
+              inputJsonSchema: { type: "object" },
+              execute: async () => {
+                starts++;
+                return "EXECUTED";
+              },
+            },
+          ];
+        },
+      });
+      let push!: (s: string) => void;
+      let close!: () => void;
+      const input = new ReadableStream<Uint8Array>({
+        start(c) {
+          push = (s) => c.enqueue(encoder.encode(s));
+          close = () => c.close();
+        },
+      });
+      const responses: Array<Record<string, unknown>> = [];
+      const serve = serveMcpStdio(
+        server,
+        input,
+        (line) => {
+          responses.push(JSON.parse(line) as Record<string, unknown>);
+        },
+        { resolveScope: () => ({ sessionId: `ephemeral-${++seq}` }) },
+      );
+      push(toolCallReq);
+      await entered.promise;
+      push(mkLine({ method: "notifications/cancelled", params: { requestId: 2 } }));
+      await Bun.sleep(20);
+      expect(server.activeCallCount).toBe(0);
+      gate.resolve();
+      close();
+      expect(await serve).toEqual({ complete: true, truncatedFrame: false });
+      expect(starts).toBe(0);
+      expect(responses).toHaveLength(1);
+      expect((responses[0]?.error as { code?: number })?.code).toBe(-32000);
+    }
+  });
 });

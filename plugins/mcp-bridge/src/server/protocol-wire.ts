@@ -93,6 +93,107 @@ export function formatRequestIdKey(id: string | number): string {
 }
 
 /**
+ * Combines one or more optional AbortSignals into a single signal that aborts as soon as
+ * any input signal aborts, preserving the triggering signal's abort reason.
+ */
+export function combineAbortSignals(
+  primary: AbortSignal,
+  ...rest: Array<AbortSignal | undefined>
+): AbortSignal {
+  const active: AbortSignal[] = [primary];
+  for (const sig of rest) {
+    if (sig && !active.includes(sig)) active.push(sig);
+  }
+  return active.length === 1 ? primary : AbortSignal.any(active);
+}
+
+interface SessionInFlightEntry {
+  controllers: Set<AbortController>;
+  byRequestKey: Map<string, Set<AbortController>>;
+}
+
+/**
+ * Tracks active MCP tool calls per exact session ID without string-prefix ambiguity.
+ * Supports exact per-session active counts, FIFO cancellation by typed request ID,
+ * isolated per-session teardown, and global shutdown cancellation.
+ */
+export class InFlightSessionTracker {
+  private readonly sessions = new Map<string, SessionInFlightEntry>();
+
+  activeCount(sessionId: string): number {
+    return this.sessions.get(sessionId)?.controllers.size ?? 0;
+  }
+
+  register(sessionId: string, requestKey: string | null, controller: AbortController): void {
+    let entry = this.sessions.get(sessionId);
+    if (!entry) {
+      entry = { controllers: new Set(), byRequestKey: new Map() };
+      this.sessions.set(sessionId, entry);
+    }
+    entry.controllers.add(controller);
+    if (requestKey !== null) {
+      let bucket = entry.byRequestKey.get(requestKey);
+      if (!bucket) {
+        bucket = new Set();
+        entry.byRequestKey.set(requestKey, bucket);
+      }
+      bucket.add(controller);
+    }
+  }
+
+  unregister(sessionId: string, requestKey: string | null, controller: AbortController): void {
+    const entry = this.sessions.get(sessionId);
+    if (!entry) return;
+    entry.controllers.delete(controller);
+    if (requestKey !== null) {
+      const bucket = entry.byRequestKey.get(requestKey);
+      if (bucket) {
+        bucket.delete(controller);
+        if (bucket.size === 0) entry.byRequestKey.delete(requestKey);
+      }
+    }
+    if (entry.controllers.size === 0 && entry.byRequestKey.size === 0) {
+      this.sessions.delete(sessionId);
+    }
+  }
+
+  cancelByRequestKey(sessionId: string, requestKey: string, reason: string): boolean {
+    const entry = this.sessions.get(sessionId);
+    const bucket = entry?.byRequestKey.get(requestKey);
+    if (!bucket || bucket.size === 0) return false;
+    const oldest = bucket.values().next().value;
+    if (!oldest) return false;
+    bucket.delete(oldest);
+    if (bucket.size === 0) entry?.byRequestKey.delete(requestKey);
+    oldest.abort(new Error(reason));
+    return true;
+  }
+
+  cancelSession(sessionId: string, reason: string): void {
+    const entry = this.sessions.get(sessionId);
+    if (!entry) return;
+    const controllers = Array.from(entry.controllers);
+    entry.byRequestKey.clear();
+    for (const controller of controllers) {
+      controller.abort(new Error(reason));
+    }
+  }
+
+  cancelAll(reason: string): void {
+    const controllers: AbortController[] = [];
+    for (const entry of this.sessions.values()) {
+      entry.byRequestKey.clear();
+      for (const controller of entry.controllers) {
+        controllers.push(controller);
+      }
+    }
+    for (const controller of controllers) {
+      controller.abort(new Error(reason));
+    }
+  }
+}
+
+/**
  * Races an async operation against an AbortSignal without leaking event listeners
  * or cancelling the underlying shared work unless the operation itself observes the signal.
  */

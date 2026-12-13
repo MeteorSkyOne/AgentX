@@ -4,6 +4,7 @@ import {
   type McpCallScope,
   type McpProtocolServer,
 } from "./protocol.ts";
+import { combineAbortSignals } from "./protocol-wire.ts";
 import {
   type ClassifiedStdioLine,
   classifyIncomingStdioLine,
@@ -62,7 +63,7 @@ export async function serveMcpStdio(
   writeLine: StdioWriteLineFn,
   options: ServeMcpStdioOptions = {},
 ): Promise<ServeMcpStdioResult> {
-  const sessionId = options.scope?.sessionId ?? `stdio:${crypto.randomUUID()}`;
+  const sessionId = options.scope?.sessionId?.trim() || `stdio:${crypto.randomUUID()}`;
   const lim = resolveStdioLimits(options);
   const { maxOutBytes, maxOutMsgs, maxQueuedReqs, maxQueuedBytes } = lim;
 
@@ -118,7 +119,7 @@ export async function serveMcpStdio(
   const abortTransport = (reason: string) => {
     if (!incompleteReason) incompleteReason = reason;
     output.abortAndClear();
-    if (!writeController.signal.aborted) writeController.abort();
+    if (!writeController.signal.aborted) writeController.abort(new Error(reason));
     server.cancelSession(sessionId, reason);
     void reader.cancel().catch(() => undefined);
     buffer = "";
@@ -208,18 +209,22 @@ export async function serveMcpStdio(
     return output.canEnqueue(1, maxOutBytes, maxOutMsgs);
   };
 
+  const resolveTransportScope = (): McpCallScope => {
+    const resolved = options.resolveScope ? options.resolveScope() : (options.scope ?? {});
+    return {
+      ...resolved,
+      sessionId,
+      signal: combineAbortSignals(writeController.signal, options.signal, resolved.signal),
+    };
+  };
+
   const dispatchOrdinaryLine = (rawLine: string) => {
     inFlightRequests++;
     executingRequests++;
     const task = (async () => {
       let resp: unknown = null;
       try {
-        const resolved = options.resolveScope ? options.resolveScope() : (options.scope ?? {});
-        resp = await server.handleRawJson(rawLine, {
-          ...resolved,
-          sessionId: resolved.sessionId ?? sessionId,
-          signal: options.signal ?? resolved.signal,
-        });
+        resp = await server.handleRawJson(rawLine, resolveTransportScope());
       } finally {
         executingRequests = Math.max(0, executingRequests - 1);
       }
@@ -270,14 +275,7 @@ export async function serveMcpStdio(
       outbound.tryEnqueueControlError(classified.requestId, -32000, "Request cancelled", true);
       return;
     }
-    const resolved = options.resolveScope ? options.resolveScope() : (options.scope ?? {});
-    void server
-      .handleRawJson(classified.raw, {
-        ...resolved,
-        sessionId: resolved.sessionId ?? sessionId,
-        signal: options.signal ?? resolved.signal,
-      })
-      .catch(() => undefined);
+    void server.handleRawJson(classified.raw, resolveTransportScope()).catch(() => undefined);
   };
 
   const admitOrDefer = (item: DeferredStdioItem) => {
@@ -338,7 +336,11 @@ export async function serveMcpStdio(
       bufferPos = 0;
     }
     pumpAdmission();
-    if (!writeController.signal.aborted && isParsedSaturated() && server.activeCallCount > 0) {
+    if (
+      !writeController.signal.aborted &&
+      isParsedSaturated() &&
+      server.activeCallCountForSession(sessionId) > 0
+    ) {
       abortTransport(
         "Stdio session overloaded: input, output, and control capacity exhausted with active tool calls",
       );
@@ -423,6 +425,12 @@ export async function serveMcpStdio(
         },
         onTimeout: (reason) => abortTransport(reason),
       });
+    }
+    if (!writeController.signal.aborted) {
+      writeController.abort(new Error("Stdio transport closed"));
+    }
+    if (incompleteReason || hasRemainingWork()) {
+      server.cancelSession(sessionId, incompleteReason ?? "Stdio transport closed");
     }
     options.signal?.removeEventListener("abort", onAbort);
   }
