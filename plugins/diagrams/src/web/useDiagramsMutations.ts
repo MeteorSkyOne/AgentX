@@ -3,55 +3,42 @@ import { useCallback, useState } from "react";
 import type { CreateDiagramInput, DiagramFormat, DiagramRecord } from "../schema.ts";
 import { DiagramsApiError, type DiagramsClient } from "./client.ts";
 import {
-  applySaveFailedToEditor,
-  applySaveSucceededToEditor,
-  type EditorSyncTarget,
-  mergeDiagramMonotonic,
-} from "./editor-sync.ts";
-import {
-  clearInFlightDiagramSaveIfOp,
-  clearPendingFailedDiagramSave,
-  clearSelfSavedVersionTransitions,
-  enqueueDiagramWrite,
-  getInFlightDiagramSave,
+  commitSaveFailureToEntry,
+  commitSaveSuccessToEntry,
+  type EditorSnapshot,
+  mergeDiagramListMonotonic,
   nextDiagramSaveOpId,
+  projectSaveFailureToEditor,
+  projectSaveSuccessToEditor,
+  recordUnhandledSaveFailure,
+  resolveEntryExpectedVersion,
+  type SaveFailureInfo,
+  submitEditorSave,
+} from "./diagram-machine.ts";
+import {
+  clearDiagramEntry,
+  enqueueDiagramWrite,
+  getOrCreateDiagramEntry,
   notifyDiagramsMutationSettled,
-  recordSelfSavedVersionTransition,
-  resolveExpectedVersionFromBase,
-  setInFlightDiagramSave,
-  setPendingFailedDiagramSave,
 } from "./queue.ts";
-import type { DiagramDraftState } from "./useDiagramsStudio.ts";
 
 export interface DiagramsMutationDeps {
   token: string | null;
   projectId: string | null;
-  selectedId: string | null;
-  draft: DiagramDraftState;
   client: DiagramsClient;
   mountId: number;
   mountedRef: MutableRefObject<boolean>;
   ownerKeyRef: MutableRefObject<string>;
   formatFilterRef: MutableRefObject<"" | DiagramFormat>;
   mutationGenRef: MutableRefObject<number>;
-  editRevisionRef: MutableRefObject<number>;
-  dirtyRef: MutableRefObject<boolean>;
-  draftBaseVersionRef: MutableRefObject<number | null>;
-  draftChainIdRef: MutableRefObject<number>;
-  selectedRecordRef: MutableRefObject<DiagramRecord | null>;
-  activeSelectionRef: MutableRefObject<{
-    ownerKey: string;
-    diagramId: string | null;
-    seq: number;
-  }>;
+  selectionSeqRef: MutableRefObject<number>;
+  editRevRef: MutableRefObject<number>;
+  editorRef: MutableRefObject<EditorSnapshot | null>;
+  commitEditor: (next: EditorSnapshot | null) => void;
   setDiagrams: Dispatch<SetStateAction<DiagramRecord[]>>;
-  setSelectedRecord: Dispatch<SetStateAction<DiagramRecord | null>>;
-  setDraft: Dispatch<SetStateAction<DiagramDraftState>>;
   setTotalCount: Dispatch<SetStateAction<number>>;
-  setDirty: Dispatch<SetStateAction<boolean>>;
-  setConflictRecord: Dispatch<SetStateAction<DiagramRecord | null>>;
-  setErrorMessage: Dispatch<SetStateAction<string | null>>;
-  setStatusMessage: Dispatch<SetStateAction<string | null>>;
+  setViewError: Dispatch<SetStateAction<string | null>>;
+  setViewStatus: Dispatch<SetStateAction<string | null>>;
   applyDiagramToEditor: (record: DiagramRecord | null) => void;
   fetchDiagrams: (targetFilter?: "" | DiagramFormat) => Promise<void>;
 }
@@ -63,28 +50,20 @@ export function useDiagramsMutations(deps: DiagramsMutationDeps) {
   const {
     token,
     projectId,
-    selectedId,
-    draft,
     client,
     mountId,
     mountedRef,
     ownerKeyRef,
     formatFilterRef,
     mutationGenRef,
-    editRevisionRef,
-    dirtyRef,
-    draftBaseVersionRef,
-    draftChainIdRef,
-    selectedRecordRef,
-    activeSelectionRef,
+    selectionSeqRef,
+    editRevRef,
+    editorRef,
+    commitEditor,
     setDiagrams,
-    setSelectedRecord,
-    setDraft,
     setTotalCount,
-    setDirty,
-    setConflictRecord,
-    setErrorMessage,
-    setStatusMessage,
+    setViewError,
+    setViewStatus,
     applyDiagramToEditor,
     fetchDiagrams,
   } = deps;
@@ -92,35 +71,16 @@ export function useDiagramsMutations(deps: DiagramsMutationDeps) {
   const isSameLiveMount = (expectedOwner: string): boolean =>
     mountedRef.current && ownerKeyRef.current === expectedOwner;
 
-  const makeSyncTarget = (activeToken: string, activeProjectId: string): EditorSyncTarget => ({
-    token: activeToken,
-    projectId: activeProjectId,
-    formatFilterRef,
-    editRevisionRef,
-    dirtyRef,
-    draftBaseVersionRef,
-    draftChainIdRef,
-    selectedRecordRef,
-    activeSelectionRef,
-    setDiagrams,
-    setSelectedRecord,
-    setDraft,
-    setDirty,
-    setConflictRecord,
-    setErrorMessage,
-    setStatusMessage,
-  });
-
   const handleCreate = useCallback(
     async (input: CreateDiagramInput): Promise<boolean> => {
       if (!token || !projectId) return false;
       const expectedOwner = `${token}\0${projectId}`;
-      const submittedSelSeq = activeSelectionRef.current.seq;
-      const submittedEditRev = editRevisionRef.current;
-      const hadDirtyDraftAtSubmit = dirtyRef.current;
+      const submittedSelSeq = selectionSeqRef.current;
+      const submittedEditRev = editRevRef.current;
+      const hadDirtyDraftAtSubmit = Boolean(editorRef.current?.dirty);
       setCreating(true);
-      setErrorMessage(null);
-      setStatusMessage(null);
+      setViewError(null);
+      setViewStatus(null);
 
       let created: DiagramRecord;
       try {
@@ -129,7 +89,7 @@ export function useDiagramsMutations(deps: DiagramsMutationDeps) {
         );
       } catch (err) {
         if (mountedRef.current && ownerKeyRef.current === expectedOwner) {
-          setErrorMessage(
+          setViewError(
             `Create diagram failed: ${err instanceof Error ? err.message : String(err)}`,
           );
           setCreating(false);
@@ -149,18 +109,18 @@ export function useDiagramsMutations(deps: DiagramsMutationDeps) {
         const matchesFilter =
           !formatFilterRef.current || formatFilterRef.current === created.format;
         if (matchesFilter) {
-          setDiagrams((prev) => mergeDiagramMonotonic(prev, created, formatFilterRef.current));
+          setDiagrams((prev) => mergeDiagramListMonotonic(prev, created, formatFilterRef.current));
           setTotalCount((c) => c + 1);
           const canAutoSelect =
-            activeSelectionRef.current.seq === submittedSelSeq &&
-            editRevisionRef.current === submittedEditRev &&
+            selectionSeqRef.current === submittedSelSeq &&
+            editRevRef.current === submittedEditRev &&
             !hadDirtyDraftAtSubmit &&
-            !dirtyRef.current;
+            !editorRef.current?.dirty;
           if (canAutoSelect) {
             applyDiagramToEditor(created);
           }
         }
-        setStatusMessage(`Created "${created.title}"`);
+        setViewStatus(`Created "${created.title}"`);
       }
 
       try {
@@ -169,7 +129,7 @@ export function useDiagramsMutations(deps: DiagramsMutationDeps) {
         }
       } catch (err) {
         if (mountedRef.current && ownerKeyRef.current === expectedOwner) {
-          setErrorMessage(
+          setViewError(
             `Created "${created.title}", but refreshing list failed: ${err instanceof Error ? err.message : String(err)}`,
           );
         }
@@ -177,11 +137,10 @@ export function useDiagramsMutations(deps: DiagramsMutationDeps) {
       return true;
     },
     [
-      activeSelectionRef,
       applyDiagramToEditor,
       client,
-      dirtyRef,
-      editRevisionRef,
+      editRevRef,
+      editorRef,
       fetchDiagrams,
       formatFilterRef,
       mountId,
@@ -189,168 +148,138 @@ export function useDiagramsMutations(deps: DiagramsMutationDeps) {
       mutationGenRef,
       ownerKeyRef,
       projectId,
+      selectionSeqRef,
       setDiagrams,
-      setErrorMessage,
-      setStatusMessage,
       setTotalCount,
+      setViewError,
+      setViewStatus,
       token,
     ],
   );
 
   const handleSaveSelected = async () => {
-    if (!token || !projectId || !selectedId) return;
-    const targetId = selectedId;
+    const currentEditor = editorRef.current;
+    if (!token || !projectId || !currentEditor) return;
+    const targetId = currentEditor.diagramId;
     const expectedOwner = `${token}\0${projectId}`;
-    const submittedSelSeq = activeSelectionRef.current.seq;
-    const submittedEditRev = editRevisionRef.current;
-    const capturedBaseVersion = draftBaseVersionRef.current;
-    const capturedChainId = draftChainIdRef.current;
-    const opId = nextDiagramSaveOpId();
     const patch = {
-      title: draft.title.trim(),
-      format: draft.format,
-      description: draft.description.trim(),
-      source: draft.source,
+      title: currentEditor.draft.title.trim(),
+      format: currentEditor.draft.format,
+      description: currentEditor.draft.description.trim(),
+      source: currentEditor.draft.source,
     };
     if (!patch.title || !patch.source.trim()) return;
 
-    if (capturedBaseVersion !== null) {
-      setInFlightDiagramSave(token, projectId, targetId, {
-        opId,
-        chainId: capturedChainId,
-        baseVersion: capturedBaseVersion,
-        draft: patch,
-      });
-    }
-
+    const entry = getOrCreateDiagramEntry(token, projectId, targetId);
+    const opId = nextDiagramSaveOpId();
+    const { nextEditor: submittedEditor, op } = submitEditorSave(entry, currentEditor, opId, patch);
+    commitEditor(submittedEditor);
+    setViewError(null);
+    setViewStatus(null);
     setSavingCount((c) => c + 1);
-    setErrorMessage(null);
-    setStatusMessage(null);
 
-    let sentExpectedVersion: number | undefined;
+    let sentExpectedVersion = op.effectiveExpectedVersion;
     let updated: DiagramRecord;
     try {
       updated = await enqueueDiagramWrite(token, projectId, targetId, () => {
-        sentExpectedVersion =
-          capturedBaseVersion !== null
-            ? resolveExpectedVersionFromBase(
-                token,
-                projectId,
-                targetId,
-                capturedChainId,
-                capturedBaseVersion,
-              )
-            : undefined;
+        sentExpectedVersion = resolveEntryExpectedVersion(
+          entry,
+          op.chainId,
+          op.effectiveExpectedVersion,
+        );
+        op.effectiveExpectedVersion = sentExpectedVersion;
         return client.updateDiagram(targetId, {
           ...patch,
-          ...(sentExpectedVersion !== undefined ? { expectedVersion: sentExpectedVersion } : {}),
+          expectedVersion: sentExpectedVersion,
         });
       });
     } catch (err) {
-      clearInFlightDiagramSaveIfOp(token, projectId, targetId, opId);
       const isConflict =
         err instanceof DiagramsApiError && err.status === 409 && Boolean(err.current);
-      const current = isConflict && err instanceof DiagramsApiError ? err.current : undefined;
-      const message = err instanceof Error ? err.message : String(err);
+      const failure: SaveFailureInfo = {
+        isConflict,
+        message: err instanceof Error ? err.message : String(err),
+        current: isConflict && err instanceof DiagramsApiError ? err.current : undefined,
+      };
 
-      const sameLive = isSameLiveMount(expectedOwner);
-      if (sameLive) {
+      commitSaveFailureToEntry(entry, op, failure);
+
+      let handledByOrigin = false;
+      if (isSameLiveMount(expectedOwner)) {
         setSavingCount((c) => Math.max(0, c - 1));
-        applySaveFailedToEditor(makeSyncTarget(token, projectId), {
-          diagramId: targetId,
-          chainId: capturedChainId,
-          isConflict,
-          message,
-          current,
-          showBannerEvenIfDifferentDiagram: true,
-        });
+        if (failure.isConflict && failure.current) {
+          const current = failure.current;
+          setDiagrams((prev) => mergeDiagramListMonotonic(prev, current, formatFilterRef.current));
+        }
+        const res = projectSaveFailureToEditor(entry, editorRef.current, op, targetId, failure);
+        if (res.nextEditor !== editorRef.current) {
+          commitEditor(res.nextEditor);
+        }
+        handledByOrigin = res.handled;
       }
 
       const handledByOtherMount = notifyDiagramsMutationSettled(token, projectId, {
         kind: "save_failed",
         originMountId: mountId,
         diagramId: targetId,
-        chainId: capturedChainId,
-        opId,
-        isConflict,
-        message,
-        current,
+        op,
+        failure,
       });
 
-      if (
-        !sameLive &&
-        !handledByOtherMount &&
-        capturedBaseVersion !== null &&
-        !getInFlightDiagramSave(token, projectId, targetId)
-      ) {
-        setPendingFailedDiagramSave(token, projectId, targetId, {
-          opId,
-          chainId: capturedChainId,
-          baseVersion: capturedBaseVersion,
-          draft: patch,
-          isConflict,
-          message,
-          current,
-        });
+      if (!handledByOrigin && !handledByOtherMount) {
+        recordUnhandledSaveFailure(entry, op, failure);
       }
       return;
     }
 
-    clearInFlightDiagramSaveIfOp(token, projectId, targetId, opId);
-    clearPendingFailedDiagramSave(token, projectId, targetId);
-    if (sentExpectedVersion !== undefined) {
-      recordSelfSavedVersionTransition(
-        token,
-        projectId,
-        targetId,
-        capturedChainId,
-        sentExpectedVersion,
-        updated.version,
-      );
-    }
+    commitSaveSuccessToEntry(entry, op.opId, op.chainId, sentExpectedVersion, updated);
 
-    const sameLive = isSameLiveMount(expectedOwner);
-    if (sameLive) mutationGenRef.current += 1;
+    if (isSameLiveMount(expectedOwner)) {
+      mutationGenRef.current += 1;
+      setSavingCount((c) => Math.max(0, c - 1));
+      setDiagrams((prev) => mergeDiagramListMonotonic(prev, updated, formatFilterRef.current));
+      const res = projectSaveSuccessToEditor(
+        entry,
+        editorRef.current,
+        op.opId,
+        op.chainId,
+        sentExpectedVersion,
+        updated,
+      );
+      if (res.nextEditor !== editorRef.current) {
+        commitEditor(res.nextEditor);
+      }
+    }
 
     notifyDiagramsMutationSettled(token, projectId, {
       kind: "save_succeeded",
       originMountId: mountId,
       diagramId: targetId,
-      chainId: capturedChainId,
-      opId,
+      chainId: op.chainId,
+      opId: op.opId,
+      sentExpectedVersion,
       updated,
     });
-
-    if (sameLive) {
-      setSavingCount((c) => Math.max(0, c - 1));
-      applySaveSucceededToEditor(makeSyncTarget(token, projectId), {
-        updated,
-        chainId: capturedChainId,
-        submittedSelSeq,
-        submittedEditRev,
-      });
-    }
   };
 
   const handleDeleteSelected = async () => {
-    if (!token || !projectId || !selectedId) return;
-    const targetId = selectedId;
+    const currentEditor = editorRef.current;
+    if (!token || !projectId || !currentEditor) return;
+    const targetId = currentEditor.diagramId;
     const expectedOwner = `${token}\0${projectId}`;
-    setErrorMessage(null);
-    setStatusMessage(null);
+    setViewError(null);
+    setViewStatus(null);
 
     try {
       await enqueueDiagramWrite(token, projectId, targetId, () => client.deleteDiagram(targetId));
     } catch (err) {
       if (isSameLiveMount(expectedOwner)) {
-        setErrorMessage(
-          `Delete diagram failed: ${err instanceof Error ? err.message : String(err)}`,
-        );
+        setViewError(`Delete diagram failed: ${err instanceof Error ? err.message : String(err)}`);
       }
       return;
     }
 
-    clearSelfSavedVersionTransitions(token, projectId, targetId);
+    clearDiagramEntry(token, projectId, targetId);
     if (isSameLiveMount(expectedOwner)) mutationGenRef.current += 1;
     notifyDiagramsMutationSettled(token, projectId, {
       kind: "deleted",
@@ -361,10 +290,10 @@ export function useDiagramsMutations(deps: DiagramsMutationDeps) {
     if (isSameLiveMount(expectedOwner)) {
       setTotalCount((c) => Math.max(0, c - 1));
       setDiagrams((prev) => prev.filter((d) => d.id !== targetId));
-      if (activeSelectionRef.current.diagramId === targetId) {
+      if (editorRef.current?.diagramId === targetId) {
         applyDiagramToEditor(null);
       }
-      setStatusMessage("Diagram deleted");
+      setViewStatus("Diagram deleted");
     }
 
     try {
@@ -373,7 +302,7 @@ export function useDiagramsMutations(deps: DiagramsMutationDeps) {
       }
     } catch (err) {
       if (isSameLiveMount(expectedOwner)) {
-        setErrorMessage(
+        setViewError(
           `Deleted diagram, but refreshing list failed: ${err instanceof Error ? err.message : String(err)}`,
         );
       }

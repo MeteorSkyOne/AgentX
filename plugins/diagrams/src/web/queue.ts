@@ -1,28 +1,24 @@
-import type { DiagramFormat, DiagramRecord } from "../schema.ts";
+import type { DiagramRecord } from "../schema.ts";
+import {
+  createEmptyDiagramEntry,
+  type DiagramEntryState,
+  mergeWithKnownServer,
+  type PendingSaveOp,
+  recordEntryVersionTransition,
+  resolveEntryExpectedVersion,
+  type SaveFailureInfo,
+} from "./diagram-machine.ts";
 
-export interface DiagramDraftSnapshot {
-  title: string;
-  format: DiagramFormat;
-  description: string;
-  source: string;
-}
-
-export interface InFlightDiagramSave {
-  opId: number;
-  chainId: number;
-  baseVersion: number;
-  draft: DiagramDraftSnapshot;
-}
-
-export interface PendingFailedDiagramSave {
-  opId: number;
-  chainId: number;
-  baseVersion: number;
-  draft: DiagramDraftSnapshot;
-  isConflict: boolean;
-  message: string;
-  current?: DiagramRecord;
-}
+export {
+  type DiagramDraftSnapshot,
+  type DiagramEntryState,
+  type EditorSnapshot,
+  nextDiagramEditChainId,
+  nextDiagramSaveOpId,
+  type PendingSaveOp,
+  type SaveFailureInfo,
+  type UnhandledSaveFailure,
+} from "./diagram-machine.ts";
 
 export type DiagramsMutationEvent =
   | {
@@ -41,56 +37,30 @@ export type DiagramsMutationEvent =
       diagramId: string;
       chainId: number;
       opId: number;
+      sentExpectedVersion: number;
       updated: DiagramRecord;
     }
   | {
       kind: "save_failed";
       originMountId: number;
       diagramId: string;
-      chainId: number;
-      opId: number;
-      isConflict: boolean;
-      message: string;
-      current?: DiagramRecord;
+      op: PendingSaveOp;
+      failure: SaveFailureInfo;
     };
 
 type SettlementListener = (event: DiagramsMutationEvent) => boolean | undefined;
 
-const MAX_TRANSITIONS_PER_CHAIN = 64;
-const MAX_TRANSITION_HOPS = 64;
-
 const writeQueues = new Map<string, Promise<unknown>>();
 const settlementListeners = new Map<string, Set<SettlementListener>>();
-const selfSavedTransitions = new Map<string, Map<number, number>>();
-const inFlightSaves = new Map<string, InFlightDiagramSave>();
-const pendingFailedSaves = new Map<string, PendingFailedDiagramSave>();
+const diagramEntries = new Map<string, DiagramEntryState>();
 let activeAuthToken: string | null = null;
-let editChainCounter = 1;
-let saveOpCounter = 1;
 
 function projectScopeKey(token: string, projectId: string): string {
   return `${token}\0${projectId}`;
 }
 
-function writeQueueKey(token: string, projectId: string, targetId: string): string {
-  return `${token}\0${projectId}\0${targetId}`;
-}
-
-function chainTransitionKey(
-  token: string,
-  projectId: string,
-  diagramId: string,
-  chainId: number,
-): string {
-  return `${token}\0${projectId}\0${diagramId}\0${chainId}`;
-}
-
-export function nextDiagramEditChainId(): number {
-  return editChainCounter++;
-}
-
-export function nextDiagramSaveOpId(): number {
-  return saveOpCounter++;
+function entryKey(token: string, projectId: string, diagramId: string): string {
+  return `${token}\0${projectId}\0${diagramId}`;
 }
 
 export function syncDiagramsAuthScope(token: string | null): void {
@@ -98,93 +68,50 @@ export function syncDiagramsAuthScope(token: string | null): void {
   activeAuthToken = token;
   writeQueues.clear();
   settlementListeners.clear();
-  selfSavedTransitions.clear();
-  inFlightSaves.clear();
-  pendingFailedSaves.clear();
+  diagramEntries.clear();
 }
 
 export function resetDiagramsWebState(): void {
   activeAuthToken = null;
   writeQueues.clear();
   settlementListeners.clear();
-  selfSavedTransitions.clear();
-  inFlightSaves.clear();
-  pendingFailedSaves.clear();
+  diagramEntries.clear();
 }
 
-export function setInFlightDiagramSave(
+export function getDiagramEntry(
   token: string,
   projectId: string,
   diagramId: string,
-  save: InFlightDiagramSave,
-): void {
-  const key = writeQueueKey(token, projectId, diagramId);
-  pendingFailedSaves.delete(key);
-  inFlightSaves.set(key, {
-    ...save,
-    draft: { ...save.draft },
-  });
+): DiagramEntryState | undefined {
+  return diagramEntries.get(entryKey(token, projectId, diagramId));
 }
 
-export function getInFlightDiagramSave(
+export function getOrCreateDiagramEntry(
   token: string,
   projectId: string,
   diagramId: string,
-): InFlightDiagramSave | undefined {
-  return inFlightSaves.get(writeQueueKey(token, projectId, diagramId));
-}
-
-export function clearInFlightDiagramSaveIfOp(
-  token: string,
-  projectId: string,
-  diagramId: string,
-  opId: number,
-): void {
-  const key = writeQueueKey(token, projectId, diagramId);
-  const current = inFlightSaves.get(key);
-  if (current?.opId === opId) {
-    inFlightSaves.delete(key);
-  }
-}
-
-export function setPendingFailedDiagramSave(
-  token: string,
-  projectId: string,
-  diagramId: string,
-  failure: PendingFailedDiagramSave,
-): void {
-  pendingFailedSaves.set(writeQueueKey(token, projectId, diagramId), {
-    ...failure,
-    draft: { ...failure.draft },
-  });
-}
-
-export function takePendingFailedDiagramSave(
-  token: string,
-  projectId: string,
-  diagramId: string,
-): PendingFailedDiagramSave | undefined {
-  const key = writeQueueKey(token, projectId, diagramId);
-  const entry = pendingFailedSaves.get(key);
-  if (entry) {
-    pendingFailedSaves.delete(key);
+): DiagramEntryState {
+  const key = entryKey(token, projectId, diagramId);
+  let entry = diagramEntries.get(key);
+  if (!entry) {
+    entry = createEmptyDiagramEntry();
+    diagramEntries.set(key, entry);
   }
   return entry;
 }
 
-export function clearPendingFailedDiagramSave(
-  token: string,
-  projectId: string,
-  diagramId: string,
-): void {
-  pendingFailedSaves.delete(writeQueueKey(token, projectId, diagramId));
+export function clearDiagramEntry(token: string, projectId: string, diagramId: string): void {
+  diagramEntries.delete(entryKey(token, projectId, diagramId));
 }
 
-/**
- * Records a version transition confirmed by THIS client's own successful PATCH,
- * strictly scoped to `chainId` so unrelated/stale snapshots on another edit chain
- * can never advance their expectedVersion and silently overwrite confirmed saves.
- */
+export function upgradeDiagramWithKnownServer(
+  token: string,
+  projectId: string,
+  record: DiagramRecord,
+): DiagramRecord {
+  return mergeWithKnownServer(getDiagramEntry(token, projectId, record.id), record);
+}
+
 export function recordSelfSavedVersionTransition(
   token: string,
   projectId: string,
@@ -193,26 +120,14 @@ export function recordSelfSavedVersionTransition(
   fromVersion: number,
   toVersion: number,
 ): void {
-  if (toVersion <= fromVersion) return;
-  const key = chainTransitionKey(token, projectId, diagramId, chainId);
-  let transitions = selfSavedTransitions.get(key);
-  if (!transitions) {
-    transitions = new Map();
-    selfSavedTransitions.set(key, transitions);
-  }
-  transitions.delete(fromVersion);
-  transitions.set(fromVersion, toVersion);
-  while (transitions.size > MAX_TRANSITIONS_PER_CHAIN) {
-    const oldest = transitions.keys().next().value;
-    if (oldest === undefined) break;
-    transitions.delete(oldest);
-  }
+  recordEntryVersionTransition(
+    getOrCreateDiagramEntry(token, projectId, diagramId),
+    chainId,
+    fromVersion,
+    toVersion,
+  );
 }
 
-/**
- * Advances a draft's baseVersion ONLY along confirmed self-save transitions belonging
- * to the SAME `chainId`. External bumps or saves from other edit chains are never followed.
- */
 export function resolveExpectedVersionFromBase(
   token: string,
   projectId: string,
@@ -220,33 +135,9 @@ export function resolveExpectedVersionFromBase(
   chainId: number,
   baseVersion: number,
 ): number {
-  const transitions = selfSavedTransitions.get(
-    chainTransitionKey(token, projectId, diagramId, chainId),
-  );
-  if (!transitions) return baseVersion;
-  let current = baseVersion;
-  for (let hop = 0; hop < MAX_TRANSITION_HOPS; hop += 1) {
-    const next = transitions.get(current);
-    if (next === undefined || next <= current) break;
-    current = next;
-  }
-  return current;
-}
-
-export function clearSelfSavedVersionTransitions(
-  token: string,
-  projectId: string,
-  diagramId: string,
-): void {
-  const baseKey = writeQueueKey(token, projectId, diagramId);
-  inFlightSaves.delete(baseKey);
-  pendingFailedSaves.delete(baseKey);
-  const prefix = `${baseKey}\0`;
-  for (const key of Array.from(selfSavedTransitions.keys())) {
-    if (key.startsWith(prefix)) {
-      selfSavedTransitions.delete(key);
-    }
-  }
+  const entry = getDiagramEntry(token, projectId, diagramId);
+  if (!entry) return baseVersion;
+  return resolveEntryExpectedVersion(entry, chainId, baseVersion);
 }
 
 export function enqueueDiagramWrite<T>(
@@ -255,7 +146,7 @@ export function enqueueDiagramWrite<T>(
   targetId: string,
   fn: () => Promise<T>,
 ): Promise<T> {
-  const key = writeQueueKey(token, projectId, targetId);
+  const key = entryKey(token, projectId, targetId);
   const prev = writeQueues.get(key) ?? Promise.resolve();
   const next = prev.catch(() => undefined).then(() => fn());
   writeQueues.set(key, next);
@@ -289,10 +180,6 @@ export function subscribeDiagramsMutationSettled(
   };
 }
 
-/**
- * Broadcasts a typed mutation settlement event to all mounted studio instances in the same
- * `(token, projectId)` scope. Returns `true` if at least one listener actively handled it.
- */
 export function notifyDiagramsMutationSettled(
   token: string,
   projectId: string,

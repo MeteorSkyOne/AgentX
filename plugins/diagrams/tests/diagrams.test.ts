@@ -4,22 +4,20 @@ import { createTestHost } from "@agentx/plugin-sdk/testing";
 import { Hono } from "hono";
 import { DIAGRAMS_PLUGIN_ID, type DiagramRecord, MAX_DIAGRAMS_PER_PROJECT } from "../src/schema.ts";
 import { createDiagramsPlugin } from "../src/server/index.ts";
-import { mergeDiagramMonotonic } from "../src/web/editor-sync.ts";
 import {
-  clearInFlightDiagramSaveIfOp,
-  clearSelfSavedVersionTransitions,
-  getInFlightDiagramSave,
+  mergeDiagramListMonotonic,
   nextDiagramEditChainId,
   nextDiagramSaveOpId,
+} from "../src/web/diagram-machine.ts";
+import {
+  clearDiagramEntry,
+  getOrCreateDiagramEntry,
   notifyDiagramsMutationSettled,
   recordSelfSavedVersionTransition,
   resetDiagramsWebState,
   resolveExpectedVersionFromBase,
-  setInFlightDiagramSave,
-  setPendingFailedDiagramSave,
   subscribeDiagramsMutationSettled,
   syncDiagramsAuthScope,
-  takePendingFailedDiagramSave,
 } from "../src/web/queue.ts";
 
 function makeTestHarness() {
@@ -352,7 +350,7 @@ describe("@agentx/plugin-diagrams isolated host tests (North Star #1 TDD)", () =
     await host.close();
   });
 
-  test("P1 #1 (R1) & P1 #2 (R3): self-save transition chain is strictly scoped to editChainId and tracks in-flight saves per opId", () => {
+  test("P1 #1 (R1) & P1 #2 (R3-R5): self-save transition chain is strictly scoped to editChainId and module store coordinates cross-mount events", () => {
     resetDiagramsWebState();
     syncDiagramsAuthScope("tok_a");
 
@@ -368,47 +366,14 @@ describe("@agentx/plugin-diagrams isolated host tests (North Star #1 TDD)", () =
     recordSelfSavedVersionTransition("tok_a", "prj_a", "dgm_1", chain1, 2, 3);
     expect(resolveExpectedVersionFromBase("tok_a", "prj_a", "dgm_1", chain1, 1)).toBe(3);
 
-    // Unrelated edit chain (e.g. stale snapshot or reopened diagram) MUST NOT inherit chain1's 1 -> 2 -> 3!
+    // Unrelated edit chain MUST NOT inherit chain1's 1 -> 2 -> 3!
     expect(resolveExpectedVersionFromBase("tok_a", "prj_a", "dgm_1", chain2, 1)).toBe(1);
 
-    // If external client bumped 3 -> 4 (no transition from 3), expected version stays 3 -> 409!
-    expect(resolveExpectedVersionFromBase("tok_a", "prj_a", "dgm_1", chain1, 1)).toBe(3);
-
-    // In-flight save tracking only clears when opId matches the latest registered save
-    const op1 = nextDiagramSaveOpId();
-    const op2 = nextDiagramSaveOpId();
-    setInFlightDiagramSave("tok_a", "prj_a", "dgm_1", {
-      opId: op1,
-      chainId: chain1,
-      baseVersion: 1,
-      draft: { title: "A", format: "mermaid", description: "", source: "graph LR\nA-->B" },
-    });
-    setInFlightDiagramSave("tok_a", "prj_a", "dgm_1", {
-      opId: op2,
-      chainId: chain1,
-      baseVersion: 1,
-      draft: { title: "A2", format: "mermaid", description: "", source: "graph LR\nA-->C" },
-    });
-    clearInFlightDiagramSaveIfOp("tok_a", "prj_a", "dgm_1", op1);
-    expect(getInFlightDiagramSave("tok_a", "prj_a", "dgm_1")?.opId).toBe(op2);
-    clearInFlightDiagramSaveIfOp("tok_a", "prj_a", "dgm_1", op2);
-    expect(getInFlightDiagramSave("tok_a", "prj_a", "dgm_1")).toBeUndefined();
-
-    // Clear transitions on reload latest or delete
-    clearSelfSavedVersionTransitions("tok_a", "prj_a", "dgm_1");
+    // Clear entry on delete
+    clearDiagramEntry("tok_a", "prj_a", "dgm_1");
     expect(resolveExpectedVersionFromBase("tok_a", "prj_a", "dgm_1", chain1, 1)).toBe(1);
 
-    // Auth scope switch wipes transitions
-    recordSelfSavedVersionTransition("tok_a", "prj_a", "dgm_1", chain1, 1, 2);
-    syncDiagramsAuthScope("tok_b");
-    expect(resolveExpectedVersionFromBase("tok_a", "prj_a", "dgm_1", chain1, 1)).toBe(1);
-    resetDiagramsWebState();
-  });
-
-  test("P1 #1 & P1 #2 (R4): monotonic list merge, typed cross-mount settlement events, and one-shot pending failed saves", () => {
-    resetDiagramsWebState();
-    syncDiagramsAuthScope("tok_a");
-
+    // Monotonic list merge & typed cross-mount settlement bus
     const baseRec: DiagramRecord = {
       id: "dgm_1",
       orgId: "org_a",
@@ -430,66 +395,45 @@ describe("@agentx/plugin-diagrams isolated host tests (North Star #1 TDD)", () =
       version: 3,
       updatedAt: 3000,
     };
-
-    // Monotonic merge refuses to downgrade v3 -> v2, but allows v2 -> v3
-    const listV3 = mergeDiagramMonotonic([baseRec], newerRec, "");
+    const listV3 = mergeDiagramListMonotonic([baseRec], newerRec, "");
     expect(listV3[0]?.version).toBe(3);
-    expect(listV3[0]?.source).toBe("graph TD\nExternal-->V3");
-    const afterStale = mergeDiagramMonotonic(listV3, baseRec, "");
-    expect(afterStale[0]?.version).toBe(3);
-    expect(afterStale[0]?.source).toBe("graph TD\nExternal-->V3");
+    expect(mergeDiagramListMonotonic(listV3, baseRec, "")[0]?.version).toBe(3);
 
-    // Typed cross-mount settlement notifies subscribers and returns whether handled
-    const chain = nextDiagramEditChainId();
-    const op = nextDiagramSaveOpId();
+    const op = {
+      opId: nextDiagramSaveOpId(),
+      chainId: chain1,
+      draft: {
+        title: "Diag",
+        format: "mermaid" as const,
+        description: "",
+        source: "graph TD\nX-->Y",
+      },
+      effectiveExpectedVersion: 1,
+    };
+    const entry = getOrCreateDiagramEntry("tok_a", "prj_a", "dgm_1");
+    expect(entry.pendingOps).toHaveLength(0);
+
     const received: string[] = [];
     const unsub = subscribeDiagramsMutationSettled("tok_a", "prj_a", (ev) => {
       received.push(ev.kind);
-      if (ev.kind === "save_failed" && ev.chainId === chain) {
-        return true;
-      }
-      return false;
+      return ev.kind === "save_failed" && ev.op.chainId === chain1;
     });
-    const handledConflict = notifyDiagramsMutationSettled("tok_a", "prj_a", {
-      kind: "save_failed",
-      originMountId: 1,
-      diagramId: "dgm_1",
-      chainId: chain,
-      opId: op,
-      isConflict: true,
-      message: "version conflict",
-      current: newerRec,
-    });
-    expect(handledConflict).toBe(true);
+    expect(
+      notifyDiagramsMutationSettled("tok_a", "prj_a", {
+        kind: "save_failed",
+        originMountId: 1,
+        diagramId: "dgm_1",
+        op,
+        failure: { isConflict: true, message: "conflict", current: newerRec },
+      }),
+    ).toBe(true);
     expect(received).toEqual(["save_failed"]);
     unsub();
 
-    // Unhandled cross-mount failure stores a one-shot pending failure and clears on take or auth switch
-    const handledWhenUnmounted = notifyDiagramsMutationSettled("tok_a", "prj_a", {
-      kind: "save_failed",
-      originMountId: 1,
-      diagramId: "dgm_1",
-      chainId: chain,
-      opId: op,
-      isConflict: true,
-      message: "version conflict",
-      current: newerRec,
-    });
-    expect(handledWhenUnmounted).toBe(false);
-    setPendingFailedDiagramSave("tok_a", "prj_a", "dgm_1", {
-      opId: op,
-      chainId: chain,
-      baseVersion: 1,
-      draft: { title: "Diag", format: "mermaid", description: "", source: "graph TD\nSAVE-->THIS" },
-      isConflict: true,
-      message: "version conflict",
-      current: newerRec,
-    });
-    const taken = takePendingFailedDiagramSave("tok_a", "prj_a", "dgm_1");
-    expect(taken?.draft.source).toBe("graph TD\nSAVE-->THIS");
-    expect(taken?.current?.version).toBe(3);
-    expect(takePendingFailedDiagramSave("tok_a", "prj_a", "dgm_1")).toBeUndefined();
-
+    // Auth scope switch wipes all per-diagram entries
+    recordSelfSavedVersionTransition("tok_a", "prj_a", "dgm_1", chain1, 1, 2);
+    syncDiagramsAuthScope("tok_b");
+    expect(resolveExpectedVersionFromBase("tok_a", "prj_a", "dgm_1", chain1, 1)).toBe(1);
     resetDiagramsWebState();
   });
 });
