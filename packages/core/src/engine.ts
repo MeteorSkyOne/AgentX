@@ -13,6 +13,7 @@ import {
   isStopStronger,
   type RegisteredPlugin,
   resolveDeadlineAt,
+  resolveLazyPluginDefinition,
   resolveMinDeadline,
   settleCanceledOrFailedSetup,
   transitionPluginState,
@@ -47,6 +48,7 @@ import type {
   Logger,
   PluginDefinition,
   PluginSnapshot,
+  RegisterPluginOptions,
   ServiceType,
   StopPluginOptions,
 } from "./types.ts";
@@ -90,7 +92,10 @@ export class PluginEngine {
     return record !== undefined && record.scope.getState() === "active";
   }
 
-  register<TConfig = Record<string, unknown>>(plugin: PluginDefinition<TConfig>): void {
+  register<TConfig = Record<string, unknown>>(
+    plugin: PluginDefinition<TConfig>,
+    options?: RegisterPluginOptions,
+  ): void {
     const manifest = PluginManifestSchema.parse(plugin.manifest);
     if (this.plugins.has(manifest.id)) {
       throw new PluginError(
@@ -108,6 +113,8 @@ export class PluginEngine {
       queuedStops: [],
       queuedStopsHead: 0,
       stopRequestedDuringStart: false,
+      resolveDefinition: options?.resolveDefinition,
+      onDefinitionResolved: options?.onDefinitionResolved,
     });
   }
 
@@ -312,36 +319,44 @@ export class PluginEngine {
     this.retiredScopes.notifyRetired(previousScope);
     record.stopRequestedDuringStart = false;
 
-    try {
-      assertRequiredServicesAvailable(record, this.plugins, this.services);
-    } catch (err) {
-      await this.transitionState(
-        record,
-        "failed",
-        err instanceof Error ? err.message : String(err),
-      );
-      throw err;
+    if (!record.resolveDefinition) {
+      try {
+        assertRequiredServicesAvailable(record, this.plugins, this.services);
+      } catch (err) {
+        await this.transitionState(
+          record,
+          "failed",
+          err instanceof Error ? err.message : String(err),
+        );
+        throw err;
+      }
     }
 
     await this.transitionState(record, "starting");
-    const ctx = createPluginContext({
-      manifest: record.definition.manifest,
-      scope,
-      permissions: record.permissions,
-      logger: this.logger,
-      events: this.events,
-      hooks: this.hooks,
-      services: this.services,
-      configReader: this.configReader,
-      getService: (name) => this.getService(name),
-      reportFault: (error) => this.faultPlugin(record, scope, error),
-    });
 
     try {
-      if (!record.stopRequestedDuringStart && !scope.isClosed) {
-        await record.definition.setup(ctx);
+      const canceledBeforeSetup = () =>
+        record.stopRequestedDuringStart || scope.isClosed || this.activeShutdowns > 0;
+      if (!canceledBeforeSetup()) {
+        const ready = await resolveLazyPluginDefinition(record, scope);
+        if (ready && !canceledBeforeSetup()) {
+          assertRequiredServicesAvailable(record, this.plugins, this.services);
+          const ctx = createPluginContext({
+            manifest: record.definition.manifest,
+            scope,
+            permissions: record.permissions,
+            logger: this.logger,
+            events: this.events,
+            hooks: this.hooks,
+            services: this.services,
+            configReader: this.configReader,
+            getService: (name) => this.getService(name),
+            reportFault: (error) => this.faultPlugin(record, scope, error),
+          });
+          await record.definition.setup(ctx);
+        }
       }
-      if (record.stopRequestedDuringStart || scope.isClosed || this.activeShutdowns > 0) {
+      if (canceledBeforeSetup()) {
         if (this.activeShutdowns > 0) {
           scope.tightenShutdownDeadline(this.activeShutdownDeadlineAt);
         }

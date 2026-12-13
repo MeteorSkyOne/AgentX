@@ -1797,32 +1797,35 @@ export default {
           writeFileSync(join(pluginsDir, "work/index.js"), otherCode);
         }
 
-        const kInit = await assembleAgentX({ dbPath, dataDir, pluginsDir });
-        try {
-          expect((await kInit.start()).failed).toEqual([]);
-        } finally {
-          await kInit.shutdown();
-        }
+        // Disable `other` in SQLite before ever importing work.js so module cache is guaranteed cold
         expect((await execCli(["plugin", "disable", "other", "--data-dir", dataDir])).code).toBe(0);
         writeFileSync(triggerPath, "1");
 
         const t0 = Date.now();
-        const cliEntry = resolve(import.meta.dir, "../src/index.ts");
-        const proc = Bun.spawn(
-          [process.execPath, cliEntry, "plugin", "install", src, "--data-dir", dataDir, "--json"],
-          { stdout: "pipe", stderr: "pipe" },
-        );
-        const [exitCode, stdoutText] = await Promise.all([
-          proc.exited,
-          new Response(proc.stdout).text(),
-          new Response(proc.stderr).text(),
+        const installRes = await execCli([
+          "plugin",
+          "install",
+          src,
+          "--data-dir",
+          dataDir,
+          "--json",
         ]);
         expect(Date.now() - t0).toBeLessThan(2000);
-        expect(exitCode).toBe(0);
+        expect(installRes.code).toBe(0);
         expect(existsSync(markPath)).toBe(false);
-        expect(stdoutText).not.toContain("UNRELATED_STDOUT");
-        const parsedJson = JSON.parse(stdoutText) as { id: string };
+        expect(installRes.stdout).not.toContain("UNRELATED_STDOUT");
+        const parsedJson = JSON.parse(installRes.stdout) as { id: string };
         expect(parsedJson.id).toBe("probe");
+
+        // Confirm installed `probe` activates cleanly while `other` stays disabled
+        rmSync(triggerPath, { force: true });
+        const kAfter = await assembleAgentX({ dbPath, dataDir, pluginsDir });
+        try {
+          expect((await kAfter.start()).failed).toEqual([]);
+          expect(kAfter.engine.getSnapshot("probe").state).toBe("active");
+        } finally {
+          await kAfter.shutdown();
+        }
       }
 
       // 2. P1 #4: Relocated managed dir with conflicting plugin.json(id=other) & .agentx-install.json(id=probe) blocks installing probe
@@ -2096,16 +2099,8 @@ export default { manifest: cfg, setup() { w(${JSON.stringify(mark)}, "ran"); } }
           writeFileSync(join(pluginsDir, "work.js"), existing);
         }
 
-        const cliEntry = resolve(import.meta.dir, "../src/index.ts");
-        const proc = Bun.spawn(
-          [process.execPath, cliEntry, "plugin", "install", src, "--data-dir", dataDir],
-          { stdout: "pipe", stderr: "pipe" },
-        );
-        const [rc] = await Promise.all([
-          proc.exited,
-          new Response(proc.stdout).text(),
-          new Response(proc.stderr).text(),
-        ]);
+        const res = await execCli(["plugin", "install", src, "--data-dir", dataDir]);
+        const rc = res.code;
 
         // Zero execution of existing plugin during install
         expect(existsSync(mark)).toBe(false);
@@ -2124,6 +2119,223 @@ export default { manifest: cfg, setup() { w(${JSON.stringify(mark)}, "ran"); } }
           expect((await k.start()).failed).toEqual([]);
         } finally {
           await k.shutdown();
+        }
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  test("R5 P1 #2: online enable of minimal-hint lazy plugins promotes real manifest for permissions, required deps, configJsonSchema, and SQLite version", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "agentx-cli-r5-p1-2-"));
+    try {
+      // 1. Minimal sidecar / dir plugin.json / dir package.json#agentx with MCP + assertPermission + configJsonSchema
+      for (const mode of ["sidecar", "dir", "pkg"] as const) {
+        const sub = join(dir, `mcp-${mode}`);
+        const dataDir = join(sub, "data");
+        const dbPath = join(dataDir, "agentx.db");
+        const pluginsDir = join(dataDir, "plugins");
+        const mark = join(sub, "mark");
+        const log = join(sub, "setup.log");
+        mkdirSync(pluginsDir, { recursive: true });
+
+        const realManifest = {
+          id: "probe",
+          name: "probe",
+          version: "1.0.0",
+          engineVersion: "^2.0.0",
+          mode: "in-process",
+          provides: [],
+          inject: { required: ["mcp"], optional: [] },
+          permissions: ["mcp:register"],
+          contributes: { mcpTools: ["demo"] },
+          configJsonSchema: {
+            type: "object",
+            properties: { retries: { type: "integer", minimum: 0 } },
+          },
+        };
+        const hint = { id: "probe", contributes: { mcpTools: ["demo"] } };
+        const code = [
+          'import { writeFileSync as w } from "node:fs";',
+          `w(${JSON.stringify(mark)}, "imported");`,
+          `export default { manifest: ${JSON.stringify(realManifest)}, async setup(ctx) {`,
+          '  ctx.assertPermission("mcp:register");',
+          `  w(${JSON.stringify(log)}, JSON.stringify({ version: ctx.manifest.version, required: ctx.manifest.inject.required }));`,
+          '  await ctx.effect(() => ctx.service("mcp").register({ name: "demo", pluginId: "probe", description: "demo", inputJsonSchema: { type: "object", properties: {} }, execute: async () => ({ content: [{ type: "text", text: "MAIN" }] }) }));',
+          "} };",
+        ].join("\n");
+
+        if (mode === "sidecar") {
+          writeFileSync(join(pluginsDir, "work.js"), code);
+          writeFileSync(join(pluginsDir, "work.plugin.json"), JSON.stringify(hint));
+        } else {
+          const workDir = join(pluginsDir, "work");
+          mkdirSync(workDir, { recursive: true });
+          writeFileSync(join(workDir, "index.js"), code);
+          if (mode === "dir") {
+            writeFileSync(join(workDir, "plugin.json"), JSON.stringify(hint));
+          } else {
+            writeFileSync(join(workDir, "package.json"), JSON.stringify({ agentx: hint }));
+          }
+        }
+
+        // First boot (enabled) -> works & persists version 1.0.0
+        const k1 = await assembleAgentX({ dbPath, dataDir, pluginsDir });
+        try {
+          expect((await k1.start()).failed).toEqual([]);
+          expect(existsSync(log)).toBe(true);
+        } finally {
+          await k1.shutdown();
+        }
+        expect((await execCli(["plugin", "disable", "probe", "--data-dir", dataDir])).code).toBe(0);
+        rmSync(mark, { force: true });
+        rmSync(log, { force: true });
+
+        // Second boot (disabled) -> NO pre-import; online enable promotes real manifest & activates!
+        const k2 = await assembleAgentX({ dbPath, dataDir, pluginsDir });
+        try {
+          expect((await k2.start()).failed).toEqual([]);
+          expect(existsSync(mark)).toBe(false);
+          expect(existsSync(log)).toBe(false);
+
+          const info = await k2.pluginManager.enablePlugin("probe");
+          expect(info.state).toBe("active");
+          expect(info.enabled).toBe(true);
+          expect(info.version).toBe("1.0.0");
+          expect(info.permissions).toContain("mcp:register");
+          expect(info.inject.required).toEqual(["mcp"]);
+          expect(existsSync(log)).toBe(true);
+          expect(JSON.parse(readFileSync(log, "utf8"))).toEqual({
+            version: "1.0.0",
+            required: ["mcp"],
+          });
+          expect(k2.mcp.get("demo")).toBeDefined();
+
+          // Real configJsonSchema enforced after promotion
+          expect(() =>
+            k2.pluginManager.setConfig("probe", "global", "", { retries: -1 }),
+          ).toThrow();
+        } finally {
+          await k2.shutdown();
+        }
+
+        const db = new Database(dbPath);
+        try {
+          const row = db.query("SELECT version, enabled FROM plugins WHERE id = 'probe'").get() as {
+            version: string;
+            enabled: number;
+          } | null;
+          expect(row).toEqual({ version: "1.0.0", enabled: 1 });
+        } finally {
+          db.close();
+        }
+      }
+
+      // 2. Minimal sidecar with missing required dependency (hint-off): MUST fail with 422 before setup(),
+      //    keep enabled=0, preserve version=1.0.0, and reject invalid config PUT!
+      {
+        const sub = join(dir, "hint-off");
+        const dataDir = join(sub, "data");
+        const dbPath = join(dataDir, "agentx.db");
+        const pluginsDir = join(dataDir, "plugins");
+        const mark = join(sub, "mark");
+        const log = join(sub, "setup.log");
+        mkdirSync(pluginsDir, { recursive: true });
+
+        const providerM = {
+          id: "provider",
+          name: "provider",
+          version: "1.0.0",
+          engineVersion: "^2.0.0",
+          mode: "in-process",
+          provides: ["svc"],
+          inject: { required: [], optional: [] },
+          permissions: [],
+        };
+        const probeM = {
+          id: "probe",
+          name: "probe",
+          version: "1.0.0",
+          engineVersion: "^2.0.0",
+          mode: "in-process",
+          provides: [],
+          inject: { required: ["svc"], optional: [] },
+          permissions: [],
+          contributes: { mcpTools: ["demo"] },
+          configJsonSchema: {
+            type: "object",
+            properties: { retries: { type: "integer", minimum: 0 } },
+          },
+        };
+        writeFileSync(
+          join(pluginsDir, "provider.js"),
+          `export default { manifest: ${JSON.stringify(providerM)}, setup(ctx) { ctx.provide("svc", 42); } };\n`,
+        );
+        writeFileSync(join(pluginsDir, "provider.plugin.json"), JSON.stringify(providerM));
+        writeFileSync(
+          join(pluginsDir, "work.js"),
+          [
+            'import { writeFileSync as w } from "node:fs";',
+            `w(${JSON.stringify(mark)}, "imported");`,
+            `export default { manifest: ${JSON.stringify(probeM)}, setup(ctx) { w(${JSON.stringify(log)}, JSON.stringify({ version: ctx.manifest.version, required: ctx.manifest.inject.required })); } };`,
+          ].join("\n"),
+        );
+        writeFileSync(
+          join(pluginsDir, "work.plugin.json"),
+          JSON.stringify({ id: "probe", contributes: { mcpTools: ["demo"] } }),
+        );
+
+        // Initial launch: both enabled
+        const k1 = await assembleAgentX({ dbPath, dataDir, pluginsDir });
+        try {
+          expect((await k1.start()).failed).toEqual([]);
+          expect(JSON.parse(readFileSync(log, "utf8"))).toEqual({
+            version: "1.0.0",
+            required: ["svc"],
+          });
+        } finally {
+          await k1.shutdown();
+        }
+
+        expect((await execCli(["plugin", "disable", "probe", "--data-dir", dataDir])).code).toBe(0);
+        expect((await execCli(["plugin", "disable", "provider", "--data-dir", dataDir])).code).toBe(
+          0,
+        );
+        rmSync(mark, { force: true });
+        rmSync(log, { force: true });
+
+        // Restart disabled -> pre-import false, enable MUST fail without running setup(), config MUST reject -1
+        const k2 = await assembleAgentX({ dbPath, dataDir, pluginsDir });
+        try {
+          expect((await k2.start()).failed).toEqual([]);
+          expect(existsSync(mark)).toBe(false);
+          expect(existsSync(log)).toBe(false);
+
+          await expect(k2.pluginManager.enablePlugin("probe")).rejects.toThrow(/svc/);
+          expect(existsSync(log)).toBe(false);
+          expect(k2.engine.getSnapshot("probe").state).toBe("failed");
+          expect(k2.engine.getSnapshot("probe").version).toBe("1.0.0");
+
+          expect(() =>
+            k2.pluginManager.setConfig("probe", "global", "", { retries: -1 }),
+          ).toThrow();
+        } finally {
+          await k2.shutdown();
+        }
+
+        const db = new Database(dbPath);
+        try {
+          const row = db.query("SELECT version, enabled FROM plugins WHERE id = 'probe'").get() as {
+            version: string;
+            enabled: number;
+          } | null;
+          expect(row).toEqual({ version: "1.0.0", enabled: 0 });
+          const cfgRows = db
+            .query("SELECT config_json FROM plugin_configs WHERE plugin_id = 'probe'")
+            .all();
+          expect(cfgRows).toEqual([]);
+        } finally {
+          db.close();
         }
       }
     } finally {

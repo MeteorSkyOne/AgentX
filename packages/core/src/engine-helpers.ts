@@ -1,4 +1,9 @@
-import { type Permission, type PluginLifecycleState, PluginManifestSchema } from "@agentx/protocol";
+import {
+  type Permission,
+  type PluginLifecycleState,
+  type PluginManifest,
+  PluginManifestSchema,
+} from "@agentx/protocol";
 import { PluginDependencyError, PluginLifecycleError } from "./errors.ts";
 import type { EventBus } from "./events.ts";
 import { DeadlineTracker, type PluginScope, runBounded } from "./scope.ts";
@@ -87,6 +92,10 @@ export interface RegisteredPlugin {
   queuedStopsHead: number;
   /** Set when stopPlugin() is requested while setup() is still running. */
   stopRequestedDuringStart: boolean;
+  /** Optional lazy definition resolver invoked on first start before dependency checks & setup(). */
+  resolveDefinition?: (signal: AbortSignal) => Promise<PluginDefinition<unknown> | null>;
+  /** Optional callback notified once a lazy definition is promoted to its real manifest. */
+  onDefinitionResolved?: (manifest: PluginManifest) => void;
   /** Independent deadline for in-flight `active` state_changed notification; never pollutes scope.shutdownDeadline. */
   activeNotificationDeadline?: DeadlineTracker;
 }
@@ -304,6 +313,20 @@ export function applyReloadReplacement<TConfig>(
     setup: replacement.setup as PluginDefinition<unknown>["setup"],
   };
   record.permissions = new Set(manifest.permissions);
+}
+
+export async function resolveLazyPluginDefinition(
+  record: RegisteredPlugin,
+  scope: PluginScope,
+): Promise<boolean> {
+  if (!record.resolveDefinition) return true;
+  const resolved = await record.resolveDefinition(scope.signal);
+  if (!resolved || record.stopRequestedDuringStart || scope.isClosed) return false;
+  const pluginId = record.definition.manifest.id;
+  applyReloadReplacement(pluginId, record, resolved);
+  record.resolveDefinition = undefined;
+  record.onDefinitionResolved?.(record.definition.manifest);
+  return true;
 }
 
 export function resolveDeadlineAt(options: StopPluginOptions): number | undefined {

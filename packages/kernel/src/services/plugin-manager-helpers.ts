@@ -1,6 +1,6 @@
 import { existsSync, mkdirSync, realpathSync, statSync } from "node:fs";
 import { extname, isAbsolute, relative, resolve } from "node:path";
-import type { PluginSnapshot } from "@agentx/core";
+import type { PluginDefinition, PluginSnapshot } from "@agentx/core";
 import type {
   PluginConfigScopeType,
   PluginLifecycleState,
@@ -9,7 +9,7 @@ import type {
   PluginSource,
 } from "@agentx/protocol";
 import { eq } from "drizzle-orm";
-import { openKernelDatabase } from "../db/database.ts";
+import { type KernelDatabase, openKernelDatabase } from "../db/database.ts";
 import { plugins as pluginsTable } from "../db/schema.ts";
 import type { ConfigValidationIssue } from "./plugin-config-schema.ts";
 
@@ -21,6 +21,17 @@ export interface PluginRegistrationMeta {
   origin?: string;
   pluginDir?: string;
   webEntryPath?: string;
+  resolveDefinition?: (signal: AbortSignal) => Promise<PluginDefinition<unknown> | null>;
+  isPlaceholderManifest?: boolean;
+}
+
+export interface StoredPluginMeta {
+  manifest: PluginManifest;
+  source: PluginSource;
+  origin?: string;
+  pluginDir?: string;
+  webEntryPath?: string;
+  isPlaceholderManifest: boolean;
 }
 
 export interface ManagedPluginInfo {
@@ -246,6 +257,87 @@ export function setInstalledPluginEnabled(
   } finally {
     kdb.close();
   }
+}
+
+export function readPersistedConfigSchema(
+  kdb: KernelDatabase,
+  pluginId: string,
+): Record<string, unknown> | undefined {
+  const row = kdb.db
+    .select({ manifestJson: pluginsTable.manifestJson })
+    .from(pluginsTable)
+    .where(eq(pluginsTable.id, pluginId))
+    .get();
+  if (!row?.manifestJson) return undefined;
+  try {
+    const parsed = JSON.parse(row.manifestJson) as { configJsonSchema?: unknown };
+    if (
+      parsed &&
+      typeof parsed.configJsonSchema === "object" &&
+      parsed.configJsonSchema !== null &&
+      !Array.isArray(parsed.configJsonSchema)
+    ) {
+      return parsed.configJsonSchema as Record<string, unknown>;
+    }
+  } catch {
+    // ignore invalid persisted JSON
+  }
+  return undefined;
+}
+
+export function persistManagedPluginRow(
+  kdb: KernelDatabase,
+  meta: StoredPluginMeta | undefined,
+  snap: PluginSnapshot,
+  enabled: boolean | undefined,
+  now: number,
+): void {
+  const pluginId = snap.id;
+  if (!meta || meta.isPlaceholderManifest) {
+    const existing = kdb.db
+      .select({ id: pluginsTable.id })
+      .from(pluginsTable)
+      .where(eq(pluginsTable.id, pluginId))
+      .get();
+    if (existing) {
+      const updateSet = meta?.isPlaceholderManifest
+        ? enabled === undefined
+          ? undefined
+          : { enabled, updatedAt: now }
+        : enabled === undefined
+          ? { version: snap.version, updatedAt: now }
+          : { version: snap.version, enabled, updatedAt: now };
+      if (updateSet) {
+        kdb.db.update(pluginsTable).set(updateSet).where(eq(pluginsTable.id, pluginId)).run();
+      }
+      return;
+    }
+  }
+  const manifest = meta?.manifest ?? snapshotToFallbackManifest(snap);
+  const source = meta?.source ?? "builtin";
+  const manifestJson = JSON.stringify(sanitizeManifestForStorage(manifest));
+  const updateFields = {
+    version: snap.version,
+    source,
+    mode: manifest.mode,
+    manifestJson,
+    updatedAt: now,
+    ...(enabled === undefined ? {} : { enabled }),
+  };
+  kdb.db
+    .insert(pluginsTable)
+    .values({
+      id: pluginId,
+      version: snap.version,
+      source,
+      mode: manifest.mode,
+      enabled: enabled ?? true,
+      manifestJson,
+      installedAt: now,
+      updatedAt: now,
+    })
+    .onConflictDoUpdate({ target: pluginsTable.id, set: updateFields })
+    .run();
 }
 
 export function readPluginEnabledMap(dbPath: string): Map<string, boolean> {

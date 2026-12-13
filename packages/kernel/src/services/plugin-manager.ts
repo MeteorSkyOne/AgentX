@@ -8,12 +8,7 @@ import {
   type PluginSnapshot,
   type StopPluginOptions,
 } from "@agentx/core";
-import type {
-  PluginConfigScope,
-  PluginConfigScopeType,
-  PluginManifest,
-  PluginSource,
-} from "@agentx/protocol";
+import type { PluginConfigScope, PluginConfigScopeType, PluginManifest } from "@agentx/protocol";
 import { eq } from "drizzle-orm";
 import type { KernelDatabase } from "../db/database.ts";
 import { plugins } from "../db/schema.ts";
@@ -26,8 +21,10 @@ import {
   PluginConfigValidationError,
   PluginNotFoundError,
   type PluginRegistrationMeta,
+  persistManagedPluginRow,
+  readPersistedConfigSchema,
   resolveSafeWebEntryPath,
-  sanitizeManifestForStorage,
+  type StoredPluginMeta,
   snapshotToFallbackManifest,
 } from "./plugin-manager-helpers.ts";
 import type { PluginStorageService } from "./storage.ts";
@@ -56,16 +53,7 @@ export class PluginManagerService {
   private readonly kdb: KernelDatabase;
   private readonly engine: PluginEngine;
   private readonly storage: PluginStorageService;
-  private readonly metaById = new Map<
-    string,
-    {
-      manifest: PluginManifest;
-      source: PluginSource;
-      origin?: string;
-      pluginDir?: string;
-      webEntryPath?: string;
-    }
-  >();
+  private readonly metaById = new Map<string, StoredPluginMeta>();
   private readonly instanceId = randomUUID().slice(0, 12);
   private readonly mgmtSeqById = new Map<string, number>();
   private readonly latestDisableSeqById = new Map<string, number>();
@@ -91,19 +79,38 @@ export class PluginManagerService {
     plugin: PluginDefinition<TConfig>,
     meta: PluginRegistrationMeta = {},
   ): void {
-    this.engine.register(plugin);
     const id = plugin.manifest.id;
     const resolvedWebEntry =
       meta.webEntryPath && meta.pluginDir
         ? resolveSafeWebEntryPath(meta.pluginDir, relative(meta.pluginDir, meta.webEntryPath))
         : resolveSafeWebEntryPath(meta.pluginDir, plugin.manifest.entry?.web);
-    this.metaById.set(id, {
+    const stored: StoredPluginMeta = {
       manifest: plugin.manifest,
       source: meta.source ?? "builtin",
       origin: meta.origin,
       pluginDir: meta.pluginDir,
       webEntryPath: resolvedWebEntry,
-    });
+      isPlaceholderManifest: Boolean(meta.isPlaceholderManifest),
+    };
+    this.engine.register(
+      plugin,
+      meta.resolveDefinition
+        ? {
+            resolveDefinition: meta.resolveDefinition,
+            onDefinitionResolved: (resolvedManifest: PluginManifest) => {
+              stored.manifest = resolvedManifest;
+              stored.isPlaceholderManifest = false;
+              stored.webEntryPath = resolveSafeWebEntryPath(
+                stored.pluginDir,
+                resolvedManifest.entry?.web,
+              );
+              const snap = this.findSnapshot(id);
+              if (snap) this.persistPluginRow(snap, undefined, Date.now());
+            },
+          }
+        : undefined,
+    );
+    this.metaById.set(id, stored);
   }
 
   /**
@@ -205,7 +212,7 @@ export class PluginManagerService {
     effectiveScope?: PluginConfigScope,
   ): PluginConfigResponse {
     if (!this.findSnapshot(pluginId)) throw new PluginNotFoundError(pluginId);
-    const configJsonSchema = this.metaById.get(pluginId)?.manifest.configJsonSchema;
+    const configJsonSchema = this.resolveConfigJsonSchema(pluginId);
     const normalizedScopeId = scopeType === "global" ? "" : scopeId;
     return {
       pluginId,
@@ -225,7 +232,7 @@ export class PluginManagerService {
     effectiveScope?: PluginConfigScope,
   ): PluginConfigResponse {
     if (!this.findSnapshot(pluginId)) throw new PluginNotFoundError(pluginId);
-    const configJsonSchema = this.metaById.get(pluginId)?.manifest.configJsonSchema;
+    const configJsonSchema = this.resolveConfigJsonSchema(pluginId);
     const normalizedScopeId = scopeType === "global" ? "" : scopeId;
     const validation = validatePluginConfig(rawConfig, configJsonSchema, {
       enforceRequired: scopeType === "global",
@@ -352,53 +359,15 @@ export class PluginManagerService {
     this.persistPluginRow(snap, enabled, Date.now());
   }
 
-  private persistPluginRow(snap: PluginSnapshot, enabled: boolean | undefined, now: number): void {
-    const pluginId = snap.id;
+  private resolveConfigJsonSchema(pluginId: string): Record<string, unknown> | undefined {
     const meta = this.metaById.get(pluginId);
-    if (!meta) {
-      const existing = this.kdb.db
-        .select({ id: plugins.id })
-        .from(plugins)
-        .where(eq(plugins.id, pluginId))
-        .get();
-      if (existing) {
-        this.kdb.db
-          .update(plugins)
-          .set(
-            enabled === undefined
-              ? { version: snap.version, updatedAt: now }
-              : { version: snap.version, enabled, updatedAt: now },
-          )
-          .where(eq(plugins.id, pluginId))
-          .run();
-        return;
-      }
-    }
-    const manifest = meta?.manifest ?? snapshotToFallbackManifest(snap);
-    const source = meta?.source ?? "builtin";
-    const manifestJson = JSON.stringify(sanitizeManifestForStorage(manifest));
-    const updateFields = {
-      version: snap.version,
-      source,
-      mode: manifest.mode,
-      manifestJson,
-      updatedAt: now,
-      ...(enabled === undefined ? {} : { enabled }),
-    };
-    this.kdb.db
-      .insert(plugins)
-      .values({
-        id: pluginId,
-        version: snap.version,
-        source,
-        mode: manifest.mode,
-        enabled: enabled ?? true,
-        manifestJson,
-        installedAt: now,
-        updatedAt: now,
-      })
-      .onConflictDoUpdate({ target: plugins.id, set: updateFields })
-      .run();
+    if (meta?.manifest.configJsonSchema) return meta.manifest.configJsonSchema;
+    if (meta?.isPlaceholderManifest) return readPersistedConfigSchema(this.kdb, pluginId);
+    return undefined;
+  }
+
+  private persistPluginRow(snap: PluginSnapshot, enabled: boolean | undefined, now: number): void {
+    persistManagedPluginRow(this.kdb, this.metaById.get(snap.id), snap, enabled, now);
   }
 
   private buildManagedInfo(snap: PluginSnapshot, enabled: boolean): ManagedPluginInfo {

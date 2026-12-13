@@ -134,6 +134,17 @@ export interface PluginDefinition<TConfig = Record<string, unknown>> {
   setup(ctx: PluginContext<TConfig>): void | Promise<void>;
 }
 
+export interface RegisterPluginOptions {
+  /**
+   * Optional lazy resolver invoked when starting a plugin registered with a deferred or
+   * placeholder manifest. Resolves the real PluginDefinition before dependency checks,
+   * permission enforcement, and setup() execute.
+   */
+  resolveDefinition?: (signal: AbortSignal) => Promise<PluginDefinition<unknown> | null>;
+  /** Invoked synchronously once `resolveDefinition` promotes the plugin's real manifest. */
+  onDefinitionResolved?: (manifest: PluginManifest) => void;
+}
+
 export interface PluginSnapshot {
   id: string;
   name: string;

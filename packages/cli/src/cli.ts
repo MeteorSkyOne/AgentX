@@ -49,6 +49,8 @@ export async function assembleAgentX(options: AssembleOptions): Promise<AgentXKe
         origin: item.origin,
         pluginDir: item.pluginDir,
         webEntryPath: item.webEntryPath,
+        resolveDefinition: item.resolveDefinition,
+        isPlaceholderManifest: item.isPlaceholderManifest,
       });
     }
   }

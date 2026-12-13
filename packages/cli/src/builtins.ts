@@ -94,6 +94,8 @@ export interface LoadedLocalPlugin {
   origin?: string;
   pluginDir?: string;
   webEntryPath?: string;
+  resolveDefinition?: (signal: AbortSignal) => Promise<PluginDefinition<unknown> | null>;
+  isPlaceholderManifest?: boolean;
 }
 
 function createFailingPluginStub(manifest: PluginManifest, errorMessage: string): PluginDefinition {
@@ -105,63 +107,70 @@ function createFailingPluginStub(manifest: PluginManifest, errorMessage: string)
   };
 }
 
-function createLazyLocalPlugin(
+function createLazyLocalPluginEntry(
   declaredManifest: PluginManifest,
   targetPath: string,
   options: { hintOnly?: boolean } = {},
-): PluginDefinition {
-  return {
-    manifest: declaredManifest,
-    async setup(ctx) {
-      if (ctx.signal.aborted) return;
-      const importPromise = import(
-        `${pathToFileURL(targetPath).href}?load=${Date.now()}`
-      ) as Promise<{
-        default?: PluginDefinition<unknown>;
-      }>;
-      void importPromise.catch(() => undefined);
-      const mod = await new Promise<{ default?: PluginDefinition<unknown> } | null>(
-        (resolveImport, rejectImport) => {
-          if (ctx.signal.aborted) {
-            resolveImport(null);
-            return;
-          }
-          const onAbort = () => resolveImport(null);
-          ctx.signal.addEventListener("abort", onAbort, { once: true });
-          importPromise.then(
-            (value) => {
-              ctx.signal.removeEventListener("abort", onAbort);
-              resolveImport(value);
-            },
-            (err) => {
-              ctx.signal.removeEventListener("abort", onAbort);
-              rejectImport(err);
-            },
-          );
-        },
-      );
-      if (ctx.signal.aborted || !mod) return;
-      if (!mod.default?.manifest || typeof mod.default.setup !== "function") {
+): Pick<LoadedLocalPlugin, "definition" | "resolveDefinition" | "isPlaceholderManifest"> {
+  const resolveDefinition = async (
+    signal: AbortSignal,
+  ): Promise<PluginDefinition<unknown> | null> => {
+    if (signal.aborted) return null;
+    const importPromise = import(
+      `${pathToFileURL(targetPath).href}?load=${Date.now()}`
+    ) as Promise<{
+      default?: PluginDefinition<unknown>;
+    }>;
+    void importPromise.catch(() => undefined);
+    const mod = await new Promise<{ default?: PluginDefinition<unknown> } | null>(
+      (resolveImport, rejectImport) => {
+        if (signal.aborted) {
+          resolveImport(null);
+          return;
+        }
+        const onAbort = () => resolveImport(null);
+        signal.addEventListener("abort", onAbort, { once: true });
+        importPromise.then(
+          (value) => {
+            signal.removeEventListener("abort", onAbort);
+            resolveImport(value);
+          },
+          (err) => {
+            signal.removeEventListener("abort", onAbort);
+            rejectImport(err);
+          },
+        );
+      },
+    );
+    if (signal.aborted || !mod) return null;
+    if (!mod.default?.manifest || typeof mod.default.setup !== "function") {
+      throw new Error(`Plugin entrypoint "${targetPath}" must default-export { manifest, setup }`);
+    }
+    const parsed = PluginManifestSchema.parse(mod.default.manifest);
+    if (options.hintOnly) {
+      if (parsed.id !== declaredManifest.id) {
         throw new Error(
-          `Plugin entrypoint "${targetPath}" must default-export { manifest, setup }`,
+          `Plugin manifest ID mismatch: declared "${declaredManifest.id}" but entrypoint exports "${parsed.id}"`,
         );
       }
-      const parsed = PluginManifestSchema.parse(mod.default.manifest);
-      if (options.hintOnly) {
-        if (parsed.id !== declaredManifest.id) {
-          throw new Error(
-            `Plugin manifest ID mismatch: declared "${declaredManifest.id}" but entrypoint exports "${parsed.id}"`,
-          );
-        }
-      } else {
-        const mismatch = findManifestMismatch(declaredManifest, parsed);
-        if (mismatch) {
-          throw new Error(mismatch);
-        }
+    } else {
+      const mismatch = findManifestMismatch(declaredManifest, parsed);
+      if (mismatch) {
+        throw new Error(mismatch);
       }
-      if (ctx.signal.aborted) return;
-      return mod.default.setup(ctx);
+    }
+    if (signal.aborted) return null;
+    return { manifest: parsed, setup: mod.default.setup };
+  };
+  return {
+    definition: {
+      manifest: declaredManifest,
+      setup() {
+        // Replaced by `resolveDefinition` before activation.
+      },
     },
+    resolveDefinition,
+    isPlaceholderManifest: Boolean(options.hintOnly),
   };
 }
 
@@ -260,7 +269,7 @@ export async function loadLocalDirectoryPluginEntries(
           declaredManifest ?? (hintDecl ? createHintPlaceholderManifest(hintDecl) : undefined);
         if (lazyManifest) {
           loaded.push({
-            definition: createLazyLocalPlugin(lazyManifest, target, {
+            ...createLazyLocalPluginEntry(lazyManifest, target, {
               hintOnly: !declaredManifest,
             }),
             source,
@@ -353,7 +362,7 @@ export async function loadLocalDirectoryPluginEntries(
             : createHintPlaceholderManifest(sidecar.inspection);
         if (options.disabledIds?.has(sidecar.inspection.id)) {
           loaded.push({
-            definition: createLazyLocalPlugin(placeholderManifest, target, {
+            ...createLazyLocalPluginEntry(placeholderManifest, target, {
               hintOnly: !fullManifest,
             }),
             source: "local",
