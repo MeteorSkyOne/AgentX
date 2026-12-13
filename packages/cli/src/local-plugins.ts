@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { resolveSafeWebEntryPath } from "@agentx/kernel";
 import {
+  attachLazyPluginResolver,
   type BridgeProcessTracker,
   createOutOfProcessPlugin,
   type PluginDefinition,
@@ -400,22 +401,12 @@ export async function loadLocalDirectoryPlugins(
   options: LocalPluginsLoadOptions = {},
 ): Promise<PluginDefinition<unknown>[]> {
   const entries = await loadLocalDirectoryPluginEntries(pluginsDir, options);
-  return entries.map((e) => {
-    const resolveDef = e.resolveDefinition;
-    if (!resolveDef) return e.definition;
-    return {
-      manifest: e.definition.manifest,
-      async setup(ctx) {
-        if (ctx.signal.aborted) return;
-        const resolved = await resolveDef(ctx.signal);
-        if (ctx.signal.aborted) return;
-        if (!resolved) {
-          throw new Error(
-            `Lazy plugin "${e.definition.manifest.id}" resolver returned no definition`,
-          );
-        }
-        return resolved.setup(ctx);
-      },
-    };
-  });
+  return entries.map((e) =>
+    e.resolveDefinition
+      ? attachLazyPluginResolver(
+          { manifest: e.definition.manifest, setup: e.definition.setup },
+          e.resolveDefinition,
+        )
+      : e.definition,
+  );
 }

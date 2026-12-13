@@ -8,7 +8,13 @@ import { PluginDependencyError, PluginLifecycleError } from "./errors.ts";
 import type { EventBus } from "./events.ts";
 import { DeadlineTracker, type PluginScope, runBounded } from "./scope.ts";
 import type { ServiceRegistry } from "./services.ts";
-import type { Logger, PluginDefinition, PluginSnapshot, StopPluginOptions } from "./types.ts";
+import {
+  getLazyPluginResolver,
+  type Logger,
+  type PluginDefinition,
+  type PluginSnapshot,
+  type StopPluginOptions,
+} from "./types.ts";
 
 export interface CascadeTarget {
   readonly pluginId: string;
@@ -313,7 +319,7 @@ export function applyReloadReplacement<TConfig>(
     setup: replacement.setup as PluginDefinition<unknown>["setup"],
   };
   record.permissions = new Set(manifest.permissions);
-  record.resolveDefinition = undefined;
+  record.resolveDefinition = getLazyPluginResolver(replacement as PluginDefinition<unknown>);
   record.onDefinitionResolved?.(manifest);
 }
 

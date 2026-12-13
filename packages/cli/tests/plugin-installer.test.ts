@@ -3382,4 +3382,67 @@ export default class Plugin {
       rmSync(dir, { recursive: true, force: true });
     }
   }, 45_000);
+
+  test("R7 P2 #2: loadLocalDirectoryPlugins() promotes minimal-hint manifest before dependency checks, permissions, and setup()", async () => {
+    const { loadLocalDirectoryPlugins } = await import("../src/local-plugins.ts");
+    const dir = mkdtempSync(join(tmpdir(), "agentx-cli-r7-compat-"));
+    try {
+      for (const scenario of ["missing", "permission"] as const) {
+        const sub = join(dir, scenario);
+        const importedMark = join(sub, "imported");
+        const enteredMark = join(sub, "entered");
+        mkdirSync(sub, { recursive: true });
+
+        const realManifest = {
+          id: "probe",
+          name: "probe",
+          version: "1.0.0",
+          engineVersion: "^2.0.0",
+          mode: "in-process",
+          provides: [] as string[],
+          inject: { required: scenario === "missing" ? ["absent"] : [], optional: [] as string[] },
+          permissions: ["mcp:register"],
+          contributes: { mcpTools: ["demo"] },
+        };
+        const hint = { id: "probe", contributes: { mcpTools: ["demo"] } };
+        writeFileSync(join(sub, "work.plugin.json"), JSON.stringify(hint));
+        writeFileSync(
+          join(sub, "work.js"),
+          `import { writeFileSync as w } from "node:fs";
+w(${JSON.stringify(importedMark)}, "1");
+export default {
+  manifest: ${JSON.stringify(realManifest)},
+  setup(ctx) {
+    w(${JSON.stringify(enteredMark)}, JSON.stringify([ctx.manifest.version, ctx.manifest.inject.required, ctx.manifest.permissions]));
+    ${scenario === "permission" ? 'ctx.assertPermission("mcp:register");' : ""}
+  }
+};\n`,
+        );
+
+        const [plugin] = await loadLocalDirectoryPlugins(sub, { disabledIds: new Set(["probe"]) });
+        expect(plugin).toBeDefined();
+        expect(existsSync(importedMark)).toBe(false);
+
+        const k = createKernel({ dbPath: ":memory:" });
+        try {
+          if (!plugin) throw new Error("expected loaded plugin");
+          k.engine.register(plugin);
+          if (scenario === "missing") {
+            await expect(k.engine.startPlugin("probe")).rejects.toThrow(/absent/);
+            expect(k.engine.getSnapshot("probe").state).toBe("failed");
+            expect(existsSync(enteredMark)).toBe(false);
+          } else {
+            await k.engine.startPlugin("probe");
+            expect(k.engine.getSnapshot("probe").state).toBe("active");
+            expect(k.engine.getSnapshot("probe").version).toBe("1.0.0");
+            expect(readFileSync(enteredMark, "utf8")).toBe('["1.0.0",[],["mcp:register"]]');
+          }
+        } finally {
+          await k.shutdown();
+        }
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 20_000);
 });

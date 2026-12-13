@@ -134,13 +134,42 @@ export interface PluginDefinition<TConfig = Record<string, unknown>> {
   setup(ctx: PluginContext<TConfig>): void | Promise<void>;
 }
 
+export type LazyPluginResolver = (signal: AbortSignal) => Promise<PluginDefinition<unknown> | null>;
+
+/**
+ * Well-known global symbol used by compatibility loaders (e.g. `loadLocalDirectoryPlugins`)
+ * to attach a deferred `resolveDefinition` callback onto a `PluginDefinition` so
+ * `PluginEngine.register(plugin)` promotes the real manifest before dependency checks,
+ * permission enforcement, and `setup(ctx)` run.
+ */
+export const LAZY_PLUGIN_RESOLVER = Symbol.for("agentx.plugin.lazyResolver");
+
+export function attachLazyPluginResolver<TConfig>(
+  definition: PluginDefinition<TConfig>,
+  resolver: LazyPluginResolver,
+): PluginDefinition<TConfig> {
+  Object.defineProperty(definition, LAZY_PLUGIN_RESOLVER, {
+    value: resolver,
+    enumerable: false,
+    configurable: true,
+  });
+  return definition;
+}
+
+export function getLazyPluginResolver(
+  definition: PluginDefinition<unknown>,
+): LazyPluginResolver | undefined {
+  const candidate = (definition as unknown as Record<symbol, unknown>)[LAZY_PLUGIN_RESOLVER];
+  return typeof candidate === "function" ? (candidate as LazyPluginResolver) : undefined;
+}
+
 export interface RegisterPluginOptions {
   /**
    * Optional lazy resolver invoked when starting a plugin registered with a deferred or
    * placeholder manifest. Resolves the real PluginDefinition before dependency checks,
    * permission enforcement, and setup() execute.
    */
-  resolveDefinition?: (signal: AbortSignal) => Promise<PluginDefinition<unknown> | null>;
+  resolveDefinition?: LazyPluginResolver;
   /** Invoked synchronously once `resolveDefinition` promotes the plugin's real manifest. */
   onDefinitionResolved?: (manifest: PluginManifest) => void;
 }

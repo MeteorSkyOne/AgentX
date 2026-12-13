@@ -42,15 +42,16 @@ import { EventBus } from "./events.ts";
 import { HookPipeline } from "./hooks.ts";
 import { PluginScope } from "./scope.ts";
 import { ServiceRegistry } from "./services.ts";
-import type {
-  ConfigReader,
-  Disposer,
-  Logger,
-  PluginDefinition,
-  PluginSnapshot,
-  RegisterPluginOptions,
-  ServiceType,
-  StopPluginOptions,
+import {
+  type ConfigReader,
+  type Disposer,
+  getLazyPluginResolver,
+  type Logger,
+  type PluginDefinition,
+  type PluginSnapshot,
+  type RegisterPluginOptions,
+  type ServiceType,
+  type StopPluginOptions,
 } from "./types.ts";
 
 export interface PluginEngineOptions {
@@ -113,7 +114,8 @@ export class PluginEngine {
       queuedStops: [],
       queuedStopsHead: 0,
       stopRequestedDuringStart: false,
-      resolveDefinition: options?.resolveDefinition,
+      resolveDefinition:
+        options?.resolveDefinition ?? getLazyPluginResolver(plugin as PluginDefinition<unknown>),
       onDefinitionResolved: options?.onDefinitionResolved,
     });
   }

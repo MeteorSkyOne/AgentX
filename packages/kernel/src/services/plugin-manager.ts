@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { relative } from "node:path";
 import {
+  getLazyPluginResolver,
   type PluginDefinition,
   type PluginEngine,
   PluginLifecycleError,
@@ -93,11 +94,13 @@ export class PluginManagerService {
       webEntryPath: resolvedWebEntry,
       isPlaceholderManifest: Boolean(meta.isPlaceholderManifest),
     };
+    const lazyResolver =
+      meta.resolveDefinition ?? getLazyPluginResolver(plugin as PluginDefinition<unknown>);
     this.engine.register(
       plugin,
-      meta.resolveDefinition
+      lazyResolver
         ? {
-            resolveDefinition: meta.resolveDefinition,
+            resolveDefinition: lazyResolver,
             onDefinitionResolved: (resolvedManifest: PluginManifest) => {
               stored.manifest = resolvedManifest;
               stored.isPlaceholderManifest = false;
