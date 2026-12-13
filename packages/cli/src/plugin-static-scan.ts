@@ -39,6 +39,71 @@ function recordSafeBindingUse(ident: ts.Identifier, state: ScanState): void {
   state.safeBindingRefNodes.add(ident);
 }
 
+function isPureStaticInitializer(expr: ts.Expression): boolean {
+  const e = unwrapExpr(expr);
+  if (
+    ts.isStringLiteral(e) ||
+    ts.isNoSubstitutionTemplateLiteral(e) ||
+    ts.isNumericLiteral(e) ||
+    e.kind === ts.SyntaxKind.TrueKeyword ||
+    e.kind === ts.SyntaxKind.FalseKeyword ||
+    e.kind === ts.SyntaxKind.NullKeyword ||
+    (ts.isIdentifier(e) && e.text === "undefined") ||
+    ts.isFunctionExpression(e) ||
+    ts.isArrowFunction(e)
+  ) {
+    return true;
+  }
+  if (
+    ts.isPrefixUnaryExpression(e) &&
+    (e.operator === ts.SyntaxKind.PlusToken ||
+      e.operator === ts.SyntaxKind.MinusToken ||
+      e.operator === ts.SyntaxKind.ExclamationToken ||
+      e.operator === ts.SyntaxKind.TildeToken)
+  ) {
+    return isPureStaticInitializer(e.operand);
+  }
+  if (ts.isArrayLiteralExpression(e)) {
+    return e.elements.every(
+      (el) =>
+        !ts.isSpreadElement(el) && (ts.isOmittedExpression(el) || isPureStaticInitializer(el)),
+    );
+  }
+  if (ts.isObjectLiteralExpression(e)) {
+    return e.properties.every((prop) => {
+      if (ts.isSpreadAssignment(prop)) return false;
+      if (prop.name && ts.isComputedPropertyName(prop.name)) return false;
+      if (getPropertyNameText(prop.name) === "__proto__") return false;
+      if (ts.isMethodDeclaration(prop)) return true;
+      if (ts.isPropertyAssignment(prop)) return isPureStaticInitializer(prop.initializer);
+      return false;
+    });
+  }
+  return false;
+}
+
+function mergeDualCandidates(
+  manifestResult: StaticModuleIdResult | null,
+  defaultResult: StaticModuleIdResult | null,
+  hasManifestMutation: boolean,
+): StaticModuleIdResult {
+  if (manifestResult && defaultResult) {
+    if (
+      manifestResult.kind === "id" &&
+      defaultResult.kind === "id" &&
+      manifestResult.id === defaultResult.id
+    ) {
+      return manifestResult;
+    }
+    return { kind: "dynamic" };
+  }
+  return (
+    manifestResult ??
+    defaultResult ??
+    (hasManifestMutation ? { kind: "dynamic" } : { kind: "not-plugin" })
+  );
+}
+
 function resolveStaticStringExpr(
   expr: ts.Expression,
   state: ScanState,
@@ -50,7 +115,6 @@ function resolveStaticStringExpr(
     if (visited.has(e.text) || state.mutatedNames.has(e.text)) return null;
     const binding = state.bindings.get(e.text);
     if (binding?.kind !== "var") return null;
-    recordSafeBindingUse(e, state);
     const nextVisited = new Set(visited);
     nextVisited.add(e.text);
     return resolveStaticStringExpr(binding.init, state, nextVisited);
@@ -136,11 +200,7 @@ function inspectPluginObject(
         : { kind: "dynamic" };
     }
   }
-  return (
-    manifestResult ??
-    defaultResult ??
-    (state.hasManifestMutation ? { kind: "dynamic" } : { kind: "not-plugin" })
-  );
+  return mergeDualCandidates(manifestResult, defaultResult, state.hasManifestMutation);
 }
 
 function inspectClassNode(
@@ -171,14 +231,12 @@ function inspectClassNode(
         defaultResult = member.initializer
           ? inspectExportExpr(member.initializer, state, new Set(visited))
           : { kind: "dynamic" };
+      } else if (member.initializer && !isPureStaticInitializer(member.initializer)) {
+        return { kind: "dynamic" };
       }
     }
   }
-  return (
-    manifestResult ??
-    defaultResult ??
-    (state.hasManifestMutation ? { kind: "dynamic" } : { kind: "not-plugin" })
-  );
+  return mergeDualCandidates(manifestResult, defaultResult, state.hasManifestMutation);
 }
 
 function inspectExportExpr(
@@ -273,12 +331,14 @@ export function extractStaticModuleManifestId(entryPath: string): StaticModuleId
       hasModifier(stmt, ts.SyntaxKind.ExportKeyword) &&
       hasModifier(stmt, ts.SyntaxKind.DefaultKeyword)
     ) {
+      if (stmt.name) recordSafeBindingUse(stmt.name, state);
       results.push(state.hasManifestMutation ? { kind: "dynamic" } : { kind: "not-plugin" });
     } else if (
       ts.isClassDeclaration(stmt) &&
       hasModifier(stmt, ts.SyntaxKind.ExportKeyword) &&
       hasModifier(stmt, ts.SyntaxKind.DefaultKeyword)
     ) {
+      if (stmt.name) recordSafeBindingUse(stmt.name, state);
       results.push(inspectClassNode(stmt, state, new Set()));
     } else if (ts.isExportDeclaration(stmt) && stmt.exportClause) {
       if (ts.isNamespaceExport(stmt.exportClause)) {

@@ -1,4 +1,14 @@
 import ts from "typescript";
+import {
+  getPropertyNameText,
+  hasModifier,
+  isPureReadOnlyReference,
+  isValueReferenceIdentifier,
+  unwrapExpr,
+  walkWithLexicalScopes,
+} from "./plugin-static-scope.ts";
+
+export { getPropertyNameText, hasModifier, unwrapExpr };
 
 export type TopLevelBinding =
   | { kind: "var"; init: ts.Expression }
@@ -16,38 +26,6 @@ export interface ScanState {
   safeCjsIdentNodes: Set<ts.Identifier>;
   usedBindings: Set<string>;
   safeBindingRefNodes: Set<ts.Identifier>;
-}
-
-export function unwrapExpr(expr: ts.Expression): ts.Expression {
-  let cur = expr;
-  while (
-    ts.isParenthesizedExpression(cur) ||
-    ts.isAsExpression(cur) ||
-    ts.isSatisfiesExpression(cur) ||
-    ts.isTypeAssertionExpression(cur) ||
-    ts.isNonNullExpression(cur)
-  ) {
-    cur = cur.expression;
-  }
-  return cur;
-}
-
-export function hasModifier(node: ts.Node, kind: ts.SyntaxKind): boolean {
-  if (!ts.canHaveModifiers(node)) return false;
-  return Boolean(ts.getModifiers(node)?.some((m) => m.kind === kind));
-}
-
-export function getPropertyNameText(name: ts.PropertyName | undefined): string | null {
-  if (!name) return null;
-  if (
-    ts.isIdentifier(name) ||
-    ts.isStringLiteral(name) ||
-    ts.isNoSubstitutionTemplateLiteral(name) ||
-    ts.isNumericLiteral(name)
-  ) {
-    return name.text;
-  }
-  return null;
 }
 
 function getMemberAccessPropName(
@@ -120,16 +98,11 @@ export function indexTopLevelBindings(sourceFile: ts.SourceFile): Map<string, To
         bindings.has(stmt.name.text) ? { kind: "ambiguous" } : { kind: "class", node: stmt },
       );
     } else if (ts.isImportDeclaration(stmt) && stmt.importClause) {
-      if (stmt.importClause.name) {
-        bindings.set(stmt.importClause.name.text, { kind: "ambiguous" });
-      }
+      if (stmt.importClause.name) bindings.set(stmt.importClause.name.text, { kind: "ambiguous" });
       const nb = stmt.importClause.namedBindings;
       if (nb) {
-        if (ts.isNamespaceImport(nb)) {
-          bindings.set(nb.name.text, { kind: "ambiguous" });
-        } else {
-          for (const spec of nb.elements) bindings.set(spec.name.text, { kind: "ambiguous" });
-        }
+        if (ts.isNamespaceImport(nb)) bindings.set(nb.name.text, { kind: "ambiguous" });
+        else for (const spec of nb.elements) bindings.set(spec.name.text, { kind: "ambiguous" });
       }
     }
   }
@@ -139,11 +112,12 @@ export function indexTopLevelBindings(sourceFile: ts.SourceFile): Map<string, To
 function markWriteTarget(
   target: ts.Expression,
   state: ScanState,
+  isShadowed: (name: string) => boolean,
   topLevelPlainAssignRight?: ts.Expression,
 ): void {
   const lhs = unwrapExpr(target);
   const modExpIdent = getModuleExportsRootIdent(lhs);
-  if (modExpIdent) {
+  if (modExpIdent && !isShadowed("module")) {
     if (topLevelPlainAssignRight) {
       state.safeCjsIdentNodes.add(modExpIdent);
       state.topLevelCjsExports.push(topLevelPlainAssignRight);
@@ -155,12 +129,17 @@ function markWriteTarget(
   if (ts.isPropertyAccessExpression(lhs) || ts.isElementAccessExpression(lhs)) {
     const base = unwrapExpr(lhs.expression);
     const prop = getMemberAccessPropName(lhs);
-    if (ts.isIdentifier(base) && base.text === "module" && (prop === null || prop === "exports")) {
+    if (
+      ts.isIdentifier(base) &&
+      base.text === "module" &&
+      !isShadowed("module") &&
+      (prop === null || prop === "exports")
+    ) {
       state.hasDynamicExport = true;
       return;
     }
     const exportsRoot = getExportsObjRootIdent(base);
-    if (exportsRoot) {
+    if (exportsRoot && !isShadowed(exportsRoot.text)) {
       if (prop === "__esModule" && topLevelPlainAssignRight) {
         state.safeCjsIdentNodes.add(exportsRoot);
         return;
@@ -182,22 +161,26 @@ function markWriteTarget(
     return;
   }
   if (ts.isIdentifier(lhs)) {
-    state.mutatedNames.add(lhs.text);
-    if (lhs.text === "exports" || lhs.text === "module") state.hasDynamicExport = true;
+    if (!isShadowed(lhs.text)) {
+      state.mutatedNames.add(lhs.text);
+      if (lhs.text === "exports" || lhs.text === "module") state.hasDynamicExport = true;
+    }
     return;
   }
   if (ts.isObjectLiteralExpression(lhs)) {
     for (const prop of lhs.properties) {
-      if (ts.isShorthandPropertyAssignment(prop)) state.mutatedNames.add(prop.name.text);
-      else if (ts.isPropertyAssignment(prop)) markWriteTarget(prop.initializer, state);
-      else if (ts.isSpreadAssignment(prop)) markWriteTarget(prop.expression, state);
+      if (ts.isShorthandPropertyAssignment(prop) && !isShadowed(prop.name.text)) {
+        state.mutatedNames.add(prop.name.text);
+      } else if (ts.isPropertyAssignment(prop))
+        markWriteTarget(prop.initializer, state, isShadowed);
+      else if (ts.isSpreadAssignment(prop)) markWriteTarget(prop.expression, state, isShadowed);
     }
     return;
   }
   if (ts.isArrayLiteralExpression(lhs)) {
     for (const el of lhs.elements) {
-      if (ts.isSpreadElement(el)) markWriteTarget(el.expression, state);
-      else if (!ts.isOmittedExpression(el)) markWriteTarget(el, state);
+      if (ts.isSpreadElement(el)) markWriteTarget(el.expression, state, isShadowed);
+      else if (!ts.isOmittedExpression(el)) markWriteTarget(el, state, isShadowed);
     }
   }
 }
@@ -229,61 +212,20 @@ function getReflectOrObjectMutatorName(callee: ts.Expression): string | null {
   return null;
 }
 
-function getTsEsModuleDefinePropertyRoot(call: ts.CallExpression): ts.Identifier | null {
+function getTsEsModuleDefinePropertyRoot(
+  call: ts.CallExpression,
+  isShadowed: (name: string) => boolean,
+): ts.Identifier | null {
   const target = call.arguments[0];
   const propArg = call.arguments[1];
   if (!target || !propArg) return null;
   const exportsRoot = getExportsObjRootIdent(target);
-  if (!exportsRoot) return null;
+  if (!exportsRoot || isShadowed(exportsRoot.text)) return null;
   const key = unwrapExpr(propArg);
   return (ts.isStringLiteral(key) || ts.isNoSubstitutionTemplateLiteral(key)) &&
     key.text === "__esModule"
     ? exportsRoot
     : null;
-}
-
-function isValueReferenceIdentifier(ident: ts.Identifier): boolean {
-  const parent = ident.parent;
-  if (!parent) return false;
-  if (
-    (ts.isVariableDeclaration(parent) ||
-      ts.isFunctionDeclaration(parent) ||
-      ts.isFunctionExpression(parent) ||
-      ts.isClassDeclaration(parent) ||
-      ts.isClassExpression(parent) ||
-      ts.isParameter(parent) ||
-      ts.isImportClause(parent) ||
-      ts.isNamespaceImport(parent) ||
-      ts.isNamespaceExport(parent) ||
-      ts.isPropertyAccessExpression(parent) ||
-      ts.isPropertyAssignment(parent) ||
-      ts.isMethodDeclaration(parent) ||
-      ts.isPropertyDeclaration(parent) ||
-      ts.isGetAccessorDeclaration(parent) ||
-      ts.isSetAccessorDeclaration(parent) ||
-      ts.isPropertySignature(parent) ||
-      ts.isMethodSignature(parent) ||
-      ts.isInterfaceDeclaration(parent) ||
-      ts.isTypeAliasDeclaration(parent) ||
-      ts.isTypeParameterDeclaration(parent)) &&
-    parent.name === ident
-  ) {
-    return false;
-  }
-  if (ts.isBindingElement(parent) && (parent.name === ident || parent.propertyName === ident)) {
-    return false;
-  }
-  if (ts.isImportSpecifier(parent)) return false;
-  if (ts.isLabeledStatement(parent) && parent.label === ident) return false;
-  if (ts.isBreakOrContinueStatement(parent) && parent.label === ident) return false;
-  if (ts.isTypeReferenceNode(parent) || ts.isQualifiedName(parent)) return false;
-  if (ts.isExportSpecifier(parent)) {
-    const decl = parent.parent.parent;
-    if (decl.moduleSpecifier) return false;
-    const localNode = parent.propertyName ?? parent.name;
-    return localNode === ident;
-  }
-  return true;
 }
 
 export function scanMutationsAndCjsExports(sourceFile: ts.SourceFile, state: ScanState): void {
@@ -292,34 +234,37 @@ export function scanMutationsAndCjsExports(sourceFile: ts.SourceFile, state: Sca
     if (ts.isExpressionStatement(stmt)) topLevelExprStmts.add(unwrapExpr(stmt.expression));
   }
 
-  const visit = (node: ts.Node): void => {
+  walkWithLexicalScopes(sourceFile, (node, isShadowed) => {
     if (ts.isBinaryExpression(node) && isAssignmentOperator(node.operatorToken.kind)) {
       const isTopLevelPlain =
         topLevelExprStmts.has(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken;
-      markWriteTarget(node.left, state, isTopLevelPlain ? node.right : undefined);
+      markWriteTarget(node.left, state, isShadowed, isTopLevelPlain ? node.right : undefined);
     } else if (
       (ts.isForOfStatement(node) || ts.isForInStatement(node)) &&
       !ts.isVariableDeclarationList(node.initializer)
     ) {
-      markWriteTarget(node.initializer, state);
+      markWriteTarget(node.initializer, state, isShadowed);
     } else if (
       (ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node)) &&
       (node.operator === ts.SyntaxKind.PlusPlusToken ||
         node.operator === ts.SyntaxKind.MinusMinusToken)
     ) {
-      markWriteTarget(node.operand, state);
+      markWriteTarget(node.operand, state, isShadowed);
     } else if (ts.isDeleteExpression(node)) {
-      markWriteTarget(node.expression, state);
+      markWriteTarget(node.expression, state, isShadowed);
     } else if (ts.isCallExpression(node)) {
       const mutator = getReflectOrObjectMutatorName(node.expression);
       if (mutator) {
         const esModRoot =
-          mutator === "Object.defineProperty" ? getTsEsModuleDefinePropertyRoot(node) : null;
+          mutator === "Object.defineProperty"
+            ? getTsEsModuleDefinePropertyRoot(node, isShadowed)
+            : null;
         if (esModRoot) {
           state.safeCjsIdentNodes.add(esModRoot);
         } else {
           const target = node.arguments[0];
-          if (target && getExportsObjRootIdent(target)) {
+          const expRoot = target ? getExportsObjRootIdent(target) : null;
+          if (expRoot && !isShadowed(expRoot.text)) {
             state.hasDynamicExport = true;
           } else if (
             !(
@@ -334,51 +279,42 @@ export function scanMutationsAndCjsExports(sourceFile: ts.SourceFile, state: Sca
         }
       }
     }
-    ts.forEachChild(node, visit);
-  };
+    return false;
+  });
 
-  ts.forEachChild(sourceFile, visit);
-
-  // Any value-position reference to `module` or `exports` outside whitelisted top-level
-  // CJS export positions (e.g. `publish(module)`, `Object.assign(module, ...)`, `const m = module`)
-  // fails closed as a dynamic export.
-  const checkCjsRefs = (node: ts.Node): void => {
-    if (state.hasDynamicExport) return;
+  walkWithLexicalScopes(sourceFile, (node, isShadowed) => {
+    if (state.hasDynamicExport) return true;
     if (
       ts.isIdentifier(node) &&
       (node.text === "module" || node.text === "exports") &&
+      !isShadowed(node.text) &&
       isValueReferenceIdentifier(node) &&
       !state.safeCjsIdentNodes.has(node)
     ) {
       state.hasDynamicExport = true;
-      return;
+      return true;
     }
-    ts.forEachChild(node, checkCjsRefs);
-  };
-  ts.forEachChild(sourceFile, checkCjsRefs);
+    return false;
+  });
 }
 
-/**
- * Returns true if any top-level binding traversed while statically resolving the export
- * appears in ANY other value-position reference anywhere in the file (e.g. passed to an
- * external/aliased mutator like `rename(plugin.manifest)` or `merge(plugin.manifest, ...)`).
- */
 export function hasEscapedUsedBinding(sourceFile: ts.SourceFile, state: ScanState): boolean {
   if (state.usedBindings.size === 0) return false;
   let escaped = false;
-  const visit = (node: ts.Node): void => {
-    if (escaped) return;
+  walkWithLexicalScopes(sourceFile, (node, isShadowed) => {
+    if (escaped) return true;
     if (
       ts.isIdentifier(node) &&
       state.usedBindings.has(node.text) &&
+      !isShadowed(node.text) &&
       isValueReferenceIdentifier(node) &&
-      !state.safeBindingRefNodes.has(node)
+      !state.safeBindingRefNodes.has(node) &&
+      !isPureReadOnlyReference(node)
     ) {
       escaped = true;
-      return;
+      return true;
     }
-    ts.forEachChild(node, visit);
-  };
-  ts.forEachChild(sourceFile, visit);
+    return false;
+  });
   return escaped;
 }
