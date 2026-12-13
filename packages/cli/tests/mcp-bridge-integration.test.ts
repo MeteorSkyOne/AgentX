@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { afterAll, describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -42,27 +42,84 @@ function isPidAlive(pid: number): boolean {
   }
 }
 
+async function buildIsolatedCliBundle(outDir: string): Promise<string> {
+  const entry = join(import.meta.dir, "..", "src", "index.ts");
+  const outFile = join(outDir, "index.js");
+  const maxAttempts = 2;
+  const perAttemptTimeoutMs = 2_500;
+  const diagnostics: string[] = [];
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    const t0 = Date.now();
+    const proc = Bun.spawn(
+      [process.execPath, "build", entry, "--target=bun", "--outfile", outFile],
+      { stdin: "ignore", stdout: "pipe", stderr: "pipe" },
+    );
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let timedOut = false;
+    try {
+      const code = await Promise.race([
+        proc.exited,
+        new Promise<number>((resolve) => {
+          timer = setTimeout(() => {
+            timedOut = true;
+            try {
+              proc.kill("SIGKILL");
+            } catch {
+              // already exited
+            }
+            resolve(-1);
+          }, perAttemptTimeoutMs);
+        }),
+      ]);
+      if (timer !== undefined) clearTimeout(timer);
+      if (timedOut) {
+        await proc.exited.catch(() => undefined);
+      }
+      const [outText, errText] = await Promise.all([
+        new Response(proc.stdout).text().catch(() => ""),
+        new Response(proc.stderr).text().catch(() => ""),
+      ]);
+      const elapsedMs = Date.now() - t0;
+      if (!timedOut && code === 0 && existsSync(outFile)) {
+        return outFile;
+      }
+      diagnostics.push(
+        `attempt ${attempt} (${elapsedMs}ms, timedOut=${timedOut}, exit=${code}): stdout=${outText.trim()} stderr=${errText.trim()}`,
+      );
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
+  }
+
+  throw new Error(`Isolated CLI test bundle build failed:\n${diagnostics.join("\n")}`);
+}
+
 describe("@agentx/plugin-mcp-bridge full Kernel + SQLite + HTTP + CLI stdio + hot-reload integration (M3 Batch 6)", () => {
   let bundledCliDir = "";
-  let bundledCliEntry = "";
+  let bundledCliPromise: Promise<string> | null = null;
 
-  beforeAll(async () => {
-    bundledCliDir = mkdtempSync(join(tmpdir(), "agentx-cli-bundle-"));
-    const buildRes = await Bun.build({
-      entrypoints: [join(import.meta.dir, "..", "src", "index.ts")],
-      outdir: bundledCliDir,
-      target: "bun",
-    });
-    if (!buildRes.success) {
-      throw new Error(`Failed to bundle CLI entrypoint: ${JSON.stringify(buildRes.logs)}`);
+  const getBundledCliEntry = (): Promise<string> => {
+    if (!bundledCliPromise) {
+      bundledCliDir = mkdtempSync(join(tmpdir(), "agentx-cli-bundle-"));
+      bundledCliPromise = buildIsolatedCliBundle(bundledCliDir).catch((err) => {
+        if (bundledCliDir && existsSync(bundledCliDir)) {
+          rmSync(bundledCliDir, { recursive: true, force: true });
+        }
+        bundledCliDir = "";
+        bundledCliPromise = null;
+        throw err;
+      });
     }
-    bundledCliEntry = join(bundledCliDir, "index.js");
-  });
+    return bundledCliPromise;
+  };
 
   afterAll(() => {
     if (bundledCliDir && existsSync(bundledCliDir)) {
       rmSync(bundledCliDir, { recursive: true, force: true });
     }
+    bundledCliDir = "";
+    bundledCliPromise = null;
   });
 
   test("persists policies across hot-reload & kernel restart, cleans up downstream child on reload, isolates orgs, mounts UI slot, and serves `agentx mcp` over stdio", async () => {
@@ -1151,6 +1208,7 @@ export default {
       expect(outChunks.join("")).not.toContain("UNRELATED_STDOUT_POLLUTION");
 
       // Also verify real subprocess stdout purity line-by-line (both global console.* AND named `node:console` imports never leak to stdout)
+      const bundledCliEntry = await getBundledCliEntry();
       const subProc = Bun.spawn(
         [process.execPath, bundledCliEntry, "mcp", "--db", dbPath, "--data-dir", dataDir],
         {
@@ -1520,6 +1578,7 @@ while (true) {
       if (existsSync(childPidFile)) rmSync(childPidFile);
       if (existsSync(gcPidFile)) rmSync(gcPidFile);
 
+      const bundledCliEntry = await getBundledCliEntry();
       const cliProc = Bun.spawn(
         [
           process.execPath,
@@ -1684,6 +1743,7 @@ if (isCliChild) {
       });
       expect(createRes.status).toBe(201);
 
+      const bundledCliEntry = await getBundledCliEntry();
       for (const mode of ["eof-sigterm", "eof-sigint", "eof-double-sigterm"] as const) {
         for (const f of [childPidFile, gcPidFile, closingFile]) {
           if (existsSync(f)) rmSync(f);
@@ -2015,6 +2075,7 @@ print(json.dumps(results))
 `,
       );
 
+      const bundledCliEntry = await getBundledCliEntry();
       const cliCmd = [
         process.execPath,
         bundledCliEntry,
