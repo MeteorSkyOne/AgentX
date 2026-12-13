@@ -59,8 +59,9 @@ function truncateUtf8Exact(text: string, maxRawBytes: number, maxJsonBytes?: num
   let hi = text.length;
   let best = TRUNCATED_SUFFIX;
   while (lo <= hi) {
-    let mid = Math.floor((lo + hi) / 2);
-    // Avoid splitting UTF-16 surrogate pairs.
+    const pivot = Math.floor((lo + hi) / 2);
+    let mid = pivot;
+    // Avoid splitting UTF-16 surrogate pairs without stalling the binary search interval.
     if (mid > 0 && mid < text.length) {
       const code = text.charCodeAt(mid - 1);
       if (code >= 0xd800 && code <= 0xdbff) mid--;
@@ -68,9 +69,9 @@ function truncateUtf8Exact(text: string, maxRawBytes: number, maxJsonBytes?: num
     const candidate = `${text.slice(0, mid)}${TRUNCATED_SUFFIX}`;
     if (fits(candidate)) {
       best = candidate;
-      lo = mid + 1;
+      lo = pivot + 1;
     } else {
-      hi = mid - 1;
+      hi = Math.min(pivot - 1, mid - 1);
     }
   }
   return best;

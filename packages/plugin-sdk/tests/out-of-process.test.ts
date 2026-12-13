@@ -1480,6 +1480,46 @@ for line in sys.stdin:
         }
       }
     }
+
+    // R4 P1 #1: emoji / surrogate-pair / mixed Unicode truncation must terminate promptly in an isolated subprocess
+    const emojiDriver = `
+import { dispatchHostRpcCall, handleHostLogNotification } from ${JSON.stringify(resolve(import.meta.dir, "../src/bridge/host-api.ts"))};
+const cases = [
+  { name: "emoji", values: Array(10).fill("😀".repeat(800)) },
+  { name: "mixed", values: Array(10).fill("中😀\\n\\"a".repeat(500)) },
+];
+for (const c of cases) {
+  for (const path of ["notify", "rpc"]) {
+    let logged;
+    const ctx = { logger: { debug() {}, info(_m, meta) { logged = meta; }, warn() {}, error() {} } };
+    const args = { level: "info", message: path + " " + c.name, meta: { values: c.values } };
+    if (path === "notify") handleHostLogNotification(ctx, args, []);
+    else await dispatchHostRpcCall(ctx, "host/log", args, []);
+    const totalBytes = Buffer.byteLength(JSON.stringify(logged), "utf8");
+    const firstStrBytes = typeof logged.values[0] === "string" ? Buffer.byteLength(logged.values[0], "utf8") : 0;
+    if (totalBytes > 16384 || firstStrBytes > 2048) {
+      throw new Error("Budget exceeded: " + totalBytes + " / " + firstStrBytes);
+    }
+  }
+}
+console.log("EMOJI_OK");
+`;
+    const emojiProc = Bun.spawn([process.execPath, "-e", emojiDriver], {
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const emojiTimedOut = await Promise.race([
+      emojiProc.exited.then(() => false),
+      Bun.sleep(3_000).then(() => {
+        try {
+          emojiProc.kill("SIGKILL");
+        } catch {}
+        return true;
+      }),
+    ]);
+    expect(emojiTimedOut).toBe(false);
+    expect(await emojiProc.exited).toBe(0);
+    expect((await new Response(emojiProc.stdout).text()).trim()).toBe("EMOJI_OK");
   });
 
   test("R3 P1 #1, #2 & #3: flushes deferred cancels on queue release & shutdown, faults on broken stdin pipe, and resolves duplex >32 host calls without deadlock", async () => {
