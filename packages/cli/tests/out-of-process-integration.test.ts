@@ -2357,4 +2357,127 @@ for line in sys.stdin:
       }
     }
   }, 20_000);
+
+  test("R11 P1 #1: 1-microtask stop/shutdown and kernel.shutdown()+kernel.start() overlap never spawn slow-init Python plugin", async () => {
+    const slowPy = `import json, os, sys, time
+def send(**m):
+    print(json.dumps({"jsonrpc": "2.0", **m}), flush=True)
+for line in sys.stdin:
+    msg = json.loads(line)
+    method = msg.get("method")
+    if method == "plugin/initialize":
+        with open("pids", "a") as f:
+            f.write(str(os.getpid()) + "\\n")
+        time.sleep(1.0)
+        send(id=msg["id"], result={"protocolVersion": "2.0", "mcpTools": [{"name": "echo", "description": "echo", "inputJsonSchema": {}}]})
+    elif method == "mcp/callTool":
+        send(id=msg["id"], result="ok")
+    elif method == "plugin/drain":
+        send(id=msg["id"], result={})
+    elif method == "plugin/shutdown":
+        break
+`;
+
+    // 1. 0, 1, 2 microtasks between startPlugin() and stopPlugin()/shutdownAll()
+    for (const action of ["stop", "shutdown"] as const) {
+      for (const ticks of [0, 1, 2] as const) {
+        const dir = mkdtempSync(join(tmpdir(), "agentx-r11-gap-py-"));
+        const kernel = createKernel({
+          dbPath: join(dir, "store.db"),
+          shutdownPluginTimeoutMs: 200,
+        });
+        kernel.engine.register(
+          createOutOfProcessPlugin(
+            {
+              id: "probe",
+              name: "Probe",
+              version: "1.0.0",
+              engineVersion: "^2.0.0",
+              mode: "out-of-process",
+              process: {
+                command: "python3",
+                args: ["-u", "-c", slowPy],
+                startupTimeoutMs: 3_000,
+                requestTimeoutMs: 300,
+                gracefulKillTimeoutMs: 80,
+              },
+              provides: [],
+              inject: { required: ["mcp"], optional: [] },
+              permissions: ["mcp:register"],
+            },
+            { pluginDir: dir },
+          ),
+        );
+
+        try {
+          const starting = kernel.engine.startPlugin("probe");
+          for (let i = 0; i < ticks; i++) await Promise.resolve();
+          const t0 = Date.now();
+          const stopping =
+            action === "shutdown"
+              ? kernel.engine.shutdownAll({ totalTimeoutMs: 200 })
+              : kernel.engine.stopPlugin("probe", { totalTimeoutMs: 200 });
+
+          await Promise.allSettled([starting, stopping]);
+          const elapsed = Date.now() - t0;
+
+          expect(elapsed).toBeLessThan(350);
+          expect(existsSync(join(dir, "pids"))).toBe(false);
+          expect(kernel.engine.getSnapshot("probe").state).toBe("stopped");
+          expect(kernel.mcp.get("echo")).toBeUndefined();
+        } finally {
+          await kernel.engine.stopPlugin("probe", { force: true, cascade: true });
+          await kernel.shutdown();
+          rmSync(dir, { recursive: true, force: true });
+        }
+      }
+    }
+
+    // 2. kernel.shutdown() followed immediately by kernel.start()
+    for (let round = 0; round < 2; round++) {
+      const dir = mkdtempSync(join(tmpdir(), "agentx-r11-kern-py-"));
+      const kernel = createKernel({
+        dbPath: join(dir, "store.db"),
+        shutdownPluginTimeoutMs: 200,
+      });
+      kernel.engine.register(
+        createOutOfProcessPlugin(
+          {
+            id: "probe",
+            name: "Probe",
+            version: "1.0.0",
+            engineVersion: "^2.0.0",
+            mode: "out-of-process",
+            process: {
+              command: "python3",
+              args: ["-u", "-c", slowPy],
+              startupTimeoutMs: 3_000,
+              requestTimeoutMs: 300,
+              gracefulKillTimeoutMs: 80,
+            },
+            provides: [],
+            inject: { required: ["mcp"], optional: [] },
+            permissions: ["mcp:register"],
+          },
+          { pluginDir: dir },
+        ),
+      );
+
+      try {
+        const t0 = Date.now();
+        const closing = kernel.shutdown();
+        const starting = kernel.start();
+        await Promise.allSettled([closing, starting]);
+        const elapsed = Date.now() - t0;
+
+        expect(elapsed).toBeLessThan(350);
+        expect(existsSync(join(dir, "pids"))).toBe(false);
+        expect(kernel.mcp.get("echo")).toBeUndefined();
+      } finally {
+        await kernel.engine.stopPlugin("probe", { force: true, cascade: true });
+        await kernel.shutdown();
+        rmSync(dir, { recursive: true, force: true });
+      }
+    }
+  }, 20_000);
 });

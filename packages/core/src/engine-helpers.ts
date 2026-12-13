@@ -60,6 +60,8 @@ export interface RegisteredPlugin {
   opSeq: number;
   /** Non-guarded stops currently queued in opQueue, ordered by opSeq. */
   queuedStops: Array<{ opSeq: number; entry: ActiveStopEntry }>;
+  /** Head cursor for O(1) amortized FIFO consumption of queuedStops. */
+  queuedStopsHead: number;
   /** Set when stopPlugin() is requested while setup() is still running. */
   stopRequestedDuringStart: boolean;
 }
@@ -334,16 +336,30 @@ export function registerQueuedStop(record: RegisteredPlugin, entry: ActiveStopEn
 }
 
 export function pruneQueuedStops(record: RegisteredPlugin): void {
-  if (record.queuedStops.length === 0) return;
-  record.queuedStops = record.queuedStops.filter((item) => item.entry.phase === "queued");
+  const queue = record.queuedStops;
+  let head = record.queuedStopsHead;
+  while (head < queue.length && queue[head]?.entry.phase !== "queued") {
+    head++;
+  }
+  if (head === queue.length) {
+    queue.length = 0;
+    record.queuedStopsHead = 0;
+  } else if (head >= 64 && head * 2 >= queue.length) {
+    record.queuedStops = queue.slice(head);
+    record.queuedStopsHead = 0;
+  } else {
+    record.queuedStopsHead = head;
+  }
 }
 
 export function findCancelingQueuedStop(
   record: RegisteredPlugin,
   startOpSeq: number,
 ): ActiveStopEntry | undefined {
-  for (const item of record.queuedStops) {
-    if (item.opSeq > startOpSeq && item.entry.phase === "queued") {
+  pruneQueuedStops(record);
+  for (let i = record.queuedStopsHead; i < record.queuedStops.length; i++) {
+    const item = record.queuedStops[i];
+    if (item && item.opSeq > startOpSeq && item.entry.phase === "queued") {
       return item.entry;
     }
   }
@@ -373,7 +389,7 @@ export function resolveStopEntryDeadline(entry: ActiveStopEntry): number | undef
   return resolveMinDeadline(resolveDeadlineAt(entry.options), entry.pendingDeadlineAt);
 }
 
-export async function trySkipQueuedStart(
+export function trySkipQueuedStart(
   record: RegisteredPlugin,
   opts: {
     skipForShutdown: boolean;
@@ -385,9 +401,9 @@ export async function trySkipQueuedStart(
       error?: string,
     ) => Promise<void>;
   },
-): Promise<boolean> {
+): Promise<void> | undefined {
   const cancelingStop = findCancelingQueuedStop(record, opts.opSeq);
-  if (!opts.skipForShutdown && !cancelingStop) return false;
+  if (!opts.skipForShutdown && !cancelingStop) return undefined;
   if (record.scope.getState() === "registered") {
     const skipDeadlineAt = resolveMinDeadline(
       opts.skipForShutdown ? opts.activeShutdownDeadlineAt : undefined,
@@ -395,9 +411,9 @@ export async function trySkipQueuedStart(
     );
     record.scope.tightenShutdownDeadline(skipDeadlineAt);
     if (cancelingStop) cancelingStop.unwindingScope = record.scope;
-    await opts.transitionState(record, "stopped");
+    return opts.transitionState(record, "stopped");
   }
-  return true;
+  return Promise.resolve();
 }
 
 export async function settleCanceledOrFailedSetup(

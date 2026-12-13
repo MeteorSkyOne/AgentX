@@ -2213,4 +2213,121 @@ describe("PluginEngine lifecycle & topology", () => {
       await engine.shutdownAll({ force: true });
     }
   });
+
+  test("R11 P1 #1 & P2 #3: eliminates start admission microtask gap, blocks canceled setup() side effects, and scales O(n) for alternating start/stop queues", async () => {
+    const { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } = await import(
+      "node:fs"
+    );
+    const { tmpdir } = await import("node:os");
+    const { join } = await import("node:path");
+
+    // 1. P1 #1A: 0, 1, and 2 microtasks between startPlugin() and stopPlugin()/shutdownAll()
+    //    must never deadlock a cooperative setup() waiting on ctx.signal.
+    for (const action of ["shutdown", "stop"] as const) {
+      for (const ticks of [0, 1, 2] as const) {
+        const engine = new PluginEngine({ logger: silentLogger });
+        const release = Promise.withResolvers<void>();
+        const signals: AbortSignal[] = [];
+
+        engine.register(
+          makePlugin({ id: "p" }, async (ctx) => {
+            signals.push(ctx.signal);
+            if (!ctx.signal.aborted) {
+              await Promise.race([
+                release.promise,
+                new Promise<void>((resolve) => {
+                  ctx.signal.addEventListener("abort", () => resolve(), { once: true });
+                }),
+              ]);
+            }
+          }),
+        );
+
+        const starting = engine.startPlugin("p");
+        for (let i = 0; i < ticks; i++) await Promise.resolve();
+        const stopping =
+          action === "shutdown"
+            ? engine.shutdownAll({ totalTimeoutMs: 100 })
+            : engine.stopPlugin("p", { totalTimeoutMs: 100 });
+
+        const outcome = await Promise.race([
+          stopping.then(() => "done"),
+          Bun.sleep(300).then(() => "timeout"),
+        ]);
+        release.resolve();
+        await Promise.allSettled([starting, stopping]);
+
+        expect(outcome).toBe("done");
+        expect(signals.every((s) => s.aborted)).toBe(true);
+        expect(engine.getSnapshot("p").state).toBe("stopped");
+      }
+    }
+
+    // 2. P1 #1B: stop/shutdown during starting state_changed notification must prevent setup()
+    //    from ever running or producing side effects.
+    for (const mode of ["control", "shutdown", "stop"] as const) {
+      const dir = mkdtempSync(join(tmpdir(), "agentx-r11-pre-"));
+      const sideEffectFile = join(dir, "entered.json");
+      const engine = new PluginEngine({ logger: silentLogger });
+      const enteredStarting = Promise.withResolvers<void>();
+      const releaseStarting = Promise.withResolvers<void>();
+
+      engine.register(
+        makePlugin({ id: "p" }, (ctx) => {
+          writeFileSync(sideEffectFile, JSON.stringify({ aborted: ctx.signal.aborted }));
+        }),
+      );
+      engine.events.subscribe("plugin.state_changed", "r11-pre", async (ev) => {
+        if ((ev as { state?: string }).state === "starting") {
+          enteredStarting.resolve();
+          await releaseStarting.promise;
+        }
+      });
+
+      try {
+        const starting = engine.startPlugin("p");
+        await enteredStarting.promise;
+        const stopping =
+          mode === "shutdown"
+            ? engine.shutdownAll({ totalTimeoutMs: 100 })
+            : mode === "stop"
+              ? engine.stopPlugin("p", { totalTimeoutMs: 100 })
+              : undefined;
+        releaseStarting.resolve();
+        await Promise.allSettled([starting, stopping].filter(Boolean));
+
+        if (mode === "control") {
+          expect(existsSync(sideEffectFile)).toBe(true);
+          expect(JSON.parse(readFileSync(sideEffectFile, "utf8"))).toEqual({ aborted: false });
+          expect(engine.getSnapshot("p").state).toBe("active");
+        } else {
+          expect(existsSync(sideEffectFile)).toBe(false);
+          expect(engine.getSnapshot("p").state).toBe("stopped");
+        }
+      } finally {
+        await engine.shutdownAll({ force: true });
+        rmSync(dir, { recursive: true, force: true });
+      }
+    }
+
+    // 3. P2 #3: alternating start/stop pairs scale linearly (O(n)) instead of O(n^2) filtering.
+    const measurePairs = async (pairs: number): Promise<number> => {
+      const engine = new PluginEngine({ logger: silentLogger });
+      engine.register(makePlugin({ id: "p" }, () => {}));
+      const t0 = performance.now();
+      const ops: Promise<void>[] = [];
+      for (let i = 0; i < pairs; i++) {
+        ops.push(engine.startPlugin("p"), engine.stopPlugin("p"));
+      }
+      await Promise.all(ops);
+      expect(engine.getSnapshot("p").state).toBe("stopped");
+      return performance.now() - t0;
+    };
+    await measurePairs(200); // warmup
+    const t2000 = await measurePairs(2_000);
+    const t8000 = await measurePairs(8_000);
+    // O(n^2) previously took ~1400-1600ms for 8000 pairs (~12x-16x over 2000); O(n) stays < 350ms.
+    expect(t8000).toBeLessThan(400);
+    expect(t8000).toBeLessThan(Math.max(t2000 * 8, 120));
+  });
 });

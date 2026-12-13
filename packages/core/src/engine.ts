@@ -101,6 +101,7 @@ export class PluginEngine {
       opQueue: Promise.resolve(),
       opSeq: 0,
       queuedStops: [],
+      queuedStopsHead: 0,
       stopRequestedDuringStart: false,
     });
   }
@@ -308,17 +309,14 @@ export class PluginEngine {
   ): Promise<void> {
     const pluginId = record.definition.manifest.id;
     if (record.scope.getState() === "active") return;
-    if (
-      await trySkipQueuedStart(record, {
-        skipForShutdown:
-          this.activeShutdowns > 0 || this.shutdownGeneration !== meta.submittedShutdownGen,
-        activeShutdownDeadlineAt: this.activeShutdownDeadlineAt,
-        opSeq: meta.opSeq,
-        transitionState: (rec, state, error) => this.transitionState(rec, state, error),
-      })
-    ) {
-      return;
-    }
+    const skipped = trySkipQueuedStart(record, {
+      skipForShutdown:
+        this.activeShutdowns > 0 || this.shutdownGeneration !== meta.submittedShutdownGen,
+      activeShutdownDeadlineAt: this.activeShutdownDeadlineAt,
+      opSeq: meta.opSeq,
+      transitionState: (rec, state, error) => this.transitionState(rec, state, error),
+    });
+    if (skipped) return skipped;
 
     const previousScope = record.scope;
     const scope = new PluginScope(pluginId, this.logger);
@@ -352,7 +350,9 @@ export class PluginEngine {
     });
 
     try {
-      await record.definition.setup(ctx);
+      if (!record.stopRequestedDuringStart && !scope.isClosed) {
+        await record.definition.setup(ctx);
+      }
       if (record.stopRequestedDuringStart || scope.isClosed) {
         await scope.quiesce();
         await scope.drain({ force: true });

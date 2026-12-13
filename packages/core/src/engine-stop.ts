@@ -60,6 +60,7 @@ export function getCoalescableTailStop(record: RegisteredPlugin): ActiveStopEntr
 }
 
 export function finishStopEntry(record: RegisteredPlugin, entry: ActiveStopEntry): void {
+  if (entry.phase === "done") return;
   entry.phase = "done";
   entry.acceptedScope = undefined;
   entry.unwindingScope = undefined;
