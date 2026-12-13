@@ -4884,4 +4884,144 @@ module.exports = {
       rmSync(dir, { recursive: true, force: true });
     }
   }, 30_000);
+
+  test("R10 P1 #2: disabled hint failing stubs preserve isPlaceholderManifest/configJsonSchema and deduplicate cross-dir conflict candidates", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "agentx-cli-r10-p1-2-"));
+    try {
+      const makeManifest = (id: string) => ({
+        id,
+        name: id,
+        version: "1.0.0",
+        engineVersion: "^2.0.0",
+        mode: "in-process",
+        provides: [] as string[],
+        inject: { required: [] as string[], optional: [] as string[] },
+        permissions: [] as string[],
+      });
+
+      const modes = [
+        "ok",
+        "missing",
+        "corrupt",
+        "full-missing",
+        "reverse",
+        "disabled-other",
+        "full-disabled-other",
+      ] as const;
+
+      for (const mode of modes) {
+        const sub = join(dir, mode);
+        const dataDir = join(sub, "data");
+        const dbPath = join(dataDir, "agentx.db");
+        const pluginsDir = join(dataDir, "plugins");
+        const log = join(sub, "entered.log");
+        mkdirSync(pluginsDir, { recursive: true });
+
+        const provider = { ...makeManifest("provider"), provides: ["svc"] };
+        const probe = {
+          ...makeManifest("probe"),
+          inject: { required: ["svc"], optional: [] as string[] },
+          contributes: { mcpTools: ["demo"] },
+          configJsonSchema: {
+            type: "object",
+            properties: { retries: { type: "integer", minimum: 0 } },
+          },
+        };
+        const hint = { id: "probe", contributes: { mcpTools: ["demo"] } };
+
+        writeFileSync(
+          join(pluginsDir, "provider.js"),
+          `export default { manifest: ${JSON.stringify(provider)}, setup(ctx) { ctx.provide("svc", 42); } };`,
+        );
+        writeFileSync(join(pluginsDir, "provider.plugin.json"), JSON.stringify(provider));
+
+        const probeDir = join(pluginsDir, "probe");
+        mkdirSync(probeDir, { recursive: true });
+        writeFileSync(
+          join(probeDir, "plugin.json"),
+          JSON.stringify(mode.startsWith("full") ? probe : hint),
+        );
+        writeFileSync(
+          join(probeDir, "index.js"),
+          `import { writeFileSync as w } from "node:fs"; export default { manifest: ${JSON.stringify(probe)}, setup(ctx) { w(${JSON.stringify(log)}, ctx.manifest.version); } };`,
+        );
+
+        if (mode.endsWith("disabled-other")) {
+          const other = makeManifest("other");
+          writeFileSync(
+            join(pluginsDir, "other.js"),
+            `export default { manifest: ${JSON.stringify(other)}, setup() {} };`,
+          );
+          writeFileSync(join(pluginsDir, "other.plugin.json"), JSON.stringify(other));
+        }
+
+        const k1 = await assembleAgentX({ dbPath, dataDir, pluginsDir });
+        try {
+          expect((await k1.start()).failed).toEqual([]);
+          expect(existsSync(log)).toBe(true);
+        } finally {
+          await k1.shutdown();
+        }
+
+        expect((await execCli(["plugin", "disable", "probe", "--data-dir", dataDir])).code).toBe(0);
+        rmSync(log, { force: true });
+
+        if (mode.endsWith("missing")) {
+          renameSync(join(probeDir, "index.js"), join(probeDir, "hold.js"));
+        } else if (mode === "corrupt") {
+          writeFileSync(join(probeDir, "package.json"), '{"name":');
+        } else if (mode === "reverse") {
+          writeFileSync(join(probeDir, "package.json"), JSON.stringify({ agentx: hint }));
+          writeFileSync(join(probeDir, "plugin.json"), '{"id":');
+        } else if (mode.endsWith("disabled-other")) {
+          expect((await execCli(["plugin", "disable", "other", "--data-dir", dataDir])).code).toBe(
+            0,
+          );
+          writeFileSync(
+            join(probeDir, "package.json"),
+            JSON.stringify({ agentx: { ...hint, id: "other" } }),
+          );
+        }
+
+        const k2 = await assembleAgentX({ dbPath, dataDir, pluginsDir });
+        try {
+          expect((await k2.start()).failed).toEqual([]);
+          expect(existsSync(log)).toBe(false);
+
+          const preDb = new Database(dbPath, { readonly: true });
+          const preRow = preDb
+            .query(
+              "SELECT version, enabled, json_extract(manifest_json, '$.configJsonSchema.properties.retries.minimum') as minRetries FROM plugins WHERE id = 'probe'",
+            )
+            .get() as { version: string; enabled: number; minRetries: number | null } | null;
+          preDb.close();
+          expect(preRow).toEqual({ version: "1.0.0", enabled: 0, minRetries: 0 });
+
+          expect(() =>
+            k2.pluginManager.setConfig("probe", "global", "", { retries: -1 }),
+          ).toThrow();
+
+          if (mode !== "ok") {
+            await expect(k2.pluginManager.enablePlugin("probe")).rejects.toThrow();
+            expect(existsSync(log)).toBe(false);
+          }
+        } finally {
+          await k2.shutdown();
+        }
+
+        const postDb = new Database(dbPath, { readonly: true });
+        const postRow = postDb
+          .query("SELECT version, enabled FROM plugins WHERE id = 'probe'")
+          .get() as { version: string; enabled: number } | null;
+        const cfgRows = postDb
+          .query("SELECT config_json FROM plugin_configs WHERE plugin_id = 'probe'")
+          .all();
+        postDb.close();
+        expect(postRow).toEqual({ version: "1.0.0", enabled: 0 });
+        expect(cfgRows).toEqual([]);
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 30_000);
 });
