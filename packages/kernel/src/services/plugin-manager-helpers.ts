@@ -39,6 +39,7 @@ export interface ManagedPluginInfo {
   configJsonSchema?: Record<string, unknown>;
   hasWebEntry: boolean;
   webEntryUrl?: string;
+  instanceId: string;
   activationEpoch: number;
   error?: string;
   startedAt?: number;

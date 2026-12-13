@@ -10,6 +10,7 @@ import { subscribeWebKernelEvent, subscribeWebSessionReset } from "../stores/web
 export interface ExternalWebPluginDescriptor {
   id: string;
   version: string;
+  instanceId?: string;
   activationEpoch?: number;
   state: PluginLifecycleState;
   enabled: boolean;
@@ -154,11 +155,13 @@ export class ExternalPluginWebLoader {
     const nextDesired = new Map<string, { signature: string; url: string }>();
     for (const p of plugins ?? []) {
       if (p.hasWebEntry && p.webEntryUrl && p.state === "active" && p.enabled) {
+        const instanceTag = p.instanceId ?? "";
         const epoch = p.activationEpoch ?? 0;
         const sep = p.webEntryUrl.includes("?") ? "&" : "?";
+        const epochParam = instanceTag ? `${instanceTag}-${epoch}` : String(epoch);
         nextDesired.set(p.id, {
-          signature: `${p.version}:${epoch}:${p.webEntryUrl}`,
-          url: `${p.webEntryUrl}${sep}epoch=${epoch}`,
+          signature: `${p.version}:${instanceTag}:${epoch}:${p.webEntryUrl}`,
+          url: `${p.webEntryUrl}${sep}epoch=${encodeURIComponent(epochParam)}`,
         });
       }
     }

@@ -402,4 +402,58 @@ describe("ExternalPluginWebLoader lifecycle, slot cleanup, and async race safety
     builtinDispose();
     expect(useSlotStore.getState().getSlot("nav.projectViews")).toEqual([]);
   });
+
+  test("R2 P2 #3: server restart with same version and activationEpoch=1 but new instanceId reloads fresh ESM bundle", async () => {
+    useSlotStore.getState().clear();
+    let codeVersion = 1;
+    let mounts = 0;
+
+    const loader = new ExternalPluginWebLoader({
+      fetcher: async () => new Response(`// code v${codeVersion}`, { status: 200 }),
+      importer: async (code) => ({
+        setupWeb: (host) => {
+          mounts++;
+          host.registerSlot("nav.projectViews", {
+            id: "restart-view",
+            pluginId: "ext-restart",
+            label: code.includes("v2") ? "Widget V2" : "Widget V1",
+            component: () => null,
+          });
+          return () => {};
+        },
+      }),
+    });
+
+    const beforeRestart: ExternalWebPluginDescriptor = {
+      id: "ext-restart",
+      version: "1.0.0",
+      instanceId: "boot-aaa111",
+      activationEpoch: 1,
+      state: "active",
+      enabled: true,
+      hasWebEntry: true,
+      webEntryUrl: "/api/plugins/ext-restart/web/entry.js",
+    };
+
+    await loader.sync([beforeRestart], "tok_restart");
+    expect(mounts).toBe(1);
+    expect(
+      useSlotStore
+        .getState()
+        .getSlot("nav.projectViews")
+        .map((s) => s.label),
+    ).toEqual(["Widget V1"]);
+
+    // Server restarted -> activationEpoch resets to 1, version still 1.0.0, but instanceId changed!
+    codeVersion = 2;
+    await loader.sync([{ ...beforeRestart, instanceId: "boot-bbb222" }], "tok_restart");
+    expect(mounts).toBe(2);
+    expect(
+      useSlotStore
+        .getState()
+        .getSlot("nav.projectViews")
+        .map((s) => s.label),
+    ).toEqual(["Widget V2"]);
+    loader.reset();
+  });
 });
