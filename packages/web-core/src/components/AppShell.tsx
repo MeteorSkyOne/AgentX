@@ -1,9 +1,15 @@
-import type { ConversationType } from "@agentx/protocol";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import type { ConversationType, Message } from "@agentx/protocol";
+import { type InfiniteData, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useMemo } from "react";
 import { createApiClient } from "../api/client.ts";
 import { useExternalWebPlugins } from "../plugins/externalLoader.ts";
 import { useAuthStore } from "../stores/authStore.ts";
+import {
+  hasMessageInPages,
+  type MessagePage,
+  removeMessageFromPages,
+  upsertMessageInPages,
+} from "../stores/messagePages.ts";
 import { useNavStore } from "../stores/navStore.ts";
 import { destroyClientSession } from "../stores/sessionLifecycle.ts";
 import { useSlotStore } from "../stores/slotStore.ts";
@@ -96,9 +102,9 @@ export function AppShell() {
         void queryClient
           .cancelQueries({ queryKey: ["plugins"] })
           .then(() => queryClient.invalidateQueries({ queryKey: ["plugins"] }));
-        // On reconnect, re-sync messages, pending questions, active runs, and queues
+        // On reconnect, re-sync active conversation messages, pending questions, active runs, and queues
         if (connectedOnce) {
-          void queryClient.invalidateQueries({ queryKey: ["messages"] });
+          void queryClient.invalidateQueries({ queryKey: ["messages"], refetchType: "active" });
           void queryClient.invalidateQueries({ queryKey: ["pending-input-requests"] });
           void queryClient.invalidateQueries({ queryKey: ["active-runs"] });
           void queryClient.invalidateQueries({ queryKey: ["queued-prompts"] });
@@ -113,12 +119,39 @@ export function AppShell() {
             conversationId: env.conversationId,
           });
           emitWebKernelEvent(env);
-          if (
-            env.type === "message.created" ||
-            env.type === "message.deleted" ||
-            env.type === "run.completed"
-          ) {
-            void queryClient.invalidateQueries({ queryKey: ["messages"] });
+          const currentUserId = useAuthStore.getState().user?.id ?? null;
+          const scopedMsgKey =
+            currentUserId && env.conversationType && env.conversationId
+              ? (["messages", currentUserId, env.conversationType, env.conversationId] as const)
+              : null;
+          if (env.type === "message.created" || env.type === "message.updated") {
+            const payload = env.payload as { message?: Message } | null;
+            if (scopedMsgKey && payload?.message?.id) {
+              const incoming = payload.message;
+              queryClient.setQueryData<InfiniteData<MessagePage>>(scopedMsgKey, (old) =>
+                upsertMessageInPages(old, incoming),
+              );
+            } else if (scopedMsgKey) {
+              void queryClient.invalidateQueries({ queryKey: scopedMsgKey });
+            }
+          }
+          if (env.type === "message.deleted") {
+            const payload = env.payload as { messageId?: string } | null;
+            if (scopedMsgKey && payload?.messageId) {
+              const deletedId = payload.messageId;
+              queryClient.setQueryData<InfiniteData<MessagePage>>(scopedMsgKey, (old) =>
+                removeMessageFromPages(old, deletedId),
+              );
+            } else if (scopedMsgKey) {
+              void queryClient.invalidateQueries({ queryKey: scopedMsgKey });
+            }
+          }
+          if (env.type === "run.completed" && scopedMsgKey) {
+            const payload = env.payload as { messageId?: string } | null;
+            const cached = queryClient.getQueryData<InfiniteData<MessagePage>>(scopedMsgKey);
+            if (payload?.messageId && cached && !hasMessageInPages(cached, payload.messageId)) {
+              void queryClient.invalidateQueries({ queryKey: scopedMsgKey });
+            }
           }
           if (
             env.type === "run.started" ||

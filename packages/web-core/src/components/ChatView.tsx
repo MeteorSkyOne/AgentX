@@ -1,8 +1,23 @@
-import type { Message } from "@agentx/protocol";
-import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useMemo, useState } from "react";
+import {
+  type InfiniteData,
+  useInfiniteQuery,
+  useMutation,
+  useQuery,
+  useQueryClient,
+} from "@tanstack/react-query";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createApiClient } from "../api/client.ts";
 import { useAuthStore } from "../stores/authStore.ts";
+import {
+  computePrependScrollTop,
+  flattenMessagePages,
+  isNearBottom,
+  MESSAGE_PAGE_SIZE,
+  type MessagePage,
+  shouldAutoLoadEarlier,
+  sliceFetchedMessagePage,
+  upsertMessageInPages,
+} from "../stores/messagePages.ts";
 import { useNavStore } from "../stores/navStore.ts";
 import {
   selectQuestionsForConversation,
@@ -11,21 +26,15 @@ import {
   useStreamStore,
 } from "../stores/streamStore.ts";
 import { BackgroundTasksPanel } from "./BackgroundTasksPanel.tsx";
-import { MessageBody } from "./MessageBody.tsx";
+import { MessageRow } from "./MessageRow.tsx";
 
-const PAGE_SIZE = 100;
+export { flattenMessagePages };
 
-export function flattenMessagePages(pages: Message[][] | undefined): Message[] {
-  if (!pages || pages.length === 0) return [];
-  const chronological = [...pages].reverse().flat();
-  const seen = new Set<string>();
-  const result: Message[] = [];
-  for (const msg of chronological) {
-    if (seen.has(msg.id)) continue;
-    seen.add(msg.id);
-    result.push(msg);
-  }
-  return result;
+interface PrependAnchor {
+  convKey: string;
+  scrollTop: number;
+  scrollHeight: number;
+  prevFirstId: string | undefined;
 }
 
 export function ChatView() {
@@ -49,21 +58,29 @@ export function ChatView() {
 
   const convType = threadId ? "thread" : "channel";
   const convId = threadId ?? channelId;
+  const convKey = convId ? `${userId ?? ""}:${convType}:${convId}` : "";
+
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+  const stickToBottomRef = useRef(true);
+  const initialBottomAppliedRef = useRef("");
+  const prependAnchorRef = useRef<PrependAnchor | null>(null);
 
   const messagesQuery = useInfiniteQuery({
     queryKey: ["messages", userId, convType, convId],
     enabled: Boolean(convId && token && userId),
     initialPageParam: undefined as string | undefined,
-    queryFn: ({ pageParam }) => {
-      if (!convId) return Promise.resolve([] as Message[]);
-      return api.messages(convType, convId, { limit: PAGE_SIZE, before: pageParam });
+    queryFn: async ({ pageParam }): Promise<MessagePage> => {
+      if (!convId) return { items: [], nextBefore: undefined };
+      const rows = await api.messages(convType, convId, {
+        limit: MESSAGE_PAGE_SIZE + 1,
+        before: pageParam,
+      });
+      return sliceFetchedMessagePage(rows, MESSAGE_PAGE_SIZE);
     },
-    getNextPageParam: (lastPage) => (lastPage.length >= PAGE_SIZE ? lastPage[0]?.id : undefined),
+    getNextPageParam: (lastPage) => lastPage.nextBefore,
   });
 
   // Recover active runs & pending InputRequests on mount, conversation switch, or WS reconnect.
-  // Track dataUpdatedAt + conversation sequence number so empty [] -> [] snapshots STILL clear
-  // runs/questions canceled while offline, while never clobbering newer live WS events.
   const activeRunsQuery = useQuery({
     queryKey: ["active-runs", userId, convType, convId],
     enabled: Boolean(convId && token && userId),
@@ -130,9 +147,13 @@ export function ChatView() {
       if (!convId) throw new Error("No active conversation");
       return api.sendMessage(convType, convId, text);
     },
-    onSuccess: () => {
+    onSuccess: (createdMsg) => {
       setDraft("");
-      void queryClient.invalidateQueries({ queryKey: ["messages", userId, convType, convId] });
+      stickToBottomRef.current = true;
+      queryClient.setQueryData<InfiniteData<MessagePage>>(
+        ["messages", userId, convType, convId],
+        (old) => upsertMessageInPages(old, createdMsg),
+      );
     },
   });
 
@@ -167,6 +188,107 @@ export function ChatView() {
     },
   });
 
+  const messages = useMemo(
+    () => flattenMessagePages(messagesQuery.data?.pages),
+    [messagesQuery.data?.pages],
+  );
+  const runs = useMemo(
+    () => (convId ? selectRunsForConversation(allRuns, convType, convId) : []),
+    [allRuns, convType, convId],
+  );
+  const pendingQuestions = useMemo(
+    () => (convId ? selectQuestionsForConversation(allPendingQuestions, convType, convId) : []),
+    [allPendingQuestions, convType, convId],
+  );
+  const queuedPrompts = useMemo(
+    () => (convId ? selectQueueForConversation(allQueuedPrompts, convType, convId) : []),
+    [allQueuedPrompts, convType, convId],
+  );
+
+  const firstMsgId = messages[0]?.id;
+  const lastMsgId = messages[messages.length - 1]?.id;
+  const streamFootprint = runs.reduce((acc, r) => acc + r.text.length + r.thinking.length, 0);
+
+  const requestEarlierMessages = useCallback(() => {
+    if (!convKey || !messagesQuery.hasNextPage || messagesQuery.isFetchingNextPage) return;
+    const el = scrollRef.current;
+    if (el) {
+      prependAnchorRef.current = {
+        convKey,
+        scrollTop: el.scrollTop,
+        scrollHeight: el.scrollHeight,
+        prevFirstId: firstMsgId,
+      };
+    }
+    void messagesQuery.fetchNextPage();
+  }, [convKey, firstMsgId, messagesQuery]);
+
+  // Reset scroll tracking on conversation switch.
+  useEffect(() => {
+    if (!convKey) return;
+    stickToBottomRef.current = true;
+    prependAnchorRef.current = null;
+    if (initialBottomAppliedRef.current !== convKey) {
+      initialBottomAppliedRef.current = "";
+    }
+  }, [convKey]);
+
+  // Snap to latest message on initial load, preserve exact viewport anchor on prepend, and keep
+  // following the bottom only while the user is already near the latest messages.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: scroll sync must react to lastMsgId/message count/stream growth
+  useLayoutEffect(() => {
+    const el = scrollRef.current;
+    if (!el || !convKey || !messagesQuery.isFetched) return;
+
+    const anchor = prependAnchorRef.current;
+    if (anchor && anchor.convKey === convKey && firstMsgId !== anchor.prevFirstId) {
+      el.scrollTop = computePrependScrollTop(
+        anchor.scrollTop,
+        anchor.scrollHeight,
+        el.scrollHeight,
+      );
+      prependAnchorRef.current = null;
+      return;
+    }
+
+    if (initialBottomAppliedRef.current !== convKey) {
+      el.scrollTop = el.scrollHeight;
+      initialBottomAppliedRef.current = convKey;
+      stickToBottomRef.current = true;
+      return;
+    }
+
+    if (stickToBottomRef.current) {
+      el.scrollTop = el.scrollHeight;
+    }
+  }, [convKey, messagesQuery.isFetched, firstMsgId, lastMsgId, messages.length, streamFootprint]);
+
+  // Clear unused prepend anchor if a fetch settles without adding earlier messages.
+  useEffect(() => {
+    if (!messagesQuery.isFetchingNextPage && prependAnchorRef.current) {
+      prependAnchorRef.current = null;
+    }
+  }, [messagesQuery.isFetchingNextPage]);
+
+  const handleScroll = useCallback(() => {
+    const el = scrollRef.current;
+    if (!el || !convKey) return;
+    stickToBottomRef.current = isNearBottom(el);
+    if (
+      initialBottomAppliedRef.current === convKey &&
+      messagesQuery.hasNextPage &&
+      !messagesQuery.isFetchingNextPage &&
+      shouldAutoLoadEarlier(el)
+    ) {
+      requestEarlierMessages();
+    }
+  }, [
+    convKey,
+    messagesQuery.hasNextPage,
+    messagesQuery.isFetchingNextPage,
+    requestEarlierMessages,
+  ]);
+
   if (!convId) {
     return (
       <div style={{ padding: 24, color: "#666" }}>
@@ -175,77 +297,27 @@ export function ChatView() {
     );
   }
 
-  const messages = flattenMessagePages(messagesQuery.data?.pages);
-  const runs = selectRunsForConversation(allRuns, convType, convId);
-  const pendingQuestions = selectQuestionsForConversation(allPendingQuestions, convType, convId);
-  const queuedPrompts = selectQueueForConversation(allQueuedPrompts, convType, convId);
-
   return (
     <div style={{ display: "flex", flexDirection: "column", height: "100%" }}>
-      <div style={{ flex: 1, overflowY: "auto", padding: 16, display: "grid", gap: 10 }}>
+      <div
+        ref={scrollRef}
+        data-testid="chat-scroll-container"
+        onScroll={handleScroll}
+        style={{ flex: 1, overflowY: "auto", padding: 16, display: "grid", gap: 10 }}
+      >
         {messagesQuery.hasNextPage && (
           <button
             type="button"
             disabled={messagesQuery.isFetchingNextPage}
-            onClick={() => void messagesQuery.fetchNextPage()}
+            onClick={requestEarlierMessages}
           >
             {messagesQuery.isFetchingNextPage ? "Loading..." : "Load earlier messages"}
           </button>
         )}
 
-        {messages.map((msg) => {
-          const teamMeta = msg.metadata?.team as { phase?: string; turn?: number } | undefined;
-          return (
-            <div key={msg.id} style={{ padding: 10, borderRadius: 8, border: "1px solid #e5e7eb" }}>
-              <div
-                style={{
-                  display: "flex",
-                  gap: 8,
-                  alignItems: "center",
-                  fontSize: 12,
-                  color: "#6b7280",
-                  marginBottom: 4,
-                }}
-              >
-                <span>
-                  {msg.senderType}: {msg.senderId}
-                </span>
-                {teamMeta?.phase && (
-                  <span
-                    style={{
-                      fontSize: 11,
-                      padding: "1px 6px",
-                      borderRadius: 4,
-                      background: "#eff6ff",
-                      color: "#1d4ed8",
-                    }}
-                  >
-                    Team · {teamMeta.phase}
-                    {teamMeta.turn ? ` #${teamMeta.turn}` : ""}
-                  </span>
-                )}
-              </div>
-              <MessageBody body={msg.body} token={token} orgId={orgId} projectId={projectId} />
-              {msg.attachments.length > 0 && (
-                <div style={{ display: "flex", gap: 6, marginTop: 6, flexWrap: "wrap" }}>
-                  {msg.attachments.map((att) => (
-                    <span
-                      key={att.id}
-                      style={{
-                        fontSize: 11,
-                        padding: "2px 6px",
-                        borderRadius: 4,
-                        background: "#f3f4f6",
-                      }}
-                    >
-                      {att.filename} ({att.sizeBytes}B)
-                    </span>
-                  ))}
-                </div>
-              )}
-            </div>
-          );
-        })}
+        {messages.map((msg) => (
+          <MessageRow key={msg.id} msg={msg} token={token} orgId={orgId} projectId={projectId} />
+        ))}
 
         {runs.map((run) => (
           <div

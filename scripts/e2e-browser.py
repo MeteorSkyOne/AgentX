@@ -561,7 +561,9 @@ def main() -> None:
             page.get_by_text("@bot2 live-bot2-b", exact=True).wait_for(state="detached", timeout=5000)
             print("[e2e] P1 #2B (R4) PASSED: Offline bot1 + live bot2 during 250ms delayed snapshot -> 2 runs, 2 questions")
 
-            # P1 #9: 105 messages -> Load earlier -> send 106th -> ZERO gap (msg-1, msg-6, msg-106 all present!)
+            # P1 #9 + Tail-first lazy scroll pagination: 105 messages -> initial load fetches ONLY latest 30,
+            # auto-scrolls to bottom, scrolling up loads older pages on demand with preserved scroll anchor,
+            # and sending #106 appends in-place with ZERO refetch storm and ZERO pagination gap.
             pag_ch = api_req(
                 base_url,
                 f"/api/core/projects/{project_id}/channels",
@@ -578,24 +580,66 @@ def main() -> None:
                     body={"body": f"PAG-MSG-{i}"},
                 )
 
-            page.reload(wait_until="networkidle")
-            page.get_by_role("button", name="# pagination").wait_for(timeout=5000)
-            page.get_by_role("button", name="# pagination").click()
-            page.get_by_text("PAG-MSG-105", exact=True).wait_for(timeout=5000)
-            page.get_by_role("button", name="Load earlier messages").click()
-            page.get_by_text("PAG-MSG-1", exact=True).wait_for(timeout=5000)
-            page.get_by_text("PAG-MSG-6", exact=True).wait_for(timeout=5000)
+            pag_msg_gets = []
 
-            # Now send #106 and verify #6 does NOT disappear!
-            composer = page.get_by_placeholder("Message or /command...")
-            composer.fill("PAG-MSG-106")
-            page.get_by_role("button", name="Send").click()
-            page.get_by_text("PAG-MSG-106", exact=True).wait_for(timeout=5000)
-            assert page.get_by_text("PAG-MSG-1", exact=True).is_visible()
-            assert page.get_by_text("PAG-MSG-5", exact=True).is_visible()
-            assert page.get_by_text("PAG-MSG-6", exact=True).is_visible(), "Gap detected: PAG-MSG-6 disappeared!"
-            assert page.get_by_text("PAG-MSG-7", exact=True).is_visible()
-            print("[e2e] P1 #9 PASSED: 105 + Load earlier + 106th message rendered with ZERO pagination gap")
+            def on_pag_request(req):
+                if req.method == "GET" and f"/api/core/conversations/channel/{pag_ch['id']}/messages" in req.url:
+                    pag_msg_gets.append(req.url)
+
+            page.on("request", on_pag_request)
+            try:
+                page.reload(wait_until="networkidle")
+                page.get_by_role("button", name="# pagination").wait_for(timeout=5000)
+                page.get_by_role("button", name="# pagination").click()
+                page.get_by_text("PAG-MSG-105", exact=True).wait_for(timeout=5000)
+                page.get_by_text("PAG-MSG-76", exact=True).wait_for(timeout=5000)
+                # Only latest 30 messages loaded initially (single GET, older history not mounted yet)
+                assert len(pag_msg_gets) == 1, f"Expected 1 initial GET for tail 30, got {len(pag_msg_gets)}: {pag_msg_gets}"
+                assert page.get_by_text("PAG-MSG-75", exact=True).count() == 0, "Expected PAG-MSG-75 not yet rendered on initial tail load"
+
+                # Verify container auto-scrolled to latest message at the bottom
+                scroll_box = page.get_by_test_id("chat-scroll-container")
+                init_metrics = scroll_box.evaluate(
+                    "el => ({ top: el.scrollTop, height: el.scrollHeight, client: el.clientHeight })"
+                )
+                assert init_metrics["height"] > init_metrics["client"], f"Expected scrollable 30-msg list: {init_metrics}"
+                assert init_metrics["height"] - init_metrics["top"] - init_metrics["client"] <= 120, (
+                    f"Expected initial auto-scroll to bottom: {init_metrics}"
+                )
+
+                # Scroll back to top -> automatically loads earlier page (46..75) and preserves scroll anchor!
+                scroll_box.evaluate("el => { el.scrollTop = 0; el.dispatchEvent(new Event('scroll')); }")
+                page.get_by_text("PAG-MSG-75", exact=True).wait_for(timeout=5000)
+                page.get_by_text("PAG-MSG-46", exact=True).wait_for(timeout=5000)
+                after_prepend_top = scroll_box.evaluate("el => el.scrollTop")
+                assert after_prepend_top > 100, f"Expected scroll anchor preserved after prepend, got scrollTop={after_prepend_top}"
+
+                # Load remaining earlier pages until PAG-MSG-1 is reached (and Load earlier button disappears)
+                while page.get_by_text("PAG-MSG-1", exact=True).count() == 0:
+                    page.get_by_role("button", name="Load earlier messages").click()
+                    page.wait_for_timeout(150)
+                page.get_by_text("PAG-MSG-1", exact=True).wait_for(timeout=5000)
+                page.get_by_text("PAG-MSG-6", exact=True).wait_for(timeout=5000)
+                assert page.get_by_role("button", name="Load earlier messages").count() == 0
+
+                # Now send #106 -> appends in-place with ZERO extra GET refetches and ZERO gap!
+                gets_before_send = len(pag_msg_gets)
+                composer = page.get_by_placeholder("Message or /command...")
+                composer.fill("PAG-MSG-106")
+                page.get_by_role("button", name="Send").click()
+                page.get_by_text("PAG-MSG-106", exact=True).wait_for(timeout=5000)
+                page.wait_for_timeout(200)
+                assert len(pag_msg_gets) == gets_before_send, (
+                    f"Expected 0 extra GET refetches after send, got {len(pag_msg_gets) - gets_before_send}"
+                )
+                assert page.get_by_text("PAG-MSG-1", exact=True).is_visible()
+                assert page.get_by_text("PAG-MSG-5", exact=True).is_visible()
+                assert page.get_by_text("PAG-MSG-6", exact=True).is_visible(), "Gap detected: PAG-MSG-6 disappeared!"
+                assert page.get_by_text("PAG-MSG-75", exact=True).is_visible()
+                assert page.get_by_text("PAG-MSG-76", exact=True).is_visible()
+                print("[e2e] P1 #9 PASSED: tail-first 30-msg load, bottom snap, scroll-up lazy load + anchor preserve, 0-refetch 106th send, ZERO gap")
+            finally:
+                page.remove_listener("request", on_pag_request)
 
             # M2 Batch 4a: Workspace Files plugin UI slot (browse, open, edit & save, save/open race, BOM/Latin-1/CRLF, git tab)
             ws_list = api_req(base_url, f"/api/core/orgs/{org_id}/workspaces", alice_token)
