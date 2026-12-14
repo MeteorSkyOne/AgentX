@@ -6,6 +6,7 @@ import {
   readdirSync,
   realpathSync,
   renameSync,
+  rmdirSync,
   rmSync,
   statSync,
 } from "node:fs";
@@ -64,6 +65,30 @@ export function assertDisjointAttachmentDirs(realSrcRoot: string, targetDir: str
   return resolvedTarget;
 }
 
+export function assertFreshTargetAttachmentsDir(targetDir: string): void {
+  const resolvedTarget = resolve(targetDir);
+  let exists = false;
+  try {
+    lstatSync(resolvedTarget);
+    exists = true;
+  } catch {
+    exists = false;
+  }
+  if (!exists) return;
+
+  const st = lstatSync(resolvedTarget);
+  if (!st.isDirectory()) {
+    throw new Error(
+      `Target attachments path "${targetDir}" already exists and is not a directory; choose a fresh target directory`,
+    );
+  }
+  if (readdirSync(resolvedTarget).length > 0) {
+    throw new Error(
+      `Target attachments directory "${targetDir}" is not empty; choose a fresh target directory`,
+    );
+  }
+}
+
 function buildSourceCandidates(realSrcRoot: string, rawStoragePath: string): string[] | null {
   const normalized = rawStoragePath.trim().replaceAll("\\", "/");
   if (!normalized || normalized.includes("\0")) return null;
@@ -77,7 +102,23 @@ function buildSourceCandidates(realSrcRoot: string, rawStoragePath: string): str
   };
 
   if (isAbsolute(rawStoragePath)) {
-    add(rawStoragePath);
+    // Prefer re-rooting historical absolute v1 paths (e.g. /home/user/.agentx/attachments/...)
+    // inside the explicitly provided --attachments-dir backup root BEFORE checking the raw path.
+    const nestedMarker = "/attachments/";
+    const firstIdx = normalized.indexOf(nestedMarker);
+    const lastIdx = normalized.lastIndexOf(nestedMarker);
+    let hasRerooted = false;
+    for (const idx of firstIdx === lastIdx ? [firstIdx] : [lastIdx, firstIdx]) {
+      if (idx === -1) continue;
+      const afterNested = normalized.slice(idx + nestedMarker.length);
+      if (!afterNested) continue;
+      hasRerooted = true;
+      add(resolve(realSrcRoot, afterNested));
+      add(resolve(realSrcRoot, "attachments", afterNested));
+    }
+    if (!hasRerooted || isWithinDir(realSrcRoot, resolve(rawStoragePath))) {
+      add(rawStoragePath);
+    }
     return candidates;
   }
 
@@ -218,35 +259,18 @@ export function stageAttachmentCopies(
   }
 }
 
-function mergeDirContents(srcDir: string, destDir: string): void {
-  mkdirSync(destDir, { recursive: true });
-  for (const entry of readdirSync(srcDir, { withFileTypes: true })) {
-    const srcPath = join(srcDir, entry.name);
-    const destPath = join(destDir, entry.name);
-    if (entry.isDirectory()) {
-      mergeDirContents(srcPath, destPath);
-    } else if (!existsSync(destPath)) {
-      renameSync(srcPath, destPath);
-    }
-  }
-}
-
 export function publishStagedAttachments(
   stagingDir: string | null,
   targetAttachmentsDir: string,
 ): void {
   if (!stagingDir) return;
   const resolvedTarget = resolve(targetAttachmentsDir);
-  if (!existsSync(resolvedTarget)) {
-    mkdirSync(dirname(resolvedTarget), { recursive: true });
-    renameSync(stagingDir, resolvedTarget);
-    return;
+  assertFreshTargetAttachmentsDir(resolvedTarget);
+  if (existsSync(resolvedTarget)) {
+    rmdirSync(resolvedTarget);
   }
-  try {
-    mergeDirContents(stagingDir, resolvedTarget);
-  } finally {
-    cleanupStagedAttachments(stagingDir);
-  }
+  mkdirSync(dirname(resolvedTarget), { recursive: true });
+  renameSync(stagingDir, resolvedTarget);
 }
 
 export function cleanupStagedAttachments(stagingDir: string | null): void {

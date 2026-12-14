@@ -7,6 +7,7 @@ import { type MigrateV1Report, migrateV1Core, validateV1SourceSchema } from "./m
 import {
   type AttachmentMigrationPlan,
   assertDisjointAttachmentDirs,
+  assertFreshTargetAttachmentsDir,
   cleanupStagedAttachments,
   publishStagedAttachments,
   stageAttachmentCopies,
@@ -137,12 +138,16 @@ export function migrateV1DatabaseFile(options: MigrateV1FileOptions): MigrateV1R
 
   const resolvedTarget = resolve(toPath);
   const targetDir = dirname(resolvedTarget);
+  const defaultAttachmentsTarget = join(targetDir, "attachments");
   const resolvedAttachmentsTarget = realSrcAttachments
     ? assertDisjointAttachmentDirs(
         realSrcAttachments,
-        toAttachmentsDir?.trim() || join(targetDir, "attachments"),
+        toAttachmentsDir?.trim() || defaultAttachmentsTarget,
       )
     : null;
+  if (resolvedAttachmentsTarget) {
+    assertFreshTargetAttachmentsDir(resolvedAttachmentsTarget);
+  }
 
   mkdirSync(targetDir, { recursive: true });
   const tempPath = `${resolvedTarget}.migrating-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.tmp`;
@@ -170,9 +175,21 @@ export function migrateV1DatabaseFile(options: MigrateV1FileOptions): MigrateV1R
 
     if (attachmentPlan && resolvedAttachmentsTarget) {
       stagedAttachmentsDir = stageAttachmentCopies(attachmentPlan, resolvedAttachmentsTarget);
+      if (
+        toAttachmentsDir?.trim() &&
+        resolvedAttachmentsTarget !== resolve(defaultAttachmentsTarget)
+      ) {
+        report.warnings.push(
+          `Attachments target "${resolvedAttachmentsTarget}" differs from the default "${resolve(defaultAttachmentsTarget)}"; AgentX runtime and MCP read attachments from "<data-dir>/attachments"`,
+        );
+      }
     }
 
     onBeforePublish?.();
+
+    if (stagedAttachmentsDir && resolvedAttachmentsTarget) {
+      assertFreshTargetAttachmentsDir(resolvedAttachmentsTarget);
+    }
 
     // Atomic exclusive publish: linkSync fails with EEXIST if target was created concurrently!
     try {

@@ -13,7 +13,7 @@ Options:
   --dry-run                     Validate and simulate full import in memory without writing files
   --core-only                   Migrate only core tables (skip official business plugin tables)
   --attachments-dir <dir>       Source v1 attachments directory to validate and copy
-  --to-attachments-dir <dir>    Target attachments directory (default: <dirname(--to)>/attachments)
+  --to-attachments-dir <dir>    Target attachments directory (default: <dirname(--to)>/attachments; runtime/MCP reads <data-dir>/attachments)
   -h, --help                    Show this help message
 `;
 

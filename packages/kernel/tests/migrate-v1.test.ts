@@ -557,4 +557,120 @@ describe("migrateV1Core (RFC-002 TDD)", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("M3 Batch 9 R1 P1 & P2: re-roots historical absolute v1 attachment paths into backup --attachments-dir, rejects non-empty target dirs cleanly for retry, and warns on custom --to-attachments-dir", () => {
+    const dir = mkdtempSync(join(tmpdir(), "agentx-v1-backup-att-"));
+    const v1Path = join(dir, "backup-v1.db");
+    const origAttRoot = join(dir, "orig-home/.agentx/attachments");
+    const backupAttRoot = join(dir, "backup/attachments");
+    const outsideSecret = join(dir, "secret.txt");
+    writeFileSync(outsideSecret, "OUTSIDE_SECRET", "utf8");
+
+    const origFile = join(origAttRoot, "org_1/thread/thr_1/msg_1/note.txt");
+    const backupFile = join(backupAttRoot, "org_1/thread/thr_1/msg_1/note.txt");
+    mkdirSync(join(origAttRoot, "org_1/thread/thr_1/msg_1"), { recursive: true });
+    mkdirSync(join(backupAttRoot, "org_1/thread/thr_1/msg_1"), { recursive: true });
+    writeFileSync(origFile, "ORIGINAL_STALE_CONTENT", "utf8");
+    writeFileSync(backupFile, "BACKUP_AUTHORITATIVE_CONTENT", "utf8");
+
+    // Also include a symlink inside backup pointing outside -> must still be rejected
+    symlinkSync(outsideSecret, join(backupAttRoot, "org_1/thread/thr_1/msg_1/leak.txt"));
+
+    createV1FixtureDb(v1Path);
+    const db = new Database(v1Path);
+    db.exec(`
+      CREATE TABLE message_attachments (
+        id TEXT PRIMARY KEY, message_id TEXT NOT NULL, org_id TEXT NOT NULL,
+        conversation_type TEXT NOT NULL, conversation_id TEXT NOT NULL,
+        filename TEXT NOT NULL, content_type TEXT NOT NULL, kind TEXT NOT NULL,
+        size_bytes INTEGER NOT NULL, storage_path TEXT NOT NULL, created_at TEXT NOT NULL
+      );
+    `);
+    const insertAtt = db.query(
+      "INSERT INTO message_attachments VALUES (?, 'msg_1', 'org_1', 'thread', 'thr_1', ?, 'text/plain', 'text', 28, ?, '2026-01-01T00:01:00Z')",
+    );
+    // DB stores absolute path pointing to original home directory, NOT backup directory
+    insertAtt.run("att_backup", "note.txt", origFile);
+    insertAtt.run("att_leak", "leak.txt", join(origAttRoot, "org_1/thread/thr_1/msg_1/leak.txt"));
+    insertAtt.run("att_outside", "secret.txt", outsideSecret);
+    db.close();
+
+    try {
+      // 1) Dry-run while original dir still exists: re-roots into backup dir, rejects leak + outside
+      const dryReport = migrateV1DatabaseFile({
+        v1Path,
+        dryRun: true,
+        attachmentsDir: backupAttRoot,
+      });
+      expect(dryReport.attachments).toEqual({ copied: 0, wouldCopy: 1, missing: 0, skipped: 2 });
+
+      // 2) Real migration while original dir still exists: MUST copy BACKUP content, not ORIGINAL
+      const v2Dir1 = join(dir, "v2-orig-present");
+      const v2Db1 = join(v2Dir1, "agentx.db");
+      const r1 = migrateV1DatabaseFile({
+        v1Path,
+        toPath: v2Db1,
+        attachmentsDir: backupAttRoot,
+      });
+      expect(r1.attachments).toEqual({ copied: 1, wouldCopy: 1, missing: 0, skipped: 2 });
+      expect(
+        readFileSync(join(v2Dir1, "attachments/org_1/thread/thr_1/msg_1/note.txt"), "utf8"),
+      ).toBe("BACKUP_AUTHORITATIVE_CONTENT");
+      expect(existsSync(join(v2Dir1, "attachments/org_1/thread/thr_1/msg_1/leak.txt"))).toBe(false);
+
+      // 3) Real migration AFTER original dir is removed: STILL copies BACKUP content cleanly
+      rmSync(join(dir, "orig-home"), { recursive: true, force: true });
+      const v2Dir2 = join(dir, "v2-orig-removed");
+      const v2Db2 = join(v2Dir2, "agentx.db");
+      const r2 = migrateV1DatabaseFile({
+        v1Path,
+        toPath: v2Db2,
+        attachmentsDir: backupAttRoot,
+      });
+      expect(r2.attachments).toEqual({ copied: 1, wouldCopy: 1, missing: 0, skipped: 2 });
+      expect(
+        readFileSync(join(v2Dir2, "attachments/org_1/thread/thr_1/msg_1/note.txt"), "utf8"),
+      ).toBe("BACKUP_AUTHORITATIVE_CONTENT");
+
+      // 4) P2 #1: Non-empty target attachments dir or blocking file rejects BEFORE publishing DB; clearing lets retry succeed
+      const conflictDir = join(dir, "v2-conflict");
+      const conflictDb = join(conflictDir, "agentx.db");
+      const conflictAtt = join(conflictDir, "attachments");
+      mkdirSync(conflictAtt, { recursive: true });
+      writeFileSync(join(conflictAtt, "existing.txt"), "preexisting", "utf8");
+      expect(() =>
+        migrateV1DatabaseFile({
+          v1Path,
+          toPath: conflictDb,
+          attachmentsDir: backupAttRoot,
+        }),
+      ).toThrow(/not empty/i);
+      expect(existsSync(conflictDb)).toBe(false);
+
+      // Clear conflict and retry exact same command -> succeeds!
+      rmSync(conflictAtt, { recursive: true, force: true });
+      const rRetry = migrateV1DatabaseFile({
+        v1Path,
+        toPath: conflictDb,
+        attachmentsDir: backupAttRoot,
+      });
+      expect(rRetry.attachments.copied).toBe(1);
+      expect(existsSync(conflictDb)).toBe(true);
+
+      // 5) P2 #2: Custom --to-attachments-dir emits clear runtime/MCP path warning
+      const customDir = join(dir, "v2-custom");
+      const customDb = join(customDir, "agentx.db");
+      const customAtt = join(customDir, "custom-files");
+      const rCustom = migrateV1DatabaseFile({
+        v1Path,
+        toPath: customDb,
+        attachmentsDir: backupAttRoot,
+        toAttachmentsDir: customAtt,
+      });
+      expect(rCustom.attachments.copied).toBe(1);
+      expect(rCustom.warnings.some((w) => w.includes("<data-dir>/attachments"))).toBe(true);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

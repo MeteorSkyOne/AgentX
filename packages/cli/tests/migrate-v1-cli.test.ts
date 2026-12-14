@@ -452,4 +452,87 @@ describe("agentx migrate-v1 full CLI & server integration (M3 Batch 9)", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   }, 30_000);
+
+  test("R1 P1: migrates historical absolute v1 attachment paths from a relocated backup directory and serves backup bytes via MCP get_attachment", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "agentx-b9-backup-mcp-"));
+    const v1Path = join(dir, "backup/agentx.db");
+    const origAttDir = join(dir, "old-home/.agentx/attachments");
+    const backupAttDir = join(dir, "backup/attachments");
+    const outsideSecret = join(dir, "outside.txt");
+    mkdirSync(join(dir, "backup"), { recursive: true });
+
+    await buildFullV1Fixture(v1Path, origAttDir, outsideSecret);
+
+    // Copy original attachments to backup directory with distinct authoritative backup content
+    const backupSubdir = join(backupAttDir, "org_v1/thread/thr_v1/msg_u1");
+    mkdirSync(backupSubdir, { recursive: true });
+    writeFileSync(join(backupSubdir, "shot.png"), TINY_PNG);
+    writeFileSync(join(backupSubdir, "spec.txt"), "BACKUP_SPEC_CONTENT\n", "utf8");
+    writeFileSync(join(origAttDir, "org_v1/thread/thr_v1/msg_u1/spec.txt"), "OLD_HOME_CONTENT\n");
+
+    // Rewrite DB attachment rows to absolute paths pointing at old-home/.agentx/attachments/...
+    const db = new Database(v1Path);
+    db.query("UPDATE message_attachments SET storage_path = ? WHERE id = 'att_txt'").run(
+      join(origAttDir, "org_v1/thread/thr_v1/msg_u1/spec.txt"),
+    );
+    db.query("UPDATE message_attachments SET storage_path = ? WHERE id = 'att_png'").run(
+      join(origAttDir, "org_v1/thread/thr_v1/msg_u1/shot.png"),
+    );
+    db.close();
+
+    try {
+      for (const removeOrig of [false, true]) {
+        if (removeOrig) {
+          rmSync(join(dir, "old-home"), { recursive: true, force: true });
+        }
+        const v2DataDir = join(dir, removeOrig ? "v2-removed" : "v2-present");
+        const v2DbPath = join(v2DataDir, "agentx.db");
+
+        let out = "";
+        let err = "";
+        const code = await runCli(
+          ["migrate-v1", v1Path, "--to", v2DbPath, "--attachments-dir", backupAttDir],
+          {
+            writeOut: (s) => {
+              out += s;
+            },
+            writeErr: (s) => {
+              err += s;
+            },
+          },
+        );
+        expect(code).toBe(0);
+        expect(err).toBe("");
+        const report = JSON.parse(out) as MigrateV1Report;
+        expect(report.attachments.copied).toBe(2);
+
+        const kernel = await assembleAgentX({ dbPath: v2DbPath, dataDir: v2DataDir });
+        try {
+          const started = await kernel.start();
+          expect(started.failed).toEqual([]);
+          const getAtt = kernel.mcp.get("get_attachment");
+          expect(getAtt).toBeDefined();
+
+          const txtRes = (await getAtt?.execute(
+            { post_id: "thr_v1", attachment_id: "att_txt" },
+            { orgId: "org_v1", projectId: "prj_v1" },
+          )) as { isError?: boolean; content: Array<{ type: string; text?: string }> };
+          expect(txtRes.isError).toBeFalsy();
+          expect(txtRes.content[0]?.text).toContain("BACKUP_SPEC_CONTENT");
+          expect(txtRes.content[0]?.text).not.toContain("OLD_HOME_CONTENT");
+
+          const pngRes = (await getAtt?.execute(
+            { post_id: "thr_v1", attachment_id: "att_png" },
+            { orgId: "org_v1", projectId: "prj_v1" },
+          )) as { isError?: boolean; content: Array<{ type: string; data?: string }> };
+          expect(pngRes.isError).toBeFalsy();
+          expect(pngRes.content[1]?.data).toBe(TINY_PNG.toString("base64"));
+        } finally {
+          await kernel.shutdown();
+        }
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 30_000);
 });
