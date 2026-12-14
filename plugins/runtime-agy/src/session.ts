@@ -6,6 +6,7 @@ import type {
   RuntimeInput,
   StartSessionRequest,
 } from "@agentx/plugin-sdk";
+import type { AgyBrainMonitor } from "./brain-monitor.ts";
 import { type AgyRecord, mapVal, strVal } from "./model.ts";
 import { AgyPermissionTracker } from "./permissions.ts";
 import {
@@ -42,6 +43,7 @@ export interface AgySessionOptions {
   startupTimeoutMs: number;
   interruptTimeoutMs: number;
   closeSessionTimeoutMs: number;
+  monitor?: AgyBrainMonitor;
   onRecycle: () => Promise<void>;
 }
 
@@ -187,6 +189,8 @@ export class AgyPersistentSession implements AgentSessionHandle {
         closeSessionTimeoutMs: this.opts.closeSessionTimeoutMs,
         signal,
         onMessage: (msg) => this.handleSetupMessage(msg),
+        onSessionActivated: (sid, resumed) => this.opts.monitor?.activateSession(sid, resumed),
+        onSessionClosed: () => this.opts.monitor?.closeSession(),
       });
       this.activeRawSessionId = rawSid;
       this.providerSessionId = encodeAgyProviderSessionId(rawSid, this.opts.req.workspacePath);
@@ -227,6 +231,7 @@ export class AgyPersistentSession implements AgentSessionHandle {
       signal.removeEventListener("abort", onSignalAbort);
       this.phase = "idle";
       this.permissions.clear();
+      this.opts.monitor?.pollNow();
       releaseTurn();
     }
   }
@@ -300,6 +305,7 @@ export class AgyPersistentSession implements AgentSessionHandle {
       const msgSid = strVal(msg.params, "sessionId");
       if (msgSid && rawSid && msgSid !== rawSid) return;
       const update = mapVal(msg.params, "update");
+      this.opts.monitor?.registry.observeAcpToolUpdate(update);
       for (const ev of applyAgyUpdate(update, state)) this.pushEvent(ev);
       return;
     }

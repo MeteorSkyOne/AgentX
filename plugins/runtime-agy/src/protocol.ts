@@ -18,6 +18,8 @@ export interface AgyRuntimeOptions {
   permissionMode?: string;
   appendSystemPrompt?: string;
   env?: Record<string, string>;
+  appDataDir?: string;
+  brainPollIntervalMs?: number;
   idleTimeoutMs?: number;
   interruptTimeoutMs?: number;
   startupTimeoutMs?: number;

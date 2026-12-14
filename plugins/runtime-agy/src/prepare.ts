@@ -114,6 +114,8 @@ export async function ensureAgySession(params: {
   closeSessionTimeoutMs: number;
   signal: AbortSignal;
   onMessage: (msg: AgyRpcMessage) => Promise<void>;
+  onSessionActivated?: (sessionId: string, resumed: boolean) => void;
+  onSessionClosed?: () => void;
 }): Promise<string> {
   const {
     rpc,
@@ -125,6 +127,8 @@ export async function ensureAgySession(params: {
     closeSessionTimeoutMs,
     signal,
     onMessage,
+    onSessionActivated,
+    onSessionClosed,
   } = params;
 
   await rpc.ensureInitialized(signal, startupTimeoutMs);
@@ -132,6 +136,7 @@ export async function ensureAgySession(params: {
 
   if (needsNewSession || (!desiredRawSessionId && !activeSessionId)) {
     if (activeSessionId) {
+      onSessionClosed?.();
       await bestEffortCloseSession(rpc, activeSessionId, closeSessionTimeoutMs);
     }
     const res = await callSessionRpc({
@@ -145,13 +150,21 @@ export async function ensureAgySession(params: {
     const sid = strVal(res, "sessionId");
     if (!sid) throw new Error("agy acp session/new returned empty sessionId");
     rpc.setActiveSession(sid, res);
+    onSessionActivated?.(sid, false);
     return sid;
   }
 
-  if (!desiredRawSessionId) return activeSessionId;
-  if (desiredRawSessionId === activeSessionId) return activeSessionId;
+  if (!desiredRawSessionId) {
+    onSessionActivated?.(activeSessionId, false);
+    return activeSessionId;
+  }
+  if (desiredRawSessionId === activeSessionId) {
+    onSessionActivated?.(activeSessionId, false);
+    return activeSessionId;
+  }
 
   if (activeSessionId) {
+    onSessionClosed?.();
     await bestEffortCloseSession(rpc, activeSessionId, closeSessionTimeoutMs);
   }
 
@@ -196,6 +209,7 @@ export async function ensureAgySession(params: {
 
   const sid = strVal(res, "sessionId") || desiredRawSessionId;
   rpc.setActiveSession(sid, res);
+  onSessionActivated?.(sid, true);
   return sid;
 }
 
