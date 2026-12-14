@@ -15,6 +15,7 @@ export {
   NotificationsDispatcher,
   type NotificationsDispatcherOptions,
 } from "./dispatcher.ts";
+export { notificationsV1Migrator } from "./migrate-v1.ts";
 export { NOTIFICATIONS_MIGRATIONS } from "./migrations.ts";
 export {
   createNotificationsRouter,

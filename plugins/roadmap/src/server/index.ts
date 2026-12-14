@@ -4,6 +4,7 @@ import { ROADMAP_MIGRATIONS } from "./migrations.ts";
 import { createRoadmapRouter } from "./routes.ts";
 import { RoadmapStore } from "./store.ts";
 
+export { roadmapV1Migrator } from "./migrate-v1.ts";
 export { ROADMAP_MIGRATIONS } from "./migrations.ts";
 export { createRoadmapRouter, type RoadmapRoutes } from "./routes.ts";
 export { RoadmapStore } from "./store.ts";

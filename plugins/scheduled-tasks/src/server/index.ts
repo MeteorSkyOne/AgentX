@@ -7,6 +7,7 @@ import { ScheduledTaskStore } from "./store.ts";
 
 export { SCHEDULED_TASKS_PLUGIN_ID } from "../schema.ts";
 export { nextCronRunMs, normalizeTimezone, parseCronExpression, renderPostTitle } from "./cron.ts";
+export { scheduledTasksV1Migrator } from "./migrate-v1.ts";
 export { SCHEDULED_TASKS_MIGRATIONS, SCHEDULED_TASKS_TABLE_PREFIX } from "./migrations.ts";
 export { createScheduledTasksRouter, type ScheduledTasksRoutes } from "./routes.ts";
 export { ScheduledTaskScheduler } from "./scheduler.ts";

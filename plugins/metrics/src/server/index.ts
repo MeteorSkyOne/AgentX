@@ -17,6 +17,7 @@ export {
   serializeRawUsage,
 } from "./calculator.ts";
 export { MetricsCollector } from "./collector.ts";
+export { metricsV1Migrator } from "./migrate-v1.ts";
 export { METRICS_MIGRATIONS } from "./migrations.ts";
 export { createMetricsRouter, MetricsError, type MetricsRoutes } from "./routes.ts";
 export { MetricsStore } from "./store.ts";
