@@ -1,10 +1,11 @@
 import { mkdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
-import { type AgentXKernel, createKernel, migrateV1DatabaseFile } from "@agentx/kernel";
+import { type AgentXKernel, createKernel } from "@agentx/kernel";
 import { BridgeProcessTracker } from "@agentx/plugin-sdk";
 import { getBuiltinPlugins, loadLocalDirectoryPluginEntries } from "./builtins.ts";
 import { runMcpCommand } from "./mcp-cmd.ts";
+import { runMigrateV1Command } from "./migrate-v1-cmd.ts";
 import { runPluginCommand } from "./plugin-cmd.ts";
 import { createStaticWebHandler } from "./web-assets.ts";
 
@@ -73,7 +74,7 @@ export async function runCli(argv: string[], io: CliIO = {}): Promise<number> {
 
   if (!cmd || cmd === "--help" || cmd === "-h" || cmd === "help") {
     writeOut(
-      `AgentX v${AGENTX_VERSION}\n\nUsage:\n  agentx start [--port 3000] [--host 127.0.0.1] [--db <path>] [--plugins-dir <dir>]\n  agentx plugin <list|install|remove|enable|disable> [args...]\n  agentx mcp [--db <path>] [--data-dir <dir>] [--org <orgId>] [--project <projectId>] [--agent <agentId>] [--workspace <workspaceId>]\n  agentx migrate-v1 <v1.db> --to <v2.db> [--dry-run]\n  agentx --version\n`,
+      `AgentX v${AGENTX_VERSION}\n\nUsage:\n  agentx start [--port 3000] [--host 127.0.0.1] [--db <path>] [--plugins-dir <dir>]\n  agentx plugin <list|install|remove|enable|disable> [args...]\n  agentx mcp [--db <path>] [--data-dir <dir>] [--org <orgId>] [--project <projectId>] [--agent <agentId>] [--workspace <workspaceId>]\n  agentx migrate-v1 <v1.db> --to <v2.db> [--dry-run] [--core-only] [--attachments-dir <dir>]\n  agentx --version\n`,
     );
     return 0;
   }
@@ -88,7 +89,7 @@ export async function runCli(argv: string[], io: CliIO = {}): Promise<number> {
   }
 
   if (cmd === "migrate-v1") {
-    return runMigrateV1(argv.slice(1), writeOut, writeErr);
+    return runMigrateV1Command(argv.slice(1), writeOut, writeErr);
   }
 
   if (cmd === "mcp") {
@@ -101,40 +102,6 @@ export async function runCli(argv: string[], io: CliIO = {}): Promise<number> {
 
   writeErr(`Unknown command: ${cmd}\n`);
   return 2;
-}
-
-function runMigrateV1(
-  args: string[],
-  writeOut: (s: string) => void,
-  writeErr: (s: string) => void,
-): number {
-  const v1Path = args[0];
-  let toPath = "";
-  let dryRun = false;
-
-  for (let i = 1; i < args.length; i++) {
-    const a = args[i];
-    if (a === "--dry-run") {
-      dryRun = true;
-    } else if (a === "--to" && args[i + 1]) {
-      toPath = args[i + 1] ?? "";
-      i++;
-    }
-  }
-
-  if (!v1Path || (!dryRun && !toPath)) {
-    writeErr("Usage: agentx migrate-v1 <v1.db> --to <v2.db> [--dry-run]\n");
-    return 2;
-  }
-
-  try {
-    const report = migrateV1DatabaseFile({ v1Path, toPath: toPath || undefined, dryRun });
-    writeOut(`${JSON.stringify(report, null, 2)}\n`);
-    return 0;
-  } catch (err) {
-    writeErr(`migrate-v1 failed: ${err instanceof Error ? err.message : String(err)}\n`);
-    return 1;
-  }
 }
 
 async function runStart(
