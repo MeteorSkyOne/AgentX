@@ -3,6 +3,7 @@ export * from "@agentx/protocol";
 export * from "./bridge/index.ts";
 export * from "./define.ts";
 export * from "./http.ts";
+export * from "./migrate-v1.ts";
 export * from "./plugin-db.ts";
 export * from "./process.ts";
 export * from "./services.ts";

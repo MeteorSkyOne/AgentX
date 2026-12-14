@@ -1,8 +1,20 @@
 import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
-import { existsSync, linkSync, readdirSync, readFileSync, symlinkSync, unlinkSync } from "node:fs";
+import {
+  existsSync,
+  linkSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import type { V1PluginMigrator } from "@agentx/plugin-sdk";
 import { openKernelDatabase } from "../src/db/database.ts";
 import { migrateV1Core, migrateV1DatabaseFile } from "../src/migrate-v1.ts";
 import { AuthService } from "../src/services/auth.ts";
@@ -319,6 +331,230 @@ describe("migrateV1Core (RFC-002 TDD)", () => {
       for (const p of [v1Path, v2Path, `${v2Path}-wal`, `${v2Path}-shm`]) {
         if (existsSync(p)) unlinkSync(p);
       }
+    }
+  });
+
+  test("M3 Batch 9: plugin migrators share atomic transaction, suppress deferred warnings, and warn on unknown runtimes", () => {
+    const dir = mkdtempSync(join(tmpdir(), "agentx-v1-plugin-tx-"));
+    const v1Path = join(dir, "v1.db");
+    createV1FixtureDb(v1Path);
+    const db = new Database(v1Path);
+    db.exec(`
+      CREATE TABLE roadmap_stages (id TEXT PRIMARY KEY, name TEXT NOT NULL, created_at TEXT NOT NULL);
+      INSERT INTO roadmap_stages VALUES ('stg_1', 'M1', '2026-01-01T00:00:00Z');
+      INSERT INTO bot_users VALUES ('bot_custom', 'org_1', 'Custom Bot', '2026-01-01T00:00:00Z');
+      INSERT INTO agents VALUES ('agt_custom', 'org_1', 'bot_custom', 'custom-rt', 'Custom', 'custom', '', '', 'append', '', '', 'wks_1', NULL, 1, 0, 0, '{}', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+    `);
+    db.close();
+
+    const goodMigrator: V1PluginMigrator = {
+      pluginId: "demo-roadmap",
+      sourceTables: ["roadmap_stages"],
+      migrate(ctx) {
+        const sql = ctx.pluginDb.forPlugin("demo-roadmap");
+        sql.migrate([
+          {
+            version: 1,
+            name: "init",
+            upSql:
+              "CREATE TABLE IF NOT EXISTS p_demo_roadmap_stages (id TEXT PRIMARY KEY, name TEXT NOT NULL, created_at INTEGER NOT NULL);",
+          },
+        ]);
+        const rows = ctx.readTable("roadmap_stages");
+        for (const r of rows) {
+          sql.run(
+            "INSERT INTO p_demo_roadmap_stages (id, name, created_at) VALUES (?, ?, ?)",
+            String(r.id),
+            String(r.name),
+            ctx.parseTimestamp(r.created_at, `stage:${String(r.id)}`),
+          );
+        }
+        return { stages: rows.length };
+      },
+    };
+
+    const failingMigrator: V1PluginMigrator = {
+      pluginId: "boom",
+      sourceTables: [],
+      migrate() {
+        throw new Error("simulated plugin migration failure");
+      },
+    };
+
+    const targetRollback = openKernelDatabase(":memory:");
+    const targetSuccess = openKernelDatabase(":memory:");
+    try {
+      // Failing plugin migrator MUST roll back ALL core and earlier plugin rows atomically
+      expect(() =>
+        migrateV1Core(v1Path, targetRollback, {
+          pluginMigrators: [goodMigrator, failingMigrator],
+        }),
+      ).toThrow("simulated plugin migration failure");
+      expect(targetRollback.sqlite.query("SELECT COUNT(*) as c FROM users").get()).toEqual({
+        c: 0,
+      });
+
+      // Dry-run catches failing plugin migrator too
+      expect(() =>
+        migrateV1Core(v1Path, targetRollback, {
+          dryRun: true,
+          pluginMigrators: [goodMigrator, failingMigrator],
+        }),
+      ).toThrow("simulated plugin migration failure");
+
+      // coreOnly skips plugin migrators and warns about deferred table
+      const coreReport = migrateV1Core(v1Path, targetRollback, {
+        dryRun: true,
+        coreOnly: true,
+        pluginMigrators: [goodMigrator],
+      });
+      expect(coreReport.coreOnly).toBe(true);
+      expect(coreReport.pluginCounts).toEqual({});
+      expect(
+        coreReport.warnings.some((w) => w.includes('Deferred v1 table "roadmap_stages"')),
+      ).toBe(true);
+      expect(coreReport.warnings.some((w) => w.includes('unknown runtime kind "custom-rt"'))).toBe(
+        true,
+      );
+
+      // Full migration runs plugin migrator, suppresses deferred warning, and persists namespace + rows
+      const fullReport = migrateV1Core(v1Path, targetSuccess, {
+        pluginMigrators: [goodMigrator],
+      });
+      expect(fullReport.coreOnly).toBe(false);
+      expect(fullReport.pluginCounts).toEqual({ "demo-roadmap": { stages: 1 } });
+      expect(fullReport.warnings.some((w) => w.includes("Deferred v1 table"))).toBe(false);
+      expect(
+        targetSuccess.sqlite.query("SELECT id, name FROM p_demo_roadmap_stages").all(),
+      ).toEqual([{ id: "stg_1", name: "M1" }]);
+      expect(
+        targetSuccess.sqlite
+          .query(
+            "SELECT plugin_id, version FROM plugin_migrations WHERE plugin_id = 'demo-roadmap'",
+          )
+          .all(),
+      ).toEqual([{ plugin_id: "demo-roadmap", version: 1 }]);
+    } finally {
+      targetRollback.close();
+      targetSuccess.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("M3 Batch 9: copies confined attachments, blocks traversal/symlink escapes, supports dry-run, and cleans up on EEXIST", () => {
+    const dir = mkdtempSync(join(tmpdir(), "agentx-v1-att-"));
+    const v1Path = join(dir, "v1.db");
+    const srcAttDir = join(dir, "v1-attachments");
+    const outsideFile = join(dir, "secret.txt");
+    writeFileSync(outsideFile, "TOP_SECRET", "utf8");
+
+    mkdirSync(join(srcAttDir, "org_1/thread/thr_1/msg_1"), { recursive: true });
+    const fileA = join(srcAttDir, "org_1/thread/thr_1/msg_1/a.txt");
+    const fileB = join(srcAttDir, "org_1/thread/thr_1/msg_1/b.txt");
+    const fileC = join(srcAttDir, "org_1/thread/thr_1/msg_1/c.txt");
+    const symlinkEscape = join(srcAttDir, "org_1/thread/thr_1/msg_1/escape.txt");
+    writeFileSync(fileA, "hello-a", "utf8");
+    writeFileSync(fileB, "hello-b", "utf8");
+    writeFileSync(fileC, "hello-c", "utf8");
+    symlinkSync(outsideFile, symlinkEscape);
+
+    createV1FixtureDb(v1Path);
+    const db = new Database(v1Path);
+    db.exec(`
+      CREATE TABLE message_attachments (
+        id TEXT PRIMARY KEY, message_id TEXT NOT NULL, org_id TEXT NOT NULL,
+        conversation_type TEXT NOT NULL, conversation_id TEXT NOT NULL,
+        filename TEXT NOT NULL, content_type TEXT NOT NULL, kind TEXT NOT NULL,
+        size_bytes INTEGER NOT NULL, storage_path TEXT NOT NULL, created_at TEXT NOT NULL
+      );
+    `);
+    const insertAtt = db.query(
+      "INSERT INTO message_attachments VALUES (?, 'msg_1', 'org_1', 'thread', 'thr_1', ?, 'text/plain', 'text', 7, ?, '2026-01-01T00:01:00Z')",
+    );
+    insertAtt.run("att_rel", "a.txt", "org_1/thread/thr_1/msg_1/a.txt");
+    insertAtt.run("att_pref", "b.txt", ".agentx/attachments/org_1/thread/thr_1/msg_1/b.txt");
+    insertAtt.run("att_abs", "c.txt", fileC);
+    insertAtt.run("att_sym", "escape.txt", "org_1/thread/thr_1/msg_1/escape.txt");
+    insertAtt.run("att_trav", "trav.txt", "../secret.txt");
+    insertAtt.run("att_miss", "missing.txt", "org_1/thread/thr_1/msg_1/missing.txt");
+    db.close();
+
+    const v2Dir = join(dir, "v2-data");
+    const v2Path = join(v2Dir, "agentx.db");
+
+    try {
+      // Overlapping attachment dirs refused
+      expect(() =>
+        migrateV1DatabaseFile({
+          v1Path,
+          toPath: v2Path,
+          attachmentsDir: srcAttDir,
+          toAttachmentsDir: srcAttDir,
+        }),
+      ).toThrow(/overlaps/i);
+
+      // Dry-run validates and counts without creating v2Dir or copying files
+      const dry = migrateV1DatabaseFile({
+        v1Path,
+        dryRun: true,
+        attachmentsDir: srcAttDir,
+      });
+      expect(dry.attachments).toEqual({ copied: 0, wouldCopy: 3, missing: 1, skipped: 2 });
+      expect(existsSync(v2Dir)).toBe(false);
+
+      // Concurrent EEXIST cleans up staged attachments
+      const raceDir = join(dir, "v2-race");
+      const racePath = join(raceDir, "agentx.db");
+      expect(() =>
+        migrateV1DatabaseFile({
+          v1Path,
+          toPath: racePath,
+          attachmentsDir: srcAttDir,
+          onBeforePublish: () => {
+            const c = new Database(racePath, { create: true });
+            c.close();
+          },
+        }),
+      ).toThrow(/already exists/i);
+      expect(existsSync(join(raceDir, "attachments"))).toBe(false);
+      expect(readdirSync(raceDir).filter((n) => n.includes(".migrating-"))).toEqual([]);
+
+      // Real migration copies the 3 confined files and rewrites storage_path to normalized relative paths
+      const report = migrateV1DatabaseFile({
+        v1Path,
+        toPath: v2Path,
+        attachmentsDir: srcAttDir,
+      });
+      expect(report.attachments).toEqual({ copied: 3, wouldCopy: 3, missing: 1, skipped: 2 });
+      expect(readFileSync(join(v2Dir, "attachments/org_1/thread/thr_1/msg_1/a.txt"), "utf8")).toBe(
+        "hello-a",
+      );
+      expect(readFileSync(join(v2Dir, "attachments/org_1/thread/thr_1/msg_1/b.txt"), "utf8")).toBe(
+        "hello-b",
+      );
+      expect(readFileSync(join(v2Dir, "attachments/org_1/thread/thr_1/msg_1/c.txt"), "utf8")).toBe(
+        "hello-c",
+      );
+      expect(existsSync(join(v2Dir, "attachments/org_1/thread/thr_1/msg_1/escape.txt"))).toBe(
+        false,
+      );
+
+      const verifyDb = openKernelDatabase(v2Path);
+      try {
+        const rows = verifyDb.sqlite
+          .query("SELECT id, storage_path FROM attachments ORDER BY id")
+          .all() as Array<{ id: string; storage_path: string }>;
+        expect(rows.find((r) => r.id === "att_abs")?.storage_path).toBe(
+          "org_1/thread/thr_1/msg_1/c.txt",
+        );
+        expect(rows.find((r) => r.id === "att_pref")?.storage_path).toBe(
+          "org_1/thread/thr_1/msg_1/b.txt",
+        );
+      } finally {
+        verifyDb.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 });
