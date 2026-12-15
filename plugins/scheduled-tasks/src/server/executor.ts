@@ -15,7 +15,7 @@ export interface AgentTaskExecutionResult {
   error: string;
 }
 
-const MENTION_RE = /(?:^|\s)@([a-z0-9][a-z0-9_-]*)/gi;
+const MENTION_RE = /(?<![A-Za-z0-9._%+-])@([A-Za-z0-9_-]+)/g;
 
 function findMentionedMembers(
   members: ResolvedConversationMemberContract[],

@@ -1,4 +1,4 @@
-import type { ConversationType, Message } from "@agentx/protocol";
+import type { Agent, ConversationType, Message } from "@agentx/protocol";
 import { type InfiniteData, useMutation, useQueryClient } from "@tanstack/react-query";
 import { useCallback, useEffect, useMemo, useRef } from "react";
 import { createApiClient, type SendMessageOptions } from "../api/client.ts";
@@ -26,7 +26,13 @@ import { useChatQueries } from "./chat/useChatQueries.ts";
 
 export { flattenMessagePages };
 
-export function ChatView({ conversationLabel }: { conversationLabel?: string } = {}) {
+export function ChatView({
+  conversationLabel,
+  mentionAgents: mentionAgentsProp,
+}: {
+  conversationLabel?: string;
+  mentionAgents?: Agent[];
+} = {}) {
   const token = useAuthStore((s) => s.token);
   const orgId = useAuthStore((s) => s.orgId);
   const userId = useAuthStore((s) => s.user?.id ?? null);
@@ -61,7 +67,7 @@ export function ChatView({ conversationLabel }: { conversationLabel?: string } =
   const setUnreadDivider = useChatStore((s) => s.setUnreadDivider);
   const markConversationRead = useChatStore((s) => s.markConversationRead);
 
-  const { agentsList, activeWorkspace, messages, messagesQuery } = useChatQueries({
+  const { agentsList, boundAgents, activeWorkspace, messages, messagesQuery } = useChatQueries({
     api,
     token,
     orgId,
@@ -70,6 +76,7 @@ export function ChatView({ conversationLabel }: { conversationLabel?: string } =
     convType,
     convId,
   });
+  const composerMentionAgents = mentionAgentsProp ?? boundAgents;
 
   const typingAgents = useMemo(() => {
     if (!typingAgentIdsKey) return undefined;
@@ -356,7 +363,7 @@ export function ChatView({ conversationLabel }: { conversationLabel?: string } =
         draftKey={convKey}
         typingAgents={typingAgents}
         queuedPrompts={queuedPrompts}
-        mentionAgents={agentsList}
+        mentionAgents={composerMentionAgents}
         replyToMessage={replyToMessage}
         fetchSkills={handleFetchSkills}
         onCancelReplyTo={handleCancelReplyTo}

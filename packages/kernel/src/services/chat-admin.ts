@@ -145,7 +145,18 @@ export function archiveThreadRecord(kdb: KernelDatabase, threadId: string): void
 }
 
 export function deleteThreadRecord(kdb: KernelDatabase, threadId: string): void {
-  kdb.db.delete(threads).where(eq(threads.id, threadId)).run();
+  kdb.sqlite.transaction(() => {
+    kdb.db
+      .delete(conversationMembers)
+      .where(
+        and(
+          eq(conversationMembers.conversationType, "thread"),
+          eq(conversationMembers.conversationId, threadId),
+        ),
+      )
+      .run();
+    kdb.db.delete(threads).where(eq(threads.id, threadId)).run();
+  })();
 }
 
 export function mergeAgentEnv(

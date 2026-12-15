@@ -62,7 +62,23 @@ export function useChatQueries(opts: {
     staleTime: 30_000,
   });
 
+  const membersQuery = useQuery({
+    queryKey: [convType === "thread" ? "thread-members" : "channel-members", userId, convId],
+    enabled: Boolean(token && userId && convId),
+    queryFn: () => {
+      if (!convId) return Promise.resolve([]);
+      return convType === "thread" ? api.threadMembers(convId) : api.channelMembers(convId);
+    },
+    staleTime: 30_000,
+  });
+
   const agentsList = agentsQuery.data ?? EMPTY_AGENTS;
+  const boundAgents = useMemo(() => {
+    const rows = Array.isArray(membersQuery.data) ? membersQuery.data : [];
+    return rows
+      .filter((m) => Boolean(m?.agent?.id) && m.agent.flags?.enabled !== false)
+      .map((m) => m.agent);
+  }, [membersQuery.data]);
   const activeProject = projectsQuery.data?.find((p) => p.id === projectId);
   const activeWorkspace = workspacesQuery.data?.find((w) => w.id === activeProject?.workspaceId);
 
@@ -149,6 +165,7 @@ export function useChatQueries(opts: {
 
   return {
     agentsList,
+    boundAgents,
     activeWorkspace,
     messages,
     messagesQuery,

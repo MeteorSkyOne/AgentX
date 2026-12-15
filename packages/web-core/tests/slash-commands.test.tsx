@@ -701,4 +701,92 @@ describe("Slash commands frontend parity", () => {
       globalThis.WebSocket = origWs;
     }
   });
+
+  test("mentionTokenAt and mentionDisplayNamesToHandles support CJK prefixes, dotted names, and case-insensitive display names without matching emails", async () => {
+    const { mentionDisplayNamesToHandles, mentionTokenAt } = await import(
+      "../src/components/chat/composerParsing.ts"
+    );
+    const agents = [
+      makeAgent({ id: "ag_1", name: "opus", handle: "claude" }),
+      makeAgent({ id: "ag_2", name: "opus4.8", handle: "opus4_8" }),
+      makeAgent({ id: "ag_3", name: "Fake Agent", handle: "fake-default" }),
+    ];
+
+    expect(mentionTokenAt("你好@opus4.8", "你好@opus4.8".length)).toEqual({
+      start: 2,
+      end: 10,
+      query: "opus4.8",
+    });
+    expect(mentionTokenAt("foo@opus", "foo@opus".length)).toBeNull();
+    expect(mentionDisplayNamesToHandles("你好@opus 和 @opus4.8 还有 @Opus", agents)).toBe(
+      "你好@claude 和 @opus4_8 还有 @claude",
+    );
+    expect(mentionDisplayNamesToHandles("email foo@opus.com stays intact", agents)).toBe(
+      "email foo@opus.com stays intact",
+    );
+  });
+
+  test("ChatView Composer only autocompletes bound enabled channel members, never unbound org agents", async () => {
+    const { ChatView } = await import("../src/components/ChatView.tsx");
+    const { useAuthStore } = await import("../src/stores/authStore.ts");
+    const { useNavStore } = await import("../src/stores/navStore.ts");
+
+    useAuthStore.getState().setSession("tok_bound", {
+      id: "usr_1",
+      username: "alice",
+      displayName: "Alice",
+      createdAt: 1000,
+      updatedAt: 1000,
+    });
+    useAuthStore.getState().setOrgId("org_1");
+    useNavStore.getState().selectChannel("prj_1", "ch_1");
+
+    const boundAgent = makeAgent({ id: "ag_bound", name: "opus", handle: "claude" });
+    const unboundAgent = makeAgent({ id: "ag_unbound", name: "hydrogen", handle: "hydrogen" });
+    const disabledBound = makeAgent({
+      id: "ag_disabled",
+      name: "disabled-bot",
+      handle: "disabled_bot",
+      flags: { enabled: false, fastMode: false, yoloMode: false },
+    });
+
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      const json = (data: unknown) =>
+        new Response(JSON.stringify(data), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      if (url.includes("/api/core/me/preferences"))
+        return json({ theme: "light", hideAvatars: false });
+      if (url.includes("/api/core/orgs/org_1/agents")) {
+        return json([boundAgent, unboundAgent, disabledBound]);
+      }
+      if (url.includes("/api/core/orgs/org_1/projects")) return json([]);
+      if (url.includes("/api/core/orgs/org_1/workspaces")) return json([]);
+      if (url.includes("/api/core/channels/ch_1/members")) {
+        return json([
+          { agent: boundAgent, runWorkspaceId: null },
+          { agent: disabledBound, runWorkspaceId: null },
+        ]);
+      }
+      if (url.includes("/messages")) return json([]);
+      return json([]);
+    }) as unknown as typeof fetch;
+
+    const qc = makeQc();
+    const { getByPlaceholderText, queryByText } = rtl.render(
+      <QueryClientProvider client={qc}>
+        <ChatView conversationLabel="#general" />
+      </QueryClientProvider>,
+    );
+
+    const textarea = getByPlaceholderText(/Message #general/) as HTMLTextAreaElement;
+    await rtl.waitFor(() => {
+      rtl.fireEvent.change(textarea, { target: { value: "@", selectionStart: 1 } });
+      expect(queryByText("@claude")).toBeTruthy();
+    });
+    expect(queryByText("@hydrogen")).toBeNull();
+    expect(queryByText("@disabled_bot")).toBeNull();
+  });
 });

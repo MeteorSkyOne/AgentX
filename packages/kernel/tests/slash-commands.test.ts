@@ -1175,4 +1175,121 @@ describe("Kernel Slash Commands v1 Parity", () => {
       await env.cleanup();
     }
   });
+
+  test("routes @mentions after CJK/punctuation without false-matching emails, and scopes forum thread members to mentioned agents", async () => {
+    const env = await setupKernelEnv([{ kind: "claude" }, { kind: "codex" }]);
+    try {
+      const alpha = env.kernel.chat.createAgent({
+        orgId: env.org.id,
+        kind: "claude",
+        name: "opus",
+        handle: "claude",
+        configWorkspaceId: env.ws.id,
+      });
+      const beta = env.kernel.chat.createAgent({
+        orgId: env.org.id,
+        kind: "codex",
+        name: "Codex",
+        handle: "codex",
+        configWorkspaceId: env.ws.id,
+      });
+      env.kernel.chat.setConversationMembers("channel", env.channel.id, [
+        { agentId: alpha.id },
+        { agentId: beta.id },
+      ]);
+
+      // CJK directly before @handle must target ONLY that agent (not broadcast to all)
+      const cjkRes = await env.postMsg("你好@claude 帮我看一下");
+      expect(cjkRes.status).toBe(201);
+      await env.kernel.orchestrator.waitForIdle(2_000);
+      expect(env.captured.map((c) => c.req.agentId)).toEqual([alpha.id]);
+
+      // Parenthesized @handle must target ONLY that agent
+      env.captured.length = 0;
+      const parenRes = await env.postMsg("please check (@codex)");
+      expect(parenRes.status).toBe(201);
+      await env.kernel.orchestrator.waitForIdle(2_000);
+      expect(env.captured.map((c) => c.req.agentId)).toEqual([beta.id]);
+
+      // Email address containing an agent handle must NOT false-match as an @mention
+      env.captured.length = 0;
+      const emailRes = await env.postMsg("contact foo@claude.com for access");
+      expect(emailRes.status).toBe(201);
+      await env.kernel.orchestrator.waitForIdle(2_000);
+      expect(env.captured.map((c) => c.req.agentId).sort()).toEqual([alpha.id, beta.id].sort());
+
+      // Creating a forum thread with @codex scopes thread members ONLY to @codex
+      const forum = env.kernel.chat.createChannel({
+        orgId: env.org.id,
+        projectId: env.project.id,
+        name: "forum-scoped",
+        type: "forum",
+      });
+      env.kernel.chat.setConversationMembers("channel", forum.id, [
+        { agentId: alpha.id, runWorkspaceId: env.ws.id },
+        { agentId: beta.id, runWorkspaceId: env.ws.id },
+      ]);
+
+      env.captured.length = 0;
+      const scopedThreadRes = await env.kernel.httpApp.request(
+        `/api/core/channels/${forum.id}/threads`,
+        {
+          method: "POST",
+          headers: { ...env.authHeaders, "Content-Type": "application/json" },
+          body: JSON.stringify({ title: "Scoped", body: "@codex take a look" }),
+        },
+      );
+      expect(scopedThreadRes.status).toBe(201);
+      const scopedThread = (await scopedThreadRes.json()) as { id: string };
+      await env.kernel.orchestrator.waitForIdle(2_000);
+      expect(env.captured.map((c) => c.req.agentId)).toEqual([beta.id]);
+
+      const membersRes = await env.kernel.httpApp.request(
+        `/api/core/threads/${scopedThread.id}/members`,
+        { headers: env.authHeaders },
+      );
+      expect(membersRes.status).toBe(200);
+      const threadMembers = (await membersRes.json()) as Array<{
+        agent: { id: string; handle: string };
+        runWorkspaceId: string | null;
+      }>;
+      expect(threadMembers.map((m) => m.agent.handle)).toEqual(["codex"]);
+      expect(threadMembers[0]?.runWorkspaceId).toBe(env.ws.id);
+
+      // Follow-up message without @mention in scoped thread only triggers @codex
+      env.captured.length = 0;
+      const followUpRes = await env.kernel.httpApp.request(
+        `/api/core/conversations/thread/${scopedThread.id}/messages`,
+        {
+          method: "POST",
+          headers: { ...env.authHeaders, "Content-Type": "application/json" },
+          body: JSON.stringify({ body: "any update?" }),
+        },
+      );
+      expect(followUpRes.status).toBe(201);
+      await env.kernel.orchestrator.waitForIdle(2_000);
+      expect(env.captured.map((c) => c.req.agentId)).toEqual([beta.id]);
+
+      // Creating a forum thread without @mention inherits all channel members
+      const openThreadRes = await env.kernel.httpApp.request(
+        `/api/core/channels/${forum.id}/threads`,
+        {
+          method: "POST",
+          headers: { ...env.authHeaders, "Content-Type": "application/json" },
+          body: JSON.stringify({ title: "Open", body: "everyone please chime in" }),
+        },
+      );
+      expect(openThreadRes.status).toBe(201);
+      const openThread = (await openThreadRes.json()) as { id: string };
+      await env.kernel.orchestrator.waitForIdle(2_000);
+      const openMembersRes = await env.kernel.httpApp.request(
+        `/api/core/threads/${openThread.id}/members`,
+        { headers: env.authHeaders },
+      );
+      const openMembers = (await openMembersRes.json()) as Array<{ agent: { handle: string } }>;
+      expect(openMembers.map((m) => m.agent.handle).sort()).toEqual(["claude", "codex"]);
+    } finally {
+      await env.cleanup();
+    }
+  });
 });

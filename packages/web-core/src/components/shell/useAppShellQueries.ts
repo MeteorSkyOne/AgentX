@@ -1,6 +1,6 @@
 import type { Channel } from "@agentx/protocol";
 import { useQuery } from "@tanstack/react-query";
-import { useEffect } from "react";
+import { useEffect, useMemo } from "react";
 import type { ApiClient } from "../../api/client.ts";
 import { useExternalWebPlugins } from "../../plugins/externalLoader.ts";
 import { useSlotStore } from "../../stores/slotStore.ts";
@@ -66,15 +66,27 @@ export function useShellResourceQueries({
     enabled: Boolean(token && userId),
     queryFn: () => api.runtimes(),
   });
+  const memberConvType = threadId ? "thread" : "channel";
+  const memberConvId = threadId ?? channelId;
   const membersQuery = useQuery({
-    queryKey: ["channel-members", userId, channelId],
-    enabled: Boolean(token && userId && channelId),
-    queryFn: () => api.channelMembers(channelId ?? ""),
+    queryKey: [
+      memberConvType === "thread" ? "thread-members" : "channel-members",
+      userId,
+      memberConvId,
+    ],
+    enabled: Boolean(token && userId && memberConvId),
+    queryFn: () => {
+      if (!memberConvId) return Promise.resolve([]);
+      return memberConvType === "thread"
+        ? api.threadMembers(memberConvId)
+        : api.channelMembers(memberConvId);
+    },
   });
 
-  const boundAgents = (membersQuery.data ?? [])
-    .filter((m) => Boolean(m?.agent?.id))
-    .map((m) => m.agent);
+  const boundAgents = useMemo(() => {
+    const rows = Array.isArray(membersQuery.data) ? membersQuery.data : [];
+    return rows.filter((m) => Boolean(m?.agent?.id)).map((m) => m.agent);
+  }, [membersQuery.data]);
 
   return {
     orgs: orgsQuery.data ?? [],

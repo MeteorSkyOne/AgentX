@@ -146,7 +146,7 @@ export function skillTokenAt(value: string, caret: number): TokenRange | null {
 export function mentionTokenAt(value: string, caret: number): TokenRange | null {
   if (caret < 0) return null;
   const beforeCaret = value.slice(0, caret);
-  const match = /(^|[\s([{])@([A-Za-z0-9_-]*)$/.exec(beforeCaret);
+  const match = /(^|[^A-Za-z0-9._%+-])@([A-Za-z0-9_.-]*)$/.exec(beforeCaret);
   if (!match) return null;
   const prefix = match[1] ?? "";
   const start = (match.index ?? 0) + prefix.length;
@@ -162,7 +162,10 @@ export function mentionDisplayNamesToHandles(
   agents: Pick<Agent, "name" | "handle">[],
 ): string {
   const mentions = agents
-    .map((agent) => ({ label: mentionDisplayName(agent), handle: agent.handle }))
+    .map((agent) => {
+      const label = mentionDisplayName(agent);
+      return { label, lowerLabel: label.toLowerCase(), handle: agent.handle };
+    })
     .filter((mention) => mention.label && mention.handle)
     .sort((a, b) => b.label.length - a.label.length);
   if (mentions.length === 0) return value;
@@ -175,11 +178,21 @@ export function mentionDisplayNamesToHandles(
       index += 1;
       continue;
     }
-    const mention = mentions.find((candidate) => {
-      const start = index + 1;
+    const start = index + 1;
+    const exact = mentions.find((candidate) => {
       const end = start + candidate.label.length;
       return value.startsWith(candidate.label, start) && isMentionBoundaryAfter(value, end);
     });
+    const mention =
+      exact ??
+      mentions.find((candidate) => {
+        const end = start + candidate.label.length;
+        return (
+          end <= value.length &&
+          value.slice(start, end).toLowerCase() === candidate.lowerLabel &&
+          isMentionBoundaryAfter(value, end)
+        );
+      });
     if (!mention) {
       result += value[index] ?? "";
       index += 1;
@@ -193,7 +206,7 @@ export function mentionDisplayNamesToHandles(
 
 function isMentionBoundaryBefore(value: string, index: number): boolean {
   if (index === 0) return true;
-  return /[\s([{]/.test(value[index - 1] ?? "");
+  return !/[A-Za-z0-9._%+-]/.test(value[index - 1] ?? "");
 }
 
 function isMentionBoundaryAfter(value: string, index: number): boolean {

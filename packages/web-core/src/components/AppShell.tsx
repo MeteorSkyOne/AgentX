@@ -164,6 +164,11 @@ export function AppShell() {
     return res.thread ?? res;
   }
 
+  const mentionAgents = useMemo(
+    () => boundAgents.filter((agent) => agent.flags?.enabled !== false),
+    [boundAgents],
+  );
+
   const workspaceContent =
     activeViewId === "settings" ? (
       <PluginsSettingsView />
@@ -179,7 +184,7 @@ export function AppShell() {
       <ThreadForum
         channelId={channelId}
         threads={threads}
-        mentionAgents={agents}
+        mentionAgents={mentionAgents}
         fetchSkills={(t, id) => api.conversationSkills(t, id)}
         onSelectThread={(thr) => selectThread(thr.id)}
         onCreateThread={(opts) => handleCreateThread(channelId, opts)}
@@ -191,6 +196,7 @@ export function AppShell() {
         conversationLabel={
           activeThread ? activeThread.title : activeChannel ? `#${activeChannel.name}` : undefined
         }
+        mentionAgents={mentionAgents}
       />
     );
 

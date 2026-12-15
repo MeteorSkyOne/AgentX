@@ -107,20 +107,36 @@ export interface ResolvedWorkspaces {
   instructionWorkspacePath?: string;
 }
 
-const MENTION_RE = /(?:^|\s)@([a-z0-9][a-z0-9_-]*)/gi;
+const MENTION_RE = /(?<![A-Za-z0-9._%+-])@([A-Za-z0-9_-]+)/g;
+
+export function extractMentionedHandles(body: string): string[] {
+  const mentioned: string[] = [];
+  const seen = new Set<string>();
+  for (const match of body.matchAll(MENTION_RE)) {
+    const handle = match[1]?.toLowerCase();
+    if (!handle || seen.has(handle)) continue;
+    seen.add(handle);
+    mentioned.push(handle);
+  }
+  return mentioned;
+}
+
+export function selectMentionedMembers(
+  members: ResolvedConversationMember[],
+  body: string,
+): ResolvedConversationMember[] {
+  if (members.length === 0) return [];
+  const mentioned = new Set(extractMentionedHandles(body));
+  if (mentioned.size === 0) return [];
+  return members.filter((m) => mentioned.has(m.agent.handle.toLowerCase()));
+}
 
 export function selectTargetMembers(
   members: ResolvedConversationMember[],
   body: string,
 ): ResolvedConversationMember[] {
   if (members.length === 0) return [];
-  const mentioned = new Set<string>();
-  for (const match of body.matchAll(MENTION_RE)) {
-    const handle = match[1]?.toLowerCase();
-    if (handle) mentioned.add(handle);
-  }
-  if (mentioned.size === 0) return members;
-  const matched = members.filter((m) => mentioned.has(m.agent.handle.toLowerCase()));
+  const matched = selectMentionedMembers(members, body);
   return matched.length > 0 ? matched : members;
 }
 

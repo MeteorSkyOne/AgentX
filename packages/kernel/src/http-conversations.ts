@@ -33,6 +33,7 @@ import type { AuthService } from "./services/auth.ts";
 import type { ChatService } from "./services/chat.ts";
 import type { OrchestratorService } from "./services/orchestrator.ts";
 import { discoverAgentSkills } from "./services/orchestrator-commands.ts";
+import { isAgentEnabled, selectMentionedMembers } from "./services/orchestrator-helpers.ts";
 import { redactMessageProcessDetails } from "./services/orchestrator-metadata.ts";
 import type { CommandRegistry, RuntimeRegistry } from "./services/registries.ts";
 
@@ -93,6 +94,21 @@ export function createConversationRoutes(deps: HttpConversationsDeps) {
         title,
         createdBy: c.get("user").id,
       });
+
+      const channelMembers = chat
+        .resolveConversationMembers("channel", channel.id)
+        .filter((m) => isAgentEnabled(m.agent));
+      const mentionedMembers = selectMentionedMembers(channelMembers, bodyText);
+      if (mentionedMembers.length > 0) {
+        chat.setConversationMembers(
+          "thread",
+          thr.id,
+          mentionedMembers.map((m) => ({
+            agentId: m.agent.id,
+            runWorkspaceId: m.runWorkspaceId,
+          })),
+        );
+      }
 
       let initialMessage: Message | undefined;
       if (bodyText.trim() || uploadedFiles.length > 0) {
