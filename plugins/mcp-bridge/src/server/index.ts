@@ -105,7 +105,9 @@ export function createMcpBridgePlugin(options: McpBridgePluginOptions = {}) {
       const routers = ctx.service("httpRouterRegistry");
 
       const sql = dbService.forPlugin(ctx.pluginId, { tablePrefix: MCP_BRIDGE_TABLE_PREFIX });
-      sql.migrate(MCP_BRIDGE_MIGRATIONS);
+      if (!sql.isReadonly) {
+        sql.migrate(MCP_BRIDGE_MIGRATIONS);
+      }
 
       const store = new McpBridgeStore(sql);
       const externalServersEnabled =

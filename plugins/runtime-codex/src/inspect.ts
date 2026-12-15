@@ -9,17 +9,81 @@ function formatWindowLabel(mins: unknown, fallback: string): string {
   return `${mins}m`;
 }
 
+function asRecord(v: unknown): Record<string, unknown> | undefined {
+  return typeof v === "object" && v !== null && !Array.isArray(v)
+    ? (v as Record<string, unknown>)
+    : undefined;
+}
+
+function firstStr(
+  maps: Array<Record<string, unknown> | undefined>,
+  ...keys: string[]
+): string | undefined {
+  for (const m of maps) {
+    if (!m) continue;
+    for (const k of keys) {
+      const v = m[k];
+      if (typeof v === "string" && v.trim()) return v.trim();
+    }
+  }
+  return undefined;
+}
+
+function firstBool(
+  maps: Array<Record<string, unknown> | undefined>,
+  ...keys: string[]
+): boolean | undefined {
+  for (const m of maps) {
+    if (!m) continue;
+    for (const k of keys) {
+      const v = m[k];
+      if (typeof v === "boolean") return v;
+    }
+  }
+  return undefined;
+}
+
+function firstNum(rec: Record<string, unknown>, ...keys: string[]): number | undefined {
+  for (const k of keys) {
+    const v = rec[k];
+    if (typeof v === "number" && Number.isFinite(v)) return v;
+  }
+  return undefined;
+}
+
 function parseCodexWindow(raw: unknown, fallback: string): AgentProviderLimitWindow | null {
-  if (typeof raw !== "object" || raw === null) return null;
-  const rec = raw as Record<string, unknown>;
-  const used =
-    typeof rec.usedPercent === "number" ? Math.min(100, Math.max(0, rec.usedPercent)) : undefined;
-  const resetAt = typeof rec.resetsAt === "number" ? rec.resetsAt : undefined;
+  const rec = asRecord(raw);
+  if (!rec) return null;
+  const rawUsed = firstNum(rec, "usedPercent", "used_percent");
+  const used = rawUsed !== undefined ? Math.min(100, Math.max(0, rawUsed)) : undefined;
+  const rawReset = firstNum(rec, "resetsAt", "resets_at");
+  const resetAt =
+    rawReset !== undefined
+      ? rawReset < 1e12
+        ? Math.round(rawReset * 1000)
+        : Math.round(rawReset)
+      : undefined;
+  const mins = firstNum(
+    rec,
+    "windowDurationMins",
+    "window_duration_mins",
+    "windowMinutes",
+    "window_minutes",
+  );
   return {
-    label: formatWindowLabel(rec.windowDurationMins, fallback),
+    label: formatWindowLabel(mins, fallback),
     ...(used !== undefined ? { usedPercent: used, remainingPercent: Math.max(0, 100 - used) } : {}),
     ...(resetAt !== undefined ? { resetAt } : {}),
   };
+}
+
+function codexRateLimitMap(limitsRes: Record<string, unknown>): Record<string, unknown> {
+  for (const key of ["rateLimitsByLimitId", "rate_limits_by_limit_id"]) {
+    const byId = asRecord(limitsRes[key]);
+    const codex = asRecord(byId?.codex);
+    if (codex) return codex;
+  }
+  return asRecord(limitsRes.rateLimits) ?? asRecord(limitsRes.rate_limits) ?? limitsRes;
 }
 
 const MAX_CODEX_STDOUT_BYTES = 256 * 1024;
@@ -199,35 +263,63 @@ export async function inspectCodexLimits(
       };
     }
 
-    const accObj =
-      typeof accountRes?.account === "object" && accountRes.account !== null
-        ? (accountRes.account as Record<string, unknown>)
-        : accountRes;
-    const plan =
-      typeof accObj?.planType === "string"
-        ? accObj.planType
-        : typeof accObj?.plan === "string"
-          ? accObj.plan
-          : undefined;
-    const method =
-      typeof accObj?.type === "string"
-        ? accObj.type
-        : typeof accObj?.authMode === "string"
-          ? accObj.authMode
-          : undefined;
+    const accObj = asRecord(accountRes?.account);
+    const accMaps = [accObj, accountRes];
+    const plan = firstStr(
+      accMaps,
+      "planType",
+      "plan_type",
+      "plan",
+      "subscriptionType",
+      "subscription_type",
+    );
+    const method = firstStr(
+      accMaps,
+      "authMode",
+      "auth_mode",
+      "method",
+      "authMethod",
+      "loginMethod",
+      "type",
+    );
+    const rawProvider = firstStr(accMaps, "provider", "accountProvider", "authProvider");
+    const provider = rawProvider ?? (method === "amazonBedrock" ? "amazon" : "openai");
 
-    const rl =
-      typeof limitsRes.rateLimits === "object" && limitsRes.rateLimits !== null
-        ? (limitsRes.rateLimits as Record<string, unknown>)
-        : limitsRes;
-
+    const rl = codexRateLimitMap(limitsRes);
     const windows: AgentProviderLimitWindow[] = [];
     const primary = parseCodexWindow(rl.primary, "primary");
     if (primary) windows.push(primary);
     const secondary = parseCodexWindow(rl.secondary, "secondary");
     if (secondary) windows.push(secondary);
 
-    const loggedIn = Boolean(accObj || windows.length > 0);
+    const explicitLoggedIn = firstBool(
+      accMaps,
+      "loggedIn",
+      "logged_in",
+      "authenticated",
+      "isAuthenticated",
+    );
+    const requiresOpenaiAuth = firstBool(
+      [accountRes],
+      "requiresOpenaiAuth",
+      "requires_openai_auth",
+    );
+    const loggedIn =
+      explicitLoggedIn !== undefined
+        ? explicitLoggedIn
+        : accObj !== undefined
+          ? true
+          : requiresOpenaiAuth !== undefined
+            ? !requiresOpenaiAuth
+            : Boolean(method || plan || windows.length > 0);
+
+    const reachedType = firstStr([rl], "rateLimitReachedType", "rate_limit_reached_type");
+    const errorMsg = reachedType
+      ? `Codex reports a rate limit is currently reached: ${reachedType}`
+      : windows.length === 0
+        ? "Codex did not return numeric rate limit windows."
+        : undefined;
+
     return {
       agentId: agent.id,
       kind: "codex",
@@ -236,10 +328,11 @@ export async function inspectCodexLimits(
       auth: {
         loggedIn,
         ...(method ? { method } : {}),
-        provider: "openai",
+        provider,
         ...(plan ? { plan } : {}),
       },
       windows,
+      ...(errorMsg ? { error: errorMsg } : {}),
       fetchedAt,
     };
   } catch (err) {

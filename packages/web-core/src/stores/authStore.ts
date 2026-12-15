@@ -1,4 +1,4 @@
-import type { User } from "@agentx/protocol";
+import type { Role, User } from "@agentx/protocol";
 import { create } from "zustand";
 
 const TOKEN_STORAGE_KEY = "agentx_v2_token";
@@ -29,8 +29,10 @@ export interface AuthState {
   token: string | null;
   user: User | null;
   orgId: string | null;
-  setSession(token: string, user: User, orgId?: string | null): void;
+  orgRole: Role | null;
+  setSession(token: string, user: User, orgId?: string | null, orgRole?: Role | null): void;
   setOrgId(orgId: string | null): void;
+  setOrgRole(orgRole: Role | null): void;
   clearSession(): void;
 }
 
@@ -38,13 +40,16 @@ export const useAuthStore = create<AuthState>((set) => ({
   token: readStoredToken(),
   user: null,
   orgId: null,
-  setSession: (token, user, orgId = null) => {
+  orgRole: null,
+  setSession: (token, user, orgId = null, orgRole = null) => {
     writeStoredToken(token);
-    set({ token, user, orgId });
+    set({ token, user, orgId, orgRole });
   },
-  setOrgId: (orgId) => set({ orgId }),
+  setOrgId: (orgId) =>
+    set((state) => ({ orgId, orgRole: state.orgId === orgId ? state.orgRole : null })),
+  setOrgRole: (orgRole) => set({ orgRole }),
   clearSession: () => {
     writeStoredToken(null);
-    set({ token: null, user: null, orgId: null });
+    set({ token: null, user: null, orgId: null, orgRole: null });
   },
 }));

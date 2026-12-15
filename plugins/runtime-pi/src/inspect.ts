@@ -1,4 +1,4 @@
-import { type Dirent, existsSync, readdirSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
 import type { Agent, AgentProviderLimits, ConversationSkill, Workspace } from "@agentx/protocol";
@@ -55,20 +55,35 @@ function parseSkillFile(filePath: string, source: string): ConversationSkill | n
 
 function scanSkillsDir(rootDir: string, source: string, out: Map<string, ConversationSkill>): void {
   if (!existsSync(rootDir)) return;
-  const walk = (dir: string, depth: number) => {
-    if (depth > 4) return;
-    let entries: Dirent[];
+  const visitedDirs = new Set<string>();
+  const walk = (dir: string) => {
+    let realDir: string;
     try {
-      entries = readdirSync(dir, { withFileTypes: true });
+      realDir = realpathSync(dir);
     } catch {
       return;
     }
-    for (const entry of entries) {
-      if (entry.name === ".git") continue;
-      const full = join(dir, entry.name);
-      if (entry.isDirectory()) {
-        walk(full, depth + 1);
-      } else if (entry.isFile() && entry.name === "SKILL.md") {
+    if (visitedDirs.has(realDir)) return;
+    visitedDirs.add(realDir);
+
+    let names: string[];
+    try {
+      names = readdirSync(dir);
+    } catch {
+      return;
+    }
+    for (const name of names) {
+      if (name === ".git") continue;
+      const full = join(dir, name);
+      let st: ReturnType<typeof statSync>;
+      try {
+        st = statSync(full);
+      } catch {
+        continue;
+      }
+      if (st.isDirectory()) {
+        walk(full);
+      } else if (st.isFile() && name === "SKILL.md") {
         const parsed = parseSkillFile(full, source);
         const key = parsed ? canonicalSkillKey(parsed.name) : "";
         if (parsed && key && !out.has(key)) {
@@ -77,16 +92,25 @@ function scanSkillsDir(rootDir: string, source: string, out: Map<string, Convers
       }
     }
   };
-  walk(rootDir, 0);
+  walk(rootDir);
 }
 
-export async function inspectPiLimits(agent: Agent): Promise<AgentProviderLimits> {
+export async function inspectPiLimits(
+  commandOrAgent: string | Agent,
+  maybeAgent?: Agent,
+  _force?: boolean,
+): Promise<AgentProviderLimits> {
+  const agent = typeof commandOrAgent === "string" ? maybeAgent : commandOrAgent;
+  if (!agent) {
+    throw new Error("inspectPiLimits requires an agent");
+  }
+  const command = typeof commandOrAgent === "string" ? commandOrAgent.trim() || "pi" : "pi";
   return {
     agentId: agent.id,
     kind: "pi",
     available: false,
     windows: [],
-    error: "Pi runtime does not expose provider rate limits",
+    error: `Pi runtime (${command}) does not expose provider rate limits`,
     fetchedAt: Date.now(),
   };
 }

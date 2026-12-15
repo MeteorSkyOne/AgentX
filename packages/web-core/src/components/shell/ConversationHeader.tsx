@@ -1,4 +1,4 @@
-import type { Agent, Channel, Thread } from "@agentx/protocol";
+import type { Agent, Channel, Project, Thread } from "@agentx/protocol";
 import {
   Activity,
   ArrowLeft,
@@ -27,6 +27,7 @@ import { resolveSlotIcon } from "./slotIcons.tsx";
 import { ThreadDialog } from "./ThreadDialog.tsx";
 
 export interface ConversationHeaderProps {
+  activeProject?: Project;
   activeChannel?: Channel;
   activeThread?: Thread;
   boundAgents: Agent[];
@@ -45,6 +46,7 @@ function agentIconTone(kind: string): string {
 }
 
 export function ConversationHeader({
+  activeProject,
   activeChannel,
   activeThread,
   boundAgents,
@@ -54,6 +56,7 @@ export function ConversationHeader({
 }: ConversationHeaderProps) {
   const token = useAuthStore((s) => s.token);
   const orgId = useAuthStore((s) => s.orgId);
+  const orgRole = useAuthStore((s) => s.orgRole);
   const projectId = useNavStore((s) => s.projectId);
   const channelId = useNavStore((s) => s.channelId);
   const threadId = useNavStore((s) => s.threadId);
@@ -74,7 +77,7 @@ export function ConversationHeader({
   const convType = threadId ? "thread" : "channel";
   const convId = threadId ?? channelId;
   const activeRunCount = useStreamStore((s) =>
-    convId ? selectRunsForConversation(s.runs, convType, convId).length : 0,
+    convId ? selectRunsForConversation(s.runs, convType, convId).filter((r) => !r.error).length : 0,
   );
 
   const [threadEditOpen, setThreadEditOpen] = useState(false);
@@ -207,7 +210,10 @@ export function ConversationHeader({
                 key={`${entry.pluginId}:${entry.id}`}
                 token={token}
                 orgId={orgId}
+                orgRole={orgRole}
                 projectId={projectId}
+                workspaceId={activeProject?.workspaceId ?? null}
+                hasWorkspace={Boolean(activeProject?.workspaceId)}
                 channelId={channelId}
                 threadId={threadId}
                 {...(entry.props ?? {})}

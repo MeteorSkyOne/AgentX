@@ -90,6 +90,8 @@ export function TerminalPane({
     onHttpResize,
     onInitialCommandSent,
   };
+  const controlsTargetRef = useRef(controlsRef);
+  controlsTargetRef.current = controlsRef;
   const initialCmdRef = useRef(initialCommand);
   initialCmdRef.current = initialCommand;
   const initialColsRef = useRef(session.cols);
@@ -192,8 +194,8 @@ export function TerminalPane({
       },
     });
     wsRef.current = wsHandle;
-    if (controlsRef) {
-      controlsRef.current = {
+    if (controlsTargetRef.current) {
+      controlsTargetRef.current.current = {
         sendCtrlC: () => {
           wsHandle.sendInput("\x03", "utf8");
         },
@@ -277,11 +279,11 @@ export function TerminalPane({
       binarySub.dispose();
       wsHandle.close();
       wsRef.current = null;
-      if (controlsRef) controlsRef.current = null;
+      if (controlsTargetRef.current) controlsTargetRef.current.current = null;
       term.dispose();
       terminalRef.current = null;
     };
-  }, [session.id, workspaceId, token, overrides, controlsRef]);
+  }, [session.id, workspaceId, token, overrides]);
 
   const disabled = session.status !== "running";
 

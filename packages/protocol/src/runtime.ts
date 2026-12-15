@@ -169,6 +169,13 @@ export interface AgentSessionHandle {
   getContextUsage?(signal?: AbortSignal): Promise<z.infer<typeof ContextUsageSchema> | null>;
 }
 
+export const RuntimeCommandDescriptorSchema = z.object({
+  name: z.string(),
+  description: z.string().optional(),
+  source: z.string().optional(),
+});
+export type RuntimeCommandDescriptor = z.infer<typeof RuntimeCommandDescriptorSchema>;
+
 export interface BackgroundTurnOfferOptions {
   /**
    * True when the runtime has already captured a complete background turn in memory and is NOT
@@ -201,6 +208,7 @@ export interface AgentRuntimeProvider {
   getLimits?(ctx: {
     agent: Agent;
     workspace: Workspace;
+    force?: boolean;
     signal?: AbortSignal;
   }): Promise<AgentProviderLimits>;
   listSkills?(ctx: {
@@ -209,5 +217,11 @@ export interface AgentRuntimeProvider {
     configWorkspace?: Workspace;
     signal?: AbortSignal;
   }): Promise<ConversationSkill[]>;
+  listCommands?(ctx: {
+    agent: Agent;
+    workspace: Workspace;
+    signal?: AbortSignal;
+  }): Promise<RuntimeCommandDescriptor[]>;
+  resetIdle?(): Promise<void> | void;
   shutdown?(): Promise<void>;
 }

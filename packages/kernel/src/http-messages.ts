@@ -1,9 +1,10 @@
-import { readFileSync } from "node:fs";
+import { statSync } from "node:fs";
 import type { PluginEngine } from "@agentx/core";
-import { ConversationTypeSchema, IdPrefix, newId } from "@agentx/protocol";
+import { ConversationTypeSchema, IdPrefix, type Message, newId } from "@agentx/protocol";
 import { Hono } from "hono";
 import {
   createAccessGuards,
+  formatContentDisposition,
   HttpError,
   isMultipartContentType,
   type KernelEnv,
@@ -11,6 +12,7 @@ import {
   MessagePatchSchema,
   MessageQuerySchema,
   parseMultipartFiles,
+  validateUploadedFiles,
   zJson,
   zJsonOrMultipart,
   zQuery,
@@ -37,8 +39,35 @@ export interface HttpMessagesDeps {
   attachmentStorage: AttachmentStorageService;
 }
 
-function sanitizeDispositionFilename(name: string): string {
-  return name.replace(/["\\\r\n]/g, "_").slice(0, 128) || "attachment";
+function parseByteRange(
+  header: string | undefined,
+  totalSize: number,
+): { start: number; end: number } | "invalid" | null {
+  if (!header) return null;
+  const trimmed = header.trim();
+  if (!trimmed.toLowerCase().startsWith("bytes=")) return null;
+  const spec = trimmed.slice(6).trim();
+  if (!spec || spec.includes(",")) return null;
+  const dashIdx = spec.indexOf("-");
+  if (dashIdx < 0) return "invalid";
+  const startRaw = spec.slice(0, dashIdx).trim();
+  const endRaw = spec.slice(dashIdx + 1).trim();
+  if (!startRaw && !endRaw) return "invalid";
+
+  if (!startRaw) {
+    if (!/^\d+$/.test(endRaw)) return "invalid";
+    const suffix = Number.parseInt(endRaw, 10);
+    if (suffix <= 0 || totalSize === 0) return "invalid";
+    return { start: Math.max(0, totalSize - suffix), end: totalSize - 1 };
+  }
+  if (!/^\d+$/.test(startRaw)) return "invalid";
+  const start = Number.parseInt(startRaw, 10);
+  if (start >= totalSize) return "invalid";
+  if (!endRaw) return { start, end: totalSize - 1 };
+  if (!/^\d+$/.test(endRaw)) return "invalid";
+  const end = Math.min(Number.parseInt(endRaw, 10), totalSize - 1);
+  if (end < start) return "invalid";
+  return { start, end };
 }
 
 export function createMessageRoutes(deps: HttpMessagesDeps) {
@@ -77,11 +106,53 @@ export function createMessageRoutes(deps: HttpMessagesDeps) {
         if (!bodyText.trim() && uploadedFiles.length === 0) {
           throw new HttpError(400, "empty_message");
         }
+        validateUploadedFiles(uploadedFiles);
       } else {
         const json = c.req.valid("json");
         bodyText = json.body;
-        replyToId = json.replyToId;
+        replyToId = json.replyToId?.trim() || null;
       }
+
+      if (replyToId) {
+        const ref = chat.getMessage(replyToId);
+        if (
+          !ref ||
+          ref.orgId !== orgId ||
+          ref.conversationType !== type ||
+          ref.conversationId !== convId
+        ) {
+          throw new HttpError(400, "Invalid replyToId for conversation");
+        }
+      }
+
+      let attachmentsPersisted = false;
+      const persistAttachments = (created: Message) => {
+        if (attachmentsPersisted || uploadedFiles.length === 0) return;
+        attachmentsPersisted = true;
+        const saved: SavedAttachmentFile[] = [];
+        try {
+          for (const f of uploadedFiles) {
+            saved.push(
+              attachmentStorage.saveBuffer({
+                orgId,
+                messageId: created.id,
+                attachmentId: newId(IdPrefix.attachment),
+                filename: f.filename,
+                contentType: f.contentType,
+                data: f.data,
+                createdAt: created.createdAt,
+              }),
+            );
+          }
+          const atts = chat.addMessageAttachments(saved);
+          created.attachments.push(...atts);
+        } catch (err) {
+          for (const item of saved) {
+            attachmentStorage.deleteFile(item.storagePath);
+          }
+          throw err;
+        }
+      };
 
       const msg = await orchestrator.sendMessage({
         orgId,
@@ -91,22 +162,8 @@ export function createMessageRoutes(deps: HttpMessagesDeps) {
         body: bodyText,
         replyToId,
         hasAttachments: uploadedFiles.length > 0,
-        onMessageCreated: (created) => {
-          if (uploadedFiles.length === 0) return;
-          const saved: SavedAttachmentFile[] = uploadedFiles.map((f) =>
-            attachmentStorage.saveBuffer({
-              orgId,
-              messageId: created.id,
-              attachmentId: newId(IdPrefix.attachment),
-              filename: f.filename,
-              contentType: f.contentType,
-              data: f.data,
-              createdAt: created.createdAt,
-            }),
-          );
-          const atts = chat.addMessageAttachments(saved);
-          created.attachments.push(...atts);
-        },
+        beforeMessageEmit: persistAttachments,
+        onMessageCreated: persistAttachments,
       });
       return c.json(redactMessageProcessDetails(msg), 201);
     })
@@ -175,20 +232,50 @@ export function createMessageRoutes(deps: HttpMessagesDeps) {
         throw new HttpError(404, "attachment_content_not_found");
       }
       const forceDownload = c.req.query("download") === "1" || c.req.query("download") === "true";
-      const safeInline = !forceDownload && isInlineSafeContentType(att.contentType);
+      const safeInline =
+        !forceDownload && att.kind !== "file" && isInlineSafeContentType(att.contentType);
       const dispositionType = safeInline ? "inline" : "attachment";
-      const safeName = sanitizeDispositionFilename(att.filename);
-      const bytes = readFileSync(resolvedPath);
+      const size = statSync(resolvedPath).size;
+      const baseHeaders = {
+        "Content-Type": att.contentType || "application/octet-stream",
+        "Content-Disposition": formatContentDisposition(dispositionType, att.filename),
+        "Accept-Ranges": "bytes",
+        "X-Content-Type-Options": "nosniff",
+        "Content-Security-Policy": "default-src 'none'; sandbox",
+        "Cache-Control": "private, no-store",
+      };
 
-      return new Response(bytes, {
+      const range = parseByteRange(c.req.header("range"), size);
+      if (range === "invalid") {
+        return new Response(null, {
+          status: 416,
+          headers: {
+            "Content-Range": `bytes */${size}`,
+            "Cache-Control": "private, no-store",
+          },
+        });
+      }
+      if (range) {
+        return new Response(
+          Bun.file(resolvedPath)
+            .slice(range.start, range.end + 1)
+            .stream(),
+          {
+            status: 206,
+            headers: {
+              ...baseHeaders,
+              "Content-Range": `bytes ${range.start}-${range.end}/${size}`,
+              "Content-Length": String(range.end - range.start + 1),
+            },
+          },
+        );
+      }
+
+      return new Response(Bun.file(resolvedPath).stream(), {
         status: 200,
         headers: {
-          "Content-Type": att.contentType || "application/octet-stream",
-          "Content-Length": String(bytes.byteLength),
-          "Content-Disposition": `${dispositionType}; filename="${safeName}"`,
-          "X-Content-Type-Options": "nosniff",
-          "Content-Security-Policy": "default-src 'none'; sandbox",
-          "Cache-Control": "private, max-age=3600",
+          ...baseHeaders,
+          "Content-Length": String(size),
         },
       });
     });

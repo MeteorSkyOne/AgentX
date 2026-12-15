@@ -78,7 +78,7 @@ export function MobileNavDrawer({
                 variant="ghost"
                 size="icon"
                 className="h-10 w-10"
-                title="Search projects"
+                title="Search messages"
                 aria-label="Search projects"
                 onClick={() => {
                   onOpenChange(false);

@@ -1,18 +1,19 @@
-import type { AgentSessionHandle, Message } from "@agentx/protocol";
+import type { AgentGoal, AgentPlan, AgentSessionHandle, Message } from "@agentx/protocol";
 import type { ResolvedConversationMember } from "./chat-records.ts";
 import type { BackgroundOfferDeps } from "./orchestrator-background.ts";
-import {
-  handleDeltaEvent,
-  handleInputRequestEvent,
-  type RunEventScope,
-  type StreamAccumulator,
-} from "./orchestrator-events.ts";
 import {
   choosePersistedSessionId,
   createActiveRun,
   interruptActiveRun,
   resolveRunWorkspaces,
 } from "./orchestrator-helpers.ts";
+import { buildReplyMessageMetadata } from "./orchestrator-metadata.ts";
+import {
+  handleDeltaEvent,
+  handleInputRequestEvent,
+  type RunEventScope,
+  type StreamAccumulator,
+} from "./orchestrator-stream.ts";
 
 /**
  * Adopts and streams a runtime-claimed background turn. If `adoptBackgroundTurn` rejects
@@ -160,6 +161,7 @@ export async function executeAdoptedBackgroundTurn(params: {
       process: [],
       sawAssistantOutput: false,
     };
+    const startedAt = Date.now();
 
     for await (const ev of session.events()) {
       if (ev.type === "steer_ready") {
@@ -186,22 +188,38 @@ export async function executeAdoptedBackgroundTurn(params: {
           await emitTerminalOnce("run.canceled");
           continue;
         }
+        const metadata = buildReplyMessageMetadata({
+          replyMetadata: { backgroundTurn: true },
+          runId,
+          usage: ev.usage,
+          startedAt,
+          firstTokenAt: acc.firstTokenAt,
+          completedAt: Date.now(),
+          goal: (ev.goal ?? acc.lastGoal) as AgentGoal | undefined,
+          plan: (ev.plan ?? acc.lastPlan) as AgentPlan | undefined,
+          thinking: acc.thinking,
+          process: acc.process,
+        });
         const reply = chat.createMessage({
           ...scope,
           senderType: "agent",
           senderId: agent.id,
           body: ev.text ?? acc.text,
           replyToId: null,
-          metadata: {
-            runId,
-            backgroundTurn: true,
-            usage: ev.usage,
-            goal: ev.goal ?? acc.lastGoal,
-            plan: ev.plan ?? acc.lastPlan,
-          },
+          metadata,
         });
         activeRun.completedMessageId = reply.id;
         activeRun.completedBody = reply.body;
+        if (ev.usage?.context) {
+          activeRun.latestContextUsage = ev.usage.context;
+          activeRun.latestContextUsageAt = Date.now();
+          chat.setAgentSessionContextUsage(
+            agent.id,
+            scope.conversationType,
+            scope.conversationId,
+            ev.usage.context,
+          );
+        }
         await engine.events.emit("message.created", { ...scope, message: reply });
         await emitTerminalOnce("run.completed", { messageId: reply.id });
       } else if (ev.type === "canceled") {

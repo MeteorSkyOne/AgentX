@@ -4,11 +4,11 @@ import { createMcpBridgePlugin } from "@agentx/plugin-mcp-bridge";
 import metricsPlugin from "@agentx/plugin-metrics";
 import notificationsPlugin from "@agentx/plugin-notifications";
 import roadmapPlugin from "@agentx/plugin-roadmap";
-import agyRuntimePlugin from "@agentx/plugin-runtime-agy";
-import claudeRuntimePlugin from "@agentx/plugin-runtime-claude";
-import codexRuntimePlugin from "@agentx/plugin-runtime-codex";
+import { createAgyRuntimePlugin } from "@agentx/plugin-runtime-agy";
+import { createClaudeRuntimePlugin } from "@agentx/plugin-runtime-claude";
+import { createCodexRuntimePlugin } from "@agentx/plugin-runtime-codex";
 import fakeRuntimePlugin from "@agentx/plugin-runtime-fake";
-import piRuntimePlugin from "@agentx/plugin-runtime-pi";
+import { createPiRuntimePlugin } from "@agentx/plugin-runtime-pi";
 import scheduledTasksPlugin from "@agentx/plugin-scheduled-tasks";
 import type { PluginDefinition } from "@agentx/plugin-sdk";
 import systemOpsPlugin from "@agentx/plugin-system-ops";
@@ -32,17 +32,27 @@ export interface BuiltinPluginsOptions {
   dbPath?: string;
   dataDir?: string;
   startupSignal?: AbortSignal;
+  runtimeCommands?: Record<string, string>;
 }
 
 export function getBuiltinPlugins(
   options: BuiltinPluginsOptions = {},
 ): PluginDefinition<unknown>[] {
+  const cmds = options.runtimeCommands;
   return [
     fakeRuntimePlugin as PluginDefinition<unknown>,
-    claudeRuntimePlugin as PluginDefinition<unknown>,
-    codexRuntimePlugin as PluginDefinition<unknown>,
-    piRuntimePlugin as PluginDefinition<unknown>,
-    agyRuntimePlugin as PluginDefinition<unknown>,
+    createClaudeRuntimePlugin({
+      command: cmds?.claude,
+    }) as PluginDefinition<unknown>,
+    createCodexRuntimePlugin({
+      command: cmds?.codex,
+    }) as PluginDefinition<unknown>,
+    createPiRuntimePlugin({
+      command: cmds?.pi,
+    }) as PluginDefinition<unknown>,
+    createAgyRuntimePlugin({
+      command: cmds?.agy,
+    }) as PluginDefinition<unknown>,
     exampleNotesPlugin as PluginDefinition<unknown>,
     roadmapPlugin as PluginDefinition<unknown>,
     scheduledTasksPlugin as PluginDefinition<unknown>,

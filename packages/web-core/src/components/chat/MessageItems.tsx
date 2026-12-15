@@ -318,10 +318,11 @@ function ConversationMessageItem({
           )}
         </div>
 
-        {message.replyToId && (
+        {(message.replyToId || message.replyTo) && (
           <MessageReferencePreview
-            replyToId={message.replyToId}
+            replyToId={message.replyToId ?? message.replyTo?.id ?? ""}
             target={replyTarget}
+            preview={message.replyTo}
             agentByID={agentByID}
             onOpen={onJumpToReplyMessage}
           />

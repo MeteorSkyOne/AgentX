@@ -1,16 +1,33 @@
 import type { Disposer } from "@agentx/plugin-sdk";
 import type { UiSlotId } from "@agentx/protocol";
+import type { ComponentType } from "react";
 import { create } from "zustand";
 import { ALL_UI_SLOT_IDS, type UiSlotEntry } from "./slotTypes.ts";
 
 export type { UiSlotEntry } from "./slotTypes.ts";
+
+export type WorkspaceFileFetcher = (workspaceId: string, path: string) => Promise<Blob>;
+
+export interface WorkspaceBrowserProps {
+  token?: string | null;
+  workspaceId: string;
+  workspacePath?: string;
+  initialPath?: string;
+  compact?: boolean;
+}
+
+export type WorkspaceBrowserComponent = ComponentType<WorkspaceBrowserProps>;
 
 export interface SlotState {
   rawSlots: Record<UiSlotId, UiSlotEntry[]>;
   inactivePluginIds: ReadonlySet<string>;
   slots: Record<UiSlotId, UiSlotEntry[]>;
   badges: Record<string, number | string>;
+  workspaceFileFetcher: WorkspaceFileFetcher | null;
+  workspaceBrowser: WorkspaceBrowserComponent | null;
   register(slotId: UiSlotId, entry: UiSlotEntry): Disposer;
+  registerWorkspaceFileFetcher(fetcher: WorkspaceFileFetcher): Disposer;
+  registerWorkspaceBrowser(component: WorkspaceBrowserComponent): Disposer;
   unregisterPlugin(pluginId: string): void;
   setInactivePluginIds(pluginIds: Iterable<string>): void;
   setBadge(key: string, value: number | string | undefined): void;
@@ -45,6 +62,8 @@ export const useSlotStore = create<SlotState>((set, get) => ({
   inactivePluginIds: new Set<string>(),
   slots: emptySlots(),
   badges: {},
+  workspaceFileFetcher: null,
+  workspaceBrowser: null,
   register(slotId, entry) {
     set((state) => {
       const current = state.rawSlots[slotId].filter(
@@ -74,6 +93,26 @@ export const useSlotStore = create<SlotState>((set, get) => ({
           slots: filterVisibleSlots(nextRaw, state.inactivePluginIds),
         };
       });
+    };
+  },
+  registerWorkspaceFileFetcher(fetcher) {
+    set({ workspaceFileFetcher: fetcher });
+    let active = true;
+    return () => {
+      if (!active) return;
+      active = false;
+      set((state) =>
+        state.workspaceFileFetcher === fetcher ? { workspaceFileFetcher: null } : state,
+      );
+    };
+  },
+  registerWorkspaceBrowser(component) {
+    set({ workspaceBrowser: component });
+    let active = true;
+    return () => {
+      if (!active) return;
+      active = false;
+      set((state) => (state.workspaceBrowser === component ? { workspaceBrowser: null } : state));
     };
   },
   unregisterPlugin(pluginId) {
@@ -123,5 +162,7 @@ export const useSlotStore = create<SlotState>((set, get) => ({
       inactivePluginIds: new Set<string>(),
       slots: emptySlots(),
       badges: {},
+      workspaceFileFetcher: null,
+      workspaceBrowser: null,
     }),
 }));

@@ -100,6 +100,9 @@ export async function executeAgentOrForumTask(params: {
       ) {
         throw new Error("Target forum channel is unavailable");
       }
+      if (channel.archivedAt !== null) {
+        throw new Error("Target forum channel is archived");
+      }
       const channelMembers = (
         chat.resolveConversationMembers?.("channel", channel.id) ?? []
       ).filter((m) => isAgentEnabled(m.agent.flags));

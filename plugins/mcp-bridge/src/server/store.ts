@@ -162,17 +162,29 @@ export function applyToolToggleToPolicy(
   return candidate;
 }
 
+function isMissingTableError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return /no such table/i.test(msg);
+}
+
 export class McpBridgeStore {
   constructor(private readonly db: PluginSqlHandle) {}
 
   getProjectPolicy(orgId: string, projectId: string): McpPolicy {
-    const row = this.db.get<PolicyRow>(
-      "SELECT project_id, org_id, policy_json, updated_at FROM p_mcp_bridge_project_policies WHERE project_id = ? AND org_id = ?",
-      projectId,
-      orgId,
-    );
-    if (!row) return McpPolicySchema.parse({});
-    return parseStoredPolicySafe(parseJsonSafe(row.policy_json, {}));
+    try {
+      const row = this.db.get<PolicyRow>(
+        "SELECT project_id, org_id, policy_json, updated_at FROM p_mcp_bridge_project_policies WHERE project_id = ? AND org_id = ?",
+        projectId,
+        orgId,
+      );
+      if (!row) return McpPolicySchema.parse({});
+      return parseStoredPolicySafe(parseJsonSafe(row.policy_json, {}));
+    } catch (err) {
+      if (this.db.isReadonly && isMissingTableError(err)) {
+        return McpPolicySchema.parse({});
+      }
+      throw err;
+    }
   }
 
   setProjectPolicy(orgId: string, projectId: string, policy: McpPolicy): McpPolicy {
@@ -231,29 +243,50 @@ export class McpBridgeStore {
   }
 
   listAllServers(): DownstreamServerRecord[] {
-    return this.db
-      .all<ServerRow>(
-        "SELECT id, org_id, project_id, name, slug, command, args_json, env_json, workspace_id, enabled, timeout_ms, created_at, updated_at FROM p_mcp_bridge_servers ORDER BY created_at ASC, id ASC",
-      )
-      .map(mapServerRow);
+    try {
+      return this.db
+        .all<ServerRow>(
+          "SELECT id, org_id, project_id, name, slug, command, args_json, env_json, workspace_id, enabled, timeout_ms, created_at, updated_at FROM p_mcp_bridge_servers ORDER BY created_at ASC, id ASC",
+        )
+        .map(mapServerRow);
+    } catch (err) {
+      if (this.db.isReadonly && isMissingTableError(err)) {
+        return [];
+      }
+      throw err;
+    }
   }
 
   listServersByProject(orgId: string, projectId: string): DownstreamServerRecord[] {
-    return this.db
-      .all<ServerRow>(
-        "SELECT id, org_id, project_id, name, slug, command, args_json, env_json, workspace_id, enabled, timeout_ms, created_at, updated_at FROM p_mcp_bridge_servers WHERE org_id = ? AND project_id = ? ORDER BY created_at ASC, id ASC",
-        orgId,
-        projectId,
-      )
-      .map(mapServerRow);
+    try {
+      return this.db
+        .all<ServerRow>(
+          "SELECT id, org_id, project_id, name, slug, command, args_json, env_json, workspace_id, enabled, timeout_ms, created_at, updated_at FROM p_mcp_bridge_servers WHERE org_id = ? AND project_id = ? ORDER BY created_at ASC, id ASC",
+          orgId,
+          projectId,
+        )
+        .map(mapServerRow);
+    } catch (err) {
+      if (this.db.isReadonly && isMissingTableError(err)) {
+        return [];
+      }
+      throw err;
+    }
   }
 
   getServerById(id: string): DownstreamServerRecord | null {
-    const row = this.db.get<ServerRow>(
-      "SELECT id, org_id, project_id, name, slug, command, args_json, env_json, workspace_id, enabled, timeout_ms, created_at, updated_at FROM p_mcp_bridge_servers WHERE id = ?",
-      id,
-    );
-    return row ? mapServerRow(row) : null;
+    try {
+      const row = this.db.get<ServerRow>(
+        "SELECT id, org_id, project_id, name, slug, command, args_json, env_json, workspace_id, enabled, timeout_ms, created_at, updated_at FROM p_mcp_bridge_servers WHERE id = ?",
+        id,
+      );
+      return row ? mapServerRow(row) : null;
+    } catch (err) {
+      if (this.db.isReadonly && isMissingTableError(err)) {
+        return null;
+      }
+      throw err;
+    }
   }
 
   createServer(

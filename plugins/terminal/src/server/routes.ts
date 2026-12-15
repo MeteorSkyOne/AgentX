@@ -61,16 +61,19 @@ export function createTerminalRouter(
     return user;
   };
 
-  const resolveAuthorizedWorkspace = (env: unknown, workspaceId: string): Workspace => {
+  const resolveAuthorizedWorkspace = (
+    env: unknown,
+    workspaceId: string,
+  ): { user: User; workspace: Workspace } => {
     const user = getUser(env);
     const workspace = chat.getWorkspace(workspaceId);
     if (!workspace) {
       throw new TerminalError(404, "workspace_not_found", "Workspace not found");
     }
-    if (!auth.isOrgMember(user.id, workspace.orgId)) {
+    if (!auth.isOrgAdmin?.(user.id, workspace.orgId)) {
       throw new TerminalError(403, "forbidden", "Forbidden");
     }
-    return workspace;
+    return { user, workspace };
   };
 
   const app = new Hono();
@@ -95,7 +98,7 @@ export function createTerminalRouter(
       if (!project) {
         throw new TerminalError(404, "project_not_found", "Project not found");
       }
-      if (!auth.isOrgMember(user.id, project.orgId)) {
+      if (!auth.isOrgAdmin?.(user.id, project.orgId)) {
         throw new TerminalError(403, "forbidden", "Forbidden");
       }
       const workspace = chat.getWorkspace(project.workspaceId);
@@ -112,10 +115,10 @@ export function createTerminalRouter(
       });
     })
     .get("/workspaces/:workspaceId/sessions", (c) => {
-      const workspace = resolveAuthorizedWorkspace(c.env, c.req.param("workspaceId"));
+      const { user, workspace } = resolveAuthorizedWorkspace(c.env, c.req.param("workspaceId"));
       return c.json({
         workspaceId: workspace.id,
-        sessions: manager.listSessions(workspace),
+        sessions: manager.listSessions(workspace, user.id),
       });
     })
     .post(
@@ -128,8 +131,8 @@ export function createTerminalRouter(
         return parsed.data;
       }),
       (c) => {
-        const workspace = resolveAuthorizedWorkspace(c.env, c.req.param("workspaceId"));
-        const session = manager.createSession(workspace, c.req.valid("json"));
+        const { user, workspace } = resolveAuthorizedWorkspace(c.env, c.req.param("workspaceId"));
+        const session = manager.createSession(workspace, c.req.valid("json"), user.id);
         return c.json({ session }, 201);
       },
     )
@@ -143,11 +146,12 @@ export function createTerminalRouter(
         return parsed.data;
       }),
       (c) => {
-        const workspace = resolveAuthorizedWorkspace(c.env, c.req.param("workspaceId"));
+        const { user, workspace } = resolveAuthorizedWorkspace(c.env, c.req.param("workspaceId"));
         const session = manager.renameSession(
           workspace,
           c.req.param("sessionId"),
           c.req.valid("json").title,
+          user.id,
         );
         return c.json({ session });
       },
@@ -162,9 +166,9 @@ export function createTerminalRouter(
         return parsed.data;
       }),
       (c) => {
-        const workspace = resolveAuthorizedWorkspace(c.env, c.req.param("workspaceId"));
+        const { user, workspace } = resolveAuthorizedWorkspace(c.env, c.req.param("workspaceId"));
         const body = c.req.valid("json");
-        manager.writeInput(workspace, c.req.param("sessionId"), body.data, body.encoding);
+        manager.writeInput(workspace, c.req.param("sessionId"), body.data, body.encoding, user.id);
         return c.json({ ok: true });
       },
     )
@@ -178,21 +182,22 @@ export function createTerminalRouter(
         return parsed.data;
       }),
       (c) => {
-        const workspace = resolveAuthorizedWorkspace(c.env, c.req.param("workspaceId"));
+        const { user, workspace } = resolveAuthorizedWorkspace(c.env, c.req.param("workspaceId"));
         const body = c.req.valid("json");
         const session = manager.resizeSession(
           workspace,
           c.req.param("sessionId"),
           body.cols,
           body.rows,
+          user.id,
         );
         return c.json({ session });
       },
     )
     .delete("/workspaces/:workspaceId/sessions/:sessionId", async (c) => {
-      const workspace = resolveAuthorizedWorkspace(c.env, c.req.param("workspaceId"));
+      const { user, workspace } = resolveAuthorizedWorkspace(c.env, c.req.param("workspaceId"));
       const sessionId = c.req.param("sessionId");
-      await manager.deleteSession(workspace, sessionId);
+      await manager.deleteSession(workspace, sessionId, user.id);
       return c.json({ ok: true, id: sessionId });
     })
     .get(
@@ -203,7 +208,7 @@ export function createTerminalRouter(
         rows: qStr(value.rows),
       })),
       (c) => {
-        const workspace = resolveAuthorizedWorkspace(c.env, c.req.param("workspaceId"));
+        const { user, workspace } = resolveAuthorizedWorkspace(c.env, c.req.param("workspaceId"));
         const sessionId = c.req.param("sessionId");
         const q = c.req.valid("query");
         const afterSeq = q.afterSeq ? Number(q.afterSeq) : 0;
@@ -265,6 +270,7 @@ export function createTerminalRouter(
             }
           },
           initialSize,
+          user.id,
         );
         unsubscribe = sub.unsubscribe;
         lastSentSeq = sub.snapshot.history.length > 0 ? 0 : sub.snapshot.session.latestSeq;

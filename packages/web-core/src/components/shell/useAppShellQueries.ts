@@ -3,6 +3,12 @@ import { useQuery } from "@tanstack/react-query";
 import { useEffect, useMemo } from "react";
 import type { ApiClient } from "../../api/client.ts";
 import { useExternalWebPlugins } from "../../plugins/externalLoader.ts";
+import { useAuthStore } from "../../stores/authStore.ts";
+import {
+  readStoredNavSelection,
+  useNavStore,
+  writeStoredNavSelection,
+} from "../../stores/navStore.ts";
 import { useSlotStore } from "../../stores/slotStore.ts";
 
 export interface ShellResourceQueryOptions {
@@ -97,6 +103,10 @@ export function useShellResourceQueries({
     workspaces: workspacesQuery.data ?? [],
     runtimes: runtimesQuery.data ?? [],
     members: membersQuery.data ?? [],
+    orgsLoaded: orgsQuery.isSuccess && !orgsQuery.isFetching,
+    projectsLoaded: projectsQuery.isSuccess && !projectsQuery.isFetching,
+    channelsLoaded: channelsQuery.isSuccess && !channelsQuery.isFetching,
+    threadsLoaded: threadsQuery.isSuccess && !threadsQuery.isFetching,
     activeProject,
     activeChannel,
     activeThread,
@@ -107,21 +117,102 @@ export function useShellResourceQueries({
 export interface UseAppShellQueriesOptions extends ShellResourceQueryOptions {
   setOrgId: (orgId: string | null) => void;
   selectProject: (projectId: string | null) => void;
+  selectChannel?: (projectId: string, channelId: string) => void;
+  selectThread?: (threadId: string | null) => void;
 }
 
 export function useAppShellQueries(options: UseAppShellQueriesOptions) {
-  const { api, token, userId, orgId, projectId, setOrgId, selectProject } = options;
+  const {
+    api,
+    token,
+    userId,
+    orgId,
+    projectId,
+    channelId,
+    threadId,
+    setOrgId,
+    selectProject,
+    selectChannel,
+    selectThread,
+  } = options;
 
   const resources = useShellResourceQueries(options);
-  useEffect(() => {
-    const firstOrg = resources.orgs[0]?.id;
-    if (!orgId && firstOrg) setOrgId(firstOrg);
-  }, [orgId, resources.orgs, setOrgId]);
+  const {
+    orgs,
+    projects,
+    channels,
+    threads,
+    orgsLoaded,
+    projectsLoaded,
+    channelsLoaded,
+    threadsLoaded,
+    activeChannel,
+  } = resources;
 
   useEffect(() => {
-    const firstProject = resources.projects[0]?.id;
-    if (!projectId && firstProject) selectProject(firstProject);
-  }, [projectId, resources.projects, selectProject]);
+    if (!orgsLoaded || orgs.length === 0) return;
+    if (!orgId) {
+      const storedOrgId = readStoredNavSelection().orgId;
+      const validStored = storedOrgId && orgs.some((o) => o.id === storedOrgId);
+      setOrgId(validStored ? storedOrgId : (orgs[0]?.id ?? null));
+      return;
+    }
+    if (!orgs.some((o) => o.id === orgId)) {
+      setOrgId(orgs[0]?.id ?? null);
+      selectProject(null);
+    }
+  }, [orgId, orgs, orgsLoaded, selectProject, setOrgId]);
+
+  useEffect(() => {
+    if (!orgId || !orgsLoaded) return;
+    const activeOrg = orgs.find((o) => o.id === orgId);
+    useAuthStore.getState().setOrgRole(activeOrg?.role ?? null);
+  }, [orgId, orgs, orgsLoaded]);
+
+  useEffect(() => {
+    if (!projectsLoaded) return;
+    if (projects.length === 0) {
+      if (projectId !== null) selectProject(null);
+      return;
+    }
+    if (!projectId || !projects.some((p) => p.id === projectId)) {
+      selectProject(projects[0]?.id ?? null);
+    }
+  }, [projectId, projects, projectsLoaded, selectProject]);
+
+  useEffect(() => {
+    if (!projectId || !channelsLoaded) return;
+    const visibleChannels = channels.filter((c) => !c.archivedAt);
+    if (visibleChannels.length === 0) {
+      if (channelId !== null || threadId !== null) {
+        selectProject(projectId);
+      }
+      return;
+    }
+    const firstVisible = visibleChannels[0];
+    if (firstVisible && (!channelId || !visibleChannels.some((c) => c.id === channelId))) {
+      const doSelectChannel = selectChannel ?? useNavStore.getState().selectChannel;
+      doSelectChannel(projectId, firstVisible.id);
+    }
+  }, [projectId, channelId, threadId, channels, channelsLoaded, selectProject, selectChannel]);
+
+  useEffect(() => {
+    if (!threadId || !channelsLoaded || !activeChannel) return;
+    const doSelectThread = selectThread ?? useNavStore.getState().selectThread;
+    if (activeChannel.type !== "forum") {
+      doSelectThread(null);
+      return;
+    }
+    if (threadsLoaded && !threads.some((t) => t.id === threadId)) {
+      doSelectThread(null);
+    }
+  }, [threadId, activeChannel, channelsLoaded, threadsLoaded, threads, selectThread]);
+
+  useEffect(() => {
+    if (!token || !userId || !orgsLoaded) return;
+    if (!orgId && !projectId && !channelId && !threadId) return;
+    writeStoredNavSelection({ orgId, projectId, channelId, threadId });
+  }, [token, userId, orgsLoaded, orgId, projectId, channelId, threadId]);
 
   const pluginsQuery = useQuery({
     queryKey: ["plugins", userId],

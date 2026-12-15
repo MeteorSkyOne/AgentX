@@ -652,4 +652,74 @@ describe("@agentx/plugin-notifications (North Star #1 isolated TDD)", () => {
       await host.close();
     }
   });
+
+  test("D-40: prunes notification items and deliveries by age and per-org row cap", async () => {
+    const { Database } = await import("bun:sqlite");
+    const { SqlitePluginDatabase } = await import("@agentx/plugin-sdk");
+    const { NOTIFICATIONS_MIGRATIONS, NotificationsStore, WebhookNotifierProvider } = await import(
+      "../src/server/index.ts"
+    );
+
+    const sqlite = new Database(":memory:");
+    try {
+      const pluginDb = new SqlitePluginDatabase(sqlite);
+      const sql = pluginDb.forPlugin("@agentx/plugin-notifications", {
+        tablePrefix: "p_notifications_",
+      });
+      sql.migrate(NOTIFICATIONS_MIGRATIONS);
+      const store = new NotificationsStore(
+        sql,
+        new Map([["webhook", new WebhookNotifierProvider()]]),
+      );
+
+      const ch = store.createChannel({
+        orgId: "org_ret",
+        type: "webhook",
+        name: "Hook",
+        enabled: true,
+        events: ["agent.message.created"],
+        config: { url: "https://example.com/hook", secret: "" },
+        createdBy: "usr_1",
+        now: 1000,
+      });
+
+      const now = 10_000_000_000;
+      const thirtyOneDaysMs = 31 * 24 * 60 * 60 * 1000;
+      // 1 expired item (>30 days old) + 3 recent items
+      for (const [idx, ts] of [
+        [0, now - thirtyOneDaysMs],
+        [1, now - 3000],
+        [2, now - 2000],
+        [3, now - 1000],
+      ] as const) {
+        store.recordNotificationAndClaimDeliveries({
+          orgId: "org_ret",
+          dedupeKey: `k_${idx}`,
+          eventType: "agent.message.created",
+          title: `T${idx}`,
+          body: `B${idx}`,
+          conversationType: "channel",
+          conversationId: "chn_1",
+          projectId: "prj_1",
+          agentId: "agt_1",
+          messageId: `msg_${idx}`,
+          runId: null,
+          questionId: null,
+          createdAt: ts,
+        });
+      }
+
+      const pruned = store.pruneRetention(now, {
+        maxItemsPerOrg: 2,
+        maxDeliveriesPerOrg: 2,
+      });
+      expect(pruned.deletedItems).toBe(2); // expired item 0 + oldest recent item 1
+      expect(
+        store.listInbox({ orgId: "org_ret", userId: "usr_1" }).items.map((i) => i.title),
+      ).toEqual(["T3", "T2"]);
+      expect(store.listDeliveries({ orgId: "org_ret", channelId: ch.id })).toHaveLength(2);
+    } finally {
+      sqlite.close();
+    }
+  });
 });

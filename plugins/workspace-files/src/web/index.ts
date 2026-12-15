@@ -1,6 +1,13 @@
 import type { Disposer } from "@agentx/plugin-sdk";
 import type { UiSlotGroup, UiSlotId } from "@agentx/protocol";
-import { subscribeWebAction, useLayoutStore, useNavStore } from "@agentx/web-core";
+import {
+  registerWorkspaceBrowser,
+  registerWorkspaceFileFetcher,
+  subscribeWebAction,
+  useAuthStore,
+  useLayoutStore,
+  useNavStore,
+} from "@agentx/web-core";
 import type { ComponentType } from "react";
 import { WORKSPACE_FILES_PLUGIN_ID } from "../schema.ts";
 import {
@@ -91,6 +98,18 @@ export function registerWorkspaceFilesWebPlugin(host: WebPluginHostRegistrar): D
         useLayoutStore.getState().setActiveOverlay("workspace-files");
       }
     }),
+    registerWorkspaceFileFetcher(async (workspaceId, filePath) => {
+      const token = useAuthStore.getState().token;
+      const url = `/api/plugins/workspace-files/workspaces/${encodeURIComponent(workspaceId)}/files/content?path=${encodeURIComponent(filePath)}`;
+      const res = await fetch(url, {
+        headers: token ? { authorization: `Bearer ${token}` } : undefined,
+      });
+      if (!res.ok) {
+        throw new Error(`HTTP ${res.status}`);
+      }
+      return res.blob();
+    }),
+    registerWorkspaceBrowser(WorkspaceFilesView),
   ];
 
   return async () => {

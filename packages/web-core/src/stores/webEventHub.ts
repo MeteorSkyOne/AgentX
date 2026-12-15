@@ -1,5 +1,25 @@
 import type { Disposer } from "@agentx/plugin-sdk";
 import type { ConversationType } from "@agentx/protocol";
+import {
+  useSlotStore,
+  type WorkspaceBrowserComponent,
+  type WorkspaceBrowserProps,
+  type WorkspaceFileFetcher,
+} from "./slotStore.ts";
+
+export type { WorkspaceBrowserComponent, WorkspaceBrowserProps, WorkspaceFileFetcher };
+
+export function registerWorkspaceFileFetcher(fetcher: WorkspaceFileFetcher): Disposer {
+  return useSlotStore.getState().registerWorkspaceFileFetcher(fetcher);
+}
+
+export function getWorkspaceFileFetcher(): WorkspaceFileFetcher | null {
+  return useSlotStore.getState().workspaceFileFetcher;
+}
+
+export function registerWorkspaceBrowser(component: WorkspaceBrowserComponent): Disposer {
+  return useSlotStore.getState().registerWorkspaceBrowser(component);
+}
 
 export interface WebKernelEvent {
   type: string;
@@ -166,4 +186,7 @@ export const webEventHub = {
   subscribeWebAction,
   getWebEventHubListenerCount,
   getWebActionListenerCount,
+  registerWorkspaceFileFetcher,
+  getWorkspaceFileFetcher,
+  registerWorkspaceBrowser,
 };

@@ -16,6 +16,7 @@ export interface ParsedCron {
   daysOfWeek: boolean[];
   domWildcard: boolean;
   dowWildcard: boolean;
+  everyMs?: number;
 }
 
 const DESCRIPTORS: Record<string, string> = {
@@ -155,10 +156,54 @@ function parseCronField(
   return { table, isWildcard };
 }
 
+function parseEveryDurationMs(raw: string): number {
+  const expr = raw.trim().toLowerCase();
+  if (!expr) {
+    throw new ScheduledTaskError(400, "invalid_schedule", "Empty @every duration");
+  }
+  const tokenRe = /(\d+(?:\.\d+)?)(ms|s|m|h)/g;
+  let totalMs = 0;
+  let lastIndex = 0;
+  for (const match of expr.matchAll(tokenRe)) {
+    if (match.index !== lastIndex) {
+      throw new ScheduledTaskError(400, "invalid_schedule", `Invalid @every duration "${raw}"`);
+    }
+    lastIndex = match.index + match[0].length;
+    const num = Number(match[1]);
+    const unit = match[2];
+    if (!Number.isFinite(num) || num <= 0) {
+      throw new ScheduledTaskError(400, "invalid_schedule", `Invalid @every duration "${raw}"`);
+    }
+    const mult = unit === "ms" ? 1 : unit === "s" ? 1_000 : unit === "m" ? 60_000 : 3_600_000;
+    totalMs += num * mult;
+  }
+  if (lastIndex !== expr.length || totalMs <= 0) {
+    throw new ScheduledTaskError(400, "invalid_schedule", `Invalid @every duration "${raw}"`);
+  }
+  const rounded = Math.round(totalMs);
+  if (rounded < 1) {
+    throw new ScheduledTaskError(400, "invalid_schedule", "@every duration must be >= 1ms");
+  }
+  return rounded;
+}
+
 export function parseCronExpression(raw: string): ParsedCron {
   const trimmed = raw.trim();
   if (!trimmed) {
     throw new ScheduledTaskError(400, "invalid_schedule", "Cron schedule is required");
+  }
+  if (/^@every(?:\s+|$)/i.test(trimmed)) {
+    const everyMs = parseEveryDurationMs(trimmed.slice(6));
+    return {
+      minutes: new Array<boolean>(60).fill(false),
+      hours: new Array<boolean>(24).fill(false),
+      daysOfMonth: new Array<boolean>(32).fill(false),
+      months: new Array<boolean>(13).fill(false),
+      daysOfWeek: new Array<boolean>(7).fill(false),
+      domWildcard: false,
+      dowWildcard: false,
+      everyMs,
+    };
   }
   const expanded = DESCRIPTORS[trimmed.toLowerCase()] ?? trimmed;
   const fields = expanded.split(/\s+/);
@@ -224,6 +269,9 @@ function advanceWallMinute(
 export function nextCronRunMs(schedule: string, timezone: string, afterMs: number): number {
   const tz = normalizeTimezone(timezone);
   const cron = parseCronExpression(schedule);
+  if (cron.everyMs !== undefined) {
+    return afterMs + cron.everyMs;
+  }
   const startWall = getWallClock(afterMs, tz);
   let [year, month, day, hour, minute] = advanceWallMinute(
     startWall.year,

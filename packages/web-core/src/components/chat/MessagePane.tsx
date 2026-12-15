@@ -100,7 +100,9 @@ export function MessagePane({
 
   const lastMessage = messages.length > 0 ? messages[messages.length - 1] : undefined;
   const retryableMessageID =
-    onRetryMessage && liveStreaming.length === 0 && lastMessage?.senderType === "agent"
+    onRetryMessage &&
+    liveStreaming.filter((r) => !r.error).length === 0 &&
+    lastMessage?.senderType === "agent"
       ? lastMessage.id
       : undefined;
   const hasRenderableItems =

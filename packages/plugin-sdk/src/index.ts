@@ -6,5 +6,6 @@ export * from "./http.ts";
 export * from "./migrate-v1.ts";
 export * from "./plugin-db.ts";
 export * from "./process.ts";
+export * from "./runtime-prompt.ts";
 export * from "./services.ts";
 export * from "./task-output.ts";

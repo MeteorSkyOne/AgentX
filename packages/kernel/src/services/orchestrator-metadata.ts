@@ -104,6 +104,7 @@ export function buildReplyMessageMetadata(input: BuildReplyMetadataInput): Recor
     runId: input.runId,
   };
   if (input.usage !== undefined) meta.usage = input.usage;
+  if (input.usage?.context !== undefined) meta.contextUsage = input.usage.context;
   if (metrics !== undefined) meta.metrics = metrics;
   if (input.goal !== undefined) meta.goal = input.goal;
   if (input.plan !== undefined) meta.plan = input.plan;

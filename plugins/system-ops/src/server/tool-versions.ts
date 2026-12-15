@@ -1,6 +1,8 @@
 import { existsSync } from "node:fs";
-import type { ToolName } from "../../schema.ts";
-import type { FetchImpl } from "./self-update.ts";
+import type { OrchestratorServiceContract, RuntimeRegistryContract } from "@agentx/plugin-sdk";
+import type { ToolName, ToolUpdatesState } from "../../schema.ts";
+import type { ExecCommandFn } from "./exec.ts";
+import type { FetchImpl } from "./self-update-installer.ts";
 
 const DEFAULT_AGY_MANIFEST_BASE_URL =
   "https://antigravity-cli-auto-updater-974169037036.us-central1.run.app";
@@ -152,4 +154,115 @@ export async function fetchLatestToolVersion(
   } catch (err) {
     return { error: err instanceof Error ? err.message : "Failed to fetch latest version" };
   }
+}
+
+export async function fetchLatestToolVersionWithFallback(
+  tool: ToolName,
+  fetchImpl: FetchImpl,
+  execCommand: ExecCommandFn,
+  signal: AbortSignal,
+): Promise<LatestVersionResult> {
+  const primary = await fetchLatestToolVersion(tool, fetchImpl, signal);
+  if (primary.version) return primary;
+
+  const pkg = NPM_PACKAGE_BY_TOOL[tool];
+  if (!pkg) return primary;
+
+  try {
+    const res = await execCommand("npm", ["view", pkg, "version"], {
+      signal,
+      timeoutMs: 10_000,
+    });
+    if (!res.notFound && res.exitCode === 0) {
+      const parsed = extractVersion(`${res.stdout}\n${res.stderr}`);
+      if (parsed) return { version: parsed };
+    }
+  } catch {
+    // Fall through to return original registry error
+  }
+  return primary;
+}
+
+export async function performSingleToolUpdate(params: {
+  tool: ToolName;
+  cmd: string;
+  checked: Partial<ToolUpdatesState>;
+  execCommand: ExecCommandFn;
+  orchestrator?: OrchestratorServiceContract;
+  runtimes?: RuntimeRegistryContract;
+  checkSignal: AbortSignal;
+  updateSignal: AbortSignal;
+  updateTimeoutMs: number;
+  updatedAt: string;
+}): Promise<Partial<ToolUpdatesState>> {
+  const {
+    tool,
+    cmd,
+    checked,
+    execCommand,
+    orchestrator,
+    runtimes,
+    checkSignal,
+    updateSignal,
+    updateTimeoutMs,
+    updatedAt,
+  } = params;
+  const beforeVer = checked.currentVersion;
+  const latestVer = checked.latestVersion;
+  const res = await execCommand(cmd, ["update"], {
+    signal: updateSignal,
+    timeoutMs: updateTimeoutMs,
+  });
+  if (res.notFound || res.exitCode !== 0) {
+    return {
+      ...checked,
+      state: res.notFound ? "unavailable" : "error",
+      lastError: res.error || res.stderr.trim() || `Update failed (${res.exitCode})`,
+      runtimeResetPending: false,
+    };
+  }
+
+  const verifyRes = await execCommand(cmd, ["--version"], {
+    signal: checkSignal,
+    timeoutMs: 10_000,
+  });
+  const verifiedVer =
+    verifyRes.exitCode === 0
+      ? extractVersion(`${verifyRes.stdout}\n${verifyRes.stderr}`)
+      : undefined;
+  const afterVer = verifiedVer ?? extractVersion(`${res.stdout}\n${res.stderr}`) ?? beforeVer;
+  const didUpdate =
+    Boolean(afterVer && beforeVer && isNewerVersion(beforeVer, afterVer)) ||
+    Boolean(afterVer && beforeVer && afterVer !== beforeVer);
+  const stillOutdated = Boolean(afterVer && latestVer && isNewerVersion(afterVer, latestVer));
+
+  let runtimeResetPending = didUpdate;
+  if (didUpdate && runtimes?.resetIdle) {
+    const activeRuns = orchestrator?.getActiveRunCount?.() ?? 0;
+    if (activeRuns === 0) {
+      try {
+        await runtimes.resetIdle(tool);
+        runtimeResetPending = false;
+      } catch {
+        runtimeResetPending = true;
+      }
+    }
+  }
+
+  return {
+    ...checked,
+    currentVersion: afterVer,
+    latestVersion: latestVer,
+    updateAvailable: stillOutdated,
+    state: didUpdate ? "updated" : stillOutdated ? "update_available" : "up_to_date",
+    message: didUpdate
+      ? `Updated to ${afterVer}`
+      : stillOutdated
+        ? `Update finished but ${cmd} is still ${afterVer} (latest ${latestVer})`
+        : "Already up to date",
+    ...(didUpdate ? { lastUpdatedAt: updatedAt } : {}),
+    lastCheckedAt: updatedAt,
+    lastError: undefined,
+    runtimeResetPending,
+  };
 }

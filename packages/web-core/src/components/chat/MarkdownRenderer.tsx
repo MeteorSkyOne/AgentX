@@ -5,6 +5,7 @@ import rehypeRaw from "rehype-raw";
 import rehypeSanitize, { defaultSchema } from "rehype-sanitize";
 import remarkGfm from "remark-gfm";
 import remarkMath from "remark-math";
+import { useSlotStore } from "../../stores/slotStore.ts";
 import { emitWebAction } from "../../stores/webEventHub.ts";
 import { CodeBlock } from "./CodeBlock.tsx";
 import {
@@ -15,6 +16,13 @@ import {
   messageBodyClassName,
 } from "./markdownHelpers.ts";
 import { ensureKatexCss, hasMathSyntax } from "./markdownPlugins.ts";
+import {
+  markdownLinkTarget,
+  markdownWorkspaceFilePath,
+  rehypePreserveWorkspaceLineLinks,
+  resolveMarkdownRelativeHref,
+  WorkspaceImage,
+} from "./markdownWorkspaceLinks.tsx";
 import { remarkLatexMath } from "./remarkLatexMath.ts";
 import {
   parseWorkspacePathTarget,
@@ -36,7 +44,9 @@ const SINGLE_MENTION_RE = /^@[A-Za-z0-9][A-Za-z0-9_-]*$/;
 interface RendererOptions {
   workspacePath?: string;
   workspaceId?: string;
+  relativeLinkBasePath?: string;
   onOpenWorkspacePath?: (target: WorkspacePathTarget) => void;
+  onFetchWorkspaceFile?: (path: string) => Promise<Blob>;
   mentionLabels?: MentionLabels;
   token?: string | null;
   orgId?: string | null;
@@ -184,6 +194,23 @@ function createComponents(options: RendererOptions): Components {
       : undefined);
 
   return {
+    img: ({ src, alt = "", node: _node, ...props }) => {
+      const path =
+        typeof src === "string" && options.onFetchWorkspaceFile
+          ? markdownWorkspaceFilePath(src, options)
+          : null;
+      if (path && options.onFetchWorkspaceFile) {
+        return (
+          <WorkspaceImage
+            {...props}
+            alt={alt}
+            path={path}
+            fetchFile={options.onFetchWorkspaceFile}
+          />
+        );
+      }
+      return <img src={src} alt={alt} {...props} />;
+    },
     pre: ({ children }) => <>{children}</>,
     code: ({ node: _node, ...props }) => {
       const isBlockCode = isMarkdownCodeBlock(props.className, props.children);
@@ -221,10 +248,7 @@ function createComponents(options: RendererOptions): Components {
           </a>
         );
       }
-      const target =
-        href && options.workspacePath
-          ? parseWorkspacePathTarget(href, options.workspacePath)
-          : null;
+      const target = href ? markdownLinkTarget(href, options) : null;
       if (target && openHandler) {
         return (
           <WorkspacePathButton target={target} onOpen={openHandler}>
@@ -283,26 +307,37 @@ const REMARK_PLUGINS: NonNullable<ComponentProps<typeof Markdown>["remarkPlugins
 
 const REHYPE_PLUGINS: NonNullable<ComponentProps<typeof Markdown>["rehypePlugins"]> = [
   rehypeRaw,
+  rehypePreserveWorkspaceLineLinks,
   [rehypeSanitize, SANITIZE_SCHEMA],
   rehypeKatex,
 ];
 
 const DANGEROUS_URL_SCHEME_RE = /^\s*(?:javascript|vbscript|data):/i;
 
-const markdownUrlTransform: UrlTransform = (url, key, node) => {
-  if (DANGEROUS_URL_SCHEME_RE.test(url)) return "";
-  if (key === "href" && node.tagName === "a") {
-    if (parseWorkspacePathTarget(url)) return url;
+function createMarkdownUrlTransform(
+  workspacePath?: string,
+  relativeLinkBasePath?: string,
+): UrlTransform {
+  return (url, key, node) => {
+    if (DANGEROUS_URL_SCHEME_RE.test(url)) return "";
+    if (key === "href" && node.tagName === "a") {
+      const candidate = relativeLinkBasePath
+        ? resolveMarkdownRelativeHref(url, relativeLinkBasePath)
+        : url;
+      if (parseWorkspacePathTarget(candidate, workspacePath ?? "/")) return url;
+      return defaultUrlTransform(url);
+    }
     return defaultUrlTransform(url);
-  }
-  return defaultUrlTransform(url);
-};
+  };
+}
 
 export interface MarkdownRendererProps {
   text: string;
   workspacePath?: string;
   workspaceId?: string;
+  relativeLinkBasePath?: string;
   onOpenWorkspacePath?: (target: WorkspacePathTarget) => void;
+  onFetchWorkspaceFile?: (path: string) => Promise<Blob>;
   mentionLabels?: MentionLabels;
   token?: string | null;
   orgId?: string | null;
@@ -313,12 +348,24 @@ export const MarkdownRenderer = memo(function MarkdownRenderer({
   text,
   workspacePath,
   workspaceId,
+  relativeLinkBasePath,
   onOpenWorkspacePath,
+  onFetchWorkspaceFile,
   mentionLabels,
   token = null,
   orgId = null,
   projectId = null,
 }: MarkdownRendererProps) {
+  const registeredFetcher = useSlotStore((s) => s.workspaceFileFetcher);
+  const effectiveFetchWorkspaceFile = useMemo(
+    () =>
+      onFetchWorkspaceFile ??
+      (workspaceId && registeredFetcher
+        ? (filePath: string) => registeredFetcher(workspaceId, filePath)
+        : undefined),
+    [onFetchWorkspaceFile, workspaceId, registeredFetcher],
+  );
+
   useEffect(() => {
     if (hasMathSyntax(text)) {
       ensureKatexCss();
@@ -330,13 +377,30 @@ export const MarkdownRenderer = memo(function MarkdownRenderer({
       createComponents({
         workspacePath,
         workspaceId,
+        relativeLinkBasePath,
         onOpenWorkspacePath,
+        onFetchWorkspaceFile: effectiveFetchWorkspaceFile,
         mentionLabels,
         token,
         orgId,
         projectId,
       }),
-    [workspacePath, workspaceId, onOpenWorkspacePath, mentionLabels, token, orgId, projectId],
+    [
+      workspacePath,
+      workspaceId,
+      relativeLinkBasePath,
+      onOpenWorkspacePath,
+      effectiveFetchWorkspaceFile,
+      mentionLabels,
+      token,
+      orgId,
+      projectId,
+    ],
+  );
+
+  const urlTransform = useMemo(
+    () => createMarkdownUrlTransform(workspacePath, relativeLinkBasePath),
+    [workspacePath, relativeLinkBasePath],
   );
 
   return (
@@ -344,7 +408,7 @@ export const MarkdownRenderer = memo(function MarkdownRenderer({
       remarkPlugins={REMARK_PLUGINS}
       rehypePlugins={REHYPE_PLUGINS}
       components={components}
-      urlTransform={markdownUrlTransform}
+      urlTransform={urlTransform}
     >
       {text}
     </Markdown>

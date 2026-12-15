@@ -13,13 +13,21 @@ import {
 } from "@agentx/protocol";
 import { and, asc, eq, isNull } from "drizzle-orm";
 import type { KernelDatabase } from "../db/database.ts";
-import { agents, channels, conversationMembers, projects, threads } from "../db/schema.ts";
+import {
+  agentSessions,
+  agents,
+  channels,
+  conversationMembers,
+  projects,
+  threads,
+} from "../db/schema.ts";
 import { mapChannelRow } from "./chat-channels.ts";
 import { mapAgentRow, parseJson } from "./chat-records.ts";
 import { validateTeamBudget } from "./orchestrator-team-protocol.ts";
 
 export interface UpdateAgentInput {
   name?: string;
+  handle?: string;
   kind?: string;
   description?: string;
   systemPrompt?: string;
@@ -202,11 +210,33 @@ export function updateAgentRecord(
   agentId: string,
   patch: UpdateAgentInput,
 ): Agent {
-  const existing = kdb.db.select().from(agents).where(eq(agents.id, agentId)).get();
+  const existing = kdb.db
+    .select()
+    .from(agents)
+    .where(and(eq(agents.id, agentId), isNull(agents.deletedAt)))
+    .get();
   if (!existing) throw new Error(`Agent "${agentId}" not found`);
 
   const cur = mapAgentRow(existing);
   const now = Date.now();
+  let nextHandle = existing.handle;
+  if (patch.handle !== undefined) {
+    nextHandle = patch.handle.trim().toLowerCase();
+    if (!/^[a-z0-9][a-z0-9_-]*$/.test(nextHandle)) {
+      throw new Error("Invalid agent handle");
+    }
+    if (nextHandle !== existing.handle) {
+      const conflict = kdb.db
+        .select({ id: agents.id })
+        .from(agents)
+        .where(and(eq(agents.orgId, existing.orgId), eq(agents.handle, nextHandle)))
+        .get();
+      if (conflict && conflict.id !== agentId) {
+        throw new Error(`Invalid handle: agent handle "${nextHandle}" is already in use`);
+      }
+    }
+  }
+
   const nextFlags = patch.flags
     ? AgentFlagsSchema.parse({ ...cur.flags, ...patch.flags })
     : cur.flags;
@@ -216,6 +246,7 @@ export function updateAgentRecord(
 
   const nextRow = {
     name: patch.name !== undefined ? patch.name.trim() : existing.name,
+    handle: nextHandle,
     kind: patch.kind !== undefined ? patch.kind : existing.kind,
     description: patch.description !== undefined ? patch.description : existing.description,
     systemPrompt: patch.systemPrompt !== undefined ? patch.systemPrompt : existing.systemPrompt,
@@ -239,9 +270,34 @@ export function updateAgentRecord(
 }
 
 export function deleteAgentRecord(kdb: KernelDatabase, agentId: string): void {
-  const existing = kdb.db.select().from(agents).where(eq(agents.id, agentId)).get();
+  const existing = kdb.db
+    .select()
+    .from(agents)
+    .where(and(eq(agents.id, agentId), isNull(agents.deletedAt)))
+    .get();
   if (!existing) throw new Error(`Agent "${agentId}" not found`);
-  kdb.db.delete(agents).where(eq(agents.id, agentId)).run();
+
+  const now = Date.now();
+  const mangledHandle = `${existing.handle}__deleted_${agentId}`;
+  const nextFlags = AgentFlagsSchema.parse({
+    ...parseJson(existing.flagsJson, {}),
+    enabled: false,
+  });
+
+  kdb.sqlite.transaction(() => {
+    kdb.db.delete(conversationMembers).where(eq(conversationMembers.agentId, agentId)).run();
+    kdb.db.delete(agentSessions).where(eq(agentSessions.agentId, agentId)).run();
+    kdb.db
+      .update(agents)
+      .set({
+        handle: mangledHandle,
+        flagsJson: JSON.stringify(nextFlags),
+        deletedAt: now,
+        updatedAt: now,
+      })
+      .where(eq(agents.id, agentId))
+      .run();
+  })();
 }
 
 export function listAgentChannelRecords(kdb: KernelDatabase, agentId: string): Channel[] {

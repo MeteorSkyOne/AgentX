@@ -7,12 +7,14 @@ import {
   type WsConnectionStatus,
 } from "../../api/wsClient.ts";
 import { useAuthStore } from "../../stores/authStore.ts";
+import { useChatStore } from "../../stores/chatStore.ts";
 import {
   hasMessageInPages,
   type MessagePage,
   removeMessageFromPages,
   upsertMessageInPages,
 } from "../../stores/messagePages.ts";
+import { useNavStore } from "../../stores/navStore.ts";
 import { destroyClientSession } from "../../stores/sessionLifecycle.ts";
 import { useStreamStore } from "../../stores/streamStore.ts";
 import { emitWebKernelEvent, emitWebSessionReset } from "../../stores/webEventHub.ts";
@@ -92,6 +94,25 @@ export function useKernelWsBridge(token: string | null): {
               queryClient.setQueryData<InfiniteData<MessagePage>>(scopedMsgKey, (old) =>
                 upsertMessageInPages(old, incoming),
               );
+              if (
+                env.type === "message.created" &&
+                env.conversationType === "channel" &&
+                env.conversationId
+              ) {
+                const nav = useNavStore.getState();
+                const isViewingChannel =
+                  nav.activeViewId === "chat" &&
+                  !nav.threadId &&
+                  nav.channelId === env.conversationId;
+                if (!isViewingChannel && incoming.senderId !== uid) {
+                  const chat = useChatStore.getState();
+                  chat.incrementChannelUnread(env.conversationId);
+                  const convKey = `${uid}:channel:${env.conversationId}`;
+                  if (!chat.unreadDividerByConv[convKey]) {
+                    chat.setUnreadDivider(convKey, incoming.id);
+                  }
+                }
+              }
               if (env.type === "message.created" && isSystemCommandMessage(incoming)) {
                 void queryClient.invalidateQueries({
                   queryKey: ["conversation-context", uid, env.conversationType, env.conversationId],

@@ -1,11 +1,17 @@
 import { createHash } from "node:crypto";
-import type {
-  ContextUsage,
-  ProcessItem,
-  RuntimeEvent,
-  StartSessionRequest,
+import { readFileSync } from "node:fs";
+import { extname } from "node:path";
+import {
+  type RuntimeInput,
+  renderRuntimePromptWithAttachments,
+  type StartSessionRequest,
 } from "@agentx/plugin-sdk";
-import { extractClaudeAssistantContextUsage } from "./context.ts";
+
+export {
+  isClaudeStaleSessionError,
+  type ParsedClaudeLine,
+  parseClaudeStreamLine,
+} from "./stream-parse.ts";
 
 export interface ClaudeRuntimeOptions {
   command?: string;
@@ -19,16 +25,6 @@ export interface ClaudeRuntimeOptions {
   idleTimeoutMs?: number;
   interruptTimeoutMs?: number;
   backgroundTurnClaimTimeoutMs?: number;
-}
-
-export interface ParsedClaudeLine {
-  sessionId?: string;
-  controlRequestId?: string;
-  controlToolName?: string;
-  controlToolInput?: Record<string, unknown>;
-  assistantContext?: ContextUsage;
-  rawResult?: Record<string, unknown>;
-  event?: RuntimeEvent;
 }
 
 export function buildClaudeArgs(
@@ -109,7 +105,6 @@ export function computeClaudeSignature(req: StartSessionRequest): string {
     effort: req.effort,
     systemPrompt: req.systemPrompt,
     systemPromptMode: req.systemPromptMode,
-    permissionMode: req.permissionMode,
     fastMode: req.fastMode,
     yoloMode: req.yoloMode,
     env: sortedEnv,
@@ -117,10 +112,49 @@ export function computeClaudeSignature(req: StartSessionRequest): string {
   return createHash("sha256").update(payload).digest("hex");
 }
 
+const IMAGE_MIME_BY_EXT: Record<string, string> = {
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".gif": "image/gif",
+  ".webp": "image/webp",
+  ".svg": "image/svg+xml",
+};
+
 export function encodeClaudeUserMessage(prompt: string): string {
   return `${JSON.stringify({
     type: "user",
     message: { role: "user", content: prompt },
+  })}\n`;
+}
+
+export function encodeClaudeUserPrompt(input: RuntimeInput): string {
+  const rendered = renderRuntimePromptWithAttachments(input);
+  const imageAttachments = input.attachments.filter((att) => att.kind === "image");
+  if (imageAttachments.length === 0) {
+    return encodeClaudeUserMessage(rendered);
+  }
+  const content: Array<Record<string, unknown>> = [{ type: "text", text: rendered }];
+  for (const att of imageAttachments) {
+    const localPath = att.localPath.trim();
+    if (!localPath) {
+      throw new Error(`image attachment "${att.id}" has no local path`);
+    }
+    const data = readFileSync(localPath);
+    const mediaType =
+      att.contentType.trim() || IMAGE_MIME_BY_EXT[extname(localPath).toLowerCase()] || "image/png";
+    content.push({
+      type: "image",
+      source: {
+        type: "base64",
+        media_type: mediaType,
+        data: data.toString("base64"),
+      },
+    });
+  }
+  return `${JSON.stringify({
+    type: "user",
+    message: { role: "user", content },
   })}\n`;
 }
 
@@ -137,6 +171,34 @@ export function encodeClaudeStopTaskRequest(requestId: string, taskId: string): 
     type: "control_request",
     request_id: requestId,
     request: { subtype: "stop_task", task_id: taskId },
+  })}\n`;
+}
+
+export function encodeClaudeSetPermissionModeRequest(requestId: string, mode: string): string {
+  return `${JSON.stringify({
+    type: "control_request",
+    request_id: requestId,
+    request: { subtype: "set_permission_mode", mode },
+  })}\n`;
+}
+
+export function encodeClaudeAskUserResponse(
+  requestId: string,
+  questionKey: string,
+  answer: string,
+  originalInput: Record<string, unknown>,
+): string {
+  const updatedInput = {
+    ...originalInput,
+    answers: { [questionKey]: answer },
+  };
+  return `${JSON.stringify({
+    type: "control_response",
+    response: {
+      subtype: "success",
+      request_id: requestId,
+      response: { behavior: "allow", updatedInput },
+    },
   })}\n`;
 }
 
@@ -165,138 +227,4 @@ export function encodeClaudeControlResponse(
       response: responsePayload,
     },
   })}\n`;
-}
-
-export function parseClaudeStreamLine(line: string): ParsedClaudeLine | null {
-  let obj: Record<string, unknown>;
-  try {
-    const parsed = JSON.parse(line);
-    if (typeof parsed !== "object" || parsed === null) return null;
-    obj = parsed as Record<string, unknown>;
-  } catch {
-    return null;
-  }
-
-  const type = typeof obj.type === "string" ? obj.type : "";
-  const sessionId =
-    typeof obj.session_id === "string" && obj.session_id ? obj.session_id : undefined;
-
-  if (type === "system") {
-    return sessionId ? { sessionId } : null;
-  }
-
-  if (type === "assistant") {
-    const message = asRecord(obj.message);
-    const blocks = Array.isArray(message?.content) ? message.content : [];
-    let text = "";
-    let thinking = "";
-    const process: ProcessItem[] = [];
-
-    for (const rawBlock of blocks) {
-      const block = asRecord(rawBlock);
-      if (!block) continue;
-      if (block.type === "text" && typeof block.text === "string") {
-        text += block.text;
-      } else if (block.type === "thinking" && typeof block.thinking === "string") {
-        thinking += block.thinking;
-      } else if (block.type === "tool_use") {
-        process.push({
-          type: "tool_use",
-          toolCallId: typeof block.id === "string" ? block.id : undefined,
-          toolName: typeof block.name === "string" ? block.name : "tool",
-          input: block.input,
-          status: "running",
-        });
-      }
-    }
-
-    return {
-      sessionId,
-      assistantContext: extractClaudeAssistantContextUsage(obj),
-      event: {
-        type: "delta",
-        text,
-        thinking: thinking || undefined,
-        process: process.length > 0 ? process : undefined,
-      },
-    };
-  }
-
-  if (type === "control_request") {
-    const requestId = typeof obj.request_id === "string" ? obj.request_id : `ctrl_${Date.now()}`;
-    const req = asRecord(obj.request);
-    const toolName = typeof req?.tool_name === "string" ? req.tool_name : "tool";
-    const toolInput = asRecord(req?.input) ?? {};
-    return {
-      sessionId,
-      controlRequestId: requestId,
-      controlToolName: toolName,
-      controlToolInput: toolInput,
-      event: {
-        type: "input_request",
-        request: {
-          questionId: requestId,
-          question: `Allow Claude to use ${toolName}?`,
-          options: [
-            { label: "allow", description: "Allow tool execution" },
-            { label: "deny", description: "Deny tool execution" },
-          ],
-        },
-      },
-    };
-  }
-
-  if (type === "result") {
-    const isError = Boolean(obj.is_error) || obj.subtype === "error";
-    const errorsList = Array.isArray(obj.errors)
-      ? obj.errors.filter((e): e is string => typeof e === "string").join("; ")
-      : "";
-    const resultText =
-      typeof obj.result === "string" && obj.result ? obj.result : errorsList || undefined;
-    if (isError) {
-      const errorMsg = resultText || "Claude turn failed";
-      return {
-        sessionId,
-        event: {
-          type: "failed",
-          error: errorMsg,
-          staleSession: isClaudeStaleSessionError(errorMsg) || undefined,
-        },
-      };
-    }
-    const usageObj = asRecord(obj.usage);
-    return {
-      sessionId,
-      rawResult: obj,
-      event: {
-        type: "completed",
-        text: resultText,
-        usage: {
-          inputTokens: asNumber(usageObj?.input_tokens),
-          outputTokens: asNumber(usageObj?.output_tokens),
-          cacheReadInputTokens: asNumber(usageObj?.cache_read_input_tokens),
-          cacheCreationInputTokens: asNumber(usageObj?.cache_creation_input_tokens),
-          totalCostUsd: asNumber(obj.total_cost_usd),
-          durationMs: asNumber(obj.duration_ms),
-          durationApiMs: asNumber(obj.duration_api_ms),
-        },
-      },
-    };
-  }
-
-  return sessionId ? { sessionId } : null;
-}
-
-const STALE_SESSION_PATTERNS = [/no conversation found with session id/i];
-
-export function isClaudeStaleSessionError(message: string): boolean {
-  return STALE_SESSION_PATTERNS.some((re) => re.test(message));
-}
-
-function asRecord(v: unknown): Record<string, unknown> | undefined {
-  return typeof v === "object" && v !== null ? (v as Record<string, unknown>) : undefined;
-}
-
-function asNumber(v: unknown): number | undefined {
-  return typeof v === "number" && Number.isFinite(v) ? v : undefined;
 }

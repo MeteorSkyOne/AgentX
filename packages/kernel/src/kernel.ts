@@ -29,6 +29,9 @@ export interface CreateKernelOptions {
   attachmentsDir?: string;
   buildVersion?: string;
   setupToken?: string;
+  passwordHashCost?: number;
+  readonly?: boolean;
+  startupBind?: SystemRuntimeServiceContract["startupBind"];
   logger?: Logger;
   shutdownDrainTimeoutMs?: number;
   shutdownPluginTimeoutMs?: number;
@@ -60,6 +63,12 @@ export interface AgentXKernel {
   readonly httpApp: KernelApiRoutes;
   start(): ReturnType<PluginEngine["startAll"]>;
   listen(port: number, hostname?: string, tls?: KernelTlsOptions): ReturnType<typeof Bun.serve>;
+  listenSecondary(
+    port: number,
+    hostname?: string,
+    tls?: KernelTlsOptions,
+  ): ReturnType<typeof Bun.serve>;
+  setStartupBind(bind: NonNullable<SystemRuntimeServiceContract["startupBind"]>): void;
   shutdown(): Promise<void>;
 }
 
@@ -73,8 +82,9 @@ export function createKernel(options: CreateKernelOptions): AgentXKernel {
   const attachmentsDir = options.attachmentsDir ?? join(dataDir, "attachments");
   const buildVersion = options.buildVersion ?? process.env.AGENTX_BUILD_VERSION ?? "2.0.0";
 
-  const db = openKernelDatabase(options.dbPath);
-  const pluginDb = new SqlitePluginDatabase(db.sqlite);
+  const readonlyMode = Boolean(options.readonly);
+  const db = openKernelDatabase(options.dbPath, { readonly: readonlyMode });
+  const pluginDb = new SqlitePluginDatabase(db.sqlite, { readonly: readonlyMode });
   const storage = new PluginStorageService(db);
   const attachmentStorage = new AttachmentStorageService(attachmentsDir);
   const engine = new PluginEngine({
@@ -85,7 +95,10 @@ export function createKernel(options: CreateKernelOptions): AgentXKernel {
     },
   });
 
-  const auth = new AuthService(db, { setupToken: options.setupToken });
+  const auth = new AuthService(db, {
+    setupToken: options.setupToken,
+    passwordHashCost: options.passwordHashCost,
+  });
   const chat = new ChatService(db);
   const runtimes = new RuntimeRegistry();
   const commands = new CommandRegistry();
@@ -112,6 +125,7 @@ export function createKernel(options: CreateKernelOptions): AgentXKernel {
   });
   const pluginManager = new PluginManagerService({ db, engine, storage });
 
+  let startupBindState = options.startupBind ? { ...options.startupBind } : undefined;
   const systemRuntime: SystemRuntimeServiceContract = {
     version: "2.0.0",
     buildVersion,
@@ -125,6 +139,9 @@ export function createKernel(options: CreateKernelOptions): AgentXKernel {
       ...(options.runtimeCommands ?? {}),
     },
     maxConcurrentRuns: options.maxConcurrentRuns ?? 4,
+    get startupBind() {
+      return startupBindState;
+    },
     async requestRestart() {
       if (!options.onRestartRequested) return false;
       return Boolean(await options.onRestartRequested());
@@ -159,10 +176,38 @@ export function createKernel(options: CreateKernelOptions): AgentXKernel {
   });
 
   const wsHub = new KernelWsHub({ engine, auth, pluginRouters });
-  let activeServer: ReturnType<typeof Bun.serve> | undefined;
+  let primaryServer: ReturnType<typeof Bun.serve> | undefined;
+  const secondaryServers: Array<ReturnType<typeof Bun.serve>> = [];
   let shutdownPromise: Promise<void> | undefined;
   const shutdownDrainTimeoutMs = options.shutdownDrainTimeoutMs ?? 2_000;
   const shutdownPluginTimeoutMs = options.shutdownPluginTimeoutMs ?? 5_000;
+
+  const startBunListener = (port: number, hostname: string, tls?: KernelTlsOptions) => {
+    wsHub.startSubscriptions();
+    return Bun.serve<WsClientData>({
+      port,
+      hostname,
+      ...(tls ? { tls } : {}),
+      async fetch(req, srv) {
+        const url = new URL(req.url);
+        if (
+          url.pathname === "/api/ws" ||
+          (url.pathname.startsWith("/api/plugins/") &&
+            req.headers.get("upgrade")?.toLowerCase() === "websocket")
+        ) {
+          const res = await wsHub.handleUpgrade(req, url, srv);
+          if (res) return res;
+          return undefined;
+        }
+        return httpApp.fetch(req);
+      },
+      websocket: {
+        open: (ws) => wsHub.onOpen(ws),
+        close: (ws, code, reason) => wsHub.onClose(ws, code, reason),
+        message: (ws, msg) => wsHub.onMessage(ws, msg),
+      },
+    });
+  };
 
   return {
     db,
@@ -186,36 +231,19 @@ export function createKernel(options: CreateKernelOptions): AgentXKernel {
       return engine.startAll({ skipIds });
     },
     listen(port: number, hostname = "127.0.0.1", tls?: KernelTlsOptions) {
-      if (activeServer) {
+      if (primaryServer) {
         throw new Error("Kernel HTTP server is already listening");
       }
-      wsHub.startSubscriptions();
-      const server = Bun.serve<WsClientData>({
-        port,
-        hostname,
-        ...(tls ? { tls } : {}),
-        async fetch(req, srv) {
-          const url = new URL(req.url);
-          if (
-            url.pathname === "/api/ws" ||
-            (url.pathname.startsWith("/api/plugins/") &&
-              req.headers.get("upgrade")?.toLowerCase() === "websocket")
-          ) {
-            const res = await wsHub.handleUpgrade(req, url, srv);
-            if (res) return res;
-            return undefined;
-          }
-          return httpApp.fetch(req);
-        },
-        websocket: {
-          open: (ws) => wsHub.onOpen(ws),
-          close: (ws, code, reason) => wsHub.onClose(ws, code, reason),
-          message: (ws, msg) => wsHub.onMessage(ws, msg),
-        },
-      });
-
-      activeServer = server;
+      primaryServer = startBunListener(port, hostname, tls);
+      return primaryServer;
+    },
+    listenSecondary(port: number, hostname = "127.0.0.1", tls?: KernelTlsOptions) {
+      const server = startBunListener(port, hostname, tls);
+      secondaryServers.push(server);
       return server;
+    },
+    setStartupBind(bind) {
+      startupBindState = { ...bind };
     },
     shutdown() {
       if (shutdownPromise) return shutdownPromise;
@@ -251,9 +279,12 @@ export function createKernel(options: CreateKernelOptions): AgentXKernel {
         storage.markClosed();
         pluginDb.markClosed();
         wsHub.shutdown();
-        if (activeServer) {
-          activeServer.stop(true);
-          activeServer = undefined;
+        while (secondaryServers.length > 0) {
+          secondaryServers.pop()?.stop(true);
+        }
+        if (primaryServer) {
+          primaryServer.stop(true);
+          primaryServer = undefined;
         }
         db.close();
       })();

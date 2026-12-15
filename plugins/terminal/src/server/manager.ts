@@ -110,16 +110,21 @@ export class TerminalManager {
     };
   }
 
-  hasSession(workspace: Workspace, sessionId: string): boolean {
+  hasSession(workspace: Workspace, sessionId: string, userId = ""): boolean {
     const session = this.sessions.get(sessionId);
     return Boolean(
-      session && session.orgId === workspace.orgId && session.workspaceId === workspace.id,
+      session &&
+        session.orgId === workspace.orgId &&
+        session.workspaceId === workspace.id &&
+        session.userId === userId,
     );
   }
 
-  listSessions(workspace: Workspace): TerminalSessionSummary[] {
+  listSessions(workspace: Workspace, userId = ""): TerminalSessionSummary[] {
     return Array.from(this.sessions.values())
-      .filter((s) => s.orgId === workspace.orgId && s.workspaceId === workspace.id)
+      .filter(
+        (s) => s.orgId === workspace.orgId && s.workspaceId === workspace.id && s.userId === userId,
+      )
       .sort((a, b) => a.createdAt - b.createdAt)
       .map((s) => s.summary());
   }
@@ -127,12 +132,17 @@ export class TerminalManager {
   createSession(
     workspace: Workspace,
     input: { title?: string; cols?: number; rows?: number } = {},
+    userId = "",
   ): TerminalSessionSummary {
     if (this.draining) {
       throw new TerminalError(503, "plugin_draining", "Terminal plugin is draining");
     }
     const runningInWorkspace = Array.from(this.sessions.values()).filter(
-      (s) => s.orgId === workspace.orgId && s.workspaceId === workspace.id && s.isRunning,
+      (s) =>
+        s.orgId === workspace.orgId &&
+        s.workspaceId === workspace.id &&
+        s.userId === userId &&
+        s.isRunning,
     ).length;
     if (runningInWorkspace >= this.maxSessionsPerWorkspace) {
       throw new TerminalError(
@@ -151,13 +161,14 @@ export class TerminalManager {
       ? Array.from(rawTitle).slice(0, MAX_TERMINAL_TITLE_CHARS).join("")
       : `Terminal ${this.nextTitleNumber++}`;
 
-    this.pruneExitedSessionsForWorkspace(workspace.id);
+    this.pruneExitedSessionsForWorkspace(workspace.id, userId);
 
     const id = `trm_${randomBytes(10).toString("hex")}`;
     const session = new TerminalSession({
       id,
       orgId: workspace.orgId,
       workspaceId: workspace.id,
+      userId,
       title,
       shell,
       cwd,
@@ -169,8 +180,13 @@ export class TerminalManager {
     return session.summary();
   }
 
-  renameSession(workspace: Workspace, sessionId: string, title: string): TerminalSessionSummary {
-    const session = this.requireScopedSession(workspace, sessionId);
+  renameSession(
+    workspace: Workspace,
+    sessionId: string,
+    title: string,
+    userId = "",
+  ): TerminalSessionSummary {
+    const session = this.requireScopedSession(workspace, sessionId, userId);
     return session.rename(title);
   }
 
@@ -179,11 +195,12 @@ export class TerminalManager {
     sessionId: string,
     data: string,
     encoding: "utf8" | "base64" = "utf8",
+    userId = "",
   ): void {
     if (this.draining) {
       throw new TerminalError(503, "plugin_draining", "Terminal plugin is draining");
     }
-    const session = this.requireScopedSession(workspace, sessionId);
+    const session = this.requireScopedSession(workspace, sessionId, userId);
     const bytes = decodeTerminalInputBytes(data, encoding);
     session.writeInput(bytes);
   }
@@ -193,11 +210,12 @@ export class TerminalManager {
     sessionId: string,
     cols: number,
     rows: number,
+    userId = "",
   ): TerminalSessionSummary {
     if (this.draining) {
       throw new TerminalError(503, "plugin_draining", "Terminal plugin is draining");
     }
-    const session = this.requireScopedSession(workspace, sessionId);
+    const session = this.requireScopedSession(workspace, sessionId, userId);
     return session.resize(cols, rows);
   }
 
@@ -207,19 +225,20 @@ export class TerminalManager {
     afterSeq: number,
     listener: (frame: TerminalFrame) => void,
     initialSize?: { cols: number; rows: number },
+    userId = "",
   ): { snapshot: TerminalSubscriptionSnapshot; unsubscribe: () => void } {
     if (this.draining) {
       throw new TerminalError(503, "plugin_draining", "Terminal plugin is draining");
     }
-    const session = this.requireScopedSession(workspace, sessionId);
+    const session = this.requireScopedSession(workspace, sessionId, userId);
     if (initialSize && session.isRunning) {
       session.resize(initialSize.cols, initialSize.rows);
     }
     return session.subscribe(afterSeq, listener);
   }
 
-  async deleteSession(workspace: Workspace, sessionId: string): Promise<void> {
-    const session = this.requireScopedSession(workspace, sessionId);
+  async deleteSession(workspace: Workspace, sessionId: string, userId = ""): Promise<void> {
+    const session = this.requireScopedSession(workspace, sessionId, userId);
     this.sessions.delete(session.id);
     await session.terminate({ force: false, graceMs: 300 });
   }
@@ -256,17 +275,32 @@ export class TerminalManager {
     this.sessions.clear();
   }
 
-  private requireScopedSession(workspace: Workspace, sessionId: string): TerminalSession {
+  private requireScopedSession(
+    workspace: Workspace,
+    sessionId: string,
+    userId = "",
+  ): TerminalSession {
     const session = this.sessions.get(sessionId);
-    if (!session || session.orgId !== workspace.orgId || session.workspaceId !== workspace.id) {
+    if (
+      !session ||
+      session.orgId !== workspace.orgId ||
+      session.workspaceId !== workspace.id ||
+      session.userId !== userId
+    ) {
       throw new TerminalError(404, "terminal_not_found", "Terminal session not found");
     }
     return session;
   }
 
-  private pruneExitedSessionsForWorkspace(workspaceId: string): void {
+  private pruneExitedSessionsForWorkspace(workspaceId: string, userId = ""): void {
     const exited = Array.from(this.sessions.values())
-      .filter((s) => s.workspaceId === workspaceId && !s.isRunning && s.subscriberCount === 0)
+      .filter(
+        (s) =>
+          s.workspaceId === workspaceId &&
+          s.userId === userId &&
+          !s.isRunning &&
+          s.subscriberCount === 0,
+      )
       .sort((a, b) => (a.exitedAtMs ?? a.createdAt) - (b.exitedAtMs ?? b.createdAt));
     while (exited.length >= MAX_RETAINED_EXITED_PER_WORKSPACE) {
       const oldest = exited.shift();

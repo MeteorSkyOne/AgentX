@@ -37,6 +37,7 @@ export function createWorkspaceFilesRouter(
   chat: ChatServiceContract,
   auth: AuthServiceContract,
   tracker: ActiveOperationsTracker,
+  options: { preferRipgrep?: boolean; rgPath?: string | null } = {},
 ) {
   const getUser = (env: unknown): User => {
     const envObj = env as { hostVars?: { user?: User } } | undefined;
@@ -254,6 +255,10 @@ export function createWorkspaceFilesRouter(
               wholeWord: parseBool(q.wholeWord),
               regex: parseBool(q.regex),
               limit: parsePositiveInt(q.limit, 100),
+              ...(options.preferRipgrep !== undefined
+                ? { preferRipgrep: options.preferRipgrep }
+                : {}),
+              ...(options.rgPath !== undefined ? { rgPath: options.rgPath } : {}),
             },
             signal,
           ),

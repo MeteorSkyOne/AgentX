@@ -1,161 +1,7 @@
-import { type Dirent, existsSync, readdirSync, readFileSync } from "node:fs";
-import { homedir } from "node:os";
-import { basename, join } from "node:path";
-import type {
-  Agent,
-  AgentProviderLimits,
-  AgentProviderLimitWindow,
-  ConversationSkill,
-  Workspace,
-} from "@agentx/protocol";
+import type { Agent, AgentProviderLimits } from "@agentx/protocol";
+import { extractClaudeStatusWindows, fetchClaudeLimitsViaOAuth } from "./inspect-oauth.ts";
 
-function canonicalSkillKey(name: string): string {
-  return name.trim().toLowerCase().replaceAll("_", "-");
-}
-
-function normalizeSkillCommandName(raw: string): string {
-  return raw
-    .trim()
-    .toLowerCase()
-    .replace(/[^a-z0-9_-]+/g, "-")
-    .replace(/^[-_]+|[-_]+$/g, "");
-}
-
-function parseSkillFile(filePath: string, source: string): ConversationSkill | null {
-  let raw: string;
-  try {
-    raw = readFileSync(filePath, "utf8");
-  } catch {
-    return null;
-  }
-  const normalized = raw.replace(/^\ufeff/, "").replace(/\r\n/g, "\n");
-  const fallbackName = basename(join(filePath, ".."));
-  let displayName = fallbackName;
-  let description = "";
-  let prompt = normalized;
-  const match = normalized.match(/^---\n([\s\S]*?)\n---(?:\n|$)/);
-  if (match) {
-    prompt = normalized.slice(match[0].length);
-    for (const line of (match[1] ?? "").split("\n")) {
-      const colon = line.indexOf(":");
-      if (colon <= 0) continue;
-      const key = line.slice(0, colon).trim().toLowerCase();
-      const val = line
-        .slice(colon + 1)
-        .trim()
-        .replace(/^["']|["']$/g, "");
-      if (key === "user-invocable" && ["false", "no", "0", "off"].includes(val.toLowerCase())) {
-        return null;
-      }
-      if (key === "name" && val) {
-        displayName = val;
-      } else if (key === "description") {
-        description = val;
-      }
-    }
-  }
-  const name = normalizeSkillCommandName(displayName);
-  if (!name) return null;
-  return { name, displayName, description, prompt: prompt.trim(), filePath, source };
-}
-
-function scanSkillsDir(rootDir: string, source: string, out: Map<string, ConversationSkill>): void {
-  if (!existsSync(rootDir)) return;
-  const walk = (dir: string, depth: number) => {
-    if (depth > 4) return;
-    let entries: Dirent[];
-    try {
-      entries = readdirSync(dir, { withFileTypes: true });
-    } catch {
-      return;
-    }
-    for (const entry of entries) {
-      if (entry.name === ".git") continue;
-      const full = join(dir, entry.name);
-      if (entry.isDirectory()) {
-        walk(full, depth + 1);
-      } else if (entry.isFile() && entry.name === "SKILL.md") {
-        const parsed = parseSkillFile(full, source);
-        const key = parsed ? canonicalSkillKey(parsed.name) : "";
-        if (parsed && key && !out.has(key)) {
-          out.set(key, parsed);
-        }
-      }
-    }
-  };
-  walk(rootDir, 0);
-}
-
-function parsePercent(v: unknown): number | undefined {
-  if (typeof v !== "number" || !Number.isFinite(v)) return undefined;
-  return Math.min(100, Math.max(0, v));
-}
-
-function extractClaudeWindows(payload: Record<string, unknown>): AgentProviderLimitWindow[] {
-  const rawLimits =
-    (typeof payload.rateLimits === "object" && payload.rateLimits !== null
-      ? (payload.rateLimits as Record<string, unknown>)
-      : null) ??
-    (typeof payload.rate_limits === "object" && payload.rate_limits !== null
-      ? (payload.rate_limits as Record<string, unknown>)
-      : null);
-  if (!rawLimits) return [];
-
-  const specs: Array<{ key: string; label: string }> = [
-    { key: "five_hour", label: "5h" },
-    { key: "fiveHour", label: "5h" },
-    { key: "seven_day", label: "7d" },
-    { key: "sevenDay", label: "7d" },
-  ];
-  const windows: AgentProviderLimitWindow[] = [];
-  for (const spec of specs) {
-    const entry = rawLimits[spec.key];
-    if (typeof entry !== "object" || entry === null) continue;
-    const rec = entry as Record<string, unknown>;
-    const used =
-      parsePercent(rec.used_percentage) ??
-      parsePercent(rec.usedPercent) ??
-      parsePercent(rec.utilization);
-    const resetAt =
-      typeof rec.resets_at === "number"
-        ? rec.resets_at
-        : typeof rec.resetsAt === "number"
-          ? rec.resetsAt
-          : undefined;
-    windows.push({
-      label: spec.label,
-      ...(used !== undefined
-        ? { usedPercent: used, remainingPercent: Math.max(0, 100 - used) }
-        : {}),
-      ...(resetAt !== undefined ? { resetAt } : {}),
-    });
-  }
-  return windows;
-}
-
-export async function inspectClaudeSkills(
-  agent: Agent,
-  workspace: Workspace,
-  configWorkspace?: Workspace,
-): Promise<ConversationSkill[]> {
-  const found = new Map<string, ConversationSkill>();
-  if (configWorkspace && configWorkspace.path !== workspace.path) {
-    scanSkillsDir(join(configWorkspace.path, ".claude", "skills"), "workspace", found);
-    scanSkillsDir(join(configWorkspace.path, ".agents", "skills"), "workspace", found);
-  }
-  scanSkillsDir(join(workspace.path, ".claude", "skills"), "workspace", found);
-  scanSkillsDir(join(workspace.path, ".agents", "skills"), "workspace", found);
-  const claudeHome = agent.env.CLAUDE_CONFIG_DIR?.trim() || join(homedir(), ".claude");
-  scanSkillsDir(join(claudeHome, "skills"), "user", found);
-  return Array.from(found.values())
-    .sort((a, b) => a.name.localeCompare(b.name))
-    .map((s) => ({
-      ...s,
-      agentId: agent.id,
-      agentHandle: agent.handle,
-      agentName: agent.name,
-    }));
-}
+export { inspectClaudeSkills } from "./inspect-skills.ts";
 
 const MAX_PROBE_STDOUT_BYTES = 256 * 1024;
 
@@ -195,6 +41,64 @@ async function readBoundedStdout(
     reader.releaseLock();
   }
   return out.slice(0, MAX_PROBE_STDOUT_BYTES);
+}
+
+function parseAuthStatusPayload(payload: Record<string, unknown>): {
+  loggedIn: boolean;
+  plan?: string;
+  method?: string;
+  provider?: string;
+} {
+  const plan =
+    typeof payload.subscriptionType === "string"
+      ? payload.subscriptionType
+      : typeof payload.subscription_type === "string"
+        ? payload.subscription_type
+        : typeof payload.planType === "string"
+          ? payload.planType
+          : typeof payload.plan_type === "string"
+            ? payload.plan_type
+            : typeof payload.plan === "string"
+              ? payload.plan
+              : undefined;
+  const method =
+    typeof payload.authMethod === "string"
+      ? payload.authMethod
+      : typeof payload.auth_method === "string"
+        ? payload.auth_method
+        : typeof payload.method === "string"
+          ? payload.method
+          : undefined;
+  const provider =
+    typeof payload.apiProvider === "string"
+      ? payload.apiProvider
+      : typeof payload.provider === "string"
+        ? payload.provider
+        : undefined;
+
+  const explicitLoggedIn =
+    typeof payload.loggedIn === "boolean"
+      ? payload.loggedIn
+      : typeof payload.logged_in === "boolean"
+        ? payload.logged_in
+        : typeof payload.authenticated === "boolean"
+          ? payload.authenticated
+          : typeof payload.isAuthenticated === "boolean"
+            ? payload.isAuthenticated
+            : undefined;
+  if (explicitLoggedIn !== undefined) {
+    return { loggedIn: explicitLoggedIn, plan, method, provider };
+  }
+  const status = String(payload.status ?? payload.state ?? "")
+    .trim()
+    .toLowerCase();
+  if (["logged_in", "authenticated", "valid", "ok", "active"].includes(status)) {
+    return { loggedIn: true, plan, method, provider };
+  }
+  if (["logged_out", "unauthenticated", "invalid", "missing"].includes(status)) {
+    return { loggedIn: false, plan, method, provider };
+  }
+  return { loggedIn: Boolean(method || provider || plan), plan, method, provider };
 }
 
 export async function inspectClaudeLimits(
@@ -265,41 +169,63 @@ export async function inspectClaudeLimits(
         fetchedAt,
       };
     }
+
     const payload = JSON.parse(stdout) as Record<string, unknown>;
-    const loggedIn = Boolean(payload.loggedIn ?? payload.logged_in ?? payload.authenticated);
-    const plan =
-      typeof payload.subscriptionType === "string"
-        ? payload.subscriptionType
-        : typeof payload.planType === "string"
-          ? payload.planType
-          : typeof payload.plan === "string"
-            ? payload.plan
-            : undefined;
-    const method =
-      typeof payload.authMethod === "string"
-        ? payload.authMethod
-        : typeof payload.method === "string"
-          ? payload.method
-          : undefined;
-    const provider =
-      typeof payload.apiProvider === "string"
-        ? payload.apiProvider
-        : typeof payload.provider === "string"
-          ? payload.provider
-          : undefined;
-    const windows = extractClaudeWindows(payload);
+    const { loggedIn, plan, method, provider } = parseAuthStatusPayload(payload);
+    const auth = {
+      loggedIn,
+      ...(method ? { method } : {}),
+      ...(provider ? { provider } : {}),
+      ...(plan ? { plan } : {}),
+    };
+
+    const statusWindows = extractClaudeStatusWindows(payload);
+    if (statusWindows.length > 0) {
+      return {
+        agentId: agent.id,
+        kind: "claude",
+        available: loggedIn,
+        ...(plan ? { plan } : {}),
+        auth,
+        windows: statusWindows,
+        fetchedAt,
+      };
+    }
+
+    if (!loggedIn) {
+      return {
+        agentId: agent.id,
+        kind: "claude",
+        available: false,
+        ...(plan ? { plan } : {}),
+        auth,
+        windows: [],
+        error: "Claude Code is not logged in; numeric usage limits are unavailable.",
+        fetchedAt,
+      };
+    }
+
+    const oauthResult = await fetchClaudeLimitsViaOAuth(agent.env, combined);
+    if (!oauthResult.ok) {
+      return {
+        agentId: agent.id,
+        kind: "claude",
+        available: false,
+        ...(plan ? { plan } : {}),
+        auth,
+        windows: [],
+        error: oauthResult.error,
+        fetchedAt,
+      };
+    }
+
     return {
       agentId: agent.id,
       kind: "claude",
-      available: loggedIn,
+      available: true,
       ...(plan ? { plan } : {}),
-      auth: {
-        loggedIn,
-        ...(method ? { method } : {}),
-        ...(provider ? { provider } : {}),
-        ...(plan ? { plan } : {}),
-      },
-      windows,
+      auth,
+      windows: oauthResult.windows,
       fetchedAt,
     };
   } catch (err) {

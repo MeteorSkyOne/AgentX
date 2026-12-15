@@ -215,18 +215,30 @@ export function StreamingItem({
   orgId?: string | null;
   projectId?: string | null;
 }) {
+  const isError = Boolean(item.error);
   const label = agentName ?? item.agentId;
   const process = processFromStreaming(item);
-  const workingLabel = useStreamingWorkingLabel(item.startedAt);
+  const workingLabel = useStreamingWorkingLabel(item.startedAt, item.endedAt);
   const subagents = useMemo(() => getSubagentSummary(process), [process]);
 
   return (
     <div
       data-agent-id={item.agentId}
-      className="group flex min-w-0 max-w-full gap-3 rounded-lg border border-dashed border-primary/50 bg-primary/5 px-3 py-2.5 md:gap-4"
+      className={cn(
+        "group flex min-w-0 max-w-full gap-3 rounded-lg border px-3 py-2.5 md:gap-4",
+        isError
+          ? "border-destructive/40 bg-destructive/5"
+          : "border-dashed border-primary/50 bg-primary/5",
+      )}
     >
       {!hideAvatar &&
-        (item.agentId ? (
+        (isError ? (
+          <Avatar className="h-10 w-10 shrink-0">
+            <AvatarFallback className="bg-destructive text-sm text-white">
+              <CircleAlert className="h-5 w-5" />
+            </AvatarFallback>
+          </Avatar>
+        ) : item.agentId ? (
           <AgentAvatar
             agentID={item.agentId}
             kind={agentKind ?? "fake"}
@@ -254,8 +266,14 @@ export function StreamingItem({
               Team · {item.team.phase} #{item.team.turn}
             </Badge>
           )}
-          <span className="animate-pulse text-xs text-primary">streaming...</span>
-          {onCancel && (
+          {isError ? (
+            <Badge variant="destructive" className="text-xs">
+              Failed
+            </Badge>
+          ) : (
+            <span className="animate-pulse text-xs text-primary">streaming...</span>
+          )}
+          {!isError && onCancel && (
             <Button
               type="button"
               variant="ghost"
@@ -269,20 +287,31 @@ export function StreamingItem({
             </Button>
           )}
         </div>
-        <InterleavedMessageBody
-          text={item.text}
-          processItems={process}
-          workspacePath={workspacePath}
-          workspaceId={workspaceId}
-          onOpenWorkspacePath={onOpenWorkspacePath}
-          className={messageBodyClassName}
-          defaultProcessOpen
-          onStopSubagent={onStopSubagent}
-          token={token}
-          orgId={orgId}
-          projectId={projectId}
-        />
-        <RunProgress goal={item.goal} plan={item.plan} live />
+        {(item.text.trim() !== "" || process.length > 0) && (
+          <InterleavedMessageBody
+            text={item.text}
+            processItems={process}
+            workspacePath={workspacePath}
+            workspaceId={workspaceId}
+            onOpenWorkspacePath={onOpenWorkspacePath}
+            className={messageBodyClassName}
+            defaultProcessOpen
+            onStopSubagent={onStopSubagent}
+            token={token}
+            orgId={orgId}
+            projectId={projectId}
+          />
+        )}
+        {item.error && (
+          <div
+            role="alert"
+            className="flex items-start gap-2 rounded-md border border-destructive/30 bg-destructive/10 px-3 py-2 text-sm text-destructive"
+          >
+            <CircleAlert className="mt-0.5 h-4 w-4 shrink-0" />
+            <span className="min-w-0 whitespace-pre-wrap break-words">{item.error}</span>
+          </div>
+        )}
+        <RunProgress goal={item.goal} plan={item.plan} live={!isError} />
         {(workingLabel || subagents.length > 0) && (
           <div className="flex items-center gap-2 text-[11px] font-medium text-muted-foreground">
             {workingLabel && <span>{workingLabel}</span>}
@@ -366,13 +395,13 @@ function SubagentBadge({
   );
 }
 
-function useStreamingWorkingLabel(startedAt?: number): string | null {
+function useStreamingWorkingLabel(startedAt?: number, endedAt?: number): string | null {
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
-    if (startedAt === undefined) return;
+    if (startedAt === undefined || endedAt !== undefined) return;
     setNow(Date.now());
     const timer = setInterval(() => setNow(Date.now()), 1000);
     return () => clearInterval(timer);
-  }, [startedAt]);
-  return workingDurationBetween(startedAt, undefined, now);
+  }, [startedAt, endedAt]);
+  return workingDurationBetween(startedAt, endedAt, now);
 }

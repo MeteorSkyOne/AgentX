@@ -13,7 +13,7 @@ export const systemOpsManifest: PluginManifest = {
   provides: [],
   inject: {
     required: ["httpRouterRegistry", "auth", "storage", "systemRuntime"],
-    optional: [],
+    optional: ["orchestrator", "runtimes"],
   },
   permissions: [
     "http:routes",

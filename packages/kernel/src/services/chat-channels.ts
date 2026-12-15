@@ -9,7 +9,7 @@ import {
   type Thread,
   type Workspace,
 } from "@agentx/protocol";
-import { and, asc, eq, isNull } from "drizzle-orm";
+import { and, asc, desc, eq, isNull } from "drizzle-orm";
 import type { KernelDatabase } from "../db/database.ts";
 import { channels, projects, threads, workspaces } from "../db/schema.ts";
 import { validateTeamBudget } from "./orchestrator-team-protocol.ts";
@@ -84,6 +84,16 @@ export function listChannelRecords(kdb: KernelDatabase, projectId: string): Chan
     .select()
     .from(channels)
     .where(and(eq(channels.projectId, projectId), isNull(channels.archivedAt)))
+    .orderBy(asc(channels.createdAt))
+    .all()
+    .map(mapChannelRow);
+}
+
+export function listChannelsByOrgRecords(kdb: KernelDatabase, orgId: string): Channel[] {
+  return kdb.db
+    .select()
+    .from(channels)
+    .where(and(eq(channels.orgId, orgId), isNull(channels.archivedAt)))
     .orderBy(asc(channels.createdAt))
     .all()
     .map(mapChannelRow);
@@ -270,7 +280,7 @@ export function listThreadRecords(kdb: KernelDatabase, channelId: string): Threa
     .select()
     .from(threads)
     .where(and(eq(threads.channelId, channelId), isNull(threads.archivedAt)))
-    .orderBy(asc(threads.createdAt))
+    .orderBy(desc(threads.updatedAt), desc(threads.createdAt))
     .all()
     .map((r) => ({
       id: r.id,

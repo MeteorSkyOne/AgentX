@@ -13,12 +13,15 @@ export interface ChatUiState {
   draftAttachmentsByConv: Record<string, DraftAttachmentRecord[]>;
   unreadDividerByConv: Record<string, string | null>;
   lastReadMessageIdByConv: Record<string, string | null>;
+  unreadCountByChannel: Record<string, number>;
   setReplyTo(convKey: string, message: Message | null): void;
   clearReplyTo(convKey: string): void;
   setDraft(convKey: string, draft: string): void;
   setDraftAttachments(convKey: string, attachments: DraftAttachmentRecord[]): void;
   setUnreadDivider(convKey: string, messageId: string | null): void;
   markConversationRead(convKey: string, messageId: string | null): void;
+  incrementChannelUnread(channelId: string): void;
+  clearChannelUnread(channelId: string): void;
   reset(): void;
 }
 
@@ -28,6 +31,7 @@ export const useChatStore = create<ChatUiState>((set, get) => ({
   draftAttachmentsByConv: {},
   unreadDividerByConv: {},
   lastReadMessageIdByConv: {},
+  unreadCountByChannel: {},
   setReplyTo: (convKey, message) =>
     set((state) => ({
       replyToByConv: { ...state.replyToByConv, [convKey]: message },
@@ -52,6 +56,20 @@ export const useChatStore = create<ChatUiState>((set, get) => ({
     set((state) => ({
       lastReadMessageIdByConv: { ...state.lastReadMessageIdByConv, [convKey]: messageId },
     })),
+  incrementChannelUnread: (channelId) =>
+    set((state) => ({
+      unreadCountByChannel: {
+        ...state.unreadCountByChannel,
+        [channelId]: (state.unreadCountByChannel[channelId] ?? 0) + 1,
+      },
+    })),
+  clearChannelUnread: (channelId) =>
+    set((state) => {
+      if (!(channelId in state.unreadCountByChannel)) return state;
+      const next = { ...state.unreadCountByChannel };
+      delete next[channelId];
+      return { unreadCountByChannel: next };
+    }),
   reset: () => {
     const existing = get().draftAttachmentsByConv;
     for (const items of Object.values(existing)) {
@@ -67,6 +85,7 @@ export const useChatStore = create<ChatUiState>((set, get) => ({
       draftAttachmentsByConv: {},
       unreadDividerByConv: {},
       lastReadMessageIdByConv: {},
+      unreadCountByChannel: {},
     });
   },
 }));

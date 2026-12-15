@@ -96,6 +96,12 @@ function normalizeMediaType(value: string): string {
   return base === "image/jpg" ? "image/jpeg" : base;
 }
 
+const SUPPORTED_IMAGE_TYPES = new Set(["image/png", "image/jpeg", "image/webp", "image/gif"]);
+
+function isSupportedImageType(contentType: string): boolean {
+  return SUPPORTED_IMAGE_TYPES.has(contentType);
+}
+
 function sniffImageMimeType(bytes: Uint8Array): string | null {
   // PNG: 89 50 4E 47 0D 0A 1A 0A
   if (
@@ -181,8 +187,13 @@ export function readAttachmentForMcp(
 
     const detectedImage = sniffImageMimeType(sniffBuf);
     const storedType = normalizeMediaType(attachment.contentType);
+    const resolvedImageMime =
+      detectedImage ??
+      (sniffBuf.byteLength > 0 && !isValidUtf8Text(sniffBuf) && isSupportedImageType(storedType)
+        ? storedType
+        : null);
 
-    if (detectedImage) {
+    if (resolvedImageMime) {
       if (totalSize > MAX_IMAGE_BYTES) {
         return makeToolError(
           `image attachment "${attachment.id}" (${attachment.filename}) is ${totalSize} bytes, exceeding the ${MAX_IMAGE_BYTES}-byte MCP limit`,
@@ -200,12 +211,12 @@ export function readAttachmentForMcp(
         content: [
           {
             type: "text",
-            text: `Attachment \`${attachment.id}\`: ${attachment.filename} (${detectedImage}, ${exact.byteLength} bytes)`,
+            text: `Attachment \`${attachment.id}\`: ${attachment.filename} (${resolvedImageMime}, ${exact.byteLength} bytes)`,
           },
           {
             type: "image",
             data: Buffer.from(exact).toString("base64"),
-            mimeType: detectedImage,
+            mimeType: resolvedImageMime,
           },
         ],
       };

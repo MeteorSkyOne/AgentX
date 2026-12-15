@@ -1,5 +1,11 @@
 import { createHmac } from "node:crypto";
-import type { ConversationType, InputRequestOption, Message } from "@agentx/protocol";
+import type {
+  Attachment,
+  ConversationType,
+  InputRequestOption,
+  Message,
+  MessageReplyPreview,
+} from "@agentx/protocol";
 import {
   MAX_WEBHOOK_SECRET_LENGTH,
   MAX_WEBHOOK_URL_LENGTH,
@@ -9,6 +15,7 @@ import {
 export const DEFAULT_WEBHOOK_TIMEOUT_MS = 5_000;
 export const WEBHOOK_URL_BODY_LIMIT = 50;
 export const WEBHOOK_MESSAGE_BODY_LIMIT = 50;
+export const WEBHOOK_REPLY_BODY_LIMIT = 50;
 export const WEBHOOK_PAYLOAD_BYTE_LIMIT = 8_192;
 
 const PLACEHOLDER_RE = /\$\{(title|body)\}|\$%7b(title|body)%7d|%24%7b(title|body)%7d/gi;
@@ -77,6 +84,8 @@ export interface WebhookNotificationPayload {
     body: string;
     metadata?: Record<string, unknown>;
     replyToId: string | null;
+    replyTo?: MessageReplyPreview | null;
+    attachments?: Attachment[];
     createdAt: number;
   };
   inputRequest?: WebhookInputRequestPayload;
@@ -210,6 +219,14 @@ function compactMetadata(
 }
 
 export function serializeCompactWebhookPayload(payload: WebhookNotificationPayload): string {
+  const compactedReplyTo =
+    payload.message?.replyTo != null
+      ? {
+          ...payload.message.replyTo,
+          body: truncateCodePoints(payload.message.replyTo.body, WEBHOOK_REPLY_BODY_LIMIT),
+        }
+      : payload.message?.replyTo;
+
   const compacted: WebhookNotificationPayload = {
     ...payload,
     title: truncateCodePoints(payload.title.trim() || "Agent", 120),
@@ -219,6 +236,10 @@ export function serializeCompactWebhookPayload(payload: WebhookNotificationPaylo
             ...payload.message,
             body: truncateCodePoints(payload.message.body, WEBHOOK_MESSAGE_BODY_LIMIT),
             metadata: compactMetadata(payload.message.metadata),
+            ...(compactedReplyTo !== undefined ? { replyTo: compactedReplyTo } : {}),
+            ...(payload.message.attachments && payload.message.attachments.length > 0
+              ? { attachments: payload.message.attachments }
+              : {}),
           },
         }
       : {}),
@@ -245,6 +266,8 @@ export function serializeCompactWebhookPayload(payload: WebhookNotificationPaylo
             ...compacted.message,
             body: truncateCodePoints(compacted.message.body, WEBHOOK_MESSAGE_BODY_LIMIT),
             metadata: undefined,
+            replyTo: undefined,
+            attachments: undefined,
           },
         }
       : {}),

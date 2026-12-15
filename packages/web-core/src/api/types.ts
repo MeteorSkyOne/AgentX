@@ -60,6 +60,7 @@ export interface ThreadPatchBody {
 
 export interface AgentPatchBody {
   name?: string;
+  handle?: string;
   kind?: string;
   description?: string;
   systemPrompt?: string;

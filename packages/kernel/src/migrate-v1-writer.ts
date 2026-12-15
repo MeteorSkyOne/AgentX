@@ -229,8 +229,8 @@ export function prepareV1CoreData(
       type: String(ch.type) === "thread" ? "forum" : "text",
       name: String(ch.name),
       settingsJson: JSON.stringify({
-        teamMaxBatches: Number(ch.team_max_batches ?? 3),
-        teamMaxRuns: Number(ch.team_max_runs ?? 8),
+        teamMaxBatches: Number(ch.team_max_batches ?? 6),
+        teamMaxRuns: Number(ch.team_max_runs ?? 12),
       }),
       archivedAt: parseV1OptionalTimestamp(ch.archived_at, warnings, `channels:${String(ch.id)}`),
       createdAt: parseV1Timestamp(ch.created_at, warnings, `channels:${String(ch.id)}`),

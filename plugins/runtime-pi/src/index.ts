@@ -8,6 +8,7 @@ import {
 } from "@agentx/plugin-sdk";
 import { ensurePiExtensionFile } from "./extension-source.ts";
 import { inspectPiLimits, inspectPiSkills } from "./inspect.ts";
+import { ensurePiSubagentConfig, listPiCommands, resolvePiAgentDir } from "./inspect-commands.ts";
 import {
   buildPiArgs,
   computePiSignature,
@@ -37,7 +38,7 @@ function resolveExtensionDir(options: PiRuntimeOptions): string {
 }
 
 export function createPiRuntimePlugin(options: PiRuntimeOptions = {}) {
-  const command = options.command ?? "pi";
+  const command = options.command?.trim() || "pi";
   const idleTimeoutMs = options.idleTimeoutMs ?? 30 * 60_000;
   const interruptTimeoutMs = options.interruptTimeoutMs ?? 5_000;
   const startupTimeoutMs = options.startupTimeoutMs ?? 30_000;
@@ -57,8 +58,10 @@ export function createPiRuntimePlugin(options: PiRuntimeOptions = {}) {
     async setup(ctx) {
       const registry = ctx.service("runtimes");
       const pool = new ProcessPool({ idleTimeoutMs });
+      const knownKeys = new Set<string>();
       const resolvedExtDir = resolveExtensionDir(options);
       const extensionPath = resolvedExtDir ? ensurePiExtensionFile(resolvedExtDir) : "";
+      const checkedSubagentDirs = new Set<string>();
 
       let quiesced = false;
       ctx.onQuiesce(() => {
@@ -81,6 +84,12 @@ export function createPiRuntimePlugin(options: PiRuntimeOptions = {}) {
               : new Error("Pi startSession aborted");
           }
           const key = req.sessionKey || req.agentId;
+          const agentDirKey = resolvePiAgentDir(options, req.env);
+          if (agentDirKey && !checkedSubagentDirs.has(agentDirKey)) {
+            checkedSubagentDirs.add(agentDirKey);
+            ensurePiSubagentConfig(options, req.env);
+          }
+          knownKeys.add(key);
           const prevSessionId = req.freshContext
             ? ""
             : usablePreviousPiSessionId(req.previousSessionId, req.workspacePath);
@@ -127,9 +136,23 @@ export function createPiRuntimePlugin(options: PiRuntimeOptions = {}) {
           });
         },
         shutdown: () => pool.shutdown(),
-        getLimits: ({ agent }) => inspectPiLimits(agent),
+        async resetIdle() {
+          for (const key of Array.from(knownKeys)) {
+            const proc = pool.get(key);
+            if (!proc?.isAlive) {
+              knownKeys.delete(key);
+              continue;
+            }
+            if (!proc.isBusy && !proc.hasPendingBackgroundClaim) {
+              await pool.remove(key, proc);
+              knownKeys.delete(key);
+            }
+          }
+        },
+        getLimits: ({ agent, force }) => inspectPiLimits(command, agent, force),
         listSkills: ({ agent, workspace, configWorkspace }) =>
           inspectPiSkills(agent, workspace, configWorkspace),
+        listCommands: (c) => listPiCommands(command, options, extensionPath, c),
       };
 
       await ctx.effect(() => registry.register(provider));

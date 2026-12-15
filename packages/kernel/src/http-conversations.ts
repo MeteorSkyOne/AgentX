@@ -10,6 +10,7 @@ import { Hono } from "hono";
 import {
   CancelBodySchema,
   createAccessGuards,
+  formatContentDisposition,
   HttpError,
   InputResponseSchema,
   isMultipartContentType,
@@ -21,6 +22,7 @@ import {
   SubagentStopSchema,
   sanitizeAgentForApi,
   ThreadCreateSchema,
+  validateUploadedFiles,
   zJson,
   zJsonOrMultipart,
   zQuery,
@@ -81,6 +83,7 @@ export function createConversationRoutes(deps: HttpConversationsDeps) {
         bodyText = typeof rawBody === "string" ? rawBody : "";
         uploadedFiles = await parseMultipartFiles(form);
         if (!title) throw new HttpError(400, "title is required");
+        validateUploadedFiles(uploadedFiles);
       } else {
         const json = c.req.valid("json");
         title = json.title.trim();
@@ -112,17 +115,14 @@ export function createConversationRoutes(deps: HttpConversationsDeps) {
 
       let initialMessage: Message | undefined;
       if (bodyText.trim() || uploadedFiles.length > 0) {
-        try {
-          initialMessage = await orchestrator.sendMessage({
-            orgId: channel.orgId,
-            conversationType: "thread",
-            conversationId: thr.id,
-            senderId: c.get("user").id,
-            body: bodyText,
-            hasAttachments: uploadedFiles.length > 0,
-            onMessageCreated: (created) => {
-              if (uploadedFiles.length === 0) return;
-              const saved: SavedAttachmentFile[] = uploadedFiles.map((f) =>
+        let attachmentsPersisted = false;
+        const persistAttachments = (created: Message) => {
+          if (attachmentsPersisted || uploadedFiles.length === 0) return;
+          attachmentsPersisted = true;
+          const saved: SavedAttachmentFile[] = [];
+          try {
+            for (const f of uploadedFiles) {
+              saved.push(
                 attachmentStorage.saveBuffer({
                   orgId: channel.orgId,
                   messageId: created.id,
@@ -133,9 +133,26 @@ export function createConversationRoutes(deps: HttpConversationsDeps) {
                   createdAt: created.createdAt,
                 }),
               );
-              const atts = chat.addMessageAttachments(saved);
-              created.attachments.push(...atts);
-            },
+            }
+            const atts = chat.addMessageAttachments(saved);
+            created.attachments.push(...atts);
+          } catch (err) {
+            for (const item of saved) {
+              attachmentStorage.deleteFile(item.storagePath);
+            }
+            throw err;
+          }
+        };
+        try {
+          initialMessage = await orchestrator.sendMessage({
+            orgId: channel.orgId,
+            conversationType: "thread",
+            conversationId: thr.id,
+            senderId: c.get("user").id,
+            body: bodyText,
+            hasAttachments: uploadedFiles.length > 0,
+            beforeMessageEmit: persistAttachments,
+            onMessageCreated: persistAttachments,
           });
         } catch (err) {
           chat.deleteThread(thr.id);
@@ -188,8 +205,21 @@ export function createConversationRoutes(deps: HttpConversationsDeps) {
       if (!thread) throw new HttpError(404, "thread_not_found");
       requireOrgMember(c.get("user").id, thread.orgId);
       const body = c.req.valid("json");
+      if (body.members.length === 0) {
+        throw new HttpError(400, "Thread requires at least one agent member");
+      }
       validateMembersInOrg(thread.orgId, body.members);
-      chat.setConversationMembers("thread", thread.id, body.members);
+      const channelMemberIds = new Set(
+        chat.resolveConversationMembers("channel", thread.channelId).map((m) => m.agent.id),
+      );
+      const deduped = new Map<string, { agentId: string; runWorkspaceId?: string | null }>();
+      for (const m of body.members) {
+        if (!channelMemberIds.has(m.agentId)) {
+          throw new HttpError(400, `Agent "${m.agentId}" is not a member of the parent channel`);
+        }
+        deduped.set(m.agentId, m);
+      }
+      chat.setConversationMembers("thread", thread.id, Array.from(deduped.values()));
       return c.json({ ok: true });
     })
     .get("/threads/:threadId/export", (c) => {
@@ -197,6 +227,18 @@ export function createConversationRoutes(deps: HttpConversationsDeps) {
       if (!thread) throw new HttpError(404, "thread_not_found");
       requireOrgMember(c.get("user").id, thread.orgId);
       const format = (c.req.query("format") || "markdown").toLowerCase();
+      if (format === "json") {
+        const exported = chat.exportThreadJson(thread.id);
+        if (!exported) throw new HttpError(404, "thread_not_found");
+        return new Response(JSON.stringify(exported.data, null, 2), {
+          status: 200,
+          headers: {
+            "Content-Type": "application/json; charset=utf-8",
+            "Content-Disposition": formatContentDisposition("attachment", exported.filename),
+            "Cache-Control": "private, no-store",
+          },
+        });
+      }
       if (format !== "markdown") {
         throw new HttpError(400, "Unsupported export format");
       }
@@ -207,7 +249,7 @@ export function createConversationRoutes(deps: HttpConversationsDeps) {
         status: 200,
         headers: {
           "Content-Type": "text/markdown; charset=utf-8",
-          "Content-Disposition": `attachment; filename="${exported.filename}"`,
+          "Content-Disposition": formatContentDisposition("attachment", exported.filename),
           "Cache-Control": "private, no-store",
         },
       });
@@ -226,7 +268,8 @@ export function createConversationRoutes(deps: HttpConversationsDeps) {
       const orgId = chat.resolveConversationOrgId(type, convId);
       if (!orgId) throw new HttpError(404, "conversation_not_found");
       requireOrgMember(c.get("user").id, orgId);
-      const result = await orchestrator.retryRun(type, convId, c.req.valid("json").messageId);
+      const body = c.req.valid("json");
+      const result = await orchestrator.retryRun(type, convId, body.messageId, body.agentId);
       return c.json(result);
     })
     .get("/conversations/:type/:id/context", (c) => {

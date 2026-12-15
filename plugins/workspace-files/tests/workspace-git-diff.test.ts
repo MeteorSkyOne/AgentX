@@ -306,6 +306,28 @@ describe("@agentx/plugin-workspace-files M-FE5 diff, raw content, wholeWord sear
       };
       expect(branchStatus.changes?.some((c) => c.path === "src/app.ts")).toBe(true);
 
+      // D-39: scope=branch without explicit target auto-selects default base (main) instead of self-diffing feat/ui...feat/ui
+      const autoBranchStatusRes = await app.request(
+        "/api/plugins/workspace-files/workspaces/ws_1/git/status?scope=branch",
+      );
+      expect(autoBranchStatusRes.status).toBe(200);
+      const autoBranchStatus = (await autoBranchStatusRes.json()) as {
+        target?: string;
+        compare?: string;
+        changes?: Array<{ path: string; status: string }>;
+      };
+      expect(autoBranchStatus.target).toBe("main");
+      expect(autoBranchStatus.compare).toBe("feat/ui");
+      expect(autoBranchStatus.changes?.some((c) => c.path === "src/app.ts")).toBe(true);
+
+      const autoBranchDiffRes = await app.request(
+        "/api/plugins/workspace-files/workspaces/ws_1/git/diff?scope=branch&path=src/app.ts",
+      );
+      expect(autoBranchDiffRes.status).toBe(200);
+      const autoBranchDiff = (await autoBranchDiffRes.json()) as WorkspaceGitDiffResponse;
+      expect(autoBranchDiff.original).toBe("export const v = 2;\n");
+      expect(autoBranchDiff.modified).toBe("export const v = 3;\n");
+
       const commitStatusRes = await app.request(
         `/api/plugins/workspace-files/workspaces/ws_1/git/status?scope=commit&commit=${c2}`,
       );

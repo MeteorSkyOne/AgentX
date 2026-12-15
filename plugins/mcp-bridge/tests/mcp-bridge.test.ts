@@ -1108,4 +1108,127 @@ describe("@agentx/plugin-mcp-bridge (sandboxed built-in tools, isolation, RBAC &
       await h.host.close();
     }
   });
+
+  test("D-36 regressions: rejects non-numeric offset/limit/resume, slices Unicode codepoints cleanly, falls back to stored image MIME, and handles readonly DB without plugin tables", async () => {
+    const dataDir = makeTempDir("agentx-mcp-d36-");
+    const h = createMcpHarness({ dataDir });
+    await h.host.start();
+
+    const callRpc = async (body: unknown) => {
+      const res = await h.app.request(`/api/plugins/mcp-bridge/projects/${h.projA.id}/rpc`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      return (await res.json()) as {
+        result?: {
+          isError?: boolean;
+          content: Array<{ type: string; text?: string; mimeType?: string }>;
+        };
+      };
+    };
+
+    try {
+      // 1. Non-numeric offset / limit / resume -> isError: true
+      for (const [tool, badArgs] of [
+        ["get_post", { post_id: h.thrA.id, offset: "abc" }],
+        ["get_post", { post_id: h.thrA.id, limit: "10" }],
+        ["get_post", { post_id: h.thrA.id, resume: 1.5 }],
+        ["search_post", { post_id: h.thrA.id, query: "Keyword_Alpha", limit: "5" }],
+        ["get_attachment", { post_id: h.thrA.id, attachment_id: "att_txt", offset: "nope" }],
+      ] as const) {
+        const res = await callRpc({
+          jsonrpc: "2.0",
+          id: `bad-${tool}`,
+          method: "tools/call",
+          params: { name: tool, arguments: badArgs },
+        });
+        expect(res.result?.isError).toBe(true);
+      }
+
+      // 2. Unicode codepoint slicing in searchTranscriptPost (no split surrogate pairs)
+      const { searchTranscriptPost } = await import("../src/server/transcript.ts");
+      const emojiPad = "🚀".repeat(200);
+      const hits = searchTranscriptPost(
+        {
+          id: "thr_u",
+          orgId: "org_a",
+          projectId: "prj_a",
+          title: "Unicode",
+          createdAt: 1,
+          updatedAt: 1,
+          archivedAt: null,
+          channelId: "chn_a",
+          messages: [
+            {
+              index: 1,
+              id: "msg_u",
+              senderType: "user",
+              senderName: "Alice",
+              body: `${emojiPad}FIND_ME${emojiPad}`,
+              replyToId: null,
+              thinking: "",
+              process: [],
+              attachments: [],
+              createdAt: 1,
+            },
+          ],
+        },
+        "FIND_ME",
+      );
+      expect(hits).toHaveLength(1);
+      const snippet = hits[0]?.snippet ?? "";
+      expect(snippet).toContain("FIND_ME");
+      expect(() => encodeURIComponent(snippet)).not.toThrow();
+
+      // 3. storedType image MIME fallback when magic sniff is unknown binary bytes
+      const { readAttachmentForMcp } = await import("../src/server/attachments.ts");
+      const unknownImgPath = join(dataDir, "attachments", "unknown-header.webp");
+      writeFileSync(unknownImgPath, Buffer.from([0x01, 0x02, 0x03, 0xff, 0xfe, 0x00, 0x10]));
+      const fallbackRes = readAttachmentForMcp(
+        h.thrA.id,
+        {
+          id: "att_webp_fallback",
+          orgId: "org_a",
+          messageId: "msg_1",
+          filename: "photo.webp",
+          contentType: "image/webp",
+          kind: "image",
+          sizeBytes: 7,
+          storagePath: "unknown-header.webp",
+          createdAt: Date.now(),
+        },
+        { dataDir },
+      );
+      expect(fallbackRes.isError).toBeUndefined();
+      expect(fallbackRes.content.find((c) => c.type === "image")?.mimeType).toBe("image/webp");
+
+      // 4. Read-only DB without p_mcp_bridge_* tables gracefully falls back
+      const { Database } = await import("bun:sqlite");
+      const { SqlitePluginDatabase } = await import("@agentx/plugin-sdk");
+      const { McpBridgeStore } = await import("../src/server/store.ts");
+      const roDbPath = join(dataDir, "empty-ro.db");
+      const initDb = new Database(roDbPath, { create: true });
+      initDb.exec("CREATE TABLE dummy (id TEXT PRIMARY KEY);");
+      initDb.close();
+
+      const roSqlite = new Database(roDbPath, { readonly: true });
+      try {
+        const roPluginDb = new SqlitePluginDatabase(roSqlite, { readonly: true });
+        const roSql = roPluginDb.forPlugin("mcp-bridge", { tablePrefix: "p_mcp_bridge_" });
+        const roStore = new McpBridgeStore(roSql);
+        expect(roStore.getProjectPolicy("org_a", "prj_a")).toEqual({
+          disabledTools: [],
+          disabledPlugins: [],
+        });
+        expect(roStore.listAllServers()).toEqual([]);
+        expect(roStore.listServersByProject("org_a", "prj_a")).toEqual([]);
+        expect(roStore.getServerById("mcps_missing")).toBeNull();
+      } finally {
+        roSqlite.close();
+      }
+    } finally {
+      await h.host.close();
+    }
+  });
 });

@@ -1029,4 +1029,353 @@ describe("@agentx/plugin-system-ops (TDD)", () => {
       await host.close();
     }
   });
+
+  test("D-41 regressions: startupBind restartRequired/addrOverride, activeRunCount+resetIdle+npm fallback, dev channel tag_name==='dev', proxy wiring, and GitHub SHA-256 self-update installer", async () => {
+    const { createHash } = await import("node:crypto");
+    const { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } = await import(
+      "node:fs"
+    );
+    const { tmpdir } = await import("node:os");
+    const { join } = await import("node:path");
+    const { createGitHubSelfUpdateInstaller, nextDailyRunMs } = await import(
+      "../src/server/index.ts"
+    );
+
+    expect(systemOpsManifest.inject?.optional).toEqual(["orchestrator", "runtimes"]);
+
+    // 1. startupBind comparison + addrOverride reporting
+    const bindHost = createTestHost();
+    const rootAuth: AuthServiceContract = {
+      isOrgMember: () => true,
+      isInstanceAdmin: () => true,
+      listOrganizationsForUser: () => [
+        { id: "org_p", name: "P", role: "owner", createdAt: 1, updatedAt: 1 },
+      ],
+    };
+    bindHost.engine.provideHostService("auth", rootAuth);
+    bindHost.engine.provideHostService("storage", createMemoryStorage());
+    bindHost.engine.provideHostService("systemRuntime", {
+      version: "2.0.0",
+      buildVersion: "2.0.0",
+      dataDir: "/tmp/t",
+      attachmentsDir: "/tmp/t/a",
+      runtimeCommands: { claude: "claude", codex: "codex", pi: "pi", agy: "agy" },
+      maxConcurrentRuns: 4,
+      startupBind: {
+        listenIp: "127.0.0.1",
+        listenPort: 4000,
+        tlsEnabled: false,
+        addrOverride: "0.0.0.0:9090",
+      },
+      async requestRestart() {
+        return false;
+      },
+    });
+    let activeRuns = 2;
+    const resetCalls: string[] = [];
+    bindHost.engine.provideHostService("orchestrator", {
+      sendMessage: async () => {
+        throw new Error("unused");
+      },
+      waitForIdle: async () => true,
+      getActiveRunCount: () => activeRuns,
+    });
+    bindHost.engine.provideHostService("runtimes", {
+      register: () => () => {},
+      get: () => undefined,
+      list: () => [],
+      resetIdle: async (kind) => {
+        resetCalls.push(kind);
+      },
+    });
+
+    const bindApp = new Hono<{ Variables: { user?: User } }>();
+    bindApp.use("/api/plugins/*", async (c, next) => {
+      c.set("user", { id: "u1", username: "u1", displayName: "U1", createdAt: 1, updatedAt: 1 });
+      await next();
+    });
+    bindApp.route("/api/plugins", bindHost.routers.createDispatcher());
+
+    let localClaude = "2.0.0";
+    let fetchSeenInit: Record<string, unknown> | undefined;
+    bindHost.register(
+      createSystemOpsPlugin({
+        execCommand: async (cmd, args) => {
+          if (cmd === "npm" && args[0] === "view") {
+            return { exitCode: 0, stdout: "2.1.0\n", stderr: "", notFound: false };
+          }
+          if (args[0] === "--version") {
+            return { exitCode: 0, stdout: `${cmd} ${localClaude}\n`, stderr: "", notFound: false };
+          }
+          if (args[0] === "update") {
+            localClaude = "2.1.0";
+            return { exitCode: 0, stdout: "ok", stderr: "", notFound: false };
+          }
+          return { exitCode: 1, stdout: "", stderr: "", notFound: false };
+        },
+        fetchImpl: async (input, init) => {
+          const url = String(input);
+          fetchSeenInit = init as Record<string, unknown> | undefined;
+          if (url.includes("/releases?per_page=100")) {
+            return Response.json([
+              { tag_name: "v9.9.9", draft: false, prerelease: false },
+              {
+                tag_name: "dev",
+                name: "v2.5.0",
+                draft: false,
+                prerelease: true,
+                target_commitish: "abcdef1234567890",
+              },
+            ]);
+          }
+          return new Response("registry down", { status: 503 });
+        },
+      }),
+    );
+
+    const tmp = mkdtempSync(join(tmpdir(), "agentx-sysops-d41-"));
+    try {
+      await bindHost.start();
+
+      // addrOverride reported, restartRequired=false initially
+      const initSettings = (await (
+        await bindApp.request("/api/plugins/system-ops/orgs/org_p/server-settings")
+      ).json()) as ServerSettings & { addrOverrideActive?: boolean; addrOverrideValue?: string };
+      expect(initSettings.listenPort).toBe(4000);
+      expect(initSettings.addrOverrideActive).toBe(true);
+      expect(initSettings.addrOverrideValue).toBe("0.0.0.0:9090");
+      expect(initSettings.effectiveHttpAddr).toBe("0.0.0.0:9090");
+      expect(initSettings.restartRequired).toBe(false);
+
+      // Change listenPort -> restartRequired=true; revert back to 4000 -> restartRequired=false!
+      const changed = (await (
+        await bindApp.request("/api/plugins/system-ops/orgs/org_p/server-settings", {
+          method: "PUT",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            listenIp: "127.0.0.1",
+            listenPort: 4111,
+            tls: { enabled: false, listenPort: 8443, certFile: "", keyFile: "" },
+          }),
+        })
+      ).json()) as ServerSettings;
+      expect(changed.restartRequired).toBe(true);
+
+      const reverted = (await (
+        await bindApp.request("/api/plugins/system-ops/orgs/org_p/server-settings", {
+          method: "PUT",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            listenIp: "127.0.0.1",
+            listenPort: 4000,
+            tls: { enabled: false, listenPort: 8443, certFile: "", keyFile: "" },
+          }),
+        })
+      ).json()) as ServerSettings;
+      expect(reverted.restartRequired).toBe(false);
+
+      // 2. npm view fallback when registry HTTP returns 503 + activeRunCount > 0 keeps runtimeResetPending=true
+      const updActive = (await (
+        await bindApp.request("/api/plugins/system-ops/orgs/org_p/tool-updates/update", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ tool: "claude" }),
+        })
+      ).json()) as ToolUpdatesOverview;
+      const claudeActive = updActive.tools.find((t) => t.tool === "claude");
+      expect(claudeActive?.state).toBe("updated");
+      expect(claudeActive?.activeRunCount).toBe(2);
+      expect(claudeActive?.runtimeResetPending).toBe(true);
+      expect(resetCalls).toEqual([]);
+
+      // When activeRunCount === 0, resetIdle("claude") IS invoked and runtimeResetPending=false
+      activeRuns = 0;
+      localClaude = "2.0.0";
+      const updIdle = (await (
+        await bindApp.request("/api/plugins/system-ops/orgs/org_p/tool-updates/update", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ tool: "claude" }),
+        })
+      ).json()) as ToolUpdatesOverview;
+      const claudeIdle = updIdle.tools.find((t) => t.tool === "claude");
+      expect(claudeIdle?.state).toBe("updated");
+      expect(claudeIdle?.runtimeResetPending).toBe(false);
+      expect(resetCalls).toEqual(["claude"]);
+
+      // 3. Self-update dev channel picks tag_name === "dev" (NOT v9.9.9) and wires proxyUrl + proxyCaFile
+      const caPath = join(tmp, "proxy-ca.pem");
+      writeFileSync(caPath, "-----BEGIN CERTIFICATE-----\nPROXYCA\n-----END CERTIFICATE-----\n");
+      await bindApp.request("/api/plugins/system-ops/orgs/org_p/self-update/settings", {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          channel: "dev",
+          proxyUrl: "http://127.0.0.1:8888",
+          proxyCaFile: caPath,
+          autoEnabled: true,
+          timeOfDay: "04:00",
+          timezone: "UTC",
+        }),
+      });
+      const devCheck = (await (
+        await bindApp.request("/api/plugins/system-ops/orgs/org_p/self-update/check", {
+          method: "POST",
+        })
+      ).json()) as SelfUpdateOverview;
+      expect(devCheck.status.latestVersion).toBe("v2.5.0");
+      expect(devCheck.status.updateAvailable).toBe(true);
+      expect((fetchSeenInit as { proxy?: string } | undefined)?.proxy).toBe(
+        "http://127.0.0.1:8888",
+      );
+      expect(
+        ((fetchSeenInit as { tls?: { ca?: string } } | undefined)?.tls?.ca ?? "").includes(
+          "PROXYCA",
+        ),
+      ).toBe(true);
+
+      // 4. Cron nextDailyRunMs calculation
+      const baseMs = Date.UTC(2026, 5, 1, 3, 30, 0);
+      expect(nextDailyRunMs("04:00", "UTC", baseMs)).toBe(Date.UTC(2026, 5, 1, 4, 0, 0));
+      expect(nextDailyRunMs("03:00", "UTC", baseMs)).toBe(Date.UTC(2026, 5, 2, 3, 0, 0));
+
+      // 5. GitHub release self-update installer: SHA-256 verification + archive extract + atomic binary replace
+      const srcDir = join(tmp, "src");
+      const binDir = join(tmp, "bin");
+      mkdirSync(srcDir, { recursive: true });
+      mkdirSync(binDir, { recursive: true });
+      const newBin = join(srcDir, "agentx");
+      writeFileSync(newBin, "#!/bin/sh\necho new-agentx-2.1.0\n");
+      chmodSync(newBin, 0o755);
+
+      const archiveName = "agentx-linux-amd64.tar.gz";
+      const archivePath = join(tmp, archiveName);
+      Bun.spawnSync(["tar", "-czf", archivePath, "-C", srcDir, "agentx"]);
+      const archiveBytes = readFileSync(archivePath);
+      const sha256 = createHash("sha256").update(archiveBytes).digest("hex");
+
+      const currentExe = join(binDir, "agentx");
+      writeFileSync(currentExe, "#!/bin/sh\necho old-agentx-2.0.0\n");
+      chmodSync(currentExe, 0o755);
+
+      let badChecksumMode = true;
+      let updatedHookCalls = 0;
+      const installer = createGitHubSelfUpdateInstaller({
+        platform: "linux",
+        arch: "x64",
+        executablePath: () => currentExe,
+        onUpdated: () => {
+          updatedHookCalls += 1;
+        },
+        fetchImpl: async (input) => {
+          const u = String(input);
+          if (u.includes("/releases/tags/")) {
+            return Response.json({
+              tag_name: "v2.1.0",
+              assets: [
+                { name: archiveName, browser_download_url: "https://dl.example/archive.tar.gz" },
+                { name: "SHA256SUMS", browser_download_url: "https://dl.example/SHA256SUMS" },
+              ],
+            });
+          }
+          if (u.includes("archive.tar.gz")) {
+            return new Response(archiveBytes, { status: 200 });
+          }
+          if (u.includes("SHA256SUMS")) {
+            const sum = badChecksumMode ? "0".repeat(64) : sha256;
+            return new Response(`${sum}  ${archiveName}\n`, { status: 200 });
+          }
+          return new Response("not found", { status: 404 });
+        },
+      });
+
+      // Checksum mismatch MUST fail without replacing currentExe
+      await expect(
+        installer({
+          targetVersion: "v2.1.0",
+          channel: "release",
+          signal: new AbortController().signal,
+        }),
+      ).rejects.toThrow(/checksum mismatch/i);
+      expect(readFileSync(currentExe, "utf8")).toContain("old-agentx-2.0.0");
+      expect(updatedHookCalls).toBe(0);
+
+      // Valid checksum extracts & atomically replaces binary and calls onUpdated
+      badChecksumMode = false;
+      const installRes = await installer({
+        targetVersion: "v2.1.0",
+        channel: "release",
+        signal: new AbortController().signal,
+      });
+      expect(installRes.updated).toBe(true);
+      expect(readFileSync(currentExe, "utf8")).toContain("new-agentx-2.1.0");
+      expect(updatedHookCalls).toBe(1);
+    } finally {
+      await bindHost.close();
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test("SelfUpdateManager.run() always re-checks latest release and converts installer errors to error status", async () => {
+    let remoteTag = "v2.0.0";
+    let shouldFailInstall = false;
+    const installedTargets: string[] = [];
+
+    const sb = createSandbox({
+      fetchImpl: async () =>
+        new Response(JSON.stringify({ tag_name: remoteTag }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        }),
+      selfUpdateInstaller: async (opts) => {
+        if (shouldFailInstall) {
+          throw new Error("SHA-256 checksum mismatch");
+        }
+        installedTargets.push(opts.targetVersion);
+        return { updated: true, version: opts.targetVersion };
+      },
+    });
+
+    try {
+      await sb.host.start();
+
+      // First check caches latestVersion = v2.0.0 (up_to_date)
+      const firstCheck = await sb.req(
+        "/api/plugins/system-ops/orgs/org_primary/self-update/check",
+        "tok_root",
+        { method: "POST" },
+      );
+      expect(firstCheck.status).toBe(200);
+      expect(((await firstCheck.json()) as SelfUpdateOverview).status.state).toBe("up_to_date");
+
+      // Remote publishes v2.2.0; runSelfUpdate without calling check() first MUST re-check & install
+      remoteTag = "v2.2.0";
+      const autoInstallRes = await sb.req(
+        "/api/plugins/system-ops/orgs/org_primary/self-update/update",
+        "tok_root",
+        { method: "POST" },
+      );
+      expect(autoInstallRes.status).toBe(200);
+      const autoInstallBody = (await autoInstallRes.json()) as SelfUpdateOverview;
+      expect(autoInstallBody.status.state).toBe("updated");
+      expect(autoInstallBody.status.restartRequired).toBe(true);
+      expect(installedTargets).toEqual(["v2.2.0"]);
+
+      // Installer failure sets state="error", restartRequired=false, lastError without throwing HTTP 500
+      remoteTag = "v2.3.0";
+      shouldFailInstall = true;
+      const errRes = await sb.req(
+        "/api/plugins/system-ops/orgs/org_primary/self-update/update",
+        "tok_root",
+        { method: "POST" },
+      );
+      expect(errRes.status).toBe(200);
+      const errBody = (await errRes.json()) as SelfUpdateOverview;
+      expect(errBody.status.state).toBe("error");
+      expect(errBody.status.restartRequired).toBe(false);
+      expect(errBody.status.lastError).toContain("SHA-256 checksum mismatch");
+    } finally {
+      await sb.host.close();
+    }
+  });
 });

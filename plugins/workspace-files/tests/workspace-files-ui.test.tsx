@@ -224,6 +224,34 @@ beforeAll(async () => {
   webCore = await import("@agentx/web-core");
 });
 
+function FakeDirectWsEditor({
+  value,
+  onChange,
+}: {
+  value?: string;
+  onChange?: (val: string) => void;
+}) {
+  return (
+    <textarea
+      data-testid="fake-monaco-ws-agent"
+      value={value ?? ""}
+      onChange={(e) => onChange?.(e.target.value)}
+    />
+  );
+}
+
+function FakeDirectWsDiff() {
+  return <div data-testid="fake-monaco-diff" />;
+}
+
+function FakeRaceEditor(props: { value?: string; path?: string }) {
+  return (
+    <div data-testid="race-editor" data-path={props.path}>
+      {props.value}
+    </div>
+  );
+}
+
 describe("@agentx/plugin-workspace-files UI (TDD)", () => {
   const originalFetch = globalThis.fetch;
 
@@ -1404,5 +1432,252 @@ describe("@agentx/plugin-workspace-files UI (TDD)", () => {
     monacoDiv.remove();
     dialogDiv.remove();
     escapeOverlay.unmount();
+  });
+
+  test("covers D-47(d) WorkspaceMarkdownPreview relative image/link resolution, D-49 explicit workspaceId mode, and plugin seam registration/disposal", async () => {
+    const webCore = await import("@agentx/web-core");
+    const { MonacoTestProvider } = await import("../src/web/monacoContext.tsx");
+    const { WorkspaceMarkdownPreview } = await import("../src/web/WorkspaceMediaPreview.tsx");
+    const { WorkspaceFilesView, registerWorkspaceFilesWebPlugin } = await import(
+      "../src/web/index.ts"
+    );
+
+    const origObjUrl = URL.createObjectURL;
+    const origRevUrl = URL.revokeObjectURL;
+    URL.createObjectURL = () => "blob:mock-md-img";
+    URL.revokeObjectURL = () => {};
+
+    try {
+      const fetchedPaths: string[] = [];
+      const openedTargets: Array<{ path: string; label: string }> = [];
+      const mdPreview = rtl.render(
+        <WorkspaceMarkdownPreview
+          content={"![Chart](./pic.png)\n\n[See spec](./spec.md)"}
+          workspaceId="ws_md"
+          workspacePath="/repo"
+          relativeLinkBasePath="docs/guide.md"
+          onFetchWorkspaceFile={async (path) => {
+            fetchedPaths.push(path);
+            return new Blob(["png"], { type: "image/png" });
+          }}
+          onOpenWorkspacePath={(target) => openedTargets.push(target)}
+        />,
+      );
+
+      await rtl.waitFor(() => {
+        expect(fetchedPaths).toContain("docs/pic.png");
+        const img = mdPreview.container.querySelector("img");
+        expect(img?.getAttribute("src")).toBe("blob:mock-md-img");
+      });
+
+      const link = mdPreview.getByText("See spec");
+      rtl.fireEvent.click(link);
+      expect(openedTargets).toEqual([{ path: "docs/spec.md", label: "docs/spec.md" }]);
+      mdPreview.unmount();
+    } finally {
+      URL.createObjectURL = origObjUrl;
+      URL.revokeObjectURL = origRevUrl;
+    }
+
+    // Explicit workspaceId mode (used by AgentDetailsPanel Files tab via registerWorkspaceBrowser)
+    const seenUrls: string[] = [];
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const urlStr =
+        typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      seenUrls.push(urlStr);
+      const url = new URL(urlStr, "http://localhost");
+      if (url.pathname === "/api/plugins/workspace-files/workspaces/ws_agent/tree") {
+        return new Response(
+          JSON.stringify({
+            entries: [
+              {
+                name: "AGENTS.md",
+                path: "AGENTS.md",
+                type: "file",
+                size: 10,
+                modifiedAt: 1,
+                isHidden: false,
+              },
+            ],
+            gitAvailable: false,
+            truncated: false,
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.pathname === "/api/plugins/workspace-files/workspaces/ws_agent/files") {
+        return new Response(
+          JSON.stringify({
+            path: "AGENTS.md",
+            name: "AGENTS.md",
+            contentType: "text/markdown",
+            encoding: "utf8",
+            content: "# Agent rules",
+            size: 13,
+            modifiedAt: 1,
+            isBinary: false,
+            editable: true,
+            hasBom: false,
+            lineEnding: "lf",
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(JSON.stringify({ error: "not found" }), { status: 404 });
+    }) as unknown as typeof fetch;
+
+    const directView = rtl.render(
+      <MonacoTestProvider Editor={FakeDirectWsEditor} DiffEditor={FakeDirectWsDiff}>
+        <WorkspaceFilesView token="tok_1" workspaceId="ws_agent" initialPath="AGENTS.md" />
+      </MonacoTestProvider>,
+    );
+    await rtl.waitFor(() => {
+      expect(seenUrls.some((u) => u.includes("/workspaces/ws_agent/tree"))).toBe(true);
+      expect(seenUrls.some((u) => u.includes("/workspaces/ws_agent/files"))).toBe(true);
+    });
+    expect(seenUrls.some((u) => u.includes("/projects/"))).toBe(false);
+    directView.unmount();
+
+    // Plugin registration wires workspaceFileFetcher & workspaceBrowser seams, and disposal cleans up
+    webCore.useAuthStore.getState().setSession("tok_1", {
+      id: "usr_1",
+      username: "alice",
+      displayName: "Alice",
+      avatarUrl: null,
+      isAdmin: true,
+      createdAt: 1,
+      updatedAt: 1,
+    });
+    const dispose = registerWorkspaceFilesWebPlugin({
+      registerSlot: () => () => {},
+    });
+    expect(webCore.useSlotStore.getState().workspaceFileFetcher).not.toBeNull();
+    expect(webCore.useSlotStore.getState().workspaceBrowser).not.toBeNull();
+    await dispose();
+    expect(webCore.useSlotStore.getState().workspaceFileFetcher).toBeNull();
+    expect(webCore.useSlotStore.getState().workspaceBrowser).toBeNull();
+  });
+
+  test("D-49 regression: WorkspaceFilesView drops stale openFile response when workspaceId switches between agents", async () => {
+    const { WorkspaceFilesView } = await import("../src/web/index.ts");
+    const { MonacoTestProvider } = await import("../src/web/monacoContext.tsx");
+
+    let resolveWs1File!: (res: Response) => void;
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const urlStr =
+        typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const url = new URL(urlStr, "http://localhost");
+      if (url.pathname.endsWith("/tree")) {
+        return new Response(
+          JSON.stringify({
+            entries: [
+              {
+                name: "CLAUDE.md",
+                path: "CLAUDE.md",
+                type: "file",
+                size: 10,
+                modifiedAt: 1,
+                isHidden: false,
+              },
+            ],
+            gitAvailable: false,
+            truncated: false,
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.pathname === "/api/plugins/workspace-files/workspaces/ws_cfg_1/files") {
+        return new Promise<Response>((r) => {
+          resolveWs1File = r;
+        });
+      }
+      if (url.pathname === "/api/plugins/workspace-files/workspaces/ws_cfg_2/files") {
+        return new Response(
+          JSON.stringify({
+            path: "CLAUDE.md",
+            name: "CLAUDE.md",
+            contentType: "text/markdown",
+            encoding: "utf8",
+            content: "AGENT_2_CONTENT",
+            size: 15,
+            modifiedAt: 1,
+            isBinary: false,
+            editable: true,
+            hasBom: false,
+            lineEnding: "lf",
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(JSON.stringify({ error: "not found" }), { status: 404 });
+    }) as unknown as typeof fetch;
+
+    const view = rtl.render(
+      <MonacoTestProvider Editor={FakeRaceEditor as never}>
+        <WorkspaceFilesView
+          token="tok_1"
+          workspaceId="ws_cfg_1"
+          workspacePath="/ws1"
+          initialPath="CLAUDE.md"
+        />
+      </MonacoTestProvider>,
+    );
+
+    await rtl.waitFor(() => expect(typeof resolveWs1File).toBe("function"));
+
+    view.rerender(
+      <MonacoTestProvider Editor={FakeRaceEditor as never}>
+        <WorkspaceFilesView
+          token="tok_1"
+          workspaceId="ws_cfg_2"
+          workspacePath="/ws2"
+          initialPath="CLAUDE.md"
+        />
+      </MonacoTestProvider>,
+    );
+
+    await rtl.waitFor(() =>
+      expect(view.getByTestId("race-editor").textContent).toBe("AGENT_2_CONTENT"),
+    );
+
+    resolveWs1File(
+      new Response(
+        JSON.stringify({
+          path: "CLAUDE.md",
+          name: "CLAUDE.md",
+          contentType: "text/markdown",
+          encoding: "utf8",
+          content: "STALE_AGENT_1_CONTENT",
+          size: 21,
+          modifiedAt: 1,
+          isBinary: false,
+          editable: true,
+          hasBom: false,
+          lineEnding: "lf",
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      ),
+    );
+    await Bun.sleep(30);
+
+    expect(view.getByTestId("race-editor").textContent).toBe("AGENT_2_CONTENT");
+    view.unmount();
+
+    // Compact mode with initialPath switches to editor pane instead of hiding behind tree
+    const compactView = rtl.render(
+      <MonacoTestProvider Editor={FakeRaceEditor as never}>
+        <WorkspaceFilesView
+          token="tok_1"
+          workspaceId="ws_cfg_2"
+          workspacePath="/ws2"
+          initialPath="CLAUDE.md"
+          compact
+        />
+      </MonacoTestProvider>,
+    );
+    await rtl.waitFor(() =>
+      expect(compactView.getByTestId("race-editor").textContent).toBe("AGENT_2_CONTENT"),
+    );
+    compactView.unmount();
   });
 });

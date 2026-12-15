@@ -2,7 +2,12 @@ import { createHash } from "node:crypto";
 import { writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { ProcessItem, RuntimeInput, StartSessionRequest } from "@agentx/plugin-sdk";
+import {
+  type ProcessItem,
+  type RuntimeInput,
+  renderRuntimePromptWithAttachments,
+  type StartSessionRequest,
+} from "@agentx/plugin-sdk";
 import { normalizeCodexType, strField } from "./parsers.ts";
 
 export * from "./parsers.ts";
@@ -64,9 +69,7 @@ export function computeCodexSignature(
 }
 
 export function buildCodexUserInput(input: RuntimeInput): Array<Record<string, unknown>> {
-  const promptText = input.context
-    ? `${input.context}\n\nCurrent user message:\n${input.prompt}`
-    : input.prompt;
+  const promptText = renderRuntimePromptWithAttachments(input);
   const items: Array<Record<string, unknown>> = [{ type: "text", text: promptText }];
   for (const att of input.attachments) {
     if (att.kind === "image" && att.localPath) {

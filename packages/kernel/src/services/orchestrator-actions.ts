@@ -86,87 +86,51 @@ export async function stopConversationSubagent(
   return stopped;
 }
 
-export interface RetryRunParams {
-  engine: PluginEngine;
-  chat: ChatService;
+export { type RetryRunParams, retryConversationRun } from "./orchestrator-retry.ts";
+
+export interface SlotCoordParams {
   activeRuns: Map<string, ActiveRun>;
+  backgroundCoordinator: import("./orchestrator-background.ts").BackgroundTurnCoordinator;
+  teamCoordinator: import("./orchestrator-team-coordinator.ts").TeamCoordinator;
+  inFlightSteers: Map<string, number>;
+  queue: import("./orchestrator-queue.ts").PromptQueueManager;
+  lastTerminalStatus: Map<string, "completed" | "canceled" | "failed">;
   isShuttingDown: () => boolean;
-  startRun: (key: string, message: Message, member: ResolvedConversationMember) => void;
-  conversationType: ConversationType;
-  conversationId: string;
-  messageId?: string;
+  dispatchNextQueued: (key: string) => void;
 }
 
-export async function retryConversationRun(
-  params: RetryRunParams,
-): Promise<{ retried: boolean; agentId: string; deletedMessageId: string }> {
-  const { engine, chat, activeRuns, conversationType, conversationId } = params;
-  if (params.isShuttingDown()) {
-    throw new OrchestratorActionError(409, "Orchestrator is shutting down");
-  }
-  for (const run of activeRuns.values()) {
-    if (run.conversationType === conversationType && run.conversationId === conversationId) {
-      throw new OrchestratorActionError(409, "Conversation run already in progress");
-    }
-  }
+export function isRunSlotOccupied(p: SlotCoordParams, key: string): boolean {
+  return (
+    p.activeRuns.has(key) ||
+    p.backgroundCoordinator.isSlotReserved(key) ||
+    p.teamCoordinator.isSlotReserved(key) ||
+    (p.inFlightSteers.get(key) ?? 0) > 0
+  );
+}
 
-  const msgs = chat.listMessages(conversationType, conversationId, 100);
-  const trailing = msgs.at(-1);
-  if (params.messageId) {
-    const requested = msgs.find((m) => m.id === params.messageId);
-    if (!requested) {
-      throw new OrchestratorActionError(404, "message_not_found");
-    }
-    if (!trailing || trailing.id !== requested.id || requested.senderType !== "agent") {
-      throw new OrchestratorActionError(409, "Can only retry trailing agent message");
-    }
-  } else if (trailing?.senderType !== "agent") {
-    throw new OrchestratorActionError(409, "No trailing agent message to retry");
-  }
+export function releaseOrchestratorRunSlot(p: SlotCoordParams, key: string): void {
+  if (p.isShuttingDown() || isRunSlotOccupied(p, key)) return;
+  if (p.backgroundCoordinator.tryWakeNextWaiter(key)) return;
+  if (p.teamCoordinator.tryWakeNextWaiter(key)) return;
+  p.dispatchNextQueued(key);
+}
 
-  const target = trailing;
-  let promptMsg: Message | null = null;
-  if (target.replyToId) {
-    const ref = chat.getMessage(target.replyToId);
-    if (
-      ref &&
-      ref.conversationType === conversationType &&
-      ref.conversationId === conversationId &&
-      ref.senderType === "user"
-    ) {
-      promptMsg = ref;
-    }
-  }
-  if (!promptMsg) {
-    for (let i = msgs.length - 2; i >= 0; i--) {
-      const m = msgs[i];
-      if (m && m.senderType === "user") {
-        promptMsg = m;
-        break;
-      }
-    }
-  }
-  if (!promptMsg) {
-    throw new OrchestratorActionError(409, "No user prompt found to retry");
-  }
+export function settleRunSlotAfterRunFailure(p: SlotCoordParams, key: string): void {
+  p.queue.clearKey(key, "canceled");
+  if (!p.queue.hasItems(key)) p.lastTerminalStatus.delete(key);
+  if (p.backgroundCoordinator.tryWakeNextWaiter(key)) return;
+  p.teamCoordinator.tryWakeNextWaiter(key);
+}
 
-  const member = chat
-    .resolveConversationMembers(conversationType, conversationId)
-    .find((m) => m.agent.id === target.senderId && isAgentEnabled(m.agent));
-  if (!member) {
-    throw new OrchestratorActionError(409, "Target agent is unavailable in this conversation");
+export function settleQueueAfterRunSteer(p: SlotCoordParams, key: string): void {
+  if (p.isShuttingDown() || p.activeRuns.has(key) || (p.inFlightSteers.get(key) ?? 0) > 0) {
+    return;
   }
-
-  chat.deleteMessage(target.id);
-  await engine.events.emit("message.deleted", {
-    orgId: target.orgId,
-    conversationType,
-    conversationId,
-    messageId: target.id,
-  });
-
-  params.startRun(runKey(conversationType, conversationId, member.agent.id), promptMsg, member);
-  return { retried: true, agentId: member.agent.id, deletedMessageId: target.id };
+  if (p.lastTerminalStatus.get(key) === "failed") {
+    settleRunSlotAfterRunFailure(p, key);
+    return;
+  }
+  releaseOrchestratorRunSlot(p, key);
 }
 
 export async function cancelConversationRuns(params: {

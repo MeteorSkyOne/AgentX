@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, realpathSync, statSync } from "node:fs";
+import { accessSync, constants, existsSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { createKernel } from "@agentx/kernel";
@@ -30,6 +30,16 @@ export interface McpCommandIO {
 }
 
 const VALID_ROLES = new Set<OrgRole>(["owner", "admin", "member"]);
+
+function isDbPathWritable(dbPath: string): boolean {
+  try {
+    accessSync(dbPath, constants.W_OK);
+    accessSync(dirname(dbPath), constants.W_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 export async function runMcpCommand(args: string[], io: McpCommandIO = {}): Promise<number> {
   const controller = new AbortController();
@@ -105,10 +115,6 @@ export async function runMcpCommand(args: string[], io: McpCommandIO = {}): Prom
     if (!dbPath) dbPath = join(dataDir, "agentx.db");
     if (!pluginsDir) pluginsDir = join(dataDir, "plugins");
 
-    if (dbPath !== ":memory:") {
-      mkdirSync(dirname(dbPath), { recursive: true });
-    }
-
     const formatLog = (level: string, msg: string, meta?: Record<string, unknown>) => {
       const suffix = meta && Object.keys(meta).length > 0 ? ` ${JSON.stringify(meta)}` : "";
       writeErr(`[agentx-mcp:${level}] ${msg}${suffix}\n`);
@@ -138,7 +144,14 @@ export async function runMcpCommand(args: string[], io: McpCommandIO = {}): Prom
 
     try {
       if (controller.signal.aborted) return 0;
-      kernel = createKernel({ dbPath, logger: stderrLogger });
+      const hasOnDiskDb = dbPath !== ":memory:" && existsSync(dbPath);
+      const effectiveDbPath = dbPath === ":memory:" || !hasOnDiskDb ? ":memory:" : dbPath;
+      const readonlyDb = effectiveDbPath !== ":memory:" && !isDbPathWritable(effectiveDbPath);
+      kernel = createKernel({
+        dbPath: effectiveDbPath,
+        logger: stderrLogger,
+        readonly: readonlyDb,
+      });
 
       // Validate requested scope flags BEFORE registering/starting MCP bridge & downstream processes
       if (projectId) {
@@ -191,7 +204,7 @@ export async function runMcpCommand(args: string[], io: McpCommandIO = {}): Prom
       }
 
       for (const plugin of getMcpCliBuiltinPlugins({
-        dbPath,
+        dbPath: effectiveDbPath,
         dataDir,
         scopeFilter: { orgId, projectId },
         startupSignal: controller.signal,

@@ -13,6 +13,9 @@ export function useWorkspaceTabsState(
   const [tabs, setTabs] = useState<OpenFileTab[]>([]);
   const [activeFilePath, setActiveFilePath] = useState<string | null>(null);
   const openSeqRef = useRef(0);
+  const resetGenRef = useRef(0);
+  const workspaceIdRef = useRef(workspaceId);
+  workspaceIdRef.current = workspaceId;
 
   const activeTab = useMemo(
     () => tabs.find((t) => t.path === activeFilePath) ?? null,
@@ -28,6 +31,10 @@ export function useWorkspaceTabsState(
       const trimmed = relPath.trim().replace(/^\/+/, "");
       if (!trimmed) return;
       const seq = ++openSeqRef.current;
+      const resetGen = resetGenRef.current;
+      const isStaleWorkspace = () =>
+        resetGenRef.current !== resetGen ||
+        (workspaceIdRef.current !== undefined && workspaceIdRef.current !== wsId);
       const name = trimmed.split("/").pop() || trimmed;
       const asPreview = opts?.preview ?? false;
       onPaneFiles();
@@ -86,6 +93,7 @@ export function useWorkspaceTabsState(
         param: { workspaceId: wsId },
         query: { path: trimmed },
       });
+      if (isStaleWorkspace()) return;
       if (!res.ok) {
         let detail = `Failed to read file (${res.status})`;
         try {
@@ -98,6 +106,7 @@ export function useWorkspaceTabsState(
         } catch {
           // keep fallback status message
         }
+        if (isStaleWorkspace()) return;
         setTabs((prev) =>
           prev.map((t) => (t.path === trimmed ? { ...t, loading: false, error: detail } : t)),
         );
@@ -105,6 +114,7 @@ export function useWorkspaceTabsState(
         return;
       }
       const data = await res.json();
+      if (isStaleWorkspace()) return;
       setTabs((prev) =>
         prev.map((t) =>
           t.path === trimmed
@@ -268,6 +278,7 @@ export function useWorkspaceTabsState(
   }, [client, workspaceId, activeTab, onError, onStatus]);
 
   const resetTabs = useCallback(() => {
+    resetGenRef.current += 1;
     setTabs([]);
     setActiveFilePath(null);
   }, []);

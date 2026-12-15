@@ -1,13 +1,8 @@
-import { type Dirent, existsSync, readdirSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
-import type {
-  Agent,
-  AgentProviderLimits,
-  AgentProviderLimitWindow,
-  ConversationSkill,
-  Workspace,
-} from "@agentx/protocol";
+import type { Agent, AgentProviderLimits, ConversationSkill, Workspace } from "@agentx/protocol";
+import { isAgyAuthRequiredText, parseAgyAuth, parseAgyUsageWindows } from "./inspect-limits.ts";
 
 function canonicalSkillKey(name: string): string {
   return name.trim().toLowerCase().replaceAll("_", "-");
@@ -61,20 +56,35 @@ function parseSkillFile(filePath: string, source: string): ConversationSkill | n
 
 function scanSkillsDir(rootDir: string, source: string, out: Map<string, ConversationSkill>): void {
   if (!existsSync(rootDir)) return;
-  const walk = (dir: string, depth: number) => {
-    if (depth > 4) return;
-    let entries: Dirent[];
+  const visitedDirs = new Set<string>();
+  const walk = (dir: string) => {
+    let realDir: string;
     try {
-      entries = readdirSync(dir, { withFileTypes: true });
+      realDir = realpathSync(dir);
     } catch {
       return;
     }
-    for (const entry of entries) {
-      if (entry.name === ".git") continue;
-      const full = join(dir, entry.name);
-      if (entry.isDirectory()) {
-        walk(full, depth + 1);
-      } else if (entry.isFile() && entry.name === "SKILL.md") {
+    if (visitedDirs.has(realDir)) return;
+    visitedDirs.add(realDir);
+
+    let names: string[];
+    try {
+      names = readdirSync(dir);
+    } catch {
+      return;
+    }
+    for (const name of names) {
+      if (name === ".git") continue;
+      const full = join(dir, name);
+      let st: ReturnType<typeof statSync>;
+      try {
+        st = statSync(full);
+      } catch {
+        continue;
+      }
+      if (st.isDirectory()) {
+        walk(full);
+      } else if (st.isFile() && name === "SKILL.md") {
         const parsed = parseSkillFile(full, source);
         const key = parsed ? canonicalSkillKey(parsed.name) : "";
         if (parsed && key && !out.has(key)) {
@@ -83,7 +93,7 @@ function scanSkillsDir(rootDir: string, source: string, out: Map<string, Convers
       }
     }
   };
-  walk(rootDir, 0);
+  walk(rootDir);
 }
 
 export async function inspectAgySkills(
@@ -111,32 +121,6 @@ export async function inspectAgySkills(
       agentHandle: agent.handle,
       agentName: agent.name,
     }));
-}
-
-function parseAgyWindows(payload: Record<string, unknown>): AgentProviderLimitWindow[] {
-  if (!Array.isArray(payload.windows)) return [];
-  const windows: AgentProviderLimitWindow[] = [];
-  for (const item of payload.windows) {
-    if (typeof item !== "object" || item === null) continue;
-    const rec = item as Record<string, unknown>;
-    const label = typeof rec.label === "string" ? rec.label : "quota";
-    const used =
-      typeof rec.usedPercent === "number" ? Math.min(100, Math.max(0, rec.usedPercent)) : undefined;
-    const remaining =
-      typeof rec.remainingPercent === "number"
-        ? Math.min(100, Math.max(0, rec.remainingPercent))
-        : used !== undefined
-          ? Math.max(0, 100 - used)
-          : undefined;
-    windows.push({
-      label,
-      ...(used !== undefined ? { usedPercent: used } : {}),
-      ...(remaining !== undefined ? { remainingPercent: remaining } : {}),
-      ...(typeof rec.resetAt === "number" ? { resetAt: rec.resetAt } : {}),
-      ...(typeof rec.detail === "string" ? { detail: rec.detail } : {}),
-    });
-  }
-  return windows;
 }
 
 const MAX_PROBE_STDOUT_BYTES = 256 * 1024;
@@ -216,7 +200,7 @@ export async function inspectAgyLimits(
         env: { ...process.env, ...agent.env },
         stdin: "ignore",
         stdout: "pipe",
-        stderr: "ignore",
+        stderr: "pipe",
       },
     );
 
@@ -232,9 +216,13 @@ export async function inspectAgyLimits(
     });
     if (onAbort) combined.addEventListener("abort", onAbort, { once: true });
 
-    const [stdout, exitCode] = await Promise.race([
-      Promise.all([readBoundedStdout(proc.stdout, combined), proc.exited]),
-      abortPromise.then((code) => ["", code] as const),
+    const [stdout, stderr, exitCode] = await Promise.race([
+      Promise.all([
+        readBoundedStdout(proc.stdout, combined),
+        readBoundedStdout(proc.stderr, combined),
+        proc.exited,
+      ]),
+      abortPromise.then((code) => ["", "", code] as const),
     ]);
 
     if (combined.aborted) {
@@ -244,6 +232,18 @@ export async function inspectAgyLimits(
         available: false,
         windows: [],
         error: "Agy limits probe timed out",
+        fetchedAt,
+      };
+    }
+
+    if (isAgyAuthRequiredText(stderr)) {
+      return {
+        agentId: agent.id,
+        kind: "agy",
+        available: false,
+        auth: { loggedIn: false, provider: "google" },
+        windows: [],
+        error: "Antigravity is not logged in; numeric usage limits are unavailable.",
         fetchedAt,
       };
     }
@@ -258,28 +258,65 @@ export async function inspectAgyLimits(
         fetchedAt,
       };
     }
+
+    if (isAgyAuthRequiredText(stdout) && !stdout.trim().startsWith("{")) {
+      return {
+        agentId: agent.id,
+        kind: "agy",
+        available: false,
+        auth: { loggedIn: false, provider: "google" },
+        windows: [],
+        error: "Antigravity is not logged in; numeric usage limits are unavailable.",
+        fetchedAt,
+      };
+    }
+
     const payload = JSON.parse(stdout) as Record<string, unknown>;
-    const auth =
-      typeof payload.auth === "object" && payload.auth !== null
-        ? (payload.auth as Record<string, unknown>)
-        : payload;
-    const loggedIn = auth.loggedIn !== false;
-    const plan = typeof auth.plan === "string" ? auth.plan : undefined;
-    const method = typeof auth.method === "string" ? auth.method : undefined;
-    const provider = typeof auth.provider === "string" ? auth.provider : undefined;
-    const windows = parseAgyWindows(payload);
+    const payloadErrText =
+      typeof payload.error === "string"
+        ? payload.error
+        : typeof payload.error === "object" && payload.error !== null
+          ? String((payload.error as Record<string, unknown>).message ?? "")
+          : "";
+    if (
+      (typeof payload.status === "string" && payload.status.toUpperCase() === "ERROR") ||
+      payloadErrText
+    ) {
+      if (isAgyAuthRequiredText(payloadErrText) || isAgyAuthRequiredText(stderr)) {
+        return {
+          agentId: agent.id,
+          kind: "agy",
+          available: false,
+          auth: { loggedIn: false, provider: "google" },
+          windows: [],
+          error: "Antigravity is not logged in; numeric usage limits are unavailable.",
+          fetchedAt,
+        };
+      }
+      return {
+        agentId: agent.id,
+        kind: "agy",
+        available: false,
+        windows: [],
+        error: payloadErrText || "Antigravity usage probe failed",
+        fetchedAt,
+      };
+    }
+
+    const auth = parseAgyAuth(payload, agent.env);
+    const windows = parseAgyUsageWindows(payload, fetchedAt);
     return {
       agentId: agent.id,
       kind: "agy",
-      available: loggedIn && windows.length > 0,
-      ...(plan ? { plan } : {}),
-      auth: {
-        loggedIn,
-        ...(method ? { method } : {}),
-        ...(provider ? { provider } : {}),
-        ...(plan ? { plan } : {}),
-      },
+      available: auth.loggedIn && windows.length > 0,
+      ...(auth.plan ? { plan: auth.plan } : {}),
+      auth,
       windows,
+      ...(!auth.loggedIn
+        ? { error: "Antigravity is not logged in; numeric usage limits are unavailable." }
+        : windows.length === 0
+          ? { error: "Antigravity did not return numeric usage limit windows." }
+          : {}),
       fetchedAt,
     };
   } catch (err) {

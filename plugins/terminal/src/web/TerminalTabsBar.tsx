@@ -7,7 +7,8 @@ import {
   ContextMenuTrigger,
   cn,
 } from "@agentx/web-core/ui";
-import { Pencil, SquareTerminal, Trash2, X } from "lucide-react";
+import { Columns2, Pencil, SquareTerminal, Trash2, X } from "lucide-react";
+import type { MouseEvent as ReactMouseEvent } from "react";
 import type { TerminalSessionSummary } from "../schema.ts";
 
 export interface TerminalTabsBarProps {
@@ -17,6 +18,8 @@ export interface TerminalTabsBarProps {
   onSelect: (sessionId: string) => void;
   onRename?: (session: TerminalSessionSummary) => void;
   onClose: (sessionId: string) => void;
+  onTabMouseDown?: (event: ReactMouseEvent<HTMLButtonElement>, sessionId: string) => void;
+  onSplit?: (sessionId: string, side: "left" | "right") => void;
 }
 
 export function TerminalTabsBar({
@@ -25,6 +28,8 @@ export function TerminalTabsBar({
   onSelect,
   onRename,
   onClose,
+  onTabMouseDown,
+  onSplit,
 }: TerminalTabsBarProps) {
   if (sessions.length === 0) return null;
 
@@ -49,6 +54,7 @@ export function TerminalTabsBar({
               data-testid={`terminal-tab-${s.id}`}
               onClick={() => onSelect(s.id)}
               onDoubleClick={() => onRename?.(s)}
+              onMouseDown={(e) => onTabMouseDown?.(e, s.id)}
               className="inline-flex max-w-40 items-center gap-1.5 truncate"
               title={`${s.title} (${s.status})`}
             >
@@ -94,6 +100,19 @@ export function TerminalTabsBar({
                   <ContextMenuItem onSelect={() => onRename(s)}>
                     <Pencil className="h-3.5 w-3.5" />
                     Rename terminal
+                  </ContextMenuItem>
+                  <ContextMenuSeparator />
+                </>
+              ) : null}
+              {onSplit ? (
+                <>
+                  <ContextMenuItem onSelect={() => onSplit(s.id, "left")}>
+                    <Columns2 className="h-3.5 w-3.5" />
+                    Split left
+                  </ContextMenuItem>
+                  <ContextMenuItem onSelect={() => onSplit(s.id, "right")}>
+                    <Columns2 className="h-3.5 w-3.5" />
+                    Split right
                   </ContextMenuItem>
                   <ContextMenuSeparator />
                 </>

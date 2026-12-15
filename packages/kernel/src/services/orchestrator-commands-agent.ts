@@ -1,5 +1,11 @@
 import type { PluginEngine } from "@agentx/core";
-import type { AgentRuntimeProvider, ConversationType, Message, Workspace } from "@agentx/protocol";
+import type {
+  AgentRuntimeProvider,
+  ConversationType,
+  Message,
+  RuntimeCommandDescriptor,
+  Workspace,
+} from "@agentx/protocol";
 import type { ChatService } from "./chat.ts";
 import type { ResolvedConversationMember } from "./chat-records.ts";
 import { OrchestratorActionError } from "./orchestrator-actions.ts";
@@ -36,6 +42,22 @@ type SkillDiscoveryProvider = AgentRuntimeProvider & {
 
 export type DiscoveredAgentSkill = SkillWithDetails & { conflictsWithBuiltin: boolean };
 
+export function resolveAgentCommandWorkspace(params: {
+  chat: ChatService;
+  conversationType: ConversationType;
+  conversationId: string;
+  member: ResolvedConversationMember;
+}): Workspace | null {
+  const { chat, conversationType, conversationId, member } = params;
+  const project = chat.resolveConversationProject(conversationType, conversationId);
+  const wsId =
+    member.runWorkspaceId ??
+    project?.workspaceId ??
+    member.agent.defaultWorkspaceId ??
+    member.agent.configWorkspaceId;
+  return chat.getWorkspace(wsId);
+}
+
 export async function discoverAgentSkills(params: {
   chat: ChatService;
   runtimes: RuntimeRegistry;
@@ -48,13 +70,12 @@ export async function discoverAgentSkills(params: {
   const provider = runtimes.get(member.agent.kind) as SkillDiscoveryProvider | undefined;
   if (!provider?.listSkills) return [];
 
-  const project = chat.resolveConversationProject(conversationType, conversationId);
-  const wsId =
-    member.runWorkspaceId ??
-    project?.workspaceId ??
-    member.agent.defaultWorkspaceId ??
-    member.agent.configWorkspaceId;
-  const workspace = chat.getWorkspace(wsId);
+  const workspace = resolveAgentCommandWorkspace({
+    chat,
+    conversationType,
+    conversationId,
+    member,
+  });
   if (!workspace) return [];
   const configWorkspace = chat.getWorkspace(member.agent.configWorkspaceId) ?? undefined;
 
@@ -75,6 +96,29 @@ export async function discoverAgentSkills(params: {
     });
   }
   return Array.from(byCanonical.values()).sort((a, b) => a.name.localeCompare(b.name));
+}
+
+export async function discoverRuntimeCommands(params: {
+  chat: ChatService;
+  runtimes: RuntimeRegistry;
+  conversationType: ConversationType;
+  conversationId: string;
+  member: ResolvedConversationMember;
+  signal?: AbortSignal;
+}): Promise<RuntimeCommandDescriptor[]> {
+  const { chat, runtimes, conversationType, conversationId, member, signal } = params;
+  const provider = runtimes.get(member.agent.kind);
+  if (!provider?.listCommands) return [];
+
+  const workspace = resolveAgentCommandWorkspace({
+    chat,
+    conversationType,
+    conversationId,
+    member,
+  });
+  if (!workspace) return [];
+
+  return provider.listCommands({ agent: member.agent, workspace, signal }).catch(() => []);
 }
 
 export function emptyCommandHandle(message: Message): DispatchedMessageHandle {
@@ -134,6 +178,7 @@ export async function dispatchSingleTargetBuiltin(params: {
   const { engine, chat, runtimes, activeRuns, input, body, target, name, args } = params;
   const trimmedBody = body.trim();
   const baseRunOpts: TurnExecutionOptions = {
+    isCommand: true,
     ...(input.freshContext ? { freshContext: true } : {}),
     ...(input.replyMetadata ? { replyMetadata: { ...input.replyMetadata } } : {}),
   };

@@ -147,4 +147,17 @@ describe("@agentx/plugin-scheduled-tasks Cron + Timezone + DST (TDD)", () => {
     );
     expect(title).toBe("Daily Digest [2026-06-15 09:05]");
   });
+
+  test("D-38: supports @every <duration> (ms/s/m/h and compound) and rejects invalid intervals", () => {
+    const base = 1_700_000_000_000;
+    expect(parseCronExpression("@every 5m").everyMs).toBe(300_000);
+    expect(parseCronExpression("@every 1h30m").everyMs).toBe(5_400_000);
+    expect(parseCronExpression("@every 250ms").everyMs).toBe(250);
+    expect(nextCronRunMs("@every 30s", "UTC", base)).toBe(base + 30_000);
+    expect(nextCronRunMs("@every 2h", "America/New_York", base)).toBe(base + 7_200_000);
+
+    for (const bad of ["@every", "@every 0s", "@every -5m", "@every 5d", "@every abc"]) {
+      expect(() => parseCronExpression(bad)).toThrow();
+    }
+  });
 });

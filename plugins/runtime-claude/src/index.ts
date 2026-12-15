@@ -1,4 +1,5 @@
 import {
+  type AgentProviderLimits,
   type AgentRuntimeProvider,
   type BackgroundTask,
   BackgroundTaskNotFoundError,
@@ -19,8 +20,10 @@ import {
 import { ClaudePersistentSession } from "./session.ts";
 import { getExistingClaudeTaskRegistry, getOrAttachClaudeTaskRegistry } from "./tasks.ts";
 
+const LIMITS_CACHE_TTL_MS = 45_000;
+
 export function createClaudeRuntimePlugin(options: ClaudeRuntimeOptions = {}) {
-  const command = options.command ?? "claude";
+  const command = options.command?.trim() || "claude";
 
   return definePlugin({
     manifest: {
@@ -37,6 +40,8 @@ export function createClaudeRuntimePlugin(options: ClaudeRuntimeOptions = {}) {
       const pool = new ProcessPool({
         idleTimeoutMs: options.idleTimeoutMs ?? 30 * 60 * 1000,
       });
+      const knownKeys = new Set<string>();
+      const limitsCache = new Map<string, { value: AgentProviderLimits; expiresAt: number }>();
 
       let quiesced = false;
       let bgHandler:
@@ -167,6 +172,7 @@ export function createClaudeRuntimePlugin(options: ClaudeRuntimeOptions = {}) {
           }
           const args = buildClaudeArgs(req, options);
           const signature = computeClaudeSignature(req);
+          knownKeys.add(req.sessionKey);
           const acquireManaged = async () => {
             const proc = await pool.getOrCreate(req.sessionKey, {
               cmd: [command, ...args],
@@ -180,10 +186,18 @@ export function createClaudeRuntimePlugin(options: ClaudeRuntimeOptions = {}) {
           const managed = await acquireManaged();
           const prev = req.freshContext ? "" : req.previousSessionId?.trim();
           const resumedWithId = prev && !prev.startsWith("claude:") ? prev : undefined;
+          const requestedMode = req.permissionMode.trim();
+          const isPlan = requestedMode.toLowerCase() === "plan";
+          const baseMode = req.yoloMode
+            ? "bypassPermissions"
+            : options.permissionMode?.trim() || "acceptEdits";
+          const modeOverride = isPlan || !req.yoloMode ? requestedMode : "";
           return new ClaudePersistentSession(managed, {
             fallbackSessionId: resumedWithId || `claude:${req.sessionKey}`,
             resumedSessionId: resumedWithId,
-            planMode: req.permissionMode.trim().toLowerCase() === "plan",
+            planMode: isPlan,
+            baseMode,
+            modeOverride,
             interruptTimeoutMs: options.interruptTimeoutMs ?? 1_500,
             backgroundTurnClaimTimeoutMs: options.backgroundTurnClaimTimeoutMs ?? 30_000,
             offerBackgroundTurn,
@@ -196,10 +210,35 @@ export function createClaudeRuntimePlugin(options: ClaudeRuntimeOptions = {}) {
           });
         },
         async shutdown() {
+          limitsCache.clear();
           detachedTurns.clearAll();
           await pool.shutdown();
         },
-        getLimits: ({ agent, signal }) => inspectClaudeLimits(command, agent, signal),
+        async resetIdle() {
+          for (const key of Array.from(knownKeys)) {
+            const proc = pool.get(key);
+            if (!proc?.isAlive) {
+              knownKeys.delete(key);
+              continue;
+            }
+            if (!proc.isBusy && !proc.hasPendingBackgroundClaim) {
+              detachedTurns.clearKey(key);
+              getExistingClaudeTaskRegistry(proc)?.processExited();
+              await pool.remove(key, proc);
+              knownKeys.delete(key);
+            }
+          }
+        },
+        async getLimits({ agent, force, signal }) {
+          const cacheKey = `${agent.id}:${agent.updatedAt}`;
+          if (!force) {
+            const hit = limitsCache.get(cacheKey);
+            if (hit && Date.now() < hit.expiresAt) return hit.value;
+          }
+          const result = await inspectClaudeLimits(command, agent, signal);
+          limitsCache.set(cacheKey, { value: result, expiresAt: Date.now() + LIMITS_CACHE_TTL_MS });
+          return result;
+        },
         listSkills: ({ agent, workspace, configWorkspace }) =>
           inspectClaudeSkills(agent, workspace, configWorkspace),
       };

@@ -16,6 +16,10 @@ export interface WorkspaceFilesViewProps {
   token?: string | null;
   orgId?: string | null;
   projectId?: string | null;
+  workspaceId?: string;
+  workspacePath?: string;
+  initialPath?: string;
+  compact?: boolean;
   onClose?: () => void;
 }
 
@@ -35,13 +39,33 @@ function useIsCompactViewport(): boolean {
   return compact;
 }
 
-export function WorkspaceFilesView({ token, projectId, onClose }: WorkspaceFilesViewProps) {
-  const c = useWorkspaceFilesController(token, projectId);
+export function WorkspaceFilesView({
+  token,
+  projectId,
+  workspaceId,
+  workspacePath,
+  initialPath,
+  compact = false,
+  onClose,
+}: WorkspaceFilesViewProps) {
+  const c = useWorkspaceFilesController(
+    token,
+    projectId,
+    workspaceId ? { workspaceId, workspacePath, initialPath } : undefined,
+  );
   const [treeCollapsed, setTreeCollapsed] = useState(false);
-  const [mobilePane, setMobilePane] = useState<"tree" | "editor">("tree");
-  const isCompact = useIsCompactViewport();
+  const [mobilePane, setMobilePane] = useState<"tree" | "editor">(() =>
+    compact && initialPath ? "editor" : "tree",
+  );
+  const isCompact = useIsCompactViewport() || compact;
 
-  if (!projectId) {
+  useEffect(() => {
+    if (compact && initialPath) {
+      setMobilePane("editor");
+    }
+  }, [compact, initialPath]);
+
+  if (!projectId && !workspaceId) {
     return (
       <div className="p-4 text-sm text-muted-foreground">
         Select a project to browse workspace files.

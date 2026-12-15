@@ -52,9 +52,12 @@ export function ScheduledTasksView({ token, projectId }: ScheduledTasksViewProps
       <ScheduleCreateForm
         name={ctrl.name}
         kind={ctrl.kind}
+        enabled={ctrl.enabled}
         schedule={ctrl.schedule}
         timezone={ctrl.timezone}
+        conversationType={ctrl.conversationType}
         channelId={ctrl.channelId}
+        threadId={ctrl.threadId}
         agentId={ctrl.agentId}
         workspaceId={ctrl.workspaceId}
         prompt={ctrl.prompt}
@@ -62,13 +65,18 @@ export function ScheduledTasksView({ token, projectId }: ScheduledTasksViewProps
         postTitle={ctrl.postTitle}
         freshContext={ctrl.freshContext}
         notify={ctrl.notify}
+        timeoutSeconds={ctrl.timeoutSeconds}
         targets={ctrl.targets}
         availableChannels={ctrl.availableChannels}
+        availableThreads={ctrl.availableThreads}
         onNameChange={ctrl.setName}
         onKindChange={ctrl.setKind}
+        onEnabledChange={ctrl.setEnabled}
         onScheduleChange={ctrl.setSchedule}
         onTimezoneChange={ctrl.setTimezone}
+        onConversationTypeChange={ctrl.setConversationType}
         onChannelIdChange={ctrl.setChannelId}
+        onThreadIdChange={ctrl.setThreadId}
         onAgentIdChange={ctrl.setAgentId}
         onWorkspaceIdChange={ctrl.setWorkspaceId}
         onPromptChange={ctrl.setPrompt}
@@ -76,6 +84,7 @@ export function ScheduledTasksView({ token, projectId }: ScheduledTasksViewProps
         onPostTitleChange={ctrl.setPostTitle}
         onFreshContextChange={ctrl.setFreshContext}
         onNotifyChange={ctrl.setNotify}
+        onTimeoutSecondsChange={ctrl.setTimeoutSeconds}
         onSubmit={ctrl.handleCreate}
       />
 
@@ -100,6 +109,9 @@ export function ScheduledTasksView({ token, projectId }: ScheduledTasksViewProps
         <TaskHistoryPanel
           taskId={selectedHistoryTask.id}
           taskName={selectedHistoryTask.name}
+          task={selectedHistoryTask}
+          projectId={projectId}
+          availableThreads={ctrl.availableThreads}
           runs={ctrl.history.runs}
           loading={ctrl.history.runsLoading}
           error={ctrl.history.runsError}
@@ -111,6 +123,7 @@ export function ScheduledTasksView({ token, projectId }: ScheduledTasksViewProps
       <ScheduleEditDialog
         task={editingTask}
         targets={ctrl.targets}
+        availableThreads={ctrl.availableThreads}
         onClose={() => setEditingTask(null)}
         onSave={ctrl.handleUpdateTask}
       />

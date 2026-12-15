@@ -50,6 +50,53 @@ function parseNameStatusZ(raw: string): WorkspaceGitChange[] {
   return changes;
 }
 
+export async function resolveDefaultBranchTarget(
+  rootReal: string,
+  compareRef: string,
+  signal?: AbortSignal,
+): Promise<string> {
+  const candidates: string[] = [];
+  const upstreamRes = await execGit(
+    rootReal,
+    ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"],
+    { signal },
+  );
+  if (upstreamRes.exitCode === 0) {
+    const upstream = upstreamRes.stdout.trim();
+    if (upstream) candidates.push(upstream);
+  }
+  candidates.push("origin/main", "origin/master", "main", "master");
+
+  const refsRes = await execGit(
+    rootReal,
+    ["for-each-ref", "--format=%(refname:short)", "refs/heads", "refs/remotes"],
+    { signal },
+  );
+  if (refsRes.exitCode === 0) {
+    for (const line of refsRes.stdout.split(/\r?\n/)) {
+      const ref = line.trim();
+      if (!ref || ref === "HEAD" || ref.endsWith("/HEAD")) continue;
+      candidates.push(ref);
+    }
+  }
+
+  const seen = new Set<string>();
+  for (const candidate of candidates) {
+    if (!candidate || seen.has(candidate)) continue;
+    seen.add(candidate);
+    if (candidate === compareRef) continue;
+    const verify = await execGit(
+      rootReal,
+      ["rev-parse", "--verify", "--quiet", `${candidate}^{commit}`],
+      { signal },
+    );
+    if (verify.exitCode === 0) {
+      return candidate;
+    }
+  }
+  return "";
+}
+
 export async function getWorkspaceGitStatus(
   rootReal: string,
   workspaceId: string,
@@ -131,6 +178,10 @@ export async function getWorkspaceGitStatus(
       : [];
 
   let changes: WorkspaceGitChange[] | undefined;
+  let resolvedTarget: string | undefined = options.target;
+  let resolvedCompare: string | undefined = options.compare;
+  let resolvedBase: string | undefined;
+
   if (options.scope === "commit" && options.commit?.trim()) {
     const ref = validateGitRef(options.commit);
     const chRes = await execGit(
@@ -152,23 +203,33 @@ export async function getWorkspaceGitStatus(
     );
     if (chRes.exitCode === 0) changes = parseNameStatusZ(chRes.stdout);
   } else if (options.scope === "branch") {
-    const targetRef = validateGitRef(options.target || branch || "HEAD");
-    const compareRef = validateGitRef(options.compare || branch || "HEAD");
-    const chRes = await execGit(
-      rootReal,
-      [
-        "diff",
-        "--name-status",
-        "-M",
-        "-z",
-        "--relative",
-        `${targetRef}...${compareRef}`,
-        "--",
-        ".",
-      ],
-      { signal },
-    );
-    if (chRes.exitCode === 0) changes = parseNameStatusZ(chRes.stdout);
+    const compareRef = validateGitRef(options.compare?.trim() || branch || "HEAD");
+    const targetRef = options.target?.trim()
+      ? validateGitRef(options.target)
+      : await resolveDefaultBranchTarget(rootReal, compareRef, signal);
+    resolvedCompare = compareRef;
+    if (targetRef) {
+      resolvedTarget = targetRef;
+      resolvedBase = targetRef;
+      const chRes = await execGit(
+        rootReal,
+        [
+          "diff",
+          "--name-status",
+          "-M",
+          "-z",
+          "--relative",
+          `${targetRef}...${compareRef}`,
+          "--",
+          ".",
+        ],
+        { signal },
+      );
+      if (chRes.exitCode === 0) changes = parseNameStatusZ(chRes.stdout);
+    } else {
+      resolvedTarget = undefined;
+      changes = [];
+    }
   }
 
   return {
@@ -182,8 +243,9 @@ export async function getWorkspaceGitStatus(
     untracked,
     branches,
     ...(options.scope ? { scope: options.scope } : {}),
-    ...(options.target ? { target: options.target } : {}),
-    ...(options.compare ? { compare: options.compare } : {}),
+    ...(resolvedBase ? { base: resolvedBase } : {}),
+    ...(resolvedTarget ? { target: resolvedTarget } : {}),
+    ...(resolvedCompare ? { compare: resolvedCompare } : {}),
     ...(options.commit ? { commit: options.commit } : {}),
     ...(changes ? { changes } : {}),
   };

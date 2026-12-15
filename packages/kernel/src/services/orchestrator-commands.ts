@@ -5,6 +5,7 @@ import type { ResolvedConversationMember } from "./chat-records.ts";
 import { OrchestratorActionError } from "./orchestrator-actions.ts";
 import {
   discoverAgentSkills,
+  discoverRuntimeCommands,
   dispatchSingleTargetBuiltin,
   emitCommandSystemMessage,
   emptyCommandHandle,
@@ -288,6 +289,9 @@ export async function dispatchIncomingSlashCommand(
 
   const pluginCmd = commands.get(parsed.name);
   if (pluginCmd) {
+    if (pluginCmd.supportsTargets === false && parsed.targets.length > 0) {
+      throw new OrchestratorActionError(400, `/${pluginCmd.name} does not support @agent targets`);
+    }
     const result = await pluginCmd.execute({
       orgId: input.orgId,
       conversationType: input.conversationType,
@@ -301,7 +305,12 @@ export async function dispatchIncomingSlashCommand(
       chat,
       input,
       result.body,
-      { command: parsed.name, ...(result.metadata ?? {}) },
+      {
+        ...(result.metadata ?? {}),
+        command: true,
+        commandName: parsed.name,
+        command_name: parsed.name,
+      },
       pluginCmd.pluginId,
       "event",
     );
@@ -309,6 +318,11 @@ export async function dispatchIncomingSlashCommand(
   }
 
   const target = resolveSingleCommandTarget(members, parsed.targets);
+  const baseCommandOpts: TurnExecutionOptions = {
+    isCommand: true,
+    ...(input.freshContext ? { freshContext: true } : {}),
+    ...(input.replyMetadata ? { replyMetadata: { ...input.replyMetadata } } : {}),
+  };
   const discovered = await discoverAgentSkills({
     chat,
     runtimes,
@@ -319,12 +333,31 @@ export async function dispatchIncomingSlashCommand(
   });
   const wanted = canonicalSkillName(parsed.name);
   const matched = discovered.find((sk) => canonicalSkillName(sk.name) === wanted);
-  if (!matched || matched.conflictsWithBuiltin) {
+  if (matched && !matched.conflictsWithBuiltin) {
+    return deps.launchSingleTargetRun(body.trim(), target, {
+      ...baseCommandOpts,
+      promptOverride: buildSkillPrompt(matched, parsed.args),
+    });
+  }
+
+  const runtimeCmds = await discoverRuntimeCommands({
+    chat,
+    runtimes,
+    conversationType: input.conversationType,
+    conversationId: input.conversationId,
+    member: target,
+    signal: input.signal,
+  });
+  const wantedRuntimeCmd = parsed.name.trim().toLowerCase();
+  const matchedRuntimeCmd = runtimeCmds.find(
+    (cmd) => cmd.name.trim().replace(/^\/+/, "").toLowerCase() === wantedRuntimeCmd,
+  );
+  if (!matchedRuntimeCmd) {
     throw new OrchestratorActionError(400, "unknown command");
   }
-  return deps.launchSingleTargetRun(body.trim(), target, {
-    promptOverride: buildSkillPrompt(matched, parsed.args),
-    ...(input.freshContext ? { freshContext: true } : {}),
-    ...(input.replyMetadata ? { replyMetadata: { ...input.replyMetadata } } : {}),
+  const verbatimBody = body.trim();
+  return deps.launchSingleTargetRun(verbatimBody, target, {
+    ...baseCommandOpts,
+    promptOverride: verbatimBody,
   });
 }

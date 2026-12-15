@@ -2,8 +2,10 @@ import { describe, expect, test } from "bun:test";
 import {
   AgentProviderLimitsSchema,
   AgentSchema,
+  ChannelSettingsSchema,
   ConversationSkillSchema,
   IdPrefix,
+  MessageReplyPreviewSchema,
   MessageSchema,
   newId,
   PluginManifestSchema,
@@ -113,5 +115,60 @@ describe("@agentx/protocol", () => {
     });
     expect(limits.auth?.loggedIn).toBe(true);
     expect(limits.auth?.method).toBe("oauth");
+  });
+
+  test("ChannelSettingsSchema defaults to 6 batches and 12 runs while preserving overrides", () => {
+    expect(ChannelSettingsSchema.parse({})).toEqual({
+      teamMaxBatches: 6,
+      teamMaxRuns: 12,
+    });
+    expect(ChannelSettingsSchema.parse({ teamMaxBatches: 3, teamMaxRuns: 8 })).toEqual({
+      teamMaxBatches: 3,
+      teamMaxRuns: 8,
+    });
+  });
+
+  test("MessageSchema supports optional replyTo preview and deleted target previews", () => {
+    const now = Date.now();
+    const base = {
+      id: newId(IdPrefix.message),
+      orgId: newId(IdPrefix.org),
+      conversationType: "channel" as const,
+      conversationId: newId(IdPrefix.channel),
+      senderType: "user" as const,
+      senderId: newId(IdPrefix.user),
+      body: "Following up",
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    const withoutReplyTo = MessageSchema.parse(base);
+    expect(withoutReplyTo.replyTo).toBeUndefined();
+
+    const withNull = MessageSchema.parse({ ...base, replyTo: null });
+    expect(withNull.replyTo).toBeNull();
+
+    const preview = MessageReplyPreviewSchema.parse({
+      id: newId(IdPrefix.message),
+      senderType: "agent",
+      senderId: newId(IdPrefix.agent),
+      senderName: "Neon",
+      body: "Original answer",
+    });
+    const withPreview = MessageSchema.parse({
+      ...base,
+      replyToId: preview.id,
+      replyTo: preview,
+    });
+    expect(withPreview.replyTo).toEqual(preview);
+
+    const deletedPreview = MessageReplyPreviewSchema.parse({
+      id: newId(IdPrefix.message),
+      senderType: "system",
+      senderId: "",
+      body: "",
+      deleted: true,
+    });
+    expect(deletedPreview.deleted).toBe(true);
   });
 });

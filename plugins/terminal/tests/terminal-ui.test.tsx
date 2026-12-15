@@ -554,8 +554,20 @@ describe("@agentx/plugin-terminal UI (TDD)", () => {
     expect(emptyView.getByText(/Select a project/)).toBeDefined();
     emptyView.unmount();
 
-    // HeaderAction toggle
-    const headerAction = rtl.render(<TerminalHeaderAction />);
+    // HeaderAction role & workspace gating + toggle
+    const noWsHeader = rtl.render(<TerminalHeaderAction orgRole="admin" hasWorkspace={false} />);
+    expect(noWsHeader.queryByRole("button", { name: "Toggle Terminal Dock" })).toBeNull();
+    noWsHeader.unmount();
+
+    const memberHeader = rtl.render(<TerminalHeaderAction orgRole="member" hasWorkspace={true} />);
+    expect(memberHeader.queryByRole("button", { name: "Toggle Terminal Dock" })).toBeNull();
+    memberHeader.unmount();
+
+    const nullRoleHeader = rtl.render(<TerminalHeaderAction orgRole={null} hasWorkspace={true} />);
+    expect(nullRoleHeader.queryByRole("button", { name: "Toggle Terminal Dock" })).toBeNull();
+    nullRoleHeader.unmount();
+
+    const headerAction = rtl.render(<TerminalHeaderAction orgRole="admin" hasWorkspace={true} />);
     rtl.fireEvent.click(headerAction.getByRole("button", { name: "Toggle Terminal Dock" }));
     expect(webCore.useLayoutStore.getState().bottomDockId).toBe("terminal");
     rtl.fireEvent.click(headerAction.getByRole("button", { name: "Toggle Terminal Dock" }));
@@ -1023,5 +1035,120 @@ describe("@agentx/plugin-terminal UI (TDD)", () => {
       ),
     );
     sessErrView.unmount();
+  });
+
+  test("split-pane TerminalView supports Split button, context menu split, per-pane switch, and compact on close", async () => {
+    const xtermCtx = await import("../src/web/xtermContext.tsx");
+    const termMod = await import("../src/web/index.ts");
+    const sess1 = {
+      id: "trm_s1",
+      orgId: "org_1",
+      workspaceId: "ws_split",
+      title: "Shell 1",
+      shell: "/bin/sh",
+      cwd: "/repo",
+      status: "running" as const,
+      cols: 80,
+      rows: 24,
+      exitCode: null,
+      createdAt: 1,
+      updatedAt: 1,
+      lastActiveAt: 1,
+      exitedAt: null,
+      latestSeq: 0,
+    };
+    const sess2 = { ...sess1, id: "trm_s2", title: "Shell 2", createdAt: 2, updatedAt: 2 };
+    let sessionList = [sess1];
+    let createdSeq = 0;
+
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const urlStr =
+        typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const url = new URL(urlStr, "http://localhost");
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (url.pathname.endsWith("/workspace")) {
+        return Response.json({
+          workspace: { id: "ws_split", orgId: "org_1", name: "Repo", path: "/repo" },
+        });
+      }
+      if (url.pathname.endsWith("/sessions") && method === "GET") {
+        return Response.json({ sessions: sessionList });
+      }
+      if (url.pathname.endsWith("/sessions") && method === "POST") {
+        createdSeq += 1;
+        const created = createdSeq === 1 ? sess2 : { ...sess1, id: `trm_s${createdSeq + 1}` };
+        sessionList = [...sessionList, created];
+        return Response.json({ session: created }, { status: 201 });
+      }
+      if (url.pathname.includes("/sessions/") && method === "DELETE") {
+        const sid = url.pathname.split("/").pop() ?? "";
+        sessionList = sessionList.filter((s) => s.id !== sid);
+        return Response.json({ deleted: true });
+      }
+      return Response.json({});
+    }) as typeof fetch;
+
+    class MockSplitWs {
+      readyState = 1;
+      addEventListener() {}
+      removeEventListener() {}
+      send() {}
+      close() {}
+    }
+
+    class MockSplitXterm {
+      cols = 80;
+      rows = 24;
+      options: Record<string, unknown> = {};
+      loadAddon() {}
+      open() {}
+      focus() {}
+      write() {}
+      writeln() {}
+      getSelection() {
+        return "";
+      }
+      onData() {
+        return { dispose() {} };
+      }
+      onBinary() {
+        return { dispose() {} };
+      }
+      attachCustomKeyEventHandler() {}
+      dispose() {}
+    }
+
+    const view = rtl.render(
+      <xtermCtx.XtermTestProvider
+        createTerminal={() => new MockSplitXterm() as never}
+        createFitAddon={() => ({ fit: () => {} })}
+        createWebSocket={() => new MockSplitWs() as unknown as WebSocket}
+      >
+        <termMod.TerminalView token="tok_1" projectId="prj_split" />
+      </xtermCtx.XtermTestProvider>,
+    );
+
+    await rtl.waitFor(() => expect(view.getByText("Shell 1")).toBeDefined());
+    expect(view.queryAllByTestId("terminal-pane-group")).toHaveLength(0);
+
+    // Clicking Split with 1 session creates Shell 2 directly into the right pane
+    rtl.fireEvent.click(view.getByRole("button", { name: "Split terminal" }));
+    await rtl.waitFor(() => expect(view.queryAllByTestId("terminal-pane-group")).toHaveLength(2));
+    expect(view.getByText("Shell 2")).toBeDefined();
+
+    // Right-click a tab in pane to open split context menu & split left
+    const shell2Tabs = view.getAllByText("Shell 2");
+    rtl.fireEvent.contextMenu(shell2Tabs[0] as HTMLElement);
+    const splitLeftBtn = await rtl.waitFor(() =>
+      view.getByRole("menuitem", { name: "Split left" }),
+    );
+    rtl.fireEvent.click(splitLeftBtn);
+    expect(view.queryAllByTestId("terminal-pane-group")).toHaveLength(2);
+
+    // Close Shell 2 -> compacts back to single pane (only Shell 1 remains)
+    rtl.fireEvent.click(view.getByRole("button", { name: "Close Shell 2" }));
+    await rtl.waitFor(() => expect(view.queryAllByTestId("terminal-pane-group")).toHaveLength(0));
+    expect(view.getByText("Shell 1")).toBeDefined();
+    view.unmount();
   });
 });

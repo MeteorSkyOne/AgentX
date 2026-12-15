@@ -1,4 +1,4 @@
-import type { AgentGoal, RuntimeEvent, RuntimeUsage } from "@agentx/plugin-sdk";
+import type { AgentGoal, ProcessItem, RuntimeEvent, RuntimeUsage } from "@agentx/plugin-sdk";
 import {
   completedAgentMessageText,
   computeThreadTokenUsage,
@@ -13,6 +13,7 @@ import {
   type TokenUsageBreakdown,
 } from "./protocol.ts";
 import type { JsonRpcMessage } from "./rpc.ts";
+import { CodexSubagentTracker } from "./subagents.ts";
 
 export interface TurnNotificationState {
   accumulatedText: string;
@@ -25,6 +26,7 @@ export interface TurnNotificationState {
   lastUsage?: RuntimeUsage;
   turnBaselineTotals?: TokenUsageBreakdown;
   model: string;
+  subagents: CodexSubagentTracker;
 }
 
 export interface NotificationApplyResult {
@@ -49,6 +51,7 @@ export function createTurnNotificationState(
     lastGoal,
     turnBaselineTotals,
     model,
+    subagents: new CodexSubagentTracker(),
   };
 }
 
@@ -103,10 +106,13 @@ export function applyCodexNotification(
     }
     case "item/started": {
       const item = params.item as Record<string, unknown> | undefined;
+      const items: ProcessItem[] = [];
       const pi = itemToProcessItem(item, "started");
-      if (pi) {
+      if (pi) items.push(pi);
+      items.push(...state.subagents.signals(item));
+      if (items.length > 0) {
         state.sawAssistantOutput = true;
-        events.push({ type: "delta", text: "", process: [pi] });
+        events.push({ type: "delta", text: "", process: items });
       }
       return { events };
     }
@@ -152,10 +158,13 @@ export function applyCodexNotification(
           }
         }
       }
+      const items: ProcessItem[] = [];
       const pi = itemToProcessItem(item, "completed");
-      if (pi) {
+      if (pi) items.push(pi);
+      items.push(...state.subagents.signals(item));
+      if (items.length > 0) {
         state.sawAssistantOutput = true;
-        events.push({ type: "delta", text: "", process: [pi] });
+        events.push({ type: "delta", text: "", process: items });
       }
       return { events };
     }

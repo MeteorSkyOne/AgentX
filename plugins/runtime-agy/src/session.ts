@@ -6,6 +6,7 @@ import type {
   RuntimeInput,
   StartSessionRequest,
 } from "@agentx/plugin-sdk";
+import { adoptAgyBackgroundTurn, finishAgyTurn } from "./adopt-turn.ts";
 import type { AgyBrainMonitor } from "./brain-monitor.ts";
 import { type AgyRecord, mapVal, strVal } from "./model.ts";
 import { AgyPermissionTracker } from "./permissions.ts";
@@ -27,10 +28,7 @@ import type { AgyRpcClient, AgyRpcMessage } from "./rpc.ts";
 import {
   type AgyTurnState,
   applyAgyUpdate,
-  buildAgyUsage,
   createAgyTurnState,
-  finishAgyGoal,
-  flushAgyRemaining,
   initialAgyTurnEvents,
 } from "./updates.ts";
 
@@ -142,6 +140,49 @@ export class AgyPersistentSession implements AgentSessionHandle {
     return promise;
   }
 
+  async adoptBackgroundTurn(signal?: AbortSignal): Promise<void> {
+    let localTurnAbort: AbortController | null = null;
+    adoptAgyBackgroundTurn({
+      monitor: this.opts.monitor,
+      managed: this.managed,
+      rpc: this.rpc,
+      req: this.opts.req,
+      runtimeOptions: this.opts.runtimeOptions,
+      permissions: this.permissions,
+      closeSignal: this.closeAbort.signal,
+      signal,
+      setTurnAbort: (ac) => {
+        if (ac) {
+          localTurnAbort = ac;
+          this.turnInterruptAbort = ac;
+        } else if (this.turnInterruptAbort === localTurnAbort) {
+          this.turnInterruptAbort = null;
+        }
+      },
+      resetTurnState: () => {
+        this.turnDone = false;
+        this.interruptSent = false;
+        this.permissions.reset();
+      },
+      setSessionIds: (rawSid, providerSid) => {
+        this.activeRawSessionId = rawSid;
+        this.providerSessionId = providerSid;
+        this.needsNewSession = false;
+      },
+      isInterrupted: () => this.interruptSent,
+      onPhaseChange: (phase) => {
+        this.phase = phase;
+      },
+      pushEvent: (ev) => this.pushEvent(ev),
+      trackActiveSend: (p) => {
+        const tracked = p.finally(() => {
+          if (this.activeSendPromise === tracked) this.activeSendPromise = null;
+        });
+        this.activeSendPromise = tracked;
+      },
+    });
+  }
+
   private async runTurn(input: RuntimeInput, signal: AbortSignal): Promise<void> {
     if (signal.aborted || this.interruptSent) {
       this.pushEvent({ type: "canceled" });
@@ -167,6 +208,7 @@ export class AgyPersistentSession implements AgentSessionHandle {
     this.interruptSent = false;
     this.permissions.reset();
     this.phase = "preparing";
+    this.opts.monitor?.beginForegroundTurn();
     const onSignalAbort = () => this.permissions.beginCancel();
     signal.addEventListener("abort", onSignalAbort, { once: true });
 
@@ -233,7 +275,7 @@ export class AgyPersistentSession implements AgentSessionHandle {
       signal.removeEventListener("abort", onSignalAbort);
       this.phase = "idle";
       this.permissions.clear();
-      this.opts.monitor?.pollNow();
+      this.opts.monitor?.endForegroundTurn();
       releaseTurn();
     }
   }
@@ -278,11 +320,15 @@ export class AgyPersistentSession implements AgentSessionHandle {
       await this.handleTurnMessage(rawSid, state, msg, true);
     }
 
-    if (waitRes.kind === "error") {
-      this.finishTurn(state, undefined, waitRes.error);
-      return;
-    }
-    this.finishTurn(state, waitRes.value, undefined);
+    finishAgyTurn({
+      state,
+      result: waitRes.kind === "error" ? undefined : waitRes.value,
+      err: waitRes.kind === "error" ? waitRes.error : undefined,
+      interruptSent: this.interruptSent,
+      rpc: this.rpc,
+      fallbackModel: this.opts.req.model,
+      pushEvent: (ev) => this.pushEvent(ev),
+    });
   }
 
   private async handleSetupMessage(msg: AgyRpcMessage): Promise<void> {
@@ -349,35 +395,6 @@ export class AgyPersistentSession implements AgentSessionHandle {
     });
     if (!confirmed) await this.opts.onRecycle().catch(() => {});
     this.pushEvent({ type: "canceled" });
-  }
-
-  private finishTurn(state: AgyTurnState, result: AgyRecord | undefined, err: unknown): void {
-    for (const ev of flushAgyRemaining(state)) this.pushEvent(ev);
-
-    const durationMs = Math.max(0, Date.now() - state.startedAtMs);
-    const stopReason = strVal(result, "stopReason").trim().toLowerCase();
-    if (stopReason === "cancelled" || stopReason === "canceled" || this.interruptSent) {
-      finishAgyGoal(state, "cancelled");
-      this.pushEvent({ type: "canceled" });
-      return;
-    }
-    if (err !== undefined) {
-      const msg = err instanceof Error ? err.message : String(err);
-      this.pushEvent({ type: "failed", error: msg });
-      return;
-    }
-
-    const modelId = this.rpc.sessionState().currentModelId || this.opts.req.model.trim();
-    const ctxUsage = state.contextUsage ?? this.rpc.contextUsage();
-    const usage = buildAgyUsage(result, modelId, durationMs, ctxUsage);
-    const goal = finishAgyGoal(state, stopReason, usage?.totalTokens);
-    this.pushEvent({
-      type: "completed",
-      text: state.text,
-      usage,
-      goal,
-      plan: state.plan,
-    });
   }
 
   async *events(): AsyncIterable<RuntimeEvent> {

@@ -53,7 +53,7 @@ export function ChatView({
 
   const typingAgentIdsKey = useStreamStore((s) => {
     if (!convId) return "";
-    const active = selectRunsForConversation(s.runs, convType, convId);
+    const active = selectRunsForConversation(s.runs, convType, convId).filter((r) => !r.error);
     if (active.length === 0) return "";
     return Array.from(new Set(active.map((r) => r.agentId))).join(",");
   });
@@ -66,6 +66,13 @@ export function ChatView({
   const clearReplyTo = useChatStore((s) => s.clearReplyTo);
   const setUnreadDivider = useChatStore((s) => s.setUnreadDivider);
   const markConversationRead = useChatStore((s) => s.markConversationRead);
+  const clearChannelUnread = useChatStore((s) => s.clearChannelUnread);
+
+  useEffect(() => {
+    if (convType === "channel" && convId) {
+      clearChannelUnread(convId);
+    }
+  }, [convType, convId, clearChannelUnread]);
 
   const { agentsList, boundAgents, activeWorkspace, messages, messagesQuery } = useChatQueries({
     api,
@@ -77,6 +84,20 @@ export function ChatView({
     convId,
   });
   const composerMentionAgents = mentionAgentsProp ?? boundAgents;
+
+  const latestMessageId = messages[messages.length - 1]?.id ?? null;
+  const latestMessageIdRef = useRef<string | null>(latestMessageId);
+  latestMessageIdRef.current = latestMessageId;
+
+  useEffect(() => {
+    if (!convKey) return;
+    return () => {
+      setUnreadDivider(convKey, null);
+      if (latestMessageIdRef.current) {
+        markConversationRead(convKey, latestMessageIdRef.current);
+      }
+    };
+  }, [convKey, setUnreadDivider, markConversationRead]);
 
   const typingAgents = useMemo(() => {
     if (!typingAgentIdsKey) return undefined;

@@ -72,6 +72,12 @@ export function AuthGate({ children }: { children: React.ReactNode }) {
     );
   }
 
+  const statusErrorMessage = statusQuery.isError
+    ? statusQuery.error instanceof Error
+      ? statusQuery.error.message
+      : "Unable to load auth status"
+    : null;
+  const displayedError = error ?? statusErrorMessage;
   const needsSetup = statusQuery.data?.needsSetup ?? false;
 
   return (
@@ -160,6 +166,7 @@ export function AuthGate({ children }: { children: React.ReactNode }) {
                 <Input
                   id="auth-setup-token"
                   name="setupToken"
+                  type="password"
                   value={setupToken}
                   onChange={(e) => setSetupToken(e.target.value)}
                   placeholder="Setup Token"
@@ -219,9 +226,9 @@ export function AuthGate({ children }: { children: React.ReactNode }) {
           </div>
         </div>
 
-        {error ? (
+        {displayedError ? (
           <div role="alert" className="text-sm font-semibold text-destructive">
-            {error}
+            {displayedError}
           </div>
         ) : null}
 

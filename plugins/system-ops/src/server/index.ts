@@ -1,9 +1,15 @@
+import { basename } from "node:path";
 import { definePlugin } from "@agentx/plugin-sdk";
 import { systemOpsManifest } from "../../manifest.ts";
 import type { ExecCommandFn } from "./exec.ts";
 import { createSystemOpsRouter } from "./routes.ts";
+import {
+  createGitHubSelfUpdateInstaller,
+  type FetchImpl,
+  type SelfUpdateInstallerFn,
+} from "./self-update.ts";
 import { ServerSettingsService } from "./settings.ts";
-import { type FetchImpl, type SelfUpdateInstallerFn, SystemUpdatesService } from "./updates.ts";
+import { SystemUpdatesService } from "./updates.ts";
 
 export { SYSTEM_OPS_PLUGIN_ID, systemOpsManifest } from "../../manifest.ts";
 export * from "../../schema.ts";
@@ -17,14 +23,28 @@ export {
   SystemOpsHttpError,
   type SystemOpsRoutes,
 } from "./routes.ts";
+export { nextDailyRunMs } from "./schedule.ts";
+export {
+  atomicReplaceExecutable,
+  createGitHubSelfUpdateInstaller,
+  type FetchImpl,
+  type SelfUpdateInstallerFn,
+  verifySha256Sums,
+} from "./self-update.ts";
 export { ServerSettingsService, SystemOpsValidationError } from "./settings.ts";
-export { type FetchImpl, type SelfUpdateInstallerFn, SystemUpdatesService } from "./updates.ts";
+export { SystemUpdatesService } from "./updates.ts";
 
 export interface SystemOpsPluginOptions {
   execCommand?: ExecCommandFn;
   fetchImpl?: FetchImpl;
   selfUpdateInstaller?: SelfUpdateInstallerFn;
+  enableSelfUpdateInstaller?: boolean;
   now?: () => number;
+}
+
+function isCompiledAgentXExecutable(): boolean {
+  const exe = basename(process.execPath).toLowerCase();
+  return exe === "agentx" || exe === "agentx.exe";
 }
 
 export function createSystemOpsPlugin(options: SystemOpsPluginOptions = {}) {
@@ -35,11 +55,22 @@ export function createSystemOpsPlugin(options: SystemOpsPluginOptions = {}) {
       const auth = ctx.service("auth");
       const storage = ctx.service("storage");
       const systemRuntime = ctx.service("systemRuntime");
+      const orchestrator = ctx.optionalService("orchestrator");
+      const runtimes = ctx.optionalService("runtimes");
 
       const lifecycleAbort = new AbortController();
       await ctx.effect(() => () => {
         lifecycleAbort.abort();
       });
+
+      const defaultInstaller =
+        options.enableSelfUpdateInstaller || isCompiledAgentXExecutable()
+          ? createGitHubSelfUpdateInstaller({
+              fetchImpl: options.fetchImpl,
+              strictProxyCa: !options.fetchImpl,
+              onUpdated: () => systemRuntime.requestRestart(),
+            })
+          : undefined;
 
       const settingsService = new ServerSettingsService(ctx.pluginId, storage, systemRuntime);
       const updatesService = new SystemUpdatesService({
@@ -47,11 +78,18 @@ export function createSystemOpsPlugin(options: SystemOpsPluginOptions = {}) {
         storage,
         systemRuntime,
         settingsService,
+        orchestrator,
+        runtimes,
         lifecycleSignal: lifecycleAbort.signal,
         execCommand: options.execCommand,
         fetchImpl: options.fetchImpl,
-        selfUpdateInstaller: options.selfUpdateInstaller,
+        selfUpdateInstaller: options.selfUpdateInstaller ?? defaultInstaller,
         now: options.now,
+      });
+
+      await ctx.effect(() => updatesService.armSchedulers());
+      ctx.onDrain(async () => {
+        await updatesService.drain();
       });
 
       const routes = createSystemOpsRouter({

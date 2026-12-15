@@ -8,12 +8,15 @@ import { combineAbortSignals } from "./protocol-wire.ts";
 import {
   type ClassifiedStdioLine,
   classifyIncomingStdioLine,
+  createCancelledReclaimer,
   MAX_STDIO_LINE_BYTES,
   resolveStdioLimits,
   type StdioLimitInputs,
   typedRequestKey,
 } from "./stdio-classify.ts";
 import {
+  commitClassifiedStdioItem,
+  type DeferredStdioItem,
   IndexedInputQueue,
   StdioOutboundStager,
   StdioOutputQueue,
@@ -48,8 +51,6 @@ export interface ServeMcpStdioResult {
   /** Diagnostic reason when `complete` is false. */
   reason?: string;
 }
-
-type DeferredStdioItem = Exclude<ClassifiedStdioLine, { kind: "cancel" | "notification" }>;
 
 /**
  * Serves NDJSON MCP JSON-RPC 2.0 over arbitrary readable/writable streams (e.g. process stdin/stdout).
@@ -89,6 +90,7 @@ export async function serveMcpStdio(
   let buffer = "";
   let bufferPos = 0;
   let droppingOversized = false;
+  const reclaimCancelled = createCancelledReclaimer();
 
   const output = new StdioOutputQueue(writeLine, writeController.signal, {
     onProgress: () => notifyProgress(),
@@ -132,37 +134,16 @@ export async function serveMcpStdio(
     notifyDrainCheck();
   };
 
-  const tryCommitClassified = (item: DeferredStdioItem): boolean => {
-    switch (item.kind) {
-      case "parse_error":
-        return outbound.tryEnqueueControlError(null, JSONRPC_PARSE_ERROR, "Parse error", false);
-      case "invalid_request":
-        return outbound.tryEnqueueControlError(
-          item.id,
-          JSONRPC_INVALID_REQUEST,
-          "Invalid Request",
-          false,
-        );
-      case "oversized_error":
-        return outbound.tryEnqueueControlError(
-          null,
-          JSONRPC_PARSE_ERROR,
-          "Message exceeds max line size",
-          false,
-        );
-      case "request":
-        if (pendingOrdinary.canAccept(item.byteLength, maxQueuedReqs, maxQueuedBytes)) {
-          pendingOrdinary.push(item.raw, item.byteLength, item.id);
-          return true;
-        }
-        return outbound.tryEnqueueControlError(
-          item.id,
-          -32000,
-          "Server overloaded: request queue full",
-          false,
-        );
-    }
-  };
+  const tryCommitClassified = (item: DeferredStdioItem): boolean =>
+    commitClassifiedStdioItem({
+      item,
+      outbound,
+      pendingOrdinary,
+      maxQueuedReqs,
+      maxQueuedBytes,
+      parseErrorCode: JSONRPC_PARSE_ERROR,
+      invalidRequestCode: JSONRPC_INVALID_REQUEST,
+    });
 
   const drainParsedQueue = () => {
     while (!writeController.signal.aborted) {
@@ -253,28 +234,31 @@ export async function serveMcpStdio(
     notifyDrainCheck();
   };
 
-  const cancelStalledParsed = (requestId: string | number): boolean => {
+  const cancelStalledParsed = (requestId: string | number): number => {
     if (
       stalledParsedItem?.kind === "request" &&
       stalledParsedItem.id !== null &&
       typedRequestKey(stalledParsedItem.id) === typedRequestKey(requestId)
     ) {
+      const bytes = stalledParsedItem.byteLength;
       stalledParsedItem = null;
       if (!isParsedSaturated()) notifyParsedCapacity();
-      return true;
+      return bytes;
     }
-    return false;
+    return 0;
   };
 
   const handleCancelLine = (classified: Extract<ClassifiedStdioLine, { kind: "cancel" }>) => {
-    if (
-      parsedQueue.cancelById(classified.requestId) ||
+    const cancelledBytes =
+      parsedQueue.cancelByIdWithBytes(classified.requestId) ||
       cancelStalledParsed(classified.requestId) ||
-      pendingOrdinary.cancelById(classified.requestId)
-    ) {
+      pendingOrdinary.cancelByIdWithBytes(classified.requestId);
+    if (cancelledBytes > 0) {
+      reclaimCancelled(cancelledBytes + classified.byteLength);
       outbound.tryEnqueueControlError(classified.requestId, -32000, "Request cancelled", true);
       return;
     }
+    reclaimCancelled(classified.byteLength);
     void server.handleRawJson(classified.raw, resolveTransportScope()).catch(() => undefined);
   };
 
@@ -296,7 +280,10 @@ export async function serveMcpStdio(
       return;
     }
     const classified = classifyIncomingStdioLine(trimmed);
-    if (classified.kind === "notification") return;
+    if (classified.kind === "notification") {
+      reclaimCancelled(classified.byteLength);
+      return;
+    }
     if (classified.kind === "cancel") {
       handleCancelLine(classified);
       return;
@@ -332,7 +319,8 @@ export async function serveMcpStdio(
       ingestSingleLine(trimmed);
     }
     if (bufferPos >= 4096 || bufferPos === buffer.length) {
-      buffer = buffer.slice(bufferPos);
+      reclaimCancelled(bufferPos);
+      buffer = bufferPos === buffer.length ? "" : buffer.slice(bufferPos);
       bufferPos = 0;
     }
     pumpAdmission();

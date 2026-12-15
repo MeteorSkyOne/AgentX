@@ -1,10 +1,5 @@
 import type { ChatServiceContract, Disposer, Logger } from "@agentx/plugin-sdk";
-import {
-  type ConversationType,
-  type InputRequestOption,
-  type Message,
-  newId,
-} from "@agentx/protocol";
+import { type InputRequestOption, type Message, newId } from "@agentx/protocol";
 import {
   isNotificationSuppressed,
   isTeamDiscussionMetadata,
@@ -17,6 +12,9 @@ import {
   buildTestWebhookPayload,
   readConversationType,
   readString,
+  resolveAgentNameFromChat,
+  resolveProjectIdFromChat,
+  resolveReplyToPreviewFromChat,
 } from "./dispatcher-payloads.ts";
 import type { ClaimedDelivery, NotificationsStore } from "./store.ts";
 import {
@@ -155,8 +153,12 @@ export class NotificationsDispatcher {
       return;
     }
 
-    const agentName = this.resolveAgentName(message.senderId, "Agent");
-    const projectId = this.resolveProjectId(message.conversationType, message.conversationId);
+    const agentName = resolveAgentNameFromChat(this.chat, message.senderId, "Agent");
+    const projectId = resolveProjectIdFromChat(
+      this.chat,
+      message.conversationType,
+      message.conversationId,
+    );
     const createdAt = message.createdAt || this.now();
     const dedupeKey = `message:${message.id}`;
     const body = normalizeSnippet(message.body, INBOX_BODY_LIMIT, "New message from an agent");
@@ -180,7 +182,7 @@ export class NotificationsDispatcher {
 
     let claimed: ReturnType<NotificationsStore["recordNotificationAndClaimDeliveries"]>;
     try {
-      claimed = this.store.recordNotificationAndClaimDeliveries(recordInput);
+      claimed = this.store.recordNotificationAndClaimDeliveriesWithPrune(recordInput);
     } catch (err) {
       this.logger.warn("notifications: failed to record agent message notification", {
         messageId: message.id,
@@ -195,7 +197,13 @@ export class NotificationsDispatcher {
     }
     if (claimed.claimedDeliveries.length === 0) return;
 
-    const basePayload = buildMessageWebhookBasePayload(message, agentName, createdAt);
+    const resolvedReplyTo = resolveReplyToPreviewFromChat(this.chat, message);
+    const basePayload = buildMessageWebhookBasePayload(
+      message,
+      agentName,
+      createdAt,
+      resolvedReplyTo,
+    );
 
     for (const item of claimed.claimedDeliveries) {
       this.spawnDelivery(item, { ...basePayload, delivery: item.deliveryId });
@@ -215,11 +223,11 @@ export class NotificationsDispatcher {
     const conversationId = readString(rec, "conversationId") || null;
     const question = typeof rec?.question === "string" ? rec.question : "";
     const options = Array.isArray(rec?.options) ? (rec.options as InputRequestOption[]) : [];
-    const agentName = this.resolveAgentName(agentId, "Agent");
+    const agentName = resolveAgentNameFromChat(this.chat, agentId, "Agent");
     const title = `${agentName} needs input`;
     const projectId =
       conversationType && conversationId
-        ? this.resolveProjectId(conversationType, conversationId)
+        ? resolveProjectIdFromChat(this.chat, conversationType, conversationId)
         : null;
     const createdAt = this.now();
     const dedupeKey = `input_request:${questionId}`;
@@ -247,7 +255,7 @@ export class NotificationsDispatcher {
 
     let claimed: ReturnType<NotificationsStore["recordNotificationAndClaimDeliveries"]>;
     try {
-      claimed = this.store.recordNotificationAndClaimDeliveries(recordInput);
+      claimed = this.store.recordNotificationAndClaimDeliveriesWithPrune(recordInput);
     } catch (err) {
       this.logger.warn("notifications: failed to record input_request notification", {
         questionId,
@@ -373,22 +381,6 @@ export class NotificationsDispatcher {
       return drained && this.inFlight.size === 0;
     } finally {
       if (timer !== undefined) clearTimeout(timer);
-    }
-  }
-
-  private resolveAgentName(agentId: string, fallback: string): string {
-    try {
-      return this.chat.getAgent?.(agentId)?.name.trim() || fallback;
-    } catch {
-      return fallback;
-    }
-  }
-
-  private resolveProjectId(type: ConversationType, id: string): string | null {
-    try {
-      return this.chat.resolveConversationProject(type, id)?.id ?? null;
-    } catch {
-      return null;
     }
   }
 

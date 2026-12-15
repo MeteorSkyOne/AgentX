@@ -358,7 +358,7 @@ export function searchTranscriptPost(
     for (const att of msg.attachments) {
       visible += `\n${att.filename}${att.id ? ` ${att.id}` : ""}`;
     }
-    const visibleLen = visible.length;
+    const visibleChars = Array.from(visible);
     const fullText = opts.includeProcess
       ? visible + processSearchText(getEffectiveProcessItems(msg))
       : visible;
@@ -376,16 +376,18 @@ export function searchTranscriptPost(
     }
     if (!allFound || firstAt < 0) continue;
 
-    const start = Math.max(0, firstAt - SNIPPET_RADIUS);
-    const end = Math.min(fullText.length, firstAt + SNIPPET_RADIUS);
-    let snippetText = oneLine(fullText.slice(start, end));
+    const fullChars = Array.from(fullText);
+    const firstCp = Array.from(lower.slice(0, firstAt)).length;
+    const start = Math.max(0, firstCp - SNIPPET_RADIUS);
+    const end = Math.min(fullChars.length, firstCp + SNIPPET_RADIUS);
+    let snippetText = oneLine(fullChars.slice(start, end).join(""));
     if (start > 0) snippetText = `...${snippetText}`;
-    if (end < fullText.length) snippetText = `${snippetText}...`;
+    if (end < fullChars.length) snippetText = `${snippetText}...`;
 
     matches.push({
       message: msg,
       snippet: snippetText,
-      inProcess: firstAt >= visibleLen,
+      inProcess: firstCp >= visibleChars.length,
     });
     if (matches.length >= limit) break;
   }

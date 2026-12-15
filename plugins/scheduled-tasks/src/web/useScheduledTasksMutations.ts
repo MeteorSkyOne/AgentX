@@ -1,6 +1,19 @@
 import { type Dispatch, type SetStateAction, useCallback } from "react";
-import type { ScheduledTask, ScheduledTaskKind, UpdateScheduledTaskInput } from "../schema.ts";
+import {
+  DEFAULT_TASK_TIMEOUT_SECONDS,
+  MAX_TASK_TIMEOUT_SECONDS,
+  type ScheduledTask,
+  type ScheduledTaskConversationType,
+  type ScheduledTaskKind,
+  type UpdateScheduledTaskInput,
+} from "../schema.ts";
 import type { ScheduledTasksClient } from "./client.ts";
+
+export function parseTimeoutSeconds(raw: string): number {
+  const parsed = Number.parseInt(raw.trim(), 10);
+  if (!Number.isFinite(parsed) || parsed < 1) return DEFAULT_TASK_TIMEOUT_SECONDS;
+  return Math.min(parsed, MAX_TASK_TIMEOUT_SECONDS);
+}
 
 export type ScheduleRunMutation = (
   op: (pid: string) => Promise<{ ok: boolean; status: number }>,
@@ -13,10 +26,13 @@ export function useScheduledTasksMutations(params: {
   client: ScheduledTasksClient;
   runMutation: ScheduleRunMutation;
   name: string;
+  enabled: boolean;
   schedule: string;
   timezone: string;
   kind: ScheduledTaskKind;
+  conversationType: ScheduledTaskConversationType;
   effectiveChannelId: string;
+  effectiveThreadId: string;
   agentId: string;
   workspaceId: string;
   prompt: string;
@@ -24,6 +40,7 @@ export function useScheduledTasksMutations(params: {
   postTitle: string;
   freshContext: boolean;
   notify: boolean;
+  timeoutSeconds: string;
   setName: Dispatch<SetStateAction<string>>;
   setPrompt: Dispatch<SetStateAction<string>>;
   setCommand: Dispatch<SetStateAction<string>>;
@@ -35,10 +52,13 @@ export function useScheduledTasksMutations(params: {
     client,
     runMutation,
     name,
+    enabled,
     schedule,
     timezone,
     kind,
+    conversationType,
     effectiveChannelId,
+    effectiveThreadId,
     agentId,
     workspaceId,
     prompt,
@@ -46,6 +66,7 @@ export function useScheduledTasksMutations(params: {
     postTitle,
     freshContext,
     notify,
+    timeoutSeconds,
     setName,
     setPrompt,
     setCommand,
@@ -59,6 +80,19 @@ export function useScheduledTasksMutations(params: {
     const trimmedSchedule = schedule.trim();
     const trimmedTz = timezone.trim() || "UTC";
     if (!trimmedName || !trimmedSchedule) return;
+
+    const targetConversationType: ScheduledTaskConversationType | null =
+      kind === "shell_command"
+        ? null
+        : kind === "agent_prompt" && conversationType === "thread"
+          ? "thread"
+          : "channel";
+    const targetConversationId =
+      targetConversationType === null
+        ? null
+        : targetConversationType === "thread"
+          ? effectiveThreadId.trim() || null
+          : effectiveChannelId || null;
 
     const savedName = trimmedName;
     const savedPrompt = prompt;
@@ -74,11 +108,11 @@ export function useScheduledTasksMutations(params: {
           json: {
             name: trimmedName,
             kind,
-            enabled: true,
+            enabled,
             schedule: trimmedSchedule,
             timezone: trimmedTz,
-            conversationType: kind === "shell_command" ? null : "channel",
-            conversationId: kind === "shell_command" ? null : effectiveChannelId || null,
+            conversationType: targetConversationType,
+            conversationId: targetConversationId,
             agentId: kind === "shell_command" ? null : agentId || null,
             workspaceId: workspaceId || null,
             prompt: kind === "shell_command" ? "" : savedPrompt,
@@ -86,6 +120,7 @@ export function useScheduledTasksMutations(params: {
             postTitle: kind === "forum_post" ? postTitle : "",
             freshContext,
             notify,
+            timeoutSeconds: parseTimeoutSeconds(timeoutSeconds),
           },
         }),
       "Create scheduled task",
@@ -97,10 +132,13 @@ export function useScheduledTasksMutations(params: {
     );
   }, [
     name,
+    enabled,
     schedule,
     timezone,
     kind,
+    conversationType,
     effectiveChannelId,
+    effectiveThreadId,
     agentId,
     workspaceId,
     prompt,
@@ -108,6 +146,7 @@ export function useScheduledTasksMutations(params: {
     postTitle,
     freshContext,
     notify,
+    timeoutSeconds,
     client,
     runMutation,
     setName,

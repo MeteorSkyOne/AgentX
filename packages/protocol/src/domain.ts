@@ -59,8 +59,8 @@ export const ProjectSchema = z.object({
 export type Project = z.infer<typeof ProjectSchema>;
 
 export const ChannelSettingsSchema = z.object({
-  teamMaxBatches: z.number().int().nonnegative().default(3),
-  teamMaxRuns: z.number().int().nonnegative().default(8),
+  teamMaxBatches: z.number().int().nonnegative().default(6),
+  teamMaxRuns: z.number().int().nonnegative().default(12),
 });
 export type ChannelSettings = z.infer<typeof ChannelSettingsSchema>;
 
@@ -114,6 +114,16 @@ export const AttachmentSchema = z.object({
 });
 export type Attachment = z.infer<typeof AttachmentSchema>;
 
+export const MessageReplyPreviewSchema = z.object({
+  id: NonEmptyIdSchema,
+  senderType: SenderTypeSchema,
+  senderId: z.string(),
+  senderName: z.string().optional(),
+  body: z.string(),
+  deleted: z.boolean().optional(),
+});
+export type MessageReplyPreview = z.infer<typeof MessageReplyPreviewSchema>;
+
 export const MessageSchema = z.object({
   id: NonEmptyIdSchema,
   orgId: NonEmptyIdSchema,
@@ -126,6 +136,7 @@ export const MessageSchema = z.object({
   content: z.record(z.unknown()).optional(),
   metadata: z.record(z.unknown()).default({}),
   replyToId: NonEmptyIdSchema.nullable().default(null),
+  replyTo: MessageReplyPreviewSchema.nullable().optional(),
   attachments: z.array(AttachmentSchema).default([]),
   createdAt: TimestampMsSchema,
   updatedAt: TimestampMsSchema,

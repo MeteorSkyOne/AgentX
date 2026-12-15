@@ -345,4 +345,95 @@ describe("@agentx/plugin-notifications webhook provider (TDD)", () => {
       expect(msg).toContain("[redacted-url]");
     }
   });
+
+  test("D-40: preserves and compacts message.replyTo and message.attachments, dropping on >8KB overflow", () => {
+    const { buildMessageWebhookBasePayload } =
+      require("../src/server/dispatcher-payloads.ts") as typeof import("../src/server/dispatcher-payloads.ts");
+    const base = buildMessageWebhookBasePayload(
+      {
+        id: "msg_2",
+        orgId: "org_1",
+        conversationType: "thread",
+        conversationId: "thr_1",
+        senderType: "agent",
+        senderId: "agt_1",
+        kind: "text",
+        body: "Reply text",
+        metadata: { thinking: "secret", runId: "run_1" },
+        replyToId: "msg_1",
+        replyTo: {
+          id: "msg_1",
+          senderType: "user",
+          senderId: "usr_1",
+          senderName: "Alice",
+          body: "A".repeat(120),
+        },
+        attachments: [
+          {
+            id: "att_1",
+            messageId: "msg_2",
+            filename: "report.md",
+            contentType: "text/markdown",
+            kind: "text",
+            sizeBytes: 100,
+            createdAt: 1000,
+          },
+        ],
+        createdAt: 1000,
+        updatedAt: 1000,
+      },
+      "Coder",
+      2000,
+    );
+
+    const compact = JSON.parse(
+      serializeCompactWebhookPayload({ ...base, delivery: "dlv_1" }),
+    ) as WebhookNotificationPayload;
+    expect(compact.message?.replyTo?.id).toBe("msg_1");
+    expect(compact.message?.replyTo?.body.length).toBeLessThanOrEqual(50);
+    expect(compact.message?.attachments?.[0]?.id).toBe("att_1");
+
+    // > 8KB overflow drops metadata, replyTo, and attachments cleanly
+    const hugeBase = buildMessageWebhookBasePayload(
+      {
+        id: "msg_3",
+        orgId: "org_1",
+        conversationType: "thread",
+        conversationId: "thr_1",
+        senderType: "agent",
+        senderId: "agt_1",
+        kind: "text",
+        body: "Short",
+        metadata: { huge: "X".repeat(9000) },
+        replyToId: "msg_1",
+        replyTo: {
+          id: "msg_1",
+          senderType: "user",
+          senderId: "usr_1",
+          body: "Parent",
+        },
+        attachments: [
+          {
+            id: "att_1",
+            messageId: "msg_3",
+            filename: "report.md",
+            contentType: "text/markdown",
+            kind: "text",
+            sizeBytes: 100,
+            createdAt: 1000,
+          },
+        ],
+        createdAt: 1000,
+        updatedAt: 1000,
+      },
+      "Coder",
+      2000,
+    );
+    const minimal = JSON.parse(
+      serializeCompactWebhookPayload({ ...hugeBase, delivery: "dlv_2" }),
+    ) as WebhookNotificationPayload;
+    expect(minimal.message?.metadata).toBeUndefined();
+    expect(minimal.message?.replyTo).toBeUndefined();
+    expect(minimal.message?.attachments).toBeUndefined();
+  });
 });

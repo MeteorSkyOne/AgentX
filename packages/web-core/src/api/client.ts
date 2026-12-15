@@ -1,5 +1,7 @@
 import type { KernelApiRoutes } from "@agentx/kernel";
 import type {
+  Agent,
+  AgentProviderLimits,
   ConversationType,
   Message,
   PluginConfigScopeType,
@@ -136,12 +138,35 @@ export function createApiClient(
         systemPrompt?: string;
       },
     ) => unwrapJson(await core.orgs[":orgId"].agents.$post({ param: { orgId }, json: body })),
-    updateAgent: async (agentId: string, body: AgentPatchBody) =>
-      unwrapJson(await core.agents[":agentId"].$patch({ param: { agentId }, json: body })),
+    updateAgent: async (agentId: string, body: AgentPatchBody): Promise<Agent> => {
+      if (body.handle !== undefined) {
+        const res = await authedFetch(
+          `${normalizedBase}/api/core/agents/${encodeURIComponent(agentId)}`,
+          {
+            method: "PATCH",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify(body),
+          },
+        );
+        return unwrapJson<Agent>(res);
+      }
+      const { handle: _handle, ...rest } = body;
+      return unwrapJson(await core.agents[":agentId"].$patch({ param: { agentId }, json: rest }));
+    },
     deleteAgent: async (agentId: string) =>
       unwrapVoid(await core.agents[":agentId"].$delete({ param: { agentId } })),
-    agentLimits: async (agentId: string) =>
-      unwrapJson(await core.agents[":agentId"].limits.$get({ param: { agentId } })),
+    agentLimits: async (
+      agentId: string,
+      opts?: { force?: boolean },
+    ): Promise<AgentProviderLimits> => {
+      if (opts?.force) {
+        const res = await authedFetch(
+          `${normalizedBase}/api/core/agents/${encodeURIComponent(agentId)}/limits?force=true`,
+        );
+        return unwrapJson<AgentProviderLimits>(res);
+      }
+      return unwrapJson(await core.agents[":agentId"].limits.$get({ param: { agentId } }));
+    },
     agentChannels: async (agentId: string) =>
       unwrapJson(await core.agents[":agentId"].channels.$get({ param: { agentId } })),
     channels: async (projectId: string) =>

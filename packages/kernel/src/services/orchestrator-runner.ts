@@ -6,6 +6,12 @@ import {
   type TurnExecutionOptions,
   type TurnRunnerDeps,
 } from "./orchestrator-attempt.ts";
+import {
+  buildPromptWithReplyReference,
+  buildRuntimeContextForMessage,
+  isWorkspaceSessionMismatch,
+  joinRuntimeContext,
+} from "./orchestrator-context.ts";
 import { type ActiveRun, resolveRunWorkspaces } from "./orchestrator-helpers.ts";
 
 export type { TurnExecutionOptions, TurnRunnerDeps };
@@ -40,8 +46,44 @@ export async function runAgentTurn(
           ? "canceled"
           : "failed";
     if (eventType === "run.failed") {
-      activeRun.terminalError =
+      const errorText =
         typeof extra.error === "string" && extra.error ? extra.error : "Agent run failed";
+      activeRun.terminalError = errorText;
+      let persisted = false;
+      if (!isDbClosed()) {
+        try {
+          const failedMeta: Record<string, unknown> = {
+            ...(options.replyMetadata ?? {}),
+            error: errorText,
+            runId,
+          };
+          if (activeRun.thinking.trim().length > 0) failedMeta.thinking = activeRun.thinking;
+          if (activeRun.process.length > 0) failedMeta.process = activeRun.process;
+          if (runTeam) failedMeta.team = runTeam;
+          const failedReply = chat.createMessage({
+            ...scope,
+            senderType: "agent",
+            senderId: agent.id,
+            body: "",
+            replyToId: message.id || null,
+            metadata: failedMeta,
+          });
+          persisted = true;
+          await engine.events.emit("message.created", { ...scope, message: failedReply });
+        } catch {
+          persisted = false;
+        }
+      }
+      await engine.events.emit("run.failed", {
+        ...scope,
+        runId,
+        agentId: agent.id,
+        ...(runTeam ? { team: runTeam } : {}),
+        ...extra,
+        error: errorText,
+        persisted,
+      });
+      return true;
     }
     await engine.events.emit(eventType, {
       ...scope,
@@ -99,17 +141,54 @@ export async function runAgentTurn(
       return;
     }
 
+    let savedSession: ReturnType<typeof chat.getAgentSession> = null;
     let previousSessionId: string | undefined;
     let resetAfterBoundary = false;
     if (options.freshContext) {
       previousSessionId = undefined;
     } else {
-      const savedSession = isDbClosed()
+      savedSession = isDbClosed()
         ? null
         : chat.getAgentSession(agent.id, message.conversationType, message.conversationId);
       previousSessionId = savedSession?.providerSessionId || undefined;
       resetAfterBoundary = !previousSessionId && savedSession?.contextStartedAt != null;
     }
+
+    const workspaceSwitched =
+      Boolean(previousSessionId) && isWorkspaceSessionMismatch(previousSessionId, workspacePath);
+    const isFreshContext = Boolean(options.freshContext) || resetAfterBoundary || workspaceSwitched;
+    let runtimeContext = options.runtimeContext;
+    const isSingleAgentResumedSession =
+      Boolean(previousSessionId) &&
+      !workspaceSwitched &&
+      !options.isRetry &&
+      savedSession?.contextStartedAt == null &&
+      chat.resolveConversationMembers(message.conversationType, message.conversationId).length <= 1;
+    if (!isFreshContext && !isSingleAgentResumedSession && !isDbClosed() && message.id) {
+      const recentMessages = chat.listMessages(
+        message.conversationType,
+        message.conversationId,
+        100,
+      );
+      const deletedSessionReset =
+        savedSession === null &&
+        recentMessages.some(
+          (m) => m.id !== message.id && m.senderType === "agent" && m.senderId === agent.id,
+        );
+      if (!deletedSessionReset) {
+        const historyContext = buildRuntimeContextForMessage({
+          chat,
+          message,
+          contextStartedAt: savedSession?.contextStartedAt ?? null,
+          recentMessages,
+        });
+        runtimeContext = joinRuntimeContext(historyContext, options.runtimeContext);
+      }
+    }
+
+    const effectivePrompt = message.replyToId
+      ? buildPromptWithReplyReference(chat, message, promptCtx.prompt)
+      : promptCtx.prompt;
 
     for (let attempt = 0; attempt < 2; attempt++) {
       if (abortController.signal.aborted) break;
@@ -123,16 +202,18 @@ export async function runAgentTurn(
         scope,
         workspacePath,
         instructionWorkspacePath,
-        prompt: promptCtx.prompt,
-        runtimeContext: options.runtimeContext,
+        prompt: effectivePrompt,
+        runtimeContext,
         permissionMode: options.permissionMode,
         onCompleted: options.onCompleted,
         systemPrompt: promptCtx.systemPrompt,
         runTeam,
+        isTeam: options.isTeam,
+        isCommand: options.isCommand,
         resolveCompletionTeam: options.resolveCompletionTeam,
         replyMetadata: options.replyMetadata,
         previousSessionId,
-        freshContext: attempt > 0 || Boolean(options.freshContext) || resetAfterBoundary,
+        freshContext: attempt > 0 || isFreshContext,
         allowStaleRetry: attempt === 0 && Boolean(previousSessionId),
         emitTerminalOnce,
       });

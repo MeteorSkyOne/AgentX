@@ -47,11 +47,24 @@ export const CreateTerminalInputSchema = z.object({
 });
 export type CreateTerminalInput = z.infer<typeof CreateTerminalInputSchema>;
 
+export function hasTerminalControlChars(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code < 0x20 || code === 0x7f) return true;
+  }
+  return false;
+}
+
 export const RenameTerminalInputSchema = z.object({
   title: z
     .string()
     .min(1)
-    .max(MAX_TERMINAL_TITLE_CHARS * 2),
+    .max(MAX_TERMINAL_TITLE_CHARS * 2)
+    .refine((val) => val.trim().length > 0, "Terminal title cannot be empty")
+    .refine(
+      (val) => !hasTerminalControlChars(val),
+      "Terminal title contains invalid control characters",
+    ),
 });
 export type RenameTerminalInput = z.infer<typeof RenameTerminalInputSchema>;
 
@@ -123,7 +136,12 @@ export const TerminalWsClientFrameSchema = z.discriminatedUnion("type", [
     title: z
       .string()
       .min(1)
-      .max(MAX_TERMINAL_TITLE_CHARS * 2),
+      .max(MAX_TERMINAL_TITLE_CHARS * 2)
+      .refine((val) => val.trim().length > 0, "Terminal title cannot be empty")
+      .refine(
+        (val) => !hasTerminalControlChars(val),
+        "Terminal title contains invalid control characters",
+      ),
   }),
 ]);
 export type TerminalWsClientFrame = z.infer<typeof TerminalWsClientFrameSchema>;

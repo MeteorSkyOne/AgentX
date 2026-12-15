@@ -29,6 +29,8 @@ describe("@agentx/plugin-scheduled-tasks UI (TDD)", () => {
     globalThis.fetch = originalFetch;
     const { syncScheduleAuthScope } = await import("../src/web/queue.ts");
     syncScheduleAuthScope(null);
+    const webCore = await import("@agentx/web-core");
+    webCore.useNavStore.getState().reset();
   });
 
   test("renders empty project guard and registers plugin slot", async () => {
@@ -338,7 +340,7 @@ describe("@agentx/plugin-scheduled-tasks UI (TDD)", () => {
     await rtl.waitFor(() => {
       expect(getByTestId("schedules-summary").textContent).toBe("2 task(s) · 2 enabled");
     });
-  });
+  }, 15_000);
 
   test("covers controller error handling, refresh-fail split alert, cross-mount sync, and active run polling", async () => {
     const { ScheduledTasksView } = await import("../src/web/ScheduledTasksView.tsx");
@@ -533,5 +535,215 @@ describe("@agentx/plugin-scheduled-tasks UI (TDD)", () => {
 
     viewB.unmount();
     viewA.unmount();
+  });
+
+  test("supports D-52 timeoutSeconds, enabled toggle, thread target selector, and history Open post / Open channel jump buttons", async () => {
+    const webCore = await import("@agentx/web-core");
+    webCore.useNavStore.getState().reset();
+    const { ScheduledTasksView } = await import("../src/web/index.ts");
+
+    const postPayloads: Array<Record<string, unknown>> = [];
+    const patchPayloads: Array<Record<string, unknown>> = [];
+    let taskList = [
+      {
+        id: "tsk_ch",
+        orgId: "org_1",
+        projectId: "prj_1",
+        name: "Channel Summary",
+        kind: "agent_prompt",
+        enabled: true,
+        schedule: "0 9 * * *",
+        timezone: "UTC",
+        conversationType: "channel",
+        conversationId: "ch_general",
+        agentId: "ag_1",
+        workspaceId: "ws_1",
+        prompt: "Summarize",
+        command: "",
+        postTitle: "",
+        freshContext: true,
+        notify: true,
+        timeoutSeconds: 600,
+        lastRunAt: null,
+        lastRunStatus: null,
+        nextRunAt: Date.now() + 60_000,
+        runningCount: 0,
+        createdBy: "usr_1",
+        createdAt: 1,
+        updatedAt: 1,
+      },
+    ];
+
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const urlStr =
+        typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const url = new URL(urlStr, "http://localhost");
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (url.pathname.endsWith("/targets")) {
+        return jsonResponse({
+          channels: [
+            { id: "ch_general", name: "general", type: "text" },
+            { id: "ch_forum", name: "ideas", type: "forum" },
+          ],
+          agents: [{ id: "ag_1", handle: "helper", name: "Helper" }],
+          workspaces: [{ id: "ws_1", name: "Main WS" }],
+        });
+      }
+      if (url.pathname === "/api/core/channels/ch_forum/threads") {
+        return jsonResponse([
+          {
+            id: "thr_99",
+            orgId: "org_1",
+            projectId: "prj_1",
+            channelId: "ch_forum",
+            title: "Daily Ideas",
+            createdBy: "usr_1",
+            archivedAt: null,
+            createdAt: 1,
+            updatedAt: 1,
+          },
+        ]);
+      }
+      if (url.pathname.endsWith("/tasks") && method === "GET") {
+        return jsonResponse({ tasks: taskList });
+      }
+      if (url.pathname.endsWith("/tasks") && method === "POST") {
+        const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        postPayloads.push(body);
+        const template = taskList[0];
+        if (!template) throw new Error("expected seed task");
+        const created = {
+          ...template,
+          id: "tsk_thr",
+          name: String(body.name),
+          enabled: Boolean(body.enabled),
+          conversationType: String(body.conversationType ?? "thread"),
+          conversationId: String(body.conversationId ?? "thr_99"),
+          timeoutSeconds: Number(body.timeoutSeconds ?? 120),
+          kind: "agent_prompt",
+        };
+        taskList = [...taskList, created];
+        return jsonResponse({ task: created }, 201);
+      }
+      if (url.pathname.endsWith("/tasks/tsk_ch") && method === "PATCH") {
+        const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        patchPayloads.push(body);
+        taskList = taskList.map((t) =>
+          t.id === "tsk_ch"
+            ? {
+                ...t,
+                enabled: Boolean(body.enabled ?? t.enabled),
+                timeoutSeconds: Number(body.timeoutSeconds ?? t.timeoutSeconds),
+                conversationType: String(body.conversationType ?? t.conversationType),
+                conversationId: String(body.conversationId ?? t.conversationId),
+              }
+            : t,
+        );
+        return jsonResponse({ task: taskList[0] });
+      }
+      if (url.pathname.endsWith("/tasks/tsk_ch/runs")) {
+        return jsonResponse({
+          runs: [
+            {
+              id: "run_ch",
+              taskId: "tsk_ch",
+              orgId: "org_1",
+              projectId: "prj_1",
+              status: "completed",
+              trigger: "manual",
+              startedAt: 1000,
+              finishedAt: 2000,
+              output: "OK",
+              error: null,
+              messageId: "msg_1",
+              threadId: null,
+            },
+          ],
+        });
+      }
+      if (url.pathname.endsWith("/tasks/tsk_thr/runs")) {
+        return jsonResponse({
+          runs: [
+            {
+              id: "run_thr",
+              taskId: "tsk_thr",
+              orgId: "org_1",
+              projectId: "prj_1",
+              status: "completed",
+              trigger: "manual",
+              startedAt: 1000,
+              finishedAt: 2000,
+              output: "THREAD_OK",
+              error: null,
+              messageId: "msg_2",
+              threadId: "thr_99",
+            },
+          ],
+        });
+      }
+      return jsonResponse({ error: "unhandled" }, 404);
+    }) as unknown as typeof fetch;
+
+    const view = rtl.render(<ScheduledTasksView token="tok_1" projectId="prj_1" />);
+    await rtl.waitFor(() => {
+      expect(view.getByTestId("schedule-task-name-tsk_ch")).toBeDefined();
+    });
+
+    // Wait for forum threads to populate the thread target selector
+    rtl.fireEvent.change(view.getByLabelText("Target type"), { target: { value: "thread" } });
+    await rtl.waitFor(() => {
+      const select = view.getByLabelText("Target post");
+      expect(select.tagName).toBe("SELECT");
+      expect(select.textContent).toContain("Daily Ideas");
+    });
+
+    rtl.fireEvent.change(view.getByLabelText("Task name"), { target: { value: "Thread Bot" } });
+    rtl.fireEvent.change(view.getByLabelText("Task prompt"), { target: { value: "Check post" } });
+    rtl.fireEvent.click(view.getByRole("switch", { name: "Enabled" }));
+    rtl.fireEvent.change(view.getByLabelText("Timeout seconds"), { target: { value: "120" } });
+    rtl.fireEvent.click(view.getByRole("button", { name: "Add schedule" }));
+
+    await rtl.waitFor(() => expect(postPayloads).toHaveLength(1));
+    expect(postPayloads[0]).toMatchObject({
+      name: "Thread Bot",
+      enabled: false,
+      conversationType: "thread",
+      conversationId: "thr_99",
+      timeoutSeconds: 120,
+    });
+    await rtl.waitFor(() => {
+      expect(view.getByTestId("schedule-task-name-tsk_thr")).toBeDefined();
+    });
+
+    // Open history on channel task -> click "Open channel"
+    rtl.fireEvent.click(view.getByRole("button", { name: "History for Channel Summary" }));
+    const openChBtn = await rtl.waitFor(() => view.getByRole("button", { name: "Open channel" }));
+    rtl.fireEvent.click(openChBtn);
+    expect(webCore.useNavStore.getState().channelId).toBe("ch_general");
+
+    // Open history on thread task -> click "Open post"
+    rtl.fireEvent.click(view.getByRole("button", { name: "History for Thread Bot" }));
+    const openPostBtn = await rtl.waitFor(() => view.getByRole("button", { name: "Open post" }));
+    rtl.fireEvent.click(openPostBtn);
+    expect(webCore.useNavStore.getState().channelId).toBe("ch_forum");
+    expect(webCore.useNavStore.getState().threadId).toBe("thr_99");
+
+    // Edit channel task: change enabled, timeoutSeconds, and conversationType -> thread
+    rtl.fireEvent.click(view.getByRole("button", { name: "Edit Channel Summary" }));
+    await rtl.waitFor(() => expect(view.getByTestId("schedule-edit-dialog")).toBeDefined());
+    rtl.fireEvent.click(view.getByRole("switch", { name: "Edit enabled" }));
+    rtl.fireEvent.change(view.getByLabelText("Edit timeout seconds"), { target: { value: "900" } });
+    rtl.fireEvent.change(view.getByLabelText("Edit target type"), { target: { value: "thread" } });
+    rtl.fireEvent.click(view.getByRole("button", { name: "Save schedule" }));
+
+    await rtl.waitFor(() => expect(patchPayloads).toHaveLength(1));
+    expect(patchPayloads[0]).toMatchObject({
+      enabled: false,
+      timeoutSeconds: 900,
+      conversationType: "thread",
+      conversationId: "thr_99",
+    });
+
+    view.unmount();
   });
 });

@@ -1,4 +1,5 @@
 import {
+  hasTerminalControlChars,
   MAX_TERMINAL_COLS,
   MAX_TERMINAL_INPUT_BYTES,
   MAX_TERMINAL_REPLAY_BYTES,
@@ -30,6 +31,7 @@ export interface TerminalSessionOptions {
   id: string;
   orgId: string;
   workspaceId: string;
+  userId?: string;
   title: string;
   shell: string;
   cwd: string;
@@ -43,6 +45,7 @@ export class TerminalSession {
   readonly id: string;
   readonly orgId: string;
   readonly workspaceId: string;
+  readonly userId: string;
   readonly shell: string;
   readonly cwd: string;
   readonly createdAt: number;
@@ -70,6 +73,7 @@ export class TerminalSession {
     this.id = options.id;
     this.orgId = options.orgId;
     this.workspaceId = options.workspaceId;
+    this.userId = options.userId ?? "";
     this.title = options.title;
     this.shell = options.shell;
     this.cwd = options.cwd;
@@ -137,6 +141,13 @@ export class TerminalSession {
   }
 
   rename(rawTitle: string): TerminalSessionSummary {
+    if (hasTerminalControlChars(rawTitle)) {
+      throw new TerminalError(
+        400,
+        "invalid_title",
+        "Terminal title contains invalid control characters",
+      );
+    }
     const trimmed = rawTitle.trim();
     if (!trimmed) {
       throw new TerminalError(400, "invalid_title", "Terminal title cannot be empty");

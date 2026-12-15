@@ -49,7 +49,9 @@ export function loadSystemOpsBootConfig(
 
   let sqlite: Database | null = null;
   try {
-    sqlite = new Database(dbPath, { readonly: !options.clearRestartFlag });
+    sqlite = options.clearRestartFlag
+      ? new Database(dbPath)
+      : new Database(dbPath, { readonly: true });
     const rows = sqlite
       .query<{ scope_key: string; key: string; value_json: string }, [string]>(
         "SELECT scope_key, key, value_json FROM plugin_kv WHERE plugin_id = ? AND scope_key IN ('instance', 'instance:secrets')",

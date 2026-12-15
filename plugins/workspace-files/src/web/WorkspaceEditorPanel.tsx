@@ -352,7 +352,9 @@ export function WorkspaceEditorPanel({
               content={draftContent}
               workspaceId={workspaceId}
               workspacePath={workspacePath}
+              relativeLinkBasePath={selectedFile.path}
               onOpenWorkspacePath={handleOpenPreviewTarget}
+              onFetchWorkspaceFile={fetchFileBlob}
             />
           ) : effectiveViewMode === "split" ? (
             <div className="flex h-full min-h-0 min-w-0 flex-col md:flex-row">
@@ -363,7 +365,9 @@ export function WorkspaceEditorPanel({
                 content={draftContent}
                 workspaceId={workspaceId}
                 workspacePath={workspacePath}
+                relativeLinkBasePath={selectedFile.path}
                 onOpenWorkspacePath={handleOpenPreviewTarget}
+                onFetchWorkspaceFile={fetchFileBlob}
                 className="min-h-[12rem] flex-1 md:min-h-0"
               />
             </div>

@@ -142,6 +142,7 @@ export class PluginManagerService {
    * installation metadata when registration metadata was omitted.
    */
   syncWithDatabase(): void {
+    if (this.kdb.readonly) return;
     const now = Date.now();
     for (const snap of this.engine.listPlugins()) {
       this.persistPluginRow(snap, undefined, now);
@@ -394,6 +395,7 @@ export class PluginManagerService {
   }
 
   private persistPluginRow(snap: PluginSnapshot, enabled: boolean | undefined, now: number): void {
+    if (this.kdb.readonly) return;
     persistManagedPluginRow(this.kdb, this.metaById.get(snap.id), snap, enabled, now);
   }
 

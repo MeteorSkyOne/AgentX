@@ -64,6 +64,20 @@ describe("@agentx/plugin-terminal WebSocket PTY integration (TDD)", () => {
       createdAt: now,
       updatedAt: now,
     };
+    const userAdmin2: User = {
+      id: "usr_admin2",
+      username: "charlie",
+      displayName: "Charlie",
+      createdAt: now,
+      updatedAt: now,
+    };
+    const userMember: User = {
+      id: "usr_member",
+      username: "dave",
+      displayName: "Dave",
+      createdAt: now,
+      updatedAt: now,
+    };
     const wsA: Workspace = {
       id: "ws_a",
       orgId: orgA.id,
@@ -90,8 +104,11 @@ describe("@agentx/plugin-terminal WebSocket PTY integration (TDD)", () => {
 
     const host = createTestHost();
     const authSvc: AuthServiceContract = {
-      isOrgMember: (uid, oid) => uid === userA.id && oid === orgA.id,
-      listOrganizationsForUser: (uid) => (uid === userA.id ? [orgA] : []),
+      isOrgMember: (uid, oid) =>
+        (uid === userA.id || uid === userAdmin2.id || uid === userMember.id) && oid === orgA.id,
+      isOrgAdmin: (uid, oid) => (uid === userA.id || uid === userAdmin2.id) && oid === orgA.id,
+      listOrganizationsForUser: (uid) =>
+        uid === userA.id || uid === userAdmin2.id || uid === userMember.id ? [orgA] : [],
     };
     const chatSvc: ChatServiceContract = {
       getWorkspace: (id) => (id === wsA.id ? wsA : null),
@@ -151,7 +168,16 @@ describe("@agentx/plugin-terminal WebSocket PTY integration (TDD)", () => {
         const url = new URL(req.url);
         if (req.headers.get("upgrade")?.toLowerCase() === "websocket") {
           const who = url.searchParams.get("user");
-          const user = who === "alice" ? userA : who === "bob" ? userB : null;
+          const user =
+            who === "alice"
+              ? userA
+              : who === "bob"
+                ? userB
+                : who === "charlie"
+                  ? userAdmin2
+                  : who === "dave"
+                    ? userMember
+                    : null;
           if (!user) return new Response("unauthorized", { status: 401 });
           const resolved = host.routers.resolveWebSocket(url.pathname);
           if (!resolved) return new Response("not_found", { status: 404 });
@@ -220,6 +246,20 @@ describe("@agentx/plugin-terminal WebSocket PTY integration (TDD)", () => {
       { headers: wsUpgradeHeaders },
     );
     expect(forbiddenUpgrade.status).toBe(403);
+
+    // Same-org member (non-admin) rejected on WS upgrade with 403
+    const memberUpgrade = await fetch(
+      `http://127.0.0.1:${server.port}/api/plugins/terminal/sessions/${session.id}?workspaceId=ws_a&user=dave`,
+      { headers: wsUpgradeHeaders },
+    );
+    expect(memberUpgrade.status).toBe(403);
+
+    // Same-org second admin cannot hijack Alice's session via WS (404)
+    const crossUserUpgrade = await fetch(
+      `http://127.0.0.1:${server.port}/api/plugins/terminal/sessions/${session.id}?workspaceId=ws_a&user=charlie`,
+      { headers: wsUpgradeHeaders },
+    );
+    expect(crossUserUpgrade.status).toBe(404);
 
     expect(
       (
@@ -296,6 +336,9 @@ describe("@agentx/plugin-terminal WebSocket PTY integration (TDD)", () => {
     const listRes = await app.request("/api/plugins/terminal/workspaces/ws_a/sessions");
     const list = (await listRes.json()) as { sessions: Array<{ id: string; title: string }> };
     expect(list.sessions.find((s) => s.id === session.id)?.title).toBe("Renamed WS");
+
+    ws.send(JSON.stringify({ type: "rename", title: "Bad\x1bTitle" }));
+    await waitUntil(() => frames.some((f) => f.type === "error" && f.code === "invalid_frame"));
 
     ws.send("not-json{");
     await waitUntil(() => frames.some((f) => f.type === "error" && f.code === "invalid_json"));
@@ -389,7 +432,7 @@ describe("@agentx/plugin-terminal WebSocket PTY integration (TDD)", () => {
       );
       expect(sentDirect.some((m) => m.includes('"terminal_not_found"'))).toBe(true);
 
-      const sUnit = wsMgr.createSession(wsA, { title: "Unit WS" });
+      const sUnit = wsMgr.createSession(wsA, { title: "Unit WS" }, userA.id);
       const sentLive: string[] = [];
       const liveConn = {
         send: (d: string | Uint8Array) => sentLive.push(typeof d === "string" ? d : ""),

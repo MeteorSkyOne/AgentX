@@ -1,5 +1,12 @@
+import { createApiClient } from "@agentx/web-core";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { ProjectScheduleTargets, ScheduledTask, ScheduledTaskKind } from "../schema.ts";
+import {
+  DEFAULT_TASK_TIMEOUT_SECONDS,
+  type ProjectScheduleTargets,
+  type ScheduledTask,
+  type ScheduledTaskConversationType,
+  type ScheduledTaskKind,
+} from "../schema.ts";
 import { createScheduledTasksClient } from "./client.ts";
 import {
   allocateScheduleMountToken,
@@ -15,23 +22,36 @@ const API_BASE = "/api/plugins/scheduled-tasks";
 
 type RefreshResult = { ok: true } | { ok: false; reason: string };
 
+export interface ScheduleThreadOption {
+  id: string;
+  title: string;
+  channelId: string;
+  channelName: string;
+}
+
 export function useScheduledTasksController(
   token: string | null | undefined,
   projectId: string | null | undefined,
 ) {
   syncScheduleAuthScope(token);
   const client = useMemo(() => createScheduledTasksClient(API_BASE, token), [token]);
+  const coreApi = useMemo(() => createApiClient(() => token ?? null), [token]);
 
   const [tasks, setTasks] = useState<ScheduledTask[]>([]);
   const [targets, setTargets] = useState<ProjectScheduleTargets | null>(null);
+  const [availableThreads, setAvailableThreads] = useState<ScheduleThreadOption[]>([]);
   const [loading, setLoading] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
   const [name, setName] = useState("");
   const [kind, setKind] = useState<ScheduledTaskKind>("agent_prompt");
+  const [enabled, setEnabled] = useState(true);
   const [schedule, setSchedule] = useState("0 9 * * *");
   const [timezone, setTimezone] = useState("UTC");
+  const [conversationType, setConversationType] =
+    useState<ScheduledTaskConversationType>("channel");
   const [channelId, setChannelId] = useState("");
+  const [threadId, setThreadId] = useState("");
   const [agentId, setAgentId] = useState("");
   const [workspaceId, setWorkspaceId] = useState("");
   const [prompt, setPrompt] = useState("");
@@ -39,6 +59,7 @@ export function useScheduledTasksController(
   const [postTitle, setPostTitle] = useState("");
   const [freshContext, setFreshContext] = useState(false);
   const [notify, setNotify] = useState(true);
+  const [timeoutSeconds, setTimeoutSeconds] = useState(String(DEFAULT_TASK_TIMEOUT_SECONDS));
 
   const projectSeqRef = useRef(0);
   const fetchSeqRef = useRef(0);
@@ -102,6 +123,7 @@ export function useScheduledTasksController(
     const gen = mutationGenRef.current;
     setTasks([]);
     setTargets(null);
+    setAvailableThreads([]);
     setErrorMessage(null);
     history.resetHistory();
 
@@ -135,6 +157,32 @@ export function useScheduledTasksController(
             setTargets(tData);
             const firstText = tData.channels.find((ch) => ch.type === "text");
             if (firstText) setChannelId((cur) => cur || firstText.id);
+            const forumChannels = tData.channels.filter((ch) => ch.type === "forum");
+            if (forumChannels.length > 0) {
+              void Promise.all(
+                forumChannels.map(async (fc) => {
+                  try {
+                    const list = await coreApi.threads(fc.id);
+                    return list
+                      .filter((t) => t.archivedAt === null)
+                      .map((t) => ({
+                        id: t.id,
+                        title: t.title,
+                        channelId: fc.id,
+                        channelName: fc.name,
+                      }));
+                  } catch {
+                    return [] as ScheduleThreadOption[];
+                  }
+                }),
+              ).then((groups) => {
+                if (projectSeqRef.current !== seq) return;
+                const flat = groups.flat();
+                setAvailableThreads(flat);
+                const firstThread = flat[0];
+                if (firstThread) setThreadId((cur) => cur || firstThread.id);
+              });
+            }
           }
         }
       } catch (err) {
@@ -151,7 +199,7 @@ export function useScheduledTasksController(
       unsubscribe();
       projectSeqRef.current += 1;
     };
-  }, [token, projectId, client, fetchTasksNow, history.resetHistory]);
+  }, [token, projectId, client, coreApi, fetchTasksNow, history.resetHistory]);
 
   const runMutation = useCallback(
     async (
@@ -224,14 +272,22 @@ export function useScheduledTasksController(
     ? channelId
     : (availableChannels[0]?.id ?? "");
 
+  const effectiveThreadId =
+    availableThreads.length === 0 || availableThreads.some((t) => t.id === threadId)
+      ? threadId
+      : (availableThreads[0]?.id ?? "");
+
   const mutations = useScheduledTasksMutations({
     client,
     runMutation,
     name,
+    enabled,
     schedule,
     timezone,
     kind,
+    conversationType,
     effectiveChannelId,
+    effectiveThreadId,
     agentId,
     workspaceId,
     prompt,
@@ -239,6 +295,7 @@ export function useScheduledTasksController(
     postTitle,
     freshContext,
     notify,
+    timeoutSeconds,
     setName,
     setPrompt,
     setCommand,
@@ -250,18 +307,25 @@ export function useScheduledTasksController(
   return {
     tasks,
     targets,
+    availableThreads,
     loading,
     errorMessage,
     name,
     setName,
     kind,
     setKind,
+    enabled,
+    setEnabled,
     schedule,
     setSchedule,
     timezone,
     setTimezone,
+    conversationType,
+    setConversationType,
     channelId: effectiveChannelId,
     setChannelId,
+    threadId: effectiveThreadId,
+    setThreadId,
     agentId,
     setAgentId,
     workspaceId,
@@ -276,6 +340,8 @@ export function useScheduledTasksController(
     setFreshContext,
     notify,
     setNotify,
+    timeoutSeconds,
+    setTimeoutSeconds,
     availableChannels,
     history,
     ...mutations,

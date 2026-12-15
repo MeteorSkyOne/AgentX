@@ -19,7 +19,54 @@ export {
   waitWithStallTimers,
 } from "./stdio-classify.ts";
 
-import { ControlResponseBuffer, typedRequestKey } from "./stdio-classify.ts";
+import {
+  type ClassifiedStdioLine,
+  ControlResponseBuffer,
+  typedRequestKey,
+} from "./stdio-classify.ts";
+
+export type DeferredStdioItem = Exclude<ClassifiedStdioLine, { kind: "cancel" | "notification" }>;
+
+export function commitClassifiedStdioItem(params: {
+  item: DeferredStdioItem;
+  outbound: StdioOutboundStager;
+  pendingOrdinary: IndexedInputQueue<string>;
+  maxQueuedReqs: number;
+  maxQueuedBytes: number;
+  parseErrorCode: number;
+  invalidRequestCode: number;
+}): boolean {
+  const { item, outbound, pendingOrdinary, maxQueuedReqs, maxQueuedBytes } = params;
+  switch (item.kind) {
+    case "parse_error":
+      return outbound.tryEnqueueControlError(null, params.parseErrorCode, "Parse error", false);
+    case "invalid_request":
+      return outbound.tryEnqueueControlError(
+        item.id,
+        params.invalidRequestCode,
+        "Invalid Request",
+        false,
+      );
+    case "oversized_error":
+      return outbound.tryEnqueueControlError(
+        null,
+        params.parseErrorCode,
+        "Message exceeds max line size",
+        false,
+      );
+    case "request":
+      if (pendingOrdinary.canAccept(item.byteLength, maxQueuedReqs, maxQueuedBytes)) {
+        pendingOrdinary.push(item.raw, item.byteLength, item.id);
+        return true;
+      }
+      return outbound.tryEnqueueControlError(
+        item.id,
+        -32000,
+        "Server overloaded: request queue full",
+        false,
+      );
+  }
+}
 
 interface IndexedNode<T> {
   value: T;
@@ -101,15 +148,19 @@ export class IndexedInputQueue<T> {
   }
 
   cancelById(requestId: string | number): boolean {
+    return this.cancelByIdWithBytes(requestId) > 0;
+  }
+
+  cancelByIdWithBytes(requestId: string | number): number {
     const key = typedRequestKey(requestId);
     const bucket = this.byKey.get(key);
-    if (!bucket || bucket.size === 0) return false;
+    if (!bucket || bucket.size === 0) return 0;
     const node = bucket.values().next().value;
-    if (!node) return false;
+    if (!node) return 0;
     bucket.delete(node);
     if (bucket.size === 0) this.byKey.delete(key);
     this.unlinkNode(node);
-    return true;
+    return node.byteLength;
   }
 
   clear(): void {

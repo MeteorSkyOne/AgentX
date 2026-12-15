@@ -59,14 +59,14 @@ export function ProjectRail({
                 "flex h-10 w-10 shrink-0 items-center justify-center rounded-full text-muted-foreground transition-colors hover:text-foreground",
                 projectSearchOpen && "text-foreground",
               )}
-              title="Search projects"
+              title="Search messages"
               aria-label="Search projects"
               onClick={onOpenSearch}
             >
               <Search className="h-5 w-5" />
             </button>
           </TooltipTrigger>
-          <TooltipContent side="right">Search projects (Ctrl+K)</TooltipContent>
+          <TooltipContent side="right">Search messages</TooltipContent>
         </Tooltip>
 
         <ScrollArea className="min-h-0 w-full flex-1">

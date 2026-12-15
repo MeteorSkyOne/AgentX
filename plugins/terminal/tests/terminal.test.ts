@@ -128,6 +128,7 @@ function createHarness(options: {
   workspaces: Workspace[];
   projects: Project[];
   memberships: Record<string, string[]>;
+  adminMemberships?: Record<string, string[]>;
   activeUser: { current: User | null };
   plugin?: ReturnType<typeof createTerminalPlugin>;
 }) {
@@ -150,6 +151,8 @@ function createHarness(options: {
 
   const authStub: AuthServiceContract = {
     isOrgMember: (userId, orgId) => (options.memberships[userId] ?? []).includes(orgId),
+    isOrgAdmin: (userId, orgId) =>
+      ((options.adminMemberships ?? options.memberships)[userId] ?? []).includes(orgId),
     listOrganizationsForUser: () => [],
   };
 
@@ -624,6 +627,162 @@ describe("@agentx/plugin-terminal (North Star #1 TDD)", () => {
         const body = (await res.json()) as TerminalSessionListResponse;
         return body.sessions.every((s) => s.status !== "running");
       }, 2_000);
+    } finally {
+      await host.engine.shutdownAll().catch(() => {});
+      rmSync(base, { recursive: true, force: true });
+    }
+  });
+
+  test("D-37 regressions: enforces org owner/admin role, per-user session isolation, and rejects control chars on rename", async () => {
+    const base = mkdtempSync(join(tmpdir(), "agentx-term-d37-"));
+    mkdirSync(base, { recursive: true });
+    const now = Date.now();
+    const adminA: User = {
+      id: "usr_admin_a",
+      username: "alice",
+      displayName: "Alice",
+      createdAt: now,
+      updatedAt: now,
+    };
+    const adminA2: User = {
+      id: "usr_admin_a2",
+      username: "charlie",
+      displayName: "Charlie",
+      createdAt: now,
+      updatedAt: now,
+    };
+    const memberA: User = {
+      id: "usr_member_a",
+      username: "dave",
+      displayName: "Dave",
+      createdAt: now,
+      updatedAt: now,
+    };
+    const ws: Workspace = {
+      id: "ws_d37",
+      orgId: "org_d37",
+      type: "local",
+      name: "D37 WS",
+      path: base,
+      config: {},
+      createdBy: adminA.id,
+      createdAt: now,
+      updatedAt: now,
+    };
+    const prj: Project = {
+      id: "prj_d37",
+      orgId: "org_d37",
+      name: "D37 Prj",
+      workspaceId: ws.id,
+      createdBy: adminA.id,
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    const activeUser: { current: User | null } = { current: adminA };
+    const { host, app } = createHarness({
+      workspaces: [ws],
+      projects: [prj],
+      memberships: {
+        usr_admin_a: ["org_d37"],
+        usr_admin_a2: ["org_d37"],
+        usr_member_a: ["org_d37"],
+      },
+      adminMemberships: {
+        usr_admin_a: ["org_d37"],
+        usr_admin_a2: ["org_d37"],
+        usr_member_a: [],
+      },
+      activeUser,
+      plugin: createTerminalPlugin({ shell: "/bin/sh" }),
+    });
+
+    const headers = { "content-type": "application/json" };
+    try {
+      await host.engine.startAll();
+
+      // Admin A creates a session
+      const createRes = await app.request("/api/plugins/terminal/workspaces/ws_d37/sessions", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ title: "Alice Shell" }),
+      });
+      expect(createRes.status).toBe(201);
+      const aliceSession = ((await createRes.json()) as { session: TerminalSessionSummary })
+        .session;
+
+      // Control characters rejected on HTTP PATCH rename (0x07, \n, 0x1b, 0x7f)
+      for (const badTitle of ["bad\x07title", "bad\ntitle", "bad\x1btitle", "bad\x7ftitle"]) {
+        const badRename = await app.request(
+          `/api/plugins/terminal/workspaces/ws_d37/sessions/${aliceSession.id}`,
+          { method: "PATCH", headers, body: JSON.stringify({ title: badTitle }) },
+        );
+        expect(badRename.status).toBe(400);
+      }
+
+      // Org member (same org, non-admin) gets 403 across all HTTP routes
+      activeUser.current = memberA;
+      expect((await app.request("/api/plugins/terminal/projects/prj_d37/workspace")).status).toBe(
+        403,
+      );
+      expect((await app.request("/api/plugins/terminal/workspaces/ws_d37/sessions")).status).toBe(
+        403,
+      );
+      expect(
+        (
+          await app.request("/api/plugins/terminal/workspaces/ws_d37/sessions", {
+            method: "POST",
+            headers,
+            body: JSON.stringify({}),
+          })
+        ).status,
+      ).toBe(403);
+      expect(
+        (
+          await app.request(
+            `/api/plugins/terminal/workspaces/ws_d37/sessions/${aliceSession.id}/input`,
+            { method: "POST", headers, body: JSON.stringify({ data: "id\n" }) },
+          )
+        ).status,
+      ).toBe(403);
+      expect(
+        (
+          await app.request(`/api/plugins/terminal/workspaces/ws_d37/sessions/${aliceSession.id}`, {
+            method: "DELETE",
+          })
+        ).status,
+      ).toBe(403);
+
+      // Second admin in the same org (Charlie) cannot list, input, rename, stream, or delete Alice's session
+      activeUser.current = adminA2;
+      const charlieList = (await (
+        await app.request("/api/plugins/terminal/workspaces/ws_d37/sessions")
+      ).json()) as TerminalSessionListResponse;
+      expect(charlieList.sessions).toEqual([]);
+      expect(
+        (
+          await app.request(
+            `/api/plugins/terminal/workspaces/ws_d37/sessions/${aliceSession.id}/input`,
+            { method: "POST", headers, body: JSON.stringify({ data: "id\n" }) },
+          )
+        ).status,
+      ).toBe(404);
+      expect(
+        (
+          await app.request(`/api/plugins/terminal/workspaces/ws_d37/sessions/${aliceSession.id}`, {
+            method: "PATCH",
+            headers,
+            body: JSON.stringify({ title: "Hijacked" }),
+          })
+        ).status,
+      ).toBe(404);
+      expect(
+        (
+          await app.request(`/api/plugins/terminal/workspaces/ws_d37/sessions/${aliceSession.id}`, {
+            method: "DELETE",
+          })
+        ).status,
+      ).toBe(404);
     } finally {
       await host.engine.shutdownAll().catch(() => {});
       rmSync(base, { recursive: true, force: true });

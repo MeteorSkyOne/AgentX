@@ -10,18 +10,22 @@ import type { AttachmentStorageService } from "./attachment-storage.ts";
 import type { ChatService } from "./chat.ts";
 import type { ResolvedConversationMember } from "./chat-records.ts";
 import {
+  type ActiveRun,
+  choosePersistedSessionId,
+  isAgentEnabled,
+  type PendingQuestion,
+  selectMentionedMembers,
+} from "./orchestrator-helpers.ts";
+import { buildReplyMessageMetadata, buildStartSessionRequest } from "./orchestrator-metadata.ts";
+import {
   handleDeltaEvent,
   handleInputRequestEvent,
   type RunEventScope,
   type StreamAccumulator,
-} from "./orchestrator-events.ts";
-import {
-  type ActiveRun,
-  choosePersistedSessionId,
-  type PendingQuestion,
-} from "./orchestrator-helpers.ts";
-import { buildReplyMessageMetadata, buildStartSessionRequest } from "./orchestrator-metadata.ts";
+} from "./orchestrator-stream.ts";
 import type { RuntimeRegistry } from "./registries.ts";
+
+const MAX_MENTION_CHAIN_DEPTH = 5;
 
 export interface TurnRunnerDeps {
   engine: PluginEngine;
@@ -30,7 +34,13 @@ export interface TurnRunnerDeps {
   attachmentStorage?: AttachmentStorageService;
   pendingQuestions: Map<string, PendingQuestion>;
   isDbClosed: () => boolean;
+  isShuttingDown: () => boolean;
   onSteerReady?: (key: string, runId: string) => void;
+  onDispatchMention?: (
+    reply: Message,
+    member: ResolvedConversationMember,
+    replyMetadata: Record<string, unknown>,
+  ) => void;
 }
 
 export type TerminalEmitter = (
@@ -44,6 +54,9 @@ export interface TurnExecutionOptions {
   permissionMode?: string;
   onCompleted?: () => void | Promise<void>;
   team?: TeamMetadata;
+  isTeam?: boolean;
+  isCommand?: boolean;
+  isRetry?: boolean;
   resolveCompletionTeam?: (body: string) => TeamMetadata | undefined;
   freshContext?: boolean;
   replyMetadata?: Record<string, unknown>;
@@ -65,6 +78,8 @@ export async function executeSessionAttempt(params: {
   onCompleted?: () => void | Promise<void>;
   systemPrompt: string;
   runTeam?: TeamMetadata;
+  isTeam?: boolean;
+  isCommand?: boolean;
   resolveCompletionTeam?: (body: string) => TeamMetadata | undefined;
   replyMetadata?: Record<string, unknown>;
   previousSessionId?: string;
@@ -73,7 +88,16 @@ export async function executeSessionAttempt(params: {
   emitTerminalOnce: TerminalEmitter;
 }): Promise<boolean> {
   const {
-    deps: { engine, chat, attachmentStorage, pendingQuestions, isDbClosed, onSteerReady },
+    deps: {
+      engine,
+      chat,
+      attachmentStorage,
+      pendingQuestions,
+      isDbClosed,
+      isShuttingDown,
+      onSteerReady,
+      onDispatchMention,
+    },
     runtime,
     key,
     message,
@@ -88,6 +112,8 @@ export async function executeSessionAttempt(params: {
     onCompleted,
     systemPrompt,
     runTeam,
+    isTeam,
+    isCommand,
     resolveCompletionTeam,
     replyMetadata,
     previousSessionId,
@@ -243,6 +269,31 @@ export async function executeSessionAttempt(params: {
         });
         if (onCompleted && !isDbClosed()) {
           await Promise.resolve(onCompleted()).catch(() => {});
+        }
+        if (
+          onDispatchMention &&
+          !finalTeam &&
+          !runTeam &&
+          !isTeam &&
+          !resolveCompletionTeam &&
+          !message.metadata?.team &&
+          !isCommand &&
+          !isDbClosed() &&
+          !isShuttingDown() &&
+          !abortController.signal.aborted
+        ) {
+          const rawDepth = reply.metadata?.mentionDepth;
+          const currentDepth =
+            typeof rawDepth === "number" && Number.isFinite(rawDepth) ? rawDepth : 0;
+          if (currentDepth < MAX_MENTION_CHAIN_DEPTH) {
+            const members = chat
+              .resolveConversationMembers(message.conversationType, message.conversationId)
+              .filter((m) => isAgentEnabled(m.agent) && m.agent.id !== agent.id);
+            const mentioned = selectMentionedMembers(members, reply.body);
+            for (const targetMember of mentioned) {
+              onDispatchMention(reply, targetMember, { mentionDepth: currentDepth + 1 });
+            }
+          }
         }
       } else if (ev.type === "canceled") {
         await emitTerminalOnce("run.canceled");

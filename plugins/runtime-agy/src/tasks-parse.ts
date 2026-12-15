@@ -15,7 +15,12 @@ export interface AgyTranscriptStep {
   type?: string;
   status?: string;
   created_at?: string;
+  model?: string;
+  input_tokens?: number;
+  cache_read_tokens?: number;
+  output_tokens?: number;
   content?: string;
+  thinking?: string;
   tool_calls?: AgyTranscriptToolCall[];
 }
 

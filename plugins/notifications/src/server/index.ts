@@ -106,6 +106,7 @@ export function createNotificationsPlugin(options: NotificationsPluginOptions = 
 
       const store = new NotificationsStore(sql, providerMap);
       store.recoverInterruptedDeliveries(now());
+      store.pruneRetention(now());
 
       const dispatcher = new NotificationsDispatcher({
         chat,

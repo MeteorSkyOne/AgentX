@@ -1,12 +1,13 @@
 import { createHash, randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { extname, resolve } from "node:path";
-import type {
-  AgentPlan,
-  RuntimeAttachment,
-  RuntimeInput,
-  RuntimeInputRequest,
-  StartSessionRequest,
+import {
+  type AgentPlan,
+  type RuntimeAttachment,
+  type RuntimeInput,
+  type RuntimeInputRequest,
+  renderRuntimePromptWithAttachments,
+  type StartSessionRequest,
 } from "@agentx/plugin-sdk";
 import {
   arrVal,
@@ -37,6 +38,7 @@ export interface PiRuntimeOptions {
   noSkills?: boolean;
   noMcp?: boolean;
   offline?: boolean;
+  subagentForeground?: boolean;
 }
 
 export interface PiModeState {
@@ -187,9 +189,11 @@ export function computePiSignature(
 }
 
 export function renderPiPrompt(input: RuntimeInput): string {
-  return input.context
-    ? `${input.context}\n\nCurrent user message:\n${input.prompt}`
-    : input.prompt;
+  if (input.attachments.length > 0 && input.prompt.trim() === "") {
+    return renderRuntimePromptWithAttachments(input);
+  }
+  const nonImage = input.attachments.filter((att) => att.kind !== "image");
+  return renderRuntimePromptWithAttachments({ ...input, attachments: nonImage });
 }
 
 export function parseCompactPrompt(prompt: string): { isCompact: boolean; instructions: string } {

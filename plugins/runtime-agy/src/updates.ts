@@ -388,20 +388,29 @@ export function buildAgyUsage(
   if (rawUsage) {
     const input = numVal(rawUsage, "inputTokens");
     const output = numVal(rawUsage, "outputTokens");
-    const cacheRead = numVal(rawUsage, "cachedReadTokens");
-    const cacheWrite = numVal(rawUsage, "cachedWriteTokens");
+    const cacheRead =
+      numVal(rawUsage, "cachedReadTokens") ?? numVal(rawUsage, "cacheReadInputTokens");
+    const cacheWrite =
+      numVal(rawUsage, "cachedWriteTokens") ?? numVal(rawUsage, "cacheCreationInputTokens");
     const thought = numVal(rawUsage, "thoughtTokens");
     const total = numVal(rawUsage, "totalTokens");
 
     if (input !== undefined) out.inputTokens = input;
     if (output !== undefined) out.outputTokens = output;
-    if (cacheRead !== undefined) out.cachedInputTokens = cacheRead;
+    if (cacheRead !== undefined) {
+      out.cachedInputTokens = cacheRead;
+      out.cacheReadInputTokens = cacheRead;
+    }
+    if (cacheWrite !== undefined) {
+      out.cacheCreationInputTokens = cacheWrite;
+    }
     if (thought !== undefined && thought > 0) out.reasoningOutputTokens = thought;
     if (total !== undefined) {
       out.totalTokens = total;
     } else if (input !== undefined || output !== undefined) {
       out.totalTokens = (input ?? 0) + (output ?? 0) + (cacheRead ?? 0) + (cacheWrite ?? 0);
     }
+    out.raw = rawUsage;
   }
   return out;
 }

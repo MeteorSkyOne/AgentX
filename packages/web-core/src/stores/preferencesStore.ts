@@ -19,6 +19,12 @@ function applyThemePreference(theme: UserPreferences["theme"]): void {
   }
 }
 
+function applyDensityPreference(density: UserPreferences["density"]): void {
+  if (typeof document !== "undefined") {
+    document.documentElement.dataset.density = density;
+  }
+}
+
 export interface PreferencesState {
   preferences: UserPreferences;
   setPreferences(preferences: UserPreferences): void;
@@ -29,8 +35,10 @@ export interface PreferencesState {
 export const usePreferencesStore = create<PreferencesState>((set) => ({
   preferences: { ...DEFAULT_USER_PREFERENCES },
   setPreferences: (preferences) => {
-    applyThemePreference(preferences.theme);
-    set({ preferences: { ...DEFAULT_USER_PREFERENCES, ...preferences } });
+    const merged = { ...DEFAULT_USER_PREFERENCES, ...preferences };
+    applyThemePreference(merged.theme);
+    applyDensityPreference(merged.density);
+    set({ preferences: merged });
   },
   updatePreferences: (patch) =>
     set((state) => {
@@ -38,9 +46,13 @@ export const usePreferencesStore = create<PreferencesState>((set) => ({
       if (patch.theme !== undefined) {
         applyThemePreference(next.theme);
       }
+      if (patch.density !== undefined) {
+        applyDensityPreference(next.density);
+      }
       return { preferences: next };
     }),
   reset: () => {
+    applyDensityPreference(DEFAULT_USER_PREFERENCES.density);
     set({ preferences: { ...DEFAULT_USER_PREFERENCES } });
   },
 }));

@@ -8,14 +8,20 @@ import {
   type ConversationType,
   IdPrefix,
   type Message,
+  type MessageReplyPreview,
   newId,
   type SenderType,
   type SystemPromptMode,
 } from "@agentx/protocol";
-import { and, desc, eq, lt, or, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, isNull, lt, or, sql } from "drizzle-orm";
 import type { KernelDatabase } from "../db/database.ts";
-import { agents, conversationMembers, messages } from "../db/schema.ts";
+import { agents, conversationMembers, messages, users } from "../db/schema.ts";
 import { listAttachmentsByMessageIds } from "./chat-extras.ts";
+
+export function formatAgentOriginalHandle(handle: string, agentId: string): string {
+  const suffix = `__deleted_${agentId}`;
+  return handle.endsWith(suffix) ? handle.slice(0, -suffix.length) : handle;
+}
 
 export function createAgentRecord(
   kdb: KernelDatabase,
@@ -39,35 +45,22 @@ export function createAgentRecord(
   const now = Date.now();
   const id = newId(IdPrefix.agent);
   const handle = input.handle.trim().toLowerCase();
+  if (!/^[a-z0-9][a-z0-9_-]*$/.test(handle)) {
+    throw new Error("Invalid agent handle");
+  }
+  const existing = kdb.db
+    .select({ id: agents.id })
+    .from(agents)
+    .where(and(eq(agents.orgId, input.orgId), eq(agents.handle, handle)))
+    .get();
+  if (existing) {
+    throw new Error(`Invalid handle: agent handle "${handle}" is already in use`);
+  }
   const flags = AgentFlagsSchema.parse(input.flags ?? {});
   const mcpConfig = AgentMcpConfigSchema.parse(input.mcpConfig ?? {});
   const env = input.env ?? {};
 
-  kdb.db
-    .insert(agents)
-    .values({
-      id,
-      orgId: input.orgId,
-      kind: input.kind,
-      name: input.name.trim(),
-      handle,
-      description: input.description ?? "",
-      systemPrompt: input.systemPrompt ?? "",
-      systemPromptMode: input.systemPromptMode ?? "append",
-      model: input.model ?? "",
-      effort: input.effort ?? "",
-      configWorkspaceId: input.configWorkspaceId,
-      defaultWorkspaceId: input.defaultWorkspaceId ?? null,
-      flagsJson: JSON.stringify(flags),
-      envJson: JSON.stringify(env),
-      mcpConfigJson: JSON.stringify(mcpConfig),
-      runtimeConfigJson: "{}",
-      createdAt: now,
-      updatedAt: now,
-    })
-    .run();
-
-  return {
+  const row = {
     id,
     orgId: input.orgId,
     kind: input.kind,
@@ -80,13 +73,16 @@ export function createAgentRecord(
     effort: input.effort ?? "",
     configWorkspaceId: input.configWorkspaceId,
     defaultWorkspaceId: input.defaultWorkspaceId ?? null,
-    flags,
-    env,
-    mcpConfig,
-    runtimeConfig: {},
+    flagsJson: JSON.stringify(flags),
+    envJson: JSON.stringify(env),
+    mcpConfigJson: JSON.stringify(mcpConfig),
+    runtimeConfigJson: "{}",
+    deletedAt: null,
     createdAt: now,
     updatedAt: now,
   };
+  kdb.db.insert(agents).values(row).run();
+  return mapAgentRow(row);
 }
 
 export function mapAgentRow(r: typeof agents.$inferSelect): Agent {
@@ -164,6 +160,7 @@ export function listDirectConversationMembers(
       and(
         eq(conversationMembers.conversationType, conversationType),
         eq(conversationMembers.conversationId, conversationId),
+        isNull(agents.deletedAt),
       ),
     )
     .all()
@@ -220,7 +217,7 @@ export function createMessageRecord(
     })
     .run();
 
-  return {
+  const created: Message = {
     id,
     orgId: input.orgId,
     conversationType: input.conversationType,
@@ -236,6 +233,7 @@ export function createMessageRecord(
     createdAt: now,
     updatedAt: now,
   };
+  return input.replyToId ? (attachReplyPreviews(kdb, [created])[0] ?? created) : created;
 }
 
 export interface ListMessagesOptions {
@@ -297,14 +295,18 @@ export function listMessageRecords(
   const msgIds = rows.map((r) => r.id);
   const attByMessage = listAttachmentsByMessageIds(kdb, msgIds);
 
-  return rows.map((r) => mapMessageRow(r, attByMessage.get(r.id) ?? []));
+  return attachReplyPreviews(
+    kdb,
+    rows.map((r) => mapMessageRow(r, attByMessage.get(r.id) ?? [])),
+  );
 }
 
 export function getMessageRecord(kdb: KernelDatabase, id: string): Message | null {
   const row = kdb.db.select().from(messages).where(eq(messages.id, id)).get();
   if (!row) return null;
   const msgAtts = listAttachmentsByMessageIds(kdb, [id]).get(id) ?? [];
-  return mapMessageRow(row, msgAtts);
+  const msg = mapMessageRow(row, msgAtts);
+  return msg.replyToId ? (attachReplyPreviews(kdb, [msg])[0] ?? msg) : msg;
 }
 
 export function updateMessageRecord(
@@ -325,7 +327,7 @@ export function updateMessageRecord(
     .run();
 
   const msgAtts = listAttachmentsByMessageIds(kdb, [id]).get(id) ?? [];
-  return mapMessageRow(
+  const msg = mapMessageRow(
     {
       ...existing,
       body: nextBody,
@@ -334,6 +336,70 @@ export function updateMessageRecord(
     },
     msgAtts,
   );
+  return msg.replyToId ? (attachReplyPreviews(kdb, [msg])[0] ?? msg) : msg;
+}
+
+function attachReplyPreviews(kdb: KernelDatabase, items: Message[]): Message[] {
+  const replyIds = Array.from(
+    new Set(items.map((m) => m.replyToId?.trim()).filter((id): id is string => Boolean(id))),
+  );
+  if (replyIds.length === 0) return items;
+
+  const refRows = kdb.db.select().from(messages).where(inArray(messages.id, replyIds)).all();
+  const refById = new Map(refRows.map((r) => [r.id, r]));
+  const userIds = Array.from(
+    new Set(refRows.filter((r) => r.senderType === "user").map((r) => r.senderId)),
+  );
+  const agentIds = Array.from(
+    new Set(refRows.filter((r) => r.senderType === "agent").map((r) => r.senderId)),
+  );
+
+  const userNames = new Map(
+    userIds.length > 0
+      ? kdb.db
+          .select({ id: users.id, displayName: users.displayName, username: users.username })
+          .from(users)
+          .where(inArray(users.id, userIds))
+          .all()
+          .map((u) => [u.id, u.displayName || u.username] as const)
+      : [],
+  );
+  const agentNames = new Map(
+    agentIds.length > 0
+      ? kdb.db
+          .select({ id: agents.id, name: agents.name })
+          .from(agents)
+          .where(inArray(agents.id, agentIds))
+          .all()
+          .map((a) => [a.id, a.name] as const)
+      : [],
+  );
+
+  return items.map((m) => {
+    const rid = m.replyToId?.trim();
+    if (!rid) return m;
+    const ref = refById.get(rid);
+    const sameConv =
+      ref &&
+      ref.orgId === m.orgId &&
+      ref.conversationType === m.conversationType &&
+      ref.conversationId === m.conversationId;
+    const replyTo: MessageReplyPreview = sameConv
+      ? {
+          id: ref.id,
+          senderType: ref.senderType as SenderType,
+          senderId: ref.senderId,
+          senderName:
+            ref.senderType === "user"
+              ? (userNames.get(ref.senderId) ?? ref.senderId)
+              : ref.senderType === "agent"
+                ? (agentNames.get(ref.senderId) ?? ref.senderId)
+                : "System",
+          body: ref.body,
+        }
+      : { id: rid, senderType: "system", senderId: "", body: "", deleted: true };
+    return { ...m, replyTo };
+  });
 }
 
 export function mapMessageRow(

@@ -1,7 +1,12 @@
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { extname, join, resolve } from "node:path";
-import type { RuntimeAttachment, RuntimeInput, StartSessionRequest } from "@agentx/plugin-sdk";
+import {
+  type RuntimeAttachment,
+  type RuntimeInput,
+  renderRuntimePromptWithAttachments,
+  type StartSessionRequest,
+} from "@agentx/plugin-sdk";
 import {
   type AgyRecord,
   arrVal,
@@ -20,6 +25,8 @@ export interface AgyRuntimeOptions {
   env?: Record<string, string>;
   appDataDir?: string;
   brainPollIntervalMs?: number;
+  backgroundTurnClaimTimeoutMs?: number;
+  backgroundTurnIdleTimeoutMs?: number;
   idleTimeoutMs?: number;
   interruptTimeoutMs?: number;
   startupTimeoutMs?: number;
@@ -219,9 +226,7 @@ const MIME_BY_EXT: Record<string, string> = {
 };
 
 export function buildAgyPromptBlocks(input: RuntimeInput): AgyRecord[] {
-  const rendered = input.context
-    ? `${input.context}\n\nCurrent user message:\n${input.prompt}`
-    : input.prompt;
+  const rendered = renderRuntimePromptWithAttachments(input);
   const text = rendered.trim() ? rendered : "Please continue.";
   const blocks: AgyRecord[] = [{ type: "text", text }];
 

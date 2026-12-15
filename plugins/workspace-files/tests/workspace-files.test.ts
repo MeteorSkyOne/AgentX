@@ -28,7 +28,7 @@ import type {
   WorkspaceSearchResponse,
   WorkspaceTreeResponse,
 } from "../src/schema.ts";
-import { workspaceFilesPlugin } from "../src/server/index.ts";
+import { createWorkspaceFilesPlugin } from "../src/server/index.ts";
 
 function gitExec(cwd: string, args: string[]): void {
   const res = Bun.spawnSync(["git", ...args], {
@@ -189,7 +189,7 @@ describe("@agentx/plugin-workspace-files (North Star #1 TDD)", () => {
     const host = createTestHost();
     host.engine.provideHostService("auth", authSvc);
     host.engine.provideHostService("chat", chatSvc);
-    host.engine.register(workspaceFilesPlugin);
+    host.register(createWorkspaceFilesPlugin({ preferRipgrep: false }));
 
     // Mount dispatcher with simple header-based user auth middleware
     const app = new Hono();
@@ -786,7 +786,7 @@ describe("@agentx/plugin-workspace-files (North Star #1 TDD)", () => {
     const host = createTestHost();
     host.engine.provideHostService("auth", authSvc);
     host.engine.provideHostService("chat", chatSvc);
-    host.engine.register(workspaceFilesPlugin);
+    host.register(createWorkspaceFilesPlugin({ preferRipgrep: false }));
 
     const app = new Hono();
     app.route(
@@ -993,6 +993,87 @@ describe("@agentx/plugin-workspace-files (North Star #1 TDD)", () => {
       expect(searchRes.status).toBe(503);
     } finally {
       await host.engine.shutdownAll().catch(() => {});
+      rmSync(base, { recursive: true, force: true });
+    }
+  });
+
+  test("D-39 regressions: prefers rg (respecting .gitignore and aborting cleanly on stop) and falls back to walker when rg is unavailable", async () => {
+    const base = mkdtempSync(join(tmpdir(), "agentx-wsfiles-d39-"));
+    const wsDir = join(base, "ws");
+    mkdirSync(join(wsDir, "src"), { recursive: true });
+    gitExec(wsDir, ["init", "-b", "main"]);
+    writeFileSync(join(wsDir, ".gitignore"), "ignored.log\ndist/\n");
+    writeFileSync(join(wsDir, "ignored.log"), "RG_MARKER_IGNORED\n");
+    mkdirSync(join(wsDir, "dist"), { recursive: true });
+    writeFileSync(join(wsDir, "dist", "bundle.js"), "RG_MARKER_DIST\n");
+    writeFileSync(join(wsDir, "src", "main.ts"), "export const x = 'RG_MARKER_FOUND';\n");
+
+    const { searchWorkspace } = await import("../src/server/search.ts");
+    const { chmodSync } = await import("node:fs");
+
+    try {
+      // 1. rg respects .gitignore by default
+      const rgContent = await searchWorkspace(wsDir, "ws_d39", {
+        query: "RG_MARKER",
+        mode: "content",
+        includeHidden: false,
+        caseSensitive: true,
+        regex: false,
+        limit: 50,
+      });
+      expect(rgContent.results.map((r) => r.path)).toEqual(["src/main.ts"]);
+
+      const rgFiles = await searchWorkspace(wsDir, "ws_d39", {
+        query: "RG_MARKER",
+        mode: "files",
+        includeHidden: false,
+        caseSensitive: true,
+        regex: false,
+        limit: 50,
+      });
+      expect(rgFiles.results).toEqual([]);
+
+      // 2. Fallback to walker when rg is unavailable (rgPath: null)
+      const fallbackRes = await searchWorkspace(wsDir, "ws_d39", {
+        query: "RG_MARKER_FOUND",
+        mode: "content",
+        includeHidden: false,
+        caseSensitive: true,
+        regex: false,
+        limit: 50,
+        rgPath: null,
+      });
+      expect(fallbackRes.results.map((r) => r.path)).toEqual(["src/main.ts"]);
+
+      // 3. Slow rg child process aborts cleanly on AbortSignal
+      const slowRg = join(base, "slow-rg.sh");
+      writeFileSync(slowRg, "#!/bin/sh\nsleep 5\n");
+      chmodSync(slowRg, 0o755);
+      const ac = new AbortController();
+      setTimeout(() => ac.abort(), 30);
+      const t0 = Date.now();
+      let caught: unknown;
+      try {
+        await searchWorkspace(
+          wsDir,
+          "ws_d39",
+          {
+            query: "RG_MARKER",
+            mode: "content",
+            includeHidden: false,
+            caseSensitive: true,
+            regex: false,
+            limit: 50,
+            rgPath: slowRg,
+          },
+          ac.signal,
+        );
+      } catch (err) {
+        caught = err;
+      }
+      expect(Date.now() - t0).toBeLessThan(500);
+      expect((caught as { status?: number })?.status).toBe(503);
+    } finally {
       rmSync(base, { recursive: true, force: true });
     }
   });

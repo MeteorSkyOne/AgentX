@@ -1,6 +1,10 @@
 import type { Database, SQLQueryBindings } from "bun:sqlite";
 import { types } from "node:util";
-import { assertSafeQuerySql, validatePluginMigrationSql } from "./plugin-db-validator.ts";
+import {
+  assertSafeQuerySql,
+  stripSqlCommentsAndStrings,
+  validatePluginMigrationSql,
+} from "./plugin-db-validator.ts";
 
 export { validatePluginMigrationSql } from "./plugin-db-validator.ts";
 
@@ -30,6 +34,7 @@ export interface PluginSqlHandle {
   readonly pluginId: string;
   readonly tablePrefix: string;
   readonly isClosed: boolean;
+  readonly isReadonly?: boolean;
   migrate(migrations: readonly PluginSqlMigration[]): void;
   run(
     sql: string,
@@ -42,10 +47,16 @@ export interface PluginSqlHandle {
 
 export interface PluginDatabaseContract {
   readonly isClosed: boolean;
+  readonly isReadonly?: boolean;
   forPlugin(pluginId: string, options?: { tablePrefix?: string }): PluginSqlHandle;
 }
 
+export interface SqlitePluginDatabaseOptions {
+  readonly?: boolean;
+}
+
 const VALID_PREFIX_RE = /^p_[a-z][a-z0-9_]*_$/;
+const READONLY_QUERY_RE = /^(?:SELECT|WITH|EXPLAIN|VALUES)\b/i;
 
 export const PLUGIN_MIGRATIONS_DDL = `
 CREATE TABLE IF NOT EXISTS plugin_migrations (
@@ -85,17 +96,25 @@ function isThenable(value: unknown): value is PromiseLike<unknown> {
 
 export class SqlitePluginDatabase implements PluginDatabaseContract {
   private readonly sqlite: Database;
+  private readonly readonlyMode: boolean;
   private closed = false;
   private savepointSeq = 0;
   private savepointDepth = 0;
 
-  constructor(sqlite: Database) {
+  constructor(sqlite: Database, options: SqlitePluginDatabaseOptions = {}) {
     this.sqlite = sqlite;
-    this.sqlite.exec(PLUGIN_MIGRATIONS_DDL);
+    this.readonlyMode = Boolean(options.readonly);
+    if (!this.readonlyMode) {
+      this.sqlite.exec(PLUGIN_MIGRATIONS_DDL);
+    }
   }
 
   get isClosed(): boolean {
     return this.closed;
+  }
+
+  get isReadonly(): boolean {
+    return this.readonlyMode;
   }
 
   markClosed(): void {
@@ -105,6 +124,24 @@ export class SqlitePluginDatabase implements PluginDatabaseContract {
   private assertOpen(): void {
     if (this.closed) {
       throw new Error("Plugin database is closed: host shutdown has completed");
+    }
+  }
+
+  private assertWritable(operation: string): void {
+    if (this.readonlyMode) {
+      throw new Error(`Plugin database is read-only: ${operation} is not allowed in readonly mode`);
+    }
+  }
+
+  private assertReadQuery(sql: string, operation: string): void {
+    assertSafeQuerySql(sql);
+    if (this.readonlyMode) {
+      const stripped = stripSqlCommentsAndStrings(sql).trim();
+      if (!READONLY_QUERY_RE.test(stripped)) {
+        throw new Error(
+          `Plugin database is read-only: ${operation} only allows read queries in readonly mode`,
+        );
+      }
     }
   }
 
@@ -148,18 +185,19 @@ export class SqlitePluginDatabase implements PluginDatabaseContract {
       },
       run: (sql, ...params) => {
         assertTxActive();
+        this.assertWritable("run()");
         assertSafeQuerySql(sql);
         return this.sqlite.query(sql).run(...params);
       },
       get: <R = Record<string, unknown>>(sql: string, ...params: PluginSqlParam[]) => {
         assertTxActive();
-        assertSafeQuerySql(sql);
+        this.assertReadQuery(sql, "get()");
         const row = this.sqlite.query(sql).get(...params);
         return (row ?? null) as R | null;
       },
       all: <R = Record<string, unknown>>(sql: string, ...params: PluginSqlParam[]) => {
         assertTxActive();
-        assertSafeQuerySql(sql);
+        this.assertReadQuery(sql, "all()");
         return this.sqlite.query(sql).all(...params) as R[];
       },
       transaction: <R>(nestedFn: (nestedTx: PluginSqlTxHandle) => SyncTransactionResult<R>) => {
@@ -209,7 +247,55 @@ export class SqlitePluginDatabase implements PluginDatabaseContract {
     }
   }
 
+  private verifyNamespaceReadonly(pluginId: string, tablePrefix: string): void {
+    const hasNamespaceTable = Boolean(
+      this.sqlite
+        .query<{ name: string }, []>(
+          "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'plugin_sql_namespaces'",
+        )
+        .get(),
+    );
+    if (!hasNamespaceTable) {
+      return;
+    }
+
+    const byPlugin = this.sqlite
+      .query<{ table_prefix: string }, [string]>(
+        "SELECT table_prefix FROM plugin_sql_namespaces WHERE plugin_id = ?",
+      )
+      .get(pluginId);
+    if (byPlugin && byPlugin.table_prefix !== tablePrefix) {
+      throw new Error(
+        `Plugin "${pluginId}" is already bound to SQL table prefix "${byPlugin.table_prefix}" and cannot rebind to "${tablePrefix}"`,
+      );
+    }
+
+    const conflict = this.sqlite
+      .query<{ plugin_id: string; table_prefix: string }, [string, string, string]>(
+        `SELECT plugin_id, table_prefix
+         FROM plugin_sql_namespaces
+         WHERE plugin_id != ?
+           AND (instr(table_prefix, ?) = 1 OR instr(?, table_prefix) = 1)
+         LIMIT 1`,
+      )
+      .get(pluginId, tablePrefix, tablePrefix);
+    if (conflict) {
+      if (conflict.table_prefix === tablePrefix) {
+        throw new Error(
+          `SQL table prefix "${tablePrefix}" is already owned by plugin "${conflict.plugin_id}" and cannot be claimed by "${pluginId}"`,
+        );
+      }
+      throw new Error(
+        `SQL table prefix "${tablePrefix}" for plugin "${pluginId}" overlaps with prefix "${conflict.table_prefix}" owned by plugin "${conflict.plugin_id}"`,
+      );
+    }
+  }
+
   private claimOrVerifyNamespace(pluginId: string, tablePrefix: string): void {
+    if (this.readonlyMode) {
+      this.verifyNamespaceReadonly(pluginId, tablePrefix);
+      return;
+    }
     this.runInSavepoint(pluginId, tablePrefix, () => {
       const byPlugin = this.sqlite
         .query<{ table_prefix: string }, [string]>(
@@ -275,8 +361,12 @@ export class SqlitePluginDatabase implements PluginDatabaseContract {
       get isClosed() {
         return db.isClosed;
       },
+      get isReadonly() {
+        return db.isReadonly;
+      },
       migrate(migrations: readonly PluginSqlMigration[]): void {
         db.assertOperational();
+        db.assertWritable("migrate()");
         const seen = new Set<number>();
         for (const m of migrations) {
           if (!Number.isInteger(m.version) || m.version <= 0) {
@@ -314,18 +404,19 @@ export class SqlitePluginDatabase implements PluginDatabaseContract {
       },
       run(sql: string, ...params: PluginSqlParam[]) {
         db.assertOperational();
+        db.assertWritable("run()");
         assertSafeQuerySql(sql);
         return db.sqlite.query(sql).run(...params);
       },
       get<T = Record<string, unknown>>(sql: string, ...params: PluginSqlParam[]): T | null {
         db.assertOperational();
-        assertSafeQuerySql(sql);
+        db.assertReadQuery(sql, "get()");
         const row = db.sqlite.query(sql).get(...params);
         return (row ?? null) as T | null;
       },
       all<T = Record<string, unknown>>(sql: string, ...params: PluginSqlParam[]): T[] {
         db.assertOperational();
-        assertSafeQuerySql(sql);
+        db.assertReadQuery(sql, "all()");
         return db.sqlite.query(sql).all(...params) as T[];
       },
       transaction<T>(fn: (tx: PluginSqlTxHandle) => SyncTransactionResult<T>): T {

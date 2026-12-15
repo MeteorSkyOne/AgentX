@@ -1,7 +1,9 @@
 import type { Agent, Workspace } from "@agentx/protocol";
-import { Bot, Hash, Key, Plus, Save, Settings, Trash2 } from "lucide-react";
+import { Bot, FolderOpen, Hash, Key, Plus, Save, Settings, Trash2 } from "lucide-react";
 import { useState } from "react";
+import { useAuthStore } from "../../stores/authStore.ts";
 import { useNavStore } from "../../stores/navStore.ts";
+import { useSlotStore } from "../../stores/slotStore.ts";
 import { Badge } from "../../ui/badge.tsx";
 import { Button } from "../../ui/button.tsx";
 import { cn } from "../../ui/cn.ts";
@@ -14,7 +16,7 @@ import { AgentChannelsTab } from "./AgentChannelsTab.tsx";
 import { AgentEnvEditor } from "./AgentEnvEditor.tsx";
 import { AgentPromptSection } from "./AgentPromptSection.tsx";
 import { AgentProviderLimitsView } from "./AgentProviderLimits.tsx";
-import { agentKindBadgeTone, agentKindLabel } from "./agentUtils.ts";
+import { agentKindBadgeTone, agentKindLabel, defaultAgentInstructionPath } from "./agentUtils.ts";
 import { useAgentDetails } from "./useAgentDetails.ts";
 
 export interface AgentDetailsPanelProps {
@@ -36,8 +38,10 @@ export function AgentDetailsPanel({
   onOpenCreateAgent,
   onClose,
 }: AgentDetailsPanelProps) {
+  const token = useAuthStore((s) => s.token);
   const channelId = useNavStore((s) => s.channelId);
   const selectChannel = useNavStore((s) => s.selectChannel);
+  const WorkspaceBrowser = useSlotStore((s) => s.workspaceBrowser);
   const [activeTab, setActiveTab] = useState("settings");
   const {
     selected,
@@ -51,6 +55,7 @@ export function AgentDetailsPanel({
     setActiveAgentId,
     supportsLimits,
     limitsQuery,
+    refreshLimits,
     channelsQuery,
     saveBasicSettings,
     saveEnvPatch,
@@ -99,7 +104,7 @@ export function AgentDetailsPanel({
       </div>
 
       <Tabs value={activeTab} onValueChange={setActiveTab} className="flex min-h-0 flex-1 flex-col">
-        <TabsList className="mx-3 mt-3 grid w-auto grid-cols-3">
+        <TabsList className="mx-3 mt-3 grid w-auto grid-cols-4">
           <TabsTrigger value="settings" className="gap-1 text-xs">
             <Settings className="h-3.5 w-3.5" />
             Settings
@@ -107,6 +112,10 @@ export function AgentDetailsPanel({
           <TabsTrigger value="channels" className="gap-1 text-xs">
             <Hash className="h-3.5 w-3.5" />
             Channels
+          </TabsTrigger>
+          <TabsTrigger value="files" className="gap-1 text-xs">
+            <FolderOpen className="h-3.5 w-3.5" />
+            Files
           </TabsTrigger>
           <TabsTrigger value="env" className="gap-1 text-xs">
             <Key className="h-3.5 w-3.5" />
@@ -143,7 +152,7 @@ export function AgentDetailsPanel({
                 error={limitsQuery.error}
                 isLoading={limitsQuery.isLoading}
                 isFetching={limitsQuery.isFetching}
-                onRefresh={() => limitsQuery.refetch()}
+                onRefresh={refreshLimits}
               />
             ) : null}
 
@@ -151,8 +160,11 @@ export function AgentDetailsPanel({
               agentId={selected.id}
               workspaces={workspaces}
               runtimes={runtimes}
+              showHandle
+              handleEditable
               {...draft}
               onNameChange={(v) => patchDraft("name", v)}
+              onHandleChange={(v) => patchDraft("handle", v)}
               onDescriptionChange={(v) => patchDraft("description", v)}
               onKindChange={(v) => patchDraft("kind", v)}
               onModelChange={(v) => patchDraft("model", v)}
@@ -251,6 +263,43 @@ export function AgentDetailsPanel({
               onClose?.();
             }}
           />
+        </TabsContent>
+
+        <TabsContent value="files" className="flex min-h-0 flex-1 flex-col overflow-hidden p-3">
+          {(() => {
+            const configWs = workspaces.find((w) => w.id === selected.configWorkspaceId);
+            if (WorkspaceBrowser) {
+              return (
+                <div
+                  data-testid="agent-config-files-browser"
+                  className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-lg border border-border"
+                >
+                  <WorkspaceBrowser
+                    key={`${selected.id}:${selected.configWorkspaceId}`}
+                    token={token}
+                    workspaceId={selected.configWorkspaceId}
+                    workspacePath={configWs?.path}
+                    initialPath={defaultAgentInstructionPath(selected.kind)}
+                    compact
+                  />
+                </div>
+              );
+            }
+            return (
+              <div
+                data-testid="agent-config-files-fallback"
+                className="rounded-lg border border-border bg-muted/30 p-3 text-xs text-muted-foreground"
+              >
+                <p className="font-semibold text-foreground">Agent config workspace</p>
+                <p className="mt-1 font-mono break-all">
+                  {configWs?.path ?? selected.configWorkspaceId}
+                </p>
+                <p className="mt-2">
+                  Enable the Workspace Files plugin to browse and edit agent config files.
+                </p>
+              </div>
+            );
+          })()}
         </TabsContent>
 
         <TabsContent value="env" className="min-h-0 flex-1 overflow-y-auto p-3">

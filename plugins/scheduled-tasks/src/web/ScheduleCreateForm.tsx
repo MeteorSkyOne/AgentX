@@ -10,7 +10,12 @@ import {
   Switch,
 } from "@agentx/web-core/ui";
 import { Clock, Plus } from "lucide-react";
-import type { ProjectScheduleTargets, ScheduledTaskKind } from "../schema.ts";
+import type {
+  ProjectScheduleTargets,
+  ScheduledTaskConversationType,
+  ScheduledTaskKind,
+} from "../schema.ts";
+import type { ScheduleThreadOption } from "./useScheduledTasksController.ts";
 
 export const CRON_PRESETS = [
   { label: "Every 15m", expr: "*/15 * * * *" },
@@ -32,9 +37,12 @@ export const COMMON_TIMEZONES = [
 export interface ScheduleCreateFormProps {
   name: string;
   kind: ScheduledTaskKind;
+  enabled: boolean;
   schedule: string;
   timezone: string;
+  conversationType: ScheduledTaskConversationType;
   channelId: string;
+  threadId: string;
   agentId: string;
   workspaceId: string;
   prompt: string;
@@ -42,13 +50,18 @@ export interface ScheduleCreateFormProps {
   postTitle: string;
   freshContext: boolean;
   notify: boolean;
+  timeoutSeconds: string;
   targets: ProjectScheduleTargets | null;
   availableChannels: Array<{ id: string; name: string; type: "text" | "forum" }>;
+  availableThreads: ScheduleThreadOption[];
   onNameChange: (val: string) => void;
   onKindChange: (val: ScheduledTaskKind) => void;
+  onEnabledChange: (val: boolean) => void;
   onScheduleChange: (val: string) => void;
   onTimezoneChange: (val: string) => void;
+  onConversationTypeChange: (val: ScheduledTaskConversationType) => void;
   onChannelIdChange: (val: string) => void;
+  onThreadIdChange: (val: string) => void;
   onAgentIdChange: (val: string) => void;
   onWorkspaceIdChange: (val: string) => void;
   onPromptChange: (val: string) => void;
@@ -56,15 +69,19 @@ export interface ScheduleCreateFormProps {
   onPostTitleChange: (val: string) => void;
   onFreshContextChange: (val: boolean) => void;
   onNotifyChange: (val: boolean) => void;
+  onTimeoutSecondsChange: (val: string) => void;
   onSubmit: () => void;
 }
 
 export function ScheduleCreateForm({
   name,
   kind,
+  enabled,
   schedule,
   timezone,
+  conversationType,
   channelId,
+  threadId,
   agentId,
   workspaceId,
   prompt,
@@ -72,13 +89,18 @@ export function ScheduleCreateForm({
   postTitle,
   freshContext,
   notify,
+  timeoutSeconds,
   targets,
   availableChannels,
+  availableThreads,
   onNameChange,
   onKindChange,
+  onEnabledChange,
   onScheduleChange,
   onTimezoneChange,
+  onConversationTypeChange,
   onChannelIdChange,
+  onThreadIdChange,
   onAgentIdChange,
   onWorkspaceIdChange,
   onPromptChange,
@@ -86,6 +108,7 @@ export function ScheduleCreateForm({
   onPostTitleChange,
   onFreshContextChange,
   onNotifyChange,
+  onTimeoutSecondsChange,
   onSubmit,
 }: ScheduleCreateFormProps) {
   return (
@@ -160,8 +183,21 @@ export function ScheduleCreateForm({
             ))}
           </div>
 
-          <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
-            {kind !== "shell_command" ? (
+          <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-4">
+            {kind === "agent_prompt" ? (
+              <Select
+                aria-label="Target type"
+                value={conversationType}
+                onChange={(e) =>
+                  onConversationTypeChange(e.target.value as ScheduledTaskConversationType)
+                }
+              >
+                <option value="channel">Channel</option>
+                <option value="thread">Forum post</option>
+              </Select>
+            ) : null}
+            {kind === "forum_post" ||
+            (kind === "agent_prompt" && conversationType === "channel") ? (
               <Select
                 aria-label="Target channel"
                 value={channelId}
@@ -173,6 +209,28 @@ export function ScheduleCreateForm({
                   </option>
                 ))}
               </Select>
+            ) : null}
+            {kind === "agent_prompt" && conversationType === "thread" ? (
+              availableThreads.length > 0 ? (
+                <Select
+                  aria-label="Target post"
+                  value={threadId}
+                  onChange={(e) => onThreadIdChange(e.target.value)}
+                >
+                  {availableThreads.map((thr) => (
+                    <option key={thr.id} value={thr.id}>
+                      #{thr.channelName} / {thr.title}
+                    </option>
+                  ))}
+                </Select>
+              ) : (
+                <Input
+                  aria-label="Target post"
+                  placeholder="Thread ID…"
+                  value={threadId}
+                  onChange={(e) => onThreadIdChange(e.target.value)}
+                />
+              )
             ) : null}
             {kind !== "shell_command" && (targets?.agents.length ?? 0) > 0 ? (
               <Select
@@ -234,6 +292,17 @@ export function ScheduleCreateForm({
             <div className="flex flex-wrap items-center gap-4">
               <div className="flex items-center gap-2">
                 <Switch
+                  id="sched-create-enabled"
+                  aria-label="Enabled"
+                  checked={enabled}
+                  onCheckedChange={onEnabledChange}
+                />
+                <Label htmlFor="sched-create-enabled" className="text-xs">
+                  Enabled
+                </Label>
+              </div>
+              <div className="flex items-center gap-2">
+                <Switch
                   id="sched-create-fresh"
                   aria-label="Fresh context"
                   checked={freshContext}
@@ -253,6 +322,21 @@ export function ScheduleCreateForm({
                 <Label htmlFor="sched-create-notify" className="text-xs">
                   Notify on completion
                 </Label>
+              </div>
+              <div className="flex items-center gap-2">
+                <Label htmlFor="sched-create-timeout" className="text-xs">
+                  Timeout (s)
+                </Label>
+                <Input
+                  id="sched-create-timeout"
+                  aria-label="Timeout seconds"
+                  type="number"
+                  min={1}
+                  max={86400}
+                  value={timeoutSeconds}
+                  onChange={(e) => onTimeoutSecondsChange(e.target.value)}
+                  className="h-8 w-24 font-mono text-xs"
+                />
               </div>
             </div>
 

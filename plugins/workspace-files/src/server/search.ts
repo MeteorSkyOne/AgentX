@@ -3,6 +3,7 @@ import { join } from "node:path";
 import type { WorkspaceSearchResponse, WorkspaceSearchResult } from "../schema.ts";
 import { WorkspaceFilesError } from "./fs-guard.ts";
 import { readRegularFileSafely } from "./fs-io.ts";
+import { runRipgrepSearch } from "./search-rg.ts";
 
 const MAX_SEARCH_LIMIT = 200;
 const DEFAULT_SEARCH_LIMIT = 100;
@@ -24,6 +25,8 @@ export interface SearchWorkspaceOptions {
   wholeWord?: boolean;
   regex: boolean;
   limit: number;
+  preferRipgrep?: boolean;
+  rgPath?: string | null;
 }
 
 function escapeRegExp(str: string): string {
@@ -79,6 +82,38 @@ export async function searchWorkspace(
   }
   const limit = Math.min(Math.max(1, options.limit || DEFAULT_SEARCH_LIMIT), MAX_SEARCH_LIMIT);
   const matcher = buildLineMatcher({ ...options, query });
+
+  const preferRg = options.preferRipgrep !== false;
+  const rgPath = preferRg
+    ? options.rgPath !== undefined
+      ? options.rgPath
+      : Bun.which("rg")
+    : null;
+  if (rgPath) {
+    const rgRes = await runRipgrepSearch({
+      rgPath,
+      rootReal,
+      query,
+      mode: options.mode,
+      includeHidden: options.includeHidden,
+      caseSensitive: options.caseSensitive,
+      wholeWord: options.wholeWord,
+      regex: options.regex,
+      limit,
+      timeoutMs: SEARCH_TIMEOUT_MS,
+      lineMatcher: matcher,
+      signal,
+    });
+    if (rgRes) {
+      return {
+        workspaceId,
+        query,
+        mode: options.mode,
+        results: rgRes.results,
+        truncated: rgRes.truncated,
+      };
+    }
+  }
 
   const results: WorkspaceSearchResult[] = [];
   let truncated = false;

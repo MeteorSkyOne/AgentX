@@ -31,7 +31,9 @@ export function AgentsSidebar({
     useShallow((s) => {
       const active: Record<string, boolean> = {};
       for (const run of Object.values(s.runs)) {
-        active[run.agentId] = true;
+        if (!run.error) {
+          active[run.agentId] = true;
+        }
       }
       return active;
     }),

@@ -53,6 +53,7 @@ export class ServerSettingsService {
   private readonly pluginId: string;
   private readonly storage: PluginStorageContract;
   private readonly startupSnapshot: StoredServerSettings;
+  private readonly addrOverride: string;
 
   constructor(
     pluginId: string,
@@ -61,9 +62,11 @@ export class ServerSettingsService {
   ) {
     this.pluginId = pluginId;
     this.storage = storage;
+    const bind = systemRuntime.startupBind;
+    this.addrOverride = bind?.addrOverride?.trim() ?? "";
     this.startupSnapshot = {
-      listenIp: "127.0.0.1",
-      listenPort: 3000,
+      listenIp: bind?.listenIp?.trim() || "127.0.0.1",
+      listenPort: typeof bind?.listenPort === "number" ? bind.listenPort : 3000,
       runtimeCommands: {
         claude: systemRuntime.runtimeCommands.claude ?? "claude",
         codex: systemRuntime.runtimeCommands.codex ?? "codex",
@@ -72,8 +75,8 @@ export class ServerSettingsService {
       },
       maxConcurrentRuns: systemRuntime.maxConcurrentRuns,
       tls: {
-        enabled: false,
-        listenPort: 8443,
+        enabled: Boolean(bind?.tlsEnabled),
+        listenPort: typeof bind?.tlsListenPort === "number" ? bind.tlsListenPort : 8443,
         certFile: "",
         keyFile: "",
       },
@@ -137,19 +140,33 @@ export class ServerSettingsService {
       keyConfigured: hasKeyPem || stored.tls.keyFile.length > 0,
     };
 
-    const effectiveHttpAddr = formatHostPort(stored.listenIp, stored.listenPort);
+    const effectiveHttpAddr =
+      this.addrOverride || formatHostPort(stored.listenIp, stored.listenPort);
     const effectiveHttpsAddr = tls.enabled
       ? formatHostPort(stored.listenIp, tls.listenPort)
       : undefined;
+
+    const settingsDifferFromStartup =
+      stored.listenIp !== this.startupSnapshot.listenIp ||
+      stored.listenPort !== this.startupSnapshot.listenPort ||
+      stored.maxConcurrentRuns !== this.startupSnapshot.maxConcurrentRuns ||
+      stored.runtimeCommands.claude !== this.startupSnapshot.runtimeCommands.claude ||
+      stored.runtimeCommands.codex !== this.startupSnapshot.runtimeCommands.codex ||
+      stored.runtimeCommands.pi !== this.startupSnapshot.runtimeCommands.pi ||
+      stored.runtimeCommands.agy !== this.startupSnapshot.runtimeCommands.agy ||
+      stored.tls.enabled !== this.startupSnapshot.tls.enabled ||
+      (stored.tls.enabled && stored.tls.listenPort !== this.startupSnapshot.tls.listenPort);
 
     return {
       organizationId,
       listenIp: stored.listenIp,
       listenPort: stored.listenPort,
+      addrOverrideActive: Boolean(this.addrOverride),
+      ...(this.addrOverride ? { addrOverrideValue: this.addrOverride } : {}),
       effectiveAddr: effectiveHttpAddr,
       effectiveHttpAddr,
       ...(effectiveHttpsAddr ? { effectiveHttpsAddr } : {}),
-      restartRequired: stored.restartRequired,
+      restartRequired: stored.restartRequired || settingsDifferFromStartup,
       runtimeCommands: stored.runtimeCommands,
       maxConcurrentRuns: stored.maxConcurrentRuns,
       tls,
@@ -211,6 +228,9 @@ export class ServerSettingsService {
       agy: input.runtimeCommands?.agy?.trim() || current.runtimeCommands.agy,
     };
 
+    const tlsPemUpdatedWhileActive = Boolean(
+      input.tls.enabled && this.startupSnapshot.tls.enabled && (validCertPem || validKeyPem),
+    );
     const nextStored: StoredServerSettings = {
       listenIp: input.listenIp,
       listenPort: input.listenPort,
@@ -222,7 +242,7 @@ export class ServerSettingsService {
         certFile: nextCertFile,
         keyFile: nextKeyFile,
       },
-      restartRequired: true,
+      restartRequired: tlsPemUpdatedWhileActive,
     };
 
     this.storage.setKv(this.pluginId, SCOPE_INSTANCE, KEY_SERVER_SETTINGS, nextStored);

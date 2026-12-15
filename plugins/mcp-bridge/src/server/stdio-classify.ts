@@ -56,6 +56,20 @@ export function typedRequestKey(id: string | number): string {
   return typeof id === "number" ? `n:${id}` : `s:${id}`;
 }
 
+export function createCancelledReclaimer(
+  thresholdBytes = 2 * 1024 * 1024,
+): (bytes: number) => void {
+  let droppedBytes = 0;
+  return (bytes: number) => {
+    if (bytes <= 0) return;
+    droppedBytes += bytes;
+    if (droppedBytes >= thresholdBytes) {
+      droppedBytes = 0;
+      (globalThis as { Bun?: { gc?: (force?: boolean) => void } }).Bun?.gc?.(false);
+    }
+  };
+}
+
 /**
  * Classifies an incoming NDJSON frame using strict JSON-RPC 2.0 envelope semantics matching
  * `McpProtocolServer.handleRawJson`: distinguishes parse errors (-32700), invalid requests (-32600),

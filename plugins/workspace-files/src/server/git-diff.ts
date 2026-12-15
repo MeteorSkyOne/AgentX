@@ -5,7 +5,13 @@ import {
   WorkspaceFilesError,
 } from "./fs-guard.ts";
 import { readRegularFileSafely } from "./fs-io.ts";
-import { execGit, execGitBytes, resolveGitContext, validateGitRef } from "./git.ts";
+import {
+  execGit,
+  execGitBytes,
+  resolveDefaultBranchTarget,
+  resolveGitContext,
+  validateGitRef,
+} from "./git.ts";
 
 const EMPTY_TREE_SHA = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 
@@ -199,8 +205,15 @@ export async function getWorkspaceGitDiff(
       modifiedObj = await readGitObjectBytes(rootReal, `${commit}:${repoPath}`, signal);
     }
   } else if (scope === "branch") {
-    const tRef = targetRef || "HEAD";
     const cRef = compareRef || "HEAD";
+    const tRef = targetRef || (await resolveDefaultBranchTarget(rootReal, cRef, signal));
+    if (!tRef) {
+      throw new WorkspaceFilesError(
+        400,
+        "git_diff_failed",
+        "branch diff is unavailable because no base branch was found",
+      );
+    }
     diffArgs = ["diff", "--relative", "--no-color", `${tRef}...${cRef}`, "--", relPath || "."];
     const mergeBaseRes = await execGit(rootReal, ["merge-base", tRef, cRef], { signal });
     baseRef =

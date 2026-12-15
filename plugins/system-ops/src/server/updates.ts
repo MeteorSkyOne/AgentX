@@ -1,4 +1,10 @@
-import type { PluginStorageContract, SystemRuntimeServiceContract } from "@agentx/plugin-sdk";
+import type {
+  Disposer,
+  OrchestratorServiceContract,
+  PluginStorageContract,
+  RuntimeRegistryContract,
+  SystemRuntimeServiceContract,
+} from "@agentx/plugin-sdk";
 import {
   type SelfUpdateOverview,
   type SelfUpdateSettings,
@@ -12,9 +18,15 @@ import {
   type ToolUpdatesState,
 } from "../../schema.ts";
 import { combineAbortSignals, defaultExecCommand, type ExecCommandFn } from "./exec.ts";
+import { DailyCronScheduler } from "./schedule.ts";
 import { type FetchImpl, type SelfUpdateInstallerFn, SelfUpdateManager } from "./self-update.ts";
 import { type ServerSettingsService, SystemOpsValidationError } from "./settings.ts";
-import { extractVersion, fetchLatestToolVersion, isNewerVersion } from "./tool-versions.ts";
+import {
+  extractVersion,
+  fetchLatestToolVersionWithFallback,
+  isNewerVersion,
+  performSingleToolUpdate,
+} from "./tool-versions.ts";
 
 export type { FetchImpl, SelfUpdateInstallerFn } from "./self-update.ts";
 
@@ -43,6 +55,8 @@ export interface SystemUpdatesServiceOptions {
   storage: PluginStorageContract;
   systemRuntime: SystemRuntimeServiceContract;
   settingsService: ServerSettingsService;
+  orchestrator?: OrchestratorServiceContract;
+  runtimes?: RuntimeRegistryContract;
   lifecycleSignal: AbortSignal;
   execCommand?: ExecCommandFn;
   fetchImpl?: FetchImpl;
@@ -54,29 +68,77 @@ export class SystemUpdatesService {
   private readonly pluginId: string;
   private readonly storage: PluginStorageContract;
   private readonly settingsService: ServerSettingsService;
+  private readonly orchestrator?: OrchestratorServiceContract;
+  private readonly runtimes?: RuntimeRegistryContract;
   private readonly lifecycleSignal: AbortSignal;
   private readonly execCommand: ExecCommandFn;
   private readonly fetchImpl: FetchImpl;
   private readonly now: () => number;
   private readonly toolStates = new Map<ToolName, Partial<ToolUpdatesState>>();
   private readonly selfUpdates: SelfUpdateManager;
+  private readonly toolCron: DailyCronScheduler;
+  private readonly selfCron: DailyCronScheduler;
   private toolUpdateInFlight: Promise<ToolUpdatesOverview> | null = null;
+  private readonly backgroundTasks = new Set<Promise<unknown>>();
 
   constructor(options: SystemUpdatesServiceOptions) {
     this.pluginId = options.pluginId;
     this.storage = options.storage;
     this.settingsService = options.settingsService;
+    this.orchestrator = options.orchestrator;
+    this.runtimes = options.runtimes;
     this.lifecycleSignal = options.lifecycleSignal;
     this.execCommand = options.execCommand ?? defaultExecCommand;
     this.fetchImpl = options.fetchImpl ?? globalThis.fetch.bind(globalThis);
     this.now = options.now ?? (() => Date.now());
+    this.toolCron = new DailyCronScheduler(this.now);
+    this.selfCron = new DailyCronScheduler(this.now);
     this.selfUpdates = new SelfUpdateManager({
       currentVersion: options.systemRuntime.version,
       lifecycleSignal: options.lifecycleSignal,
-      fetchImpl: this.fetchImpl,
+      fetchImpl: options.fetchImpl,
       installer: options.selfUpdateInstaller,
       now: this.now,
     });
+  }
+
+  armSchedulers(): Disposer {
+    const toolSettings = this.readToolSettings();
+    this.toolCron.configure({
+      enabled: toolSettings.autoEnabled,
+      timeOfDay: toolSettings.timeOfDay,
+      timezone: toolSettings.timezone,
+      onTick: () => this.runToolUpdates({ tool: "all" }),
+    });
+    const selfSettings = this.readSelfSettings();
+    this.selfCron.configure({
+      enabled: selfSettings.autoEnabled,
+      timeOfDay: selfSettings.timeOfDay,
+      timezone: selfSettings.timezone,
+      onTick: () => this.runSelfUpdate(),
+    });
+    return () => {
+      this.toolCron.dispose();
+      this.selfCron.dispose();
+    };
+  }
+
+  async drain(timeoutMs = 2_000): Promise<void> {
+    this.toolCron.dispose();
+    this.selfCron.dispose();
+    if (this.backgroundTasks.size === 0) return;
+    await Promise.race([
+      Promise.allSettled(Array.from(this.backgroundTasks)),
+      Bun.sleep(Math.max(10, timeoutMs)),
+    ]);
+  }
+
+  private trackBackground<T>(promise: Promise<T>): Promise<T> {
+    this.backgroundTasks.add(promise);
+    void promise.finally(() => {
+      this.backgroundTasks.delete(promise);
+    });
+    return promise;
   }
 
   private readToolSettings(): ToolUpdateSettings {
@@ -102,6 +164,7 @@ export class SystemUpdatesService {
   getToolUpdatesOverview(): ToolUpdatesOverview {
     const settings = this.readToolSettings();
     const commands = this.settingsService.getEffectiveRuntimeCommands();
+    const activeCount = this.orchestrator?.getActiveRunCount?.() ?? 0;
     const tools: ToolUpdatesState[] = TOOL_NAMES.map((tool) => {
       const current = this.toolStates.get(tool);
       return {
@@ -116,7 +179,7 @@ export class SystemUpdatesService {
         lastCheckedAt: current?.lastCheckedAt ?? null,
         lastUpdatedAt: current?.lastUpdatedAt ?? null,
         lastError: current?.lastError,
-        activeRunCount: current?.activeRunCount ?? 0,
+        activeRunCount: activeCount,
         runtimeResetPending: current?.runtimeResetPending ?? false,
       };
     });
@@ -131,6 +194,12 @@ export class SystemUpdatesService {
       );
     }
     this.storage.setKv(this.pluginId, SCOPE_INSTANCE, KEY_TOOL_UPDATE_SETTINGS, parsed.data);
+    this.toolCron.configure({
+      enabled: parsed.data.autoEnabled,
+      timeOfDay: parsed.data.timeOfDay,
+      timezone: parsed.data.timezone,
+      onTick: () => this.runToolUpdates({ tool: "all" }),
+    });
     return this.getToolUpdatesOverview();
   }
 
@@ -171,7 +240,12 @@ export class SystemUpdatesService {
       return next;
     }
 
-    const latestRes = await fetchLatestToolVersion(tool, this.fetchImpl, signal);
+    const latestRes = await fetchLatestToolVersionWithFallback(
+      tool,
+      this.fetchImpl,
+      this.execCommand,
+      signal,
+    );
     const effectiveCurrent = currentVersion ?? prev.currentVersion;
     const latestVersion = latestRes.version;
 
@@ -231,7 +305,7 @@ export class SystemUpdatesService {
       );
     }
     if (this.toolUpdateInFlight) {
-      return this.toolUpdateInFlight;
+      return parsed.data.async ? this.getToolUpdatesOverview() : this.toolUpdateInFlight;
     }
 
     const execute = async (): Promise<ToolUpdatesOverview> => {
@@ -240,14 +314,9 @@ export class SystemUpdatesService {
       const targets: readonly ToolName[] =
         target === "all" ? TOOL_NAMES.filter((t) => isToolEnabled(settings, t)) : [target];
       const commands = this.settingsService.getEffectiveRuntimeCommands();
-      const checkSignal = combineAbortSignals(
-        [this.lifecycleSignal, reqSignal],
-        DEFAULT_CHECK_TIMEOUT_MS,
-      );
-      const updateSignal = combineAbortSignals(
-        [this.lifecycleSignal, reqSignal],
-        DEFAULT_UPDATE_TIMEOUT_MS,
-      );
+      // Detach installer check/update from client HTTP abort so mid-update disconnects never corrupt CLIs
+      const checkSignal = combineAbortSignals([this.lifecycleSignal], DEFAULT_CHECK_TIMEOUT_MS);
+      const updateSignal = combineAbortSignals([this.lifecycleSignal], DEFAULT_UPDATE_TIMEOUT_MS);
 
       for (const tool of targets) {
         const cmd = commands[tool];
@@ -276,64 +345,39 @@ export class SystemUpdatesService {
           continue;
         }
 
-        const beforeVer = checked.currentVersion;
-        const latestVer = checked.latestVersion;
         const updatedAt = new Date(this.now()).toISOString();
-        const res = await this.execCommand(cmd, ["update"], {
-          signal: updateSignal,
-          timeoutMs: DEFAULT_UPDATE_TIMEOUT_MS,
+        this.toolStates.set(tool, { ...checked, state: "updating", message: `Updating ${cmd}...` });
+        const nextStatus = await performSingleToolUpdate({
+          tool,
+          cmd,
+          checked,
+          execCommand: this.execCommand,
+          orchestrator: this.orchestrator,
+          runtimes: this.runtimes,
+          checkSignal,
+          updateSignal,
+          updateTimeoutMs: DEFAULT_UPDATE_TIMEOUT_MS,
+          updatedAt,
         });
-        if (res.notFound || res.exitCode !== 0) {
-          this.toolStates.set(tool, {
-            ...checked,
-            state: res.notFound ? "unavailable" : "error",
-            lastError: res.error || res.stderr.trim() || `Update failed (${res.exitCode})`,
-            runtimeResetPending: false,
-          });
-          continue;
-        }
-
-        const verifyRes = await this.execCommand(cmd, ["--version"], {
-          signal: checkSignal,
-          timeoutMs: 10_000,
-        });
-        const verifiedVer =
-          verifyRes.exitCode === 0
-            ? extractVersion(`${verifyRes.stdout}\n${verifyRes.stderr}`)
-            : undefined;
-        const afterVer = verifiedVer ?? extractVersion(`${res.stdout}\n${res.stderr}`) ?? beforeVer;
-        const didUpdate =
-          Boolean(afterVer && beforeVer && isNewerVersion(beforeVer, afterVer)) ||
-          Boolean(afterVer && beforeVer && afterVer !== beforeVer);
-        const stillOutdated = Boolean(afterVer && isNewerVersion(afterVer, latestVer));
-
-        this.toolStates.set(tool, {
-          ...checked,
-          currentVersion: afterVer,
-          latestVersion: latestVer,
-          updateAvailable: stillOutdated,
-          state: didUpdate ? "updated" : stillOutdated ? "update_available" : "up_to_date",
-          message: didUpdate
-            ? `Updated to ${afterVer}`
-            : stillOutdated
-              ? `Update finished but ${cmd} is still ${afterVer} (latest ${latestVer})`
-              : "Already up to date",
-          ...(didUpdate ? { lastUpdatedAt: updatedAt } : {}),
-          lastCheckedAt: updatedAt,
-          lastError: undefined,
-          runtimeResetPending: didUpdate,
-        });
+        this.toolStates.set(tool, nextStatus);
       }
 
       return this.getToolUpdatesOverview();
     };
 
-    const promise = execute().finally(() => {
-      if (this.toolUpdateInFlight === promise) {
-        this.toolUpdateInFlight = null;
-      }
-    });
+    const promise = this.trackBackground(
+      execute().finally(() => {
+        if (this.toolUpdateInFlight === promise) {
+          this.toolUpdateInFlight = null;
+        }
+      }),
+    );
     this.toolUpdateInFlight = promise;
+    if (parsed.data.async) {
+      return this.getToolUpdatesOverview();
+    }
+    // Keep reqSignal unused when detached: caller awaits background completion unless reqSignal aborts early
+    void reqSignal;
     return promise;
   }
 
@@ -349,6 +393,12 @@ export class SystemUpdatesService {
       );
     }
     this.storage.setKv(this.pluginId, SCOPE_INSTANCE, KEY_SELF_UPDATE_SETTINGS, parsed.data);
+    this.selfCron.configure({
+      enabled: parsed.data.autoEnabled,
+      timeOfDay: parsed.data.timeOfDay,
+      timezone: parsed.data.timezone,
+      onTick: () => this.runSelfUpdate(),
+    });
     return this.getSelfUpdateOverview();
   }
 
@@ -357,6 +407,6 @@ export class SystemUpdatesService {
   }
 
   async runSelfUpdate(reqSignal?: AbortSignal): Promise<SelfUpdateOverview> {
-    return this.selfUpdates.run(this.readSelfSettings(), reqSignal);
+    return this.trackBackground(this.selfUpdates.run(this.readSelfSettings(), reqSignal));
   }
 }

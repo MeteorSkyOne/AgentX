@@ -26,9 +26,15 @@ export interface BuiltinToolsDeps {
 
 const READ_ONLY_ANNOTATIONS = { readOnlyHint: true, openWorldHint: false } as const;
 
-function parseOptionalInt(value: unknown): number | undefined {
-  if (typeof value === "number" && Number.isFinite(value)) return Math.floor(value);
-  return undefined;
+function parseOptionalIntArg(
+  value: unknown,
+  name: string,
+): { value: number | undefined; error?: McpToolCallResult } {
+  if (value === undefined) return { value: undefined };
+  if (typeof value !== "number" || !Number.isFinite(value) || !Number.isInteger(value)) {
+    return { value: undefined, error: makeToolError(`${name} must be an integer`) };
+  }
+  return { value };
 }
 
 function clampLimit(value: number | undefined, fallback: number, ceiling: number): number {
@@ -140,13 +146,20 @@ export function createBuiltinMcpTools(deps: BuiltinToolsDeps): McpToolRegistrati
       additionalProperties: false,
     },
     async execute(args, context) {
+      const offsetArg = parseOptionalIntArg(args.offset, "offset");
+      if (offsetArg.error) return offsetArg.error;
+      const limitArg = parseOptionalIntArg(args.limit, "limit");
+      if (limitArg.error) return limitArg.error;
+      const resumeArg = parseOptionalIntArg(args.resume, "resume");
+      if (resumeArg.error) return resumeArg.error;
+
       const postId = typeof args.post_id === "string" ? args.post_id : "";
       const loaded = loadPostForMcp(deps, postId, context);
       if (loaded.error || !loaded.post) return loaded.error ?? makeToolError("post not found");
 
-      const offset = Math.max(0, parseOptionalInt(args.offset) ?? 0);
-      const limit = clampLimit(parseOptionalInt(args.limit), DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE);
-      const resume = Math.max(0, parseOptionalInt(args.resume) ?? 0);
+      const offset = Math.max(0, offsetArg.value ?? 0);
+      const limit = clampLimit(limitArg.value, DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE);
+      const resume = Math.max(0, resumeArg.value ?? 0);
       const includeProcess = args.include_process === true;
 
       const page = renderTranscriptPage(loaded.post, {
@@ -203,6 +216,9 @@ export function createBuiltinMcpTools(deps: BuiltinToolsDeps): McpToolRegistrati
       additionalProperties: false,
     },
     async execute(args, context) {
+      const limitArg = parseOptionalIntArg(args.limit, "limit");
+      if (limitArg.error) return limitArg.error;
+
       const postId = typeof args.post_id === "string" ? args.post_id : "";
       const query = typeof args.query === "string" ? args.query.trim() : "";
       if (!query) return makeToolError("query is required");
@@ -210,11 +226,7 @@ export function createBuiltinMcpTools(deps: BuiltinToolsDeps): McpToolRegistrati
       const loaded = loadPostForMcp(deps, postId, context);
       if (loaded.error || !loaded.post) return loaded.error ?? makeToolError("post not found");
 
-      const limit = clampLimit(
-        parseOptionalInt(args.limit),
-        DEFAULT_SEARCH_LIMIT,
-        MAX_SEARCH_LIMIT,
-      );
+      const limit = clampLimit(limitArg.value, DEFAULT_SEARCH_LIMIT, MAX_SEARCH_LIMIT);
       const matches = searchTranscriptPost(loaded.post, query, {
         includeProcess: args.include_process === true,
         limit,
@@ -270,6 +282,8 @@ export function createBuiltinMcpTools(deps: BuiltinToolsDeps): McpToolRegistrati
     },
     async execute(args, context) {
       if (context?.signal?.aborted) return makeToolError("Request cancelled");
+      const offsetArg = parseOptionalIntArg(args.offset, "offset");
+      if (offsetArg.error) return offsetArg.error;
       const postId = typeof args.post_id === "string" ? args.post_id.trim() : "";
       if (!postId) return makeToolError("post_id is required");
       const attachmentId = typeof args.attachment_id === "string" ? args.attachment_id.trim() : "";
@@ -297,7 +311,7 @@ export function createBuiltinMcpTools(deps: BuiltinToolsDeps): McpToolRegistrati
 
       return readAttachmentForMcp(thread.id, attachment, {
         dataDir: deps.dataDir,
-        offset: parseOptionalInt(args.offset),
+        offset: offsetArg.value,
       });
     },
   };

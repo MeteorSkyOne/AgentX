@@ -1,21 +1,27 @@
-import {
-  closeSync,
-  constants,
-  existsSync,
-  openSync,
-  readdirSync,
-  readFileSync,
-  readSync,
-  statSync,
-} from "node:fs";
-import { join } from "node:path";
+import { statSync } from "node:fs";
 import {
   type BackgroundTask,
   isSafeBackgroundTaskId,
   type ManagedProcess,
 } from "@agentx/plugin-sdk";
+import {
+  type AgyBgTurnStream,
+  AgyBgTurnStream as BgTurnStream,
+  DEFAULT_AGY_BG_CLAIM_TIMEOUT_MS,
+  isTerminalAgyBackgroundStep,
+  startsAgyBackgroundTurn,
+} from "./background-turns.ts";
+import {
+  type AgyBrainFileCursor,
+  createAgyBrainFileCursor,
+  listAgyMessageFiles,
+  readLastAgyStepIndex,
+  readNewAgyTranscriptSteps,
+  resolveAgyTranscriptPath,
+  scanAgyMessageFiles,
+} from "./brain-files.ts";
 import { AgyTaskRegistry } from "./tasks.ts";
-import type { AgyMessageFile, AgyTranscriptStep } from "./tasks-parse.ts";
+import type { AgyTranscriptStep } from "./tasks-parse.ts";
 
 const BRAIN_MONITOR_KEY = "agy.brainMonitor";
 const DEFAULT_BRAIN_POLL_INTERVAL_MS = 250;
@@ -25,29 +31,49 @@ export interface AgyBrainMonitorOptions {
   agentId: string;
   appDataDir: string;
   pollIntervalMs?: number;
+  claimTimeoutMs?: number;
   onTouch?: () => void;
+  offerBackgroundTurn?: (sessionKey: string) => boolean;
+  claimTurn?: (timeoutMs: number, onExpire: () => void) => boolean;
+  adoptClaim?: () => (() => void) | null;
+  abandonClaim?: () => void;
   report: (sessionKey: string, tasks: BackgroundTask[]) => void;
 }
 
 /**
  * Polls Antigravity's per-session brain directory (`transcript_full.jsonl`, `messages/*.json`,
- * and `steps/<N>/output.txt`) for one pooled `agy acp` process to report accurate live tasks.
+ * and `steps/<N>/output.txt`) for one pooled `agy acp` process to report accurate live tasks
+ * and claim unprompted background wakeup turns.
  */
 export class AgyBrainMonitor {
   readonly registry: AgyTaskRegistry;
+  private readonly sessionKey: string;
   private readonly appDataDir: string;
   private readonly onTouch?: () => void;
+  private readonly claimTurnFn?: (timeoutMs: number, onExpire: () => void) => boolean;
+  private readonly adoptClaimFn?: () => (() => void) | null;
+  private readonly abandonClaimFn?: () => void;
+  private offerBackgroundTurnFn?: (sessionKey: string) => boolean;
+  private claimTimeoutMs: number;
   private timer: ReturnType<typeof setInterval> | null = null;
   private sessionId = "";
-  private transcriptPath = "";
-  private offset = 0;
-  private lastStepIndex = -1;
-  private seenMessages = new Set<string>();
+  private cursor: AgyBrainFileCursor = createAgyBrainFileCursor();
+  private foregroundActive = false;
+  private discardUntilTurnEnd = false;
+  private bgTurn: AgyBgTurnStream | null = null;
+  private claimExpiresAt = 0;
+  private pendingSteps: AgyTranscriptStep[] = [];
   private disposed = false;
 
   constructor(options: AgyBrainMonitorOptions) {
+    this.sessionKey = options.sessionKey;
     this.appDataDir = options.appDataDir;
     this.onTouch = options.onTouch;
+    this.claimTurnFn = options.claimTurn;
+    this.adoptClaimFn = options.adoptClaim;
+    this.abandonClaimFn = options.abandonClaim;
+    this.offerBackgroundTurnFn = options.offerBackgroundTurn;
+    this.claimTimeoutMs = options.claimTimeoutMs ?? DEFAULT_AGY_BG_CLAIM_TIMEOUT_MS;
     this.registry = new AgyTaskRegistry({
       sessionKey: options.sessionKey,
       agentId: options.agentId,
@@ -61,64 +87,204 @@ export class AgyBrainMonitor {
     }
   }
 
+  updateTurnHooks(offer?: (sessionKey: string) => boolean, claimTimeoutMs?: number): void {
+    if (offer !== undefined) this.offerBackgroundTurnFn = offer;
+    if (claimTimeoutMs !== undefined) this.claimTimeoutMs = claimTimeoutMs;
+  }
+
+  activeSessionId(): string {
+    return this.sessionId;
+  }
+
   activateSession(sessionId: string, resumed: boolean): void {
     const sid = sessionId.trim();
-    if (!sid || this.disposed) return;
-    if (this.sessionId === sid) return;
+    if (!sid || this.disposed || this.sessionId === sid) return;
     if (this.sessionId) {
       this.registry.closeSession();
     }
     this.sessionId = sid;
-    this.transcriptPath = "";
-    this.offset = 0;
-    this.lastStepIndex = -1;
-    this.seenMessages = new Set();
+    this.cursor = createAgyBrainFileCursor();
+    this.pendingSteps = [];
+    this.discardUntilTurnEnd = false;
 
     if (resumed && this.appDataDir && isSafeBackgroundTaskId(sid)) {
-      const path = this.resolveTranscriptPath();
+      const path = resolveAgyTranscriptPath(this.appDataDir, sid, this.cursor);
       if (path) {
         try {
-          const st = statSync(path);
-          this.offset = st.size;
-          this.lastStepIndex = readLastStepIndex(path);
+          this.cursor.offset = statSync(path).size;
+          this.cursor.lastStepIndex = readLastAgyStepIndex(path);
         } catch {
           // ignore unreadable transcript
         }
       }
-      for (const name of this.listMessageFiles()) {
-        this.seenMessages.add(name);
+      for (const name of listAgyMessageFiles(this.appDataDir, sid)) {
+        this.cursor.seenMessages.add(name);
       }
     }
     this.registry.setSession(sid);
   }
 
   closeSession(): void {
+    const hadClaim = this.claimExpiresAt > 0;
     this.sessionId = "";
-    this.transcriptPath = "";
-    this.offset = 0;
-    this.lastStepIndex = -1;
-    this.seenMessages.clear();
+    this.cursor = createAgyBrainFileCursor();
+    this.pendingSteps = [];
+    this.discardUntilTurnEnd = false;
+    if (this.bgTurn) {
+      this.bgTurn.closeInput();
+      this.bgTurn = null;
+    }
+    this.claimExpiresAt = 0;
+    if (hadClaim) {
+      this.abandonClaimFn?.();
+    }
     this.registry.closeSession();
   }
 
+  beginForegroundTurn(): void {
+    if (this.disposed) return;
+    this.foregroundActive = true;
+    this.discardUntilTurnEnd = false;
+  }
+
+  endForegroundTurn(): void {
+    if (this.disposed) return;
+    this.pollInternal(true);
+    this.foregroundActive = false;
+  }
+
   pollNow(): void {
+    this.pollInternal(false);
+  }
+
+  private pollInternal(foregroundFlush: boolean): void {
     if (this.disposed || !this.sessionId || !this.appDataDir) return;
     if (!isSafeBackgroundTaskId(this.sessionId)) return;
 
+    let expiredClaim = false;
+    if (!foregroundFlush && this.claimExpiresAt > 0 && Date.now() >= this.claimExpiresAt) {
+      this.expireUnadoptedClaim();
+      expiredClaim = true;
+    }
+
+    let steps: AgyTranscriptStep[] = [];
     this.registry.runBatch(() => {
-      for (const step of this.readNewSteps()) {
+      steps = readNewAgyTranscriptSteps(this.appDataDir, this.sessionId, this.cursor);
+      for (const step of steps) {
         this.registry.observeStep(step);
       }
-      this.scanMessageFiles();
+      scanAgyMessageFiles(this.appDataDir, this.sessionId, this.cursor, (msg) =>
+        this.registry.observeMessageFile(msg),
+      );
       this.registry.reconcileStepOutputs();
     });
     if (this.registry.hasRunning()) {
       this.onTouch?.();
     }
+    if (expiredClaim) {
+      this.abandonClaimFn?.();
+    }
+    if (
+      foregroundFlush ||
+      this.foregroundActive ||
+      !this.claimTurnFn ||
+      !this.offerBackgroundTurnFn
+    ) {
+      return;
+    }
+
+    if (this.pendingSteps.length > 0) {
+      steps = [...this.pendingSteps, ...steps];
+      this.pendingSteps = [];
+    }
+
+    let offerTurn = false;
+    for (let i = 0; i < steps.length; i += 1) {
+      const step = steps[i];
+      if (!step) continue;
+      if (this.bgTurn) {
+        if (this.bgTurn.push(step)) continue;
+        this.pendingSteps.push(...steps.slice(i));
+        break;
+      }
+      if (this.discardUntilTurnEnd) {
+        if (isTerminalAgyBackgroundStep(step)) {
+          this.discardUntilTurnEnd = false;
+        }
+        continue;
+      }
+      if (!startsAgyBackgroundTurn(step)) continue;
+      const claimed = this.claimTurnFn(this.claimTimeoutMs, () => {
+        this.expireUnadoptedClaim();
+      });
+      if (!claimed) {
+        this.pendingSteps.push(...steps.slice(i));
+        break;
+      }
+      const stream = new BgTurnStream();
+      stream.push(step);
+      this.bgTurn = stream;
+      this.claimExpiresAt = Date.now() + this.claimTimeoutMs;
+      offerTurn = true;
+    }
+
+    if (offerTurn) {
+      let accepted = false;
+      try {
+        accepted = this.offerBackgroundTurnFn(this.sessionKey);
+      } catch {
+        accepted = false;
+      }
+      if (!accepted) {
+        this.abandonUnadoptedClaim();
+      }
+    }
+  }
+
+  adoptTurn(): { stream: AgyBgTurnStream; releaseTurn: () => void } | null {
+    if (!this.bgTurn || !this.adoptClaimFn) return null;
+    const releaseTurn = this.adoptClaimFn();
+    if (!releaseTurn) {
+      this.expireUnadoptedClaim();
+      return null;
+    }
+    this.claimExpiresAt = 0;
+    return { stream: this.bgTurn, releaseTurn };
+  }
+
+  abandonUnadoptedClaim(): void {
+    if (this.claimExpiresAt <= 0) return;
+    this.expireUnadoptedClaim();
+    this.abandonClaimFn?.();
+  }
+
+  finishBackgroundTurn(stream: AgyBgTurnStream): void {
+    if (this.bgTurn === stream) {
+      this.bgTurn = null;
+      this.claimExpiresAt = 0;
+    }
+  }
+
+  kickPending(): void {
+    if (this.pendingSteps.length > 0) {
+      this.pollNow();
+    }
+  }
+
+  private expireUnadoptedClaim(): void {
+    this.claimExpiresAt = 0;
+    if (this.bgTurn) {
+      if (!this.bgTurn.isClosed) {
+        this.discardUntilTurnEnd = true;
+      }
+      this.bgTurn.closeInput();
+      this.bgTurn = null;
+    }
   }
 
   processExited(): void {
     this.stopTimer();
+    this.bgTurn?.closeInput();
     this.registry.processExited();
   }
 
@@ -134,140 +300,6 @@ export class AgyBrainMonitor {
       this.timer = null;
     }
   }
-
-  private resolveTranscriptPath(): string {
-    if (this.transcriptPath && existsSync(this.transcriptPath)) {
-      return this.transcriptPath;
-    }
-    const logsDir = join(this.appDataDir, "brain", this.sessionId, ".system_generated", "logs");
-    const fullPath = join(logsDir, "transcript_full.jsonl");
-    if (existsSync(fullPath)) {
-      this.transcriptPath = fullPath;
-      return fullPath;
-    }
-    const compactPath = join(logsDir, "transcript.jsonl");
-    if (existsSync(compactPath)) {
-      this.transcriptPath = compactPath;
-      return compactPath;
-    }
-    return "";
-  }
-
-  private readNewSteps(): AgyTranscriptStep[] {
-    const path = this.resolveTranscriptPath();
-    if (!path) return [];
-    let size: number;
-    try {
-      size = statSync(path).size;
-    } catch {
-      return [];
-    }
-    if (size < this.offset) this.offset = 0;
-    if (size === this.offset) return [];
-
-    let fd: number | undefined;
-    let chunk: Buffer;
-    try {
-      fd = openSync(path, constants.O_RDONLY);
-      const toRead = size - this.offset;
-      const buf = Buffer.allocUnsafe(toRead);
-      let readTotal = 0;
-      while (readTotal < toRead) {
-        const n = readSync(fd, buf, readTotal, toRead - readTotal, this.offset + readTotal);
-        if (n <= 0) break;
-        readTotal += n;
-      }
-      chunk = readTotal === toRead ? buf : buf.subarray(0, readTotal);
-    } catch {
-      return [];
-    } finally {
-      if (fd !== undefined) {
-        try {
-          closeSync(fd);
-        } catch {
-          // ignore
-        }
-      }
-    }
-
-    const lastNl = chunk.lastIndexOf(0x0a);
-    if (lastNl < 0) return [];
-    const complete = chunk.subarray(0, lastNl + 1);
-    this.offset += complete.length;
-
-    const steps: AgyTranscriptStep[] = [];
-    for (const rawLine of complete.toString("utf8").split("\n")) {
-      const trimmed = rawLine.trim();
-      if (!trimmed) continue;
-      let parsed: AgyTranscriptStep;
-      try {
-        parsed = JSON.parse(trimmed) as AgyTranscriptStep;
-      } catch {
-        continue;
-      }
-      if (typeof parsed.step_index === "number") {
-        if (parsed.step_index <= this.lastStepIndex) continue;
-        this.lastStepIndex = parsed.step_index;
-      }
-      steps.push(parsed);
-    }
-    return steps;
-  }
-
-  private listMessageFiles(): string[] {
-    const msgDir = join(this.appDataDir, "brain", this.sessionId, ".system_generated", "messages");
-    try {
-      return readdirSync(msgDir)
-        .filter((name) => name.endsWith(".json") && name !== "read.json")
-        .sort();
-    } catch {
-      return [];
-    }
-  }
-
-  private scanMessageFiles(): void {
-    const msgDir = join(this.appDataDir, "brain", this.sessionId, ".system_generated", "messages");
-    for (const name of this.listMessageFiles()) {
-      if (this.seenMessages.has(name)) continue;
-      let raw: string;
-      try {
-        raw = readFileSync(join(msgDir, name), "utf8");
-      } catch {
-        continue;
-      }
-      if (!raw.trim()) continue;
-      let parsed: AgyMessageFile;
-      try {
-        parsed = JSON.parse(raw) as AgyMessageFile;
-      } catch {
-        // File might still be mid-write; retry next poll.
-        continue;
-      }
-      this.seenMessages.add(name);
-      this.registry.observeMessageFile(parsed);
-    }
-  }
-}
-
-function readLastStepIndex(path: string): number {
-  let raw: string;
-  try {
-    raw = readFileSync(path, "utf8");
-  } catch {
-    return -1;
-  }
-  const lines = raw.trim().split("\n");
-  for (let i = lines.length - 1; i >= 0; i -= 1) {
-    const trimmed = (lines[i] ?? "").trim();
-    if (!trimmed) continue;
-    try {
-      const step = JSON.parse(trimmed) as AgyTranscriptStep;
-      if (typeof step.step_index === "number") return step.step_index;
-    } catch {
-      // keep scanning backwards
-    }
-  }
-  return -1;
 }
 
 export function getExistingAgyBrainMonitor(managed: ManagedProcess): AgyBrainMonitor | undefined {
@@ -279,8 +311,16 @@ export function getOrAttachAgyBrainMonitor(
   options: AgyBrainMonitorOptions,
 ): { monitor: AgyBrainMonitor; attached: boolean } {
   const existing = getExistingAgyBrainMonitor(managed);
-  if (existing) return { monitor: existing, attached: false };
-  const monitor = new AgyBrainMonitor(options);
+  if (existing) {
+    existing.updateTurnHooks(options.offerBackgroundTurn, options.claimTimeoutMs);
+    return { monitor: existing, attached: false };
+  }
+  const monitor = new AgyBrainMonitor({
+    ...options,
+    claimTurn: options.claimTurn ?? ((ms, onExpire) => managed.claimBackgroundTurn(ms, onExpire)),
+    adoptClaim: options.adoptClaim ?? (() => managed.adoptBackgroundClaim()),
+    abandonClaim: options.abandonClaim ?? (() => managed.abandonBackgroundClaim()),
+  });
   managed.userData.set(BRAIN_MONITOR_KEY, monitor);
   return { monitor, attached: true };
 }

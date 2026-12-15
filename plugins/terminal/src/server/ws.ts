@@ -20,6 +20,7 @@ import type { TerminalManager } from "./manager.ts";
 interface WsSessionContext {
   workspace: Workspace;
   sessionId: string;
+  userId: string;
   closed: boolean;
   unsubscribe: () => void;
   unregisterCloser: () => void;
@@ -98,10 +99,10 @@ export function createTerminalWsHandler(
       if (!workspace) {
         return new Response(JSON.stringify({ error: "workspace_not_found" }), { status: 404 });
       }
-      if (!auth.isOrgMember(user.id, workspace.orgId)) {
+      if (!auth.isOrgAdmin?.(user.id, workspace.orgId)) {
         return new Response(JSON.stringify({ error: "forbidden" }), { status: 403 });
       }
-      if (!manager.hasSession(workspace, sessionId)) {
+      if (!manager.hasSession(workspace, sessionId, user.id)) {
         return new Response(JSON.stringify({ error: "terminal_not_found" }), { status: 404 });
       }
       if (parseOptionalSize(url) === "invalid") {
@@ -113,7 +114,7 @@ export function createTerminalWsHandler(
     onOpen(ws, subpath, user, reqUrl) {
       const { sessionId, workspaceId } = parseSessionTarget(subpath, reqUrl);
       const workspace = workspaceId ? chat.getWorkspace(workspaceId) : null;
-      if (!workspace || !auth.isOrgMember(user.id, workspace.orgId)) {
+      if (!workspace || !auth.isOrgAdmin?.(user.id, workspace.orgId)) {
         sendFrame(ws, { type: "error", code: "forbidden", message: "Forbidden" });
         ws.close(1008, "Forbidden");
         return;
@@ -131,6 +132,7 @@ export function createTerminalWsHandler(
       const ctx: WsSessionContext = {
         workspace,
         sessionId,
+        userId: user.id,
         closed: false,
         unsubscribe: () => {},
         unregisterCloser: () => {},
@@ -159,6 +161,7 @@ export function createTerminalWsHandler(
             }
           },
           initialSize,
+          user.id,
         );
         ctx.unsubscribe = sub.unsubscribe;
         ctx.unregisterCloser = manager.registerStreamCloser(() => {
@@ -234,11 +237,17 @@ export function createTerminalWsHandler(
       try {
         const frame = parsed.data;
         if (frame.type === "input") {
-          manager.writeInput(ctx.workspace, ctx.sessionId, frame.data, frame.encoding ?? "utf8");
+          manager.writeInput(
+            ctx.workspace,
+            ctx.sessionId,
+            frame.data,
+            frame.encoding ?? "utf8",
+            ctx.userId,
+          );
         } else if (frame.type === "resize") {
-          manager.resizeSession(ctx.workspace, ctx.sessionId, frame.cols, frame.rows);
+          manager.resizeSession(ctx.workspace, ctx.sessionId, frame.cols, frame.rows, ctx.userId);
         } else if (frame.type === "rename") {
-          manager.renameSession(ctx.workspace, ctx.sessionId, frame.title);
+          manager.renameSession(ctx.workspace, ctx.sessionId, frame.title, ctx.userId);
         }
       } catch (err) {
         const code = err instanceof TerminalError ? err.code : "terminal_error";

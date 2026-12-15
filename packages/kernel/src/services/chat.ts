@@ -1,63 +1,26 @@
 import type {
   Agent,
-  AgentFlags,
   AgentMcpConfig,
   Attachment,
   Channel,
-  ChannelType,
   ContextUsage,
   ConversationContext,
   ConversationType,
   Message,
   Project,
   ProjectSearchHit,
-  SenderType,
-  SystemPromptMode,
   Thread,
   UserPreferences,
   Workspace,
 } from "@agentx/protocol";
-import { asc, eq } from "drizzle-orm";
+import { and, asc, eq, isNull } from "drizzle-orm";
 import type { KernelDatabase } from "../db/database.ts";
 import { agents, channels, messages, projects } from "../db/schema.ts";
 import * as ca from "./chat-admin.ts";
-import {
-  createChannelRecord,
-  createProjectRecord,
-  createThreadRecord,
-  createWorkspaceRecord,
-  getThreadRecord,
-  getWorkspaceRecord,
-  listChannelRecords,
-  listThreadRecords,
-  listWorkspaceRecords,
-  mapChannelRow,
-  resolveConversationChannelRecord,
-  updateChannelSettingsRecord,
-} from "./chat-channels.ts";
-import {
-  createAttachmentRecords,
-  getAttachmentRecord,
-  getConversationContextRecord,
-  getUserPreferencesRecord,
-  listMessageAttachmentRecords,
-  type StoredAttachmentRecord,
-  updateAgentMcpConfigRecord,
-  upsertUserPreferencesRecord,
-} from "./chat-extras.ts";
-import {
-  createAgentRecord,
-  createMessageRecord,
-  getMessageRecord,
-  type ListMessagesOptions,
-  listDirectConversationMembers,
-  listMessageRecords,
-  mapAgentRow,
-  type ResolvedConversationMember,
-  setConversationMemberRecords,
-  updateMessageRecord,
-} from "./chat-records.ts";
-import { exportThreadMarkdownRecord, searchProjectRecords } from "./chat-search.ts";
+import * as cc from "./chat-channels.ts";
+import * as ce from "./chat-extras.ts";
+import * as cr from "./chat-records.ts";
+import * as csearch from "./chat-search.ts";
 import * as cs from "./chat-sessions.ts";
 
 export type UpdateAgentInput = ca.UpdateAgentInput;
@@ -69,35 +32,24 @@ export class ChatService {
     this.kdb = kdb;
   }
 
-  createWorkspace(input: {
-    orgId: string;
-    name: string;
-    path: string;
-    type?: string;
-    createdBy: string;
-  }): Workspace {
-    return createWorkspaceRecord(this.kdb, input);
+  createWorkspace(input: Parameters<typeof cc.createWorkspaceRecord>[1]): Workspace {
+    return cc.createWorkspaceRecord(this.kdb, input);
   }
 
   getWorkspace(id: string): Workspace | null {
-    return getWorkspaceRecord(this.kdb, id);
+    return cc.getWorkspaceRecord(this.kdb, id);
   }
 
   listWorkspaces(orgId: string): Workspace[] {
-    return listWorkspaceRecords(this.kdb, orgId);
+    return cc.listWorkspaceRecords(this.kdb, orgId);
   }
 
   getProject(projectId: string): Project | null {
     return this.kdb.db.select().from(projects).where(eq(projects.id, projectId)).get() ?? null;
   }
 
-  createProject(input: {
-    orgId: string;
-    name: string;
-    workspaceId: string;
-    createdBy: string;
-  }): Project {
-    return createProjectRecord(this.kdb, input);
+  createProject(input: Parameters<typeof cc.createProjectRecord>[1]): Project {
+    return cc.createProjectRecord(this.kdb, input);
   }
 
   listProjects(orgId: string): Project[] {
@@ -119,22 +71,19 @@ export class ChatService {
 
   getChannel(channelId: string): Channel | null {
     const r = this.kdb.db.select().from(channels).where(eq(channels.id, channelId)).get();
-    return r ? mapChannelRow(r) : null;
+    return r ? cc.mapChannelRow(r) : null;
   }
 
-  createChannel(input: {
-    orgId: string;
-    projectId: string;
-    type: ChannelType;
-    name: string;
-    teamMaxBatches?: number;
-    teamMaxRuns?: number;
-  }): Channel {
-    return createChannelRecord(this.kdb, input);
+  createChannel(input: Parameters<typeof cc.createChannelRecord>[1]): Channel {
+    return cc.createChannelRecord(this.kdb, input);
   }
 
   listChannels(projectId: string): Channel[] {
-    return listChannelRecords(this.kdb, projectId);
+    return cc.listChannelRecords(this.kdb, projectId);
+  }
+
+  listChannelsByOrg(orgId: string): Channel[] {
+    return cc.listChannelsByOrgRecords(this.kdb, orgId);
   }
 
   updateChannel(
@@ -152,32 +101,26 @@ export class ChatService {
     channelId: string,
     patch: { teamMaxBatches?: number; teamMaxRuns?: number },
   ): Channel {
-    return updateChannelSettingsRecord(this.kdb, channelId, patch);
+    return cc.updateChannelSettingsRecord(this.kdb, channelId, patch);
   }
 
   resolveConversationChannel(
     conversationType: ConversationType,
     conversationId: string,
   ): Channel | null {
-    return resolveConversationChannelRecord(this.kdb, conversationType, conversationId);
+    return cc.resolveConversationChannelRecord(this.kdb, conversationType, conversationId);
   }
 
-  createThread(input: {
-    orgId: string;
-    projectId: string;
-    channelId: string;
-    title: string;
-    createdBy: string;
-  }): Thread {
-    return createThreadRecord(this.kdb, input);
+  createThread(input: Parameters<typeof cc.createThreadRecord>[1]): Thread {
+    return cc.createThreadRecord(this.kdb, input);
   }
 
   listThreads(channelId: string): Thread[] {
-    return listThreadRecords(this.kdb, channelId);
+    return cc.listThreadRecords(this.kdb, channelId);
   }
 
   getThread(threadId: string): Thread | null {
-    return getThreadRecord(this.kdb, threadId);
+    return cc.getThreadRecord(this.kdb, threadId);
   }
 
   updateThread(threadId: string, patch: { title?: string; archived?: boolean }): Thread {
@@ -192,38 +135,27 @@ export class ChatService {
     ca.deleteThreadRecord(this.kdb, threadId);
   }
 
-  createAgent(input: {
-    orgId: string;
-    kind: string;
-    name: string;
-    handle: string;
-    description?: string;
-    systemPrompt?: string;
-    systemPromptMode?: SystemPromptMode;
-    model?: string;
-    effort?: string;
-    configWorkspaceId: string;
-    defaultWorkspaceId?: string | null;
-    flags?: Partial<AgentFlags>;
-    mcpConfig?: Partial<AgentMcpConfig>;
-    env?: Record<string, string>;
-  }): Agent {
-    return createAgentRecord(this.kdb, input);
+  createAgent(input: Parameters<typeof cr.createAgentRecord>[1]): Agent {
+    return cr.createAgentRecord(this.kdb, input);
   }
 
   listAgents(orgId: string): Agent[] {
     return this.kdb.db
       .select()
       .from(agents)
-      .where(eq(agents.orgId, orgId))
+      .where(and(eq(agents.orgId, orgId), isNull(agents.deletedAt)))
       .orderBy(asc(agents.createdAt))
       .all()
-      .map(mapAgentRow);
+      .map(cr.mapAgentRow);
   }
 
   getAgent(agentId: string): Agent | null {
-    const row = this.kdb.db.select().from(agents).where(eq(agents.id, agentId)).get();
-    return row ? mapAgentRow(row) : null;
+    const row = this.kdb.db
+      .select()
+      .from(agents)
+      .where(and(eq(agents.id, agentId), isNull(agents.deletedAt)))
+      .get();
+    return row ? cr.mapAgentRow(row) : null;
   }
 
   updateAgent(agentId: string, patch: UpdateAgentInput): Agent {
@@ -243,18 +175,18 @@ export class ChatService {
     conversationId: string,
     members: Array<{ agentId: string; runWorkspaceId?: string | null }>,
   ): void {
-    setConversationMemberRecords(this.kdb, conversationType, conversationId, members);
+    cr.setConversationMemberRecords(this.kdb, conversationType, conversationId, members);
   }
 
   resolveConversationMembers(
     conversationType: ConversationType,
     conversationId: string,
-  ): ResolvedConversationMember[] {
-    const direct = listDirectConversationMembers(this.kdb, conversationType, conversationId);
+  ): cr.ResolvedConversationMember[] {
+    const direct = cr.listDirectConversationMembers(this.kdb, conversationType, conversationId);
     if (conversationType !== "thread") return direct;
     const thread = this.getThread(conversationId);
     if (!thread) return direct;
-    const channelMembers = listDirectConversationMembers(this.kdb, "channel", thread.channelId);
+    const channelMembers = cr.listDirectConversationMembers(this.kdb, "channel", thread.channelId);
     if (direct.length === 0) return channelMembers;
 
     const channelWsByAgent = new Map(
@@ -292,35 +224,24 @@ export class ChatService {
     return this.getThread(conversationId)?.orgId ?? null;
   }
 
-  createMessage(input: {
-    orgId: string;
-    conversationType: ConversationType;
-    conversationId: string;
-    senderType: SenderType;
-    senderId: string;
-    kind?: string;
-    body: string;
-    content?: Record<string, unknown>;
-    metadata?: Record<string, unknown>;
-    replyToId?: string | null;
-  }): Message {
-    return createMessageRecord(this.kdb, input);
+  createMessage(input: Parameters<typeof cr.createMessageRecord>[1]): Message {
+    return cr.createMessageRecord(this.kdb, input);
   }
 
   getMessage(id: string): Message | null {
-    return getMessageRecord(this.kdb, id);
+    return cr.getMessageRecord(this.kdb, id);
   }
 
   listMessages(
     conversationType: ConversationType,
     conversationId: string,
-    limitOrOptions: number | ListMessagesOptions = 100,
+    limitOrOptions: number | cr.ListMessagesOptions = 100,
   ): Message[] {
-    return listMessageRecords(this.kdb, conversationType, conversationId, limitOrOptions);
+    return cr.listMessageRecords(this.kdb, conversationType, conversationId, limitOrOptions);
   }
 
   updateMessage(id: string, patch: { body?: string; metadata?: Record<string, unknown> }): Message {
-    return updateMessageRecord(this.kdb, id, patch);
+    return cr.updateMessageRecord(this.kdb, id, patch);
   }
 
   deleteMessage(id: string): void {
@@ -336,20 +257,20 @@ export class ChatService {
     return Boolean(row);
   }
 
-  addMessageAttachments(items: StoredAttachmentRecord[]): Attachment[] {
-    return createAttachmentRecords(this.kdb, items);
+  addMessageAttachments(items: ce.StoredAttachmentRecord[]): Attachment[] {
+    return ce.createAttachmentRecords(this.kdb, items);
   }
 
-  listMessageAttachments(messageId: string): StoredAttachmentRecord[] {
-    return listMessageAttachmentRecords(this.kdb, messageId);
+  listMessageAttachments(messageId: string): ce.StoredAttachmentRecord[] {
+    return ce.listMessageAttachmentRecords(this.kdb, messageId);
   }
 
-  getAttachment(id: string): StoredAttachmentRecord | null {
-    return getAttachmentRecord(this.kdb, id);
+  getAttachment(id: string): ce.StoredAttachmentRecord | null {
+    return ce.getAttachmentRecord(this.kdb, id);
   }
 
   updateAgentMcpConfig(agentId: string, mcpConfig: AgentMcpConfig): Agent {
-    return updateAgentMcpConfigRecord(this.kdb, agentId, mcpConfig);
+    return ce.updateAgentMcpConfigRecord(this.kdb, agentId, mcpConfig);
   }
 
   getAgentSession(
@@ -360,13 +281,7 @@ export class ChatService {
     return cs.getAgentSessionRecord(this.kdb, agentId, conversationType, conversationId);
   }
 
-  upsertAgentSession(input: {
-    agentId: string;
-    conversationType: ConversationType;
-    conversationId: string;
-    providerSessionId: string;
-    status: string;
-  }): void {
+  upsertAgentSession(input: Parameters<typeof cs.upsertAgentSessionRecord>[1]): void {
     cs.upsertAgentSessionRecord(this.kdb, input);
   }
 
@@ -416,28 +331,32 @@ export class ChatService {
   }
 
   getUserPreferences(userId: string): UserPreferences {
-    return getUserPreferencesRecord(this.kdb, userId);
+    return ce.getUserPreferencesRecord(this.kdb, userId);
   }
 
   updateUserPreferences(userId: string, prefs: Partial<UserPreferences>): UserPreferences {
-    return upsertUserPreferencesRecord(this.kdb, userId, prefs);
+    return ce.upsertUserPreferencesRecord(this.kdb, userId, prefs);
   }
 
   getConversationContext(
     conversationType: ConversationType,
     conversationId: string,
   ): ConversationContext {
-    return getConversationContextRecord(this.kdb, conversationType, conversationId);
+    return ce.getConversationContextRecord(this.kdb, conversationType, conversationId);
   }
 
   searchProject(projectId: string, query: string, limit = 30): ProjectSearchHit[] {
-    return searchProjectRecords(this.kdb, projectId, query, limit);
+    return csearch.searchProjectRecords(this.kdb, projectId, query, limit);
   }
 
   exportThreadMarkdown(
     threadId: string,
     options?: { includeProcess?: boolean },
   ): { filename: string; markdown: string } | null {
-    return exportThreadMarkdownRecord(this.kdb, threadId, options);
+    return csearch.exportThreadMarkdownRecord(this.kdb, threadId, options);
+  }
+
+  exportThreadJson(threadId: string): { filename: string; data: csearch.ThreadExportJson } | null {
+    return csearch.exportThreadJsonRecord(this.kdb, threadId);
   }
 }

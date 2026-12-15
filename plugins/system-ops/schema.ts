@@ -65,6 +65,8 @@ export const ServerSettingsSchema = z.object({
   organizationId: z.string(),
   listenIp: z.string().trim().min(1).default("127.0.0.1"),
   listenPort: z.number().int().min(1).max(65535).default(3000),
+  addrOverrideActive: z.boolean().optional(),
+  addrOverrideValue: z.string().optional(),
   effectiveAddr: z.string(),
   effectiveHttpAddr: z.string(),
   effectiveHttpsAddr: z.string().optional(),
@@ -140,6 +142,7 @@ export type ToolUpdatesOverview = z.infer<typeof ToolUpdatesOverviewSchema>;
 
 export const ToolUpdateActionInputSchema = z.object({
   tool: ToolUpdateTargetSchema.default("all"),
+  async: z.boolean().optional(),
 });
 export type ToolUpdateActionInput = z.infer<typeof ToolUpdateActionInputSchema>;
 

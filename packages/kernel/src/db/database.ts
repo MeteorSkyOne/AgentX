@@ -2,9 +2,14 @@ import { Database } from "bun:sqlite";
 import { type BunSQLiteDatabase, drizzle } from "drizzle-orm/bun-sqlite";
 import * as schema from "./schema.ts";
 
+export interface OpenKernelDatabaseOptions {
+  readonly?: boolean;
+}
+
 export interface KernelDatabase {
   readonly sqlite: Database;
   readonly db: BunSQLiteDatabase<typeof schema>;
+  readonly readonly: boolean;
   close(): void;
 }
 
@@ -110,6 +115,7 @@ CREATE TABLE IF NOT EXISTS agents (
   env_json TEXT NOT NULL DEFAULT '{}',
   mcp_config_json TEXT NOT NULL DEFAULT '{}',
   runtime_config_json TEXT NOT NULL DEFAULT '{}',
+  deleted_at INTEGER,
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL,
   UNIQUE (org_id, handle)
@@ -238,20 +244,36 @@ CREATE INDEX IF NOT EXISTS projects_org_idx
   ON projects(org_id);
 `;
 
-export function openKernelDatabase(filePath: string): KernelDatabase {
-  const sqlite = new Database(filePath, { create: true });
-  sqlite.exec("PRAGMA foreign_keys = ON;");
-  if (filePath !== ":memory:") {
-    sqlite.exec("PRAGMA journal_mode = WAL;");
-    sqlite.exec("PRAGMA synchronous = NORMAL;");
+export function openKernelDatabase(
+  filePath: string,
+  options: OpenKernelDatabaseOptions = {},
+): KernelDatabase {
+  const readonlyMode = Boolean(options.readonly);
+  const sqlite = readonlyMode
+    ? new Database(filePath, { readonly: true })
+    : new Database(filePath, { create: true });
+
+  if (!readonlyMode) {
+    sqlite.exec("PRAGMA foreign_keys = ON;");
+    if (filePath !== ":memory:") {
+      sqlite.exec("PRAGMA journal_mode = WAL;");
+      sqlite.exec("PRAGMA synchronous = NORMAL;");
+      sqlite.exec("PRAGMA busy_timeout = 5000;");
+    }
+    sqlite.exec(CORE_DDL);
+    const agentCols = sqlite.query<{ name: string }, []>("PRAGMA table_info(agents)").all();
+    if (!agentCols.some((c) => c.name === "deleted_at")) {
+      sqlite.exec("ALTER TABLE agents ADD COLUMN deleted_at INTEGER;");
+    }
+  } else if (filePath !== ":memory:") {
     sqlite.exec("PRAGMA busy_timeout = 5000;");
   }
-  sqlite.exec(CORE_DDL);
 
   const db = drizzle(sqlite, { schema });
   return {
     sqlite,
     db,
+    readonly: readonlyMode,
     close() {
       sqlite.close();
     },

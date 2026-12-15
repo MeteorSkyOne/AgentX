@@ -1,5 +1,6 @@
 import { Button, cn, Input } from "@agentx/web-core/ui";
-import { Plus, X } from "lucide-react";
+import { Columns2, Plus, SquareTerminal, X } from "lucide-react";
+import type { MouseEvent as ReactMouseEvent } from "react";
 import type { TerminalSessionSummary } from "../schema.ts";
 import { TerminalTabsBar } from "./TerminalTabsBar.tsx";
 import type { TerminalConnState } from "./wsClient.ts";
@@ -7,6 +8,7 @@ import type { TerminalConnState } from "./wsClient.ts";
 export interface TerminalToolbarProps {
   compact: boolean;
   workspaceReady: boolean;
+  splitMode?: boolean;
   sessions: TerminalSessionSummary[];
   activeSession: TerminalSessionSummary | null;
   activeSessionId: string | null;
@@ -16,8 +18,11 @@ export interface TerminalToolbarProps {
   errorMessage: string | null;
   onSelectSession: (id: string) => void;
   onCreateSession: () => void;
+  onSplitRight?: () => void;
   onRenameSession?: (session: TerminalSessionSummary) => void;
   onCloseSession: (id: string) => void;
+  onTabMouseDown?: (event: ReactMouseEvent<HTMLButtonElement>, sessionId: string) => void;
+  onSplitSession?: (sessionId: string, side: "left" | "right") => void;
   onColsChange: (val: string) => void;
   onRowsChange: (val: string) => void;
   onResize: () => void;
@@ -28,6 +33,7 @@ export interface TerminalToolbarProps {
 export function TerminalToolbar({
   compact,
   workspaceReady,
+  splitMode = false,
   sessions,
   activeSession,
   activeSessionId,
@@ -37,8 +43,11 @@ export function TerminalToolbar({
   errorMessage,
   onSelectSession,
   onCreateSession,
+  onSplitRight,
   onRenameSession,
   onCloseSession,
+  onTabMouseDown,
+  onSplitSession,
   onColsChange,
   onRowsChange,
   onResize,
@@ -60,14 +69,23 @@ export function TerminalToolbar({
       )}
     >
       <div className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto">
-        <TerminalTabsBar
-          sessions={sessions}
-          activeSessionId={activeSessionId}
-          compact={compact}
-          onSelect={onSelectSession}
-          onRename={onRenameSession}
-          onClose={onCloseSession}
-        />
+        {splitMode ? (
+          <div className="flex shrink-0 items-center gap-1.5 px-1 text-xs font-medium text-muted-foreground">
+            <SquareTerminal className="h-3.5 w-3.5" />
+            <span>Terminals</span>
+          </div>
+        ) : (
+          <TerminalTabsBar
+            sessions={sessions}
+            activeSessionId={activeSessionId}
+            compact={compact}
+            onSelect={onSelectSession}
+            onRename={onRenameSession}
+            onClose={onCloseSession}
+            onTabMouseDown={onTabMouseDown}
+            onSplit={onSplitSession}
+          />
+        )}
         <Button
           type="button"
           variant="ghost"
@@ -80,6 +98,20 @@ export function TerminalToolbar({
         >
           <Plus className="h-3.5 w-3.5" />
         </Button>
+        {onSplitRight && !splitMode ? (
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon-sm"
+            className="h-7 w-7 shrink-0"
+            title="Split terminal"
+            aria-label="Split terminal"
+            disabled={!workspaceReady || !activeSession}
+            onClick={onSplitRight}
+          >
+            <Columns2 className="h-3.5 w-3.5" />
+          </Button>
+        ) : null}
         {errorMessage ? (
           <span role="alert" className="truncate px-1 text-xs text-destructive">
             {errorMessage}

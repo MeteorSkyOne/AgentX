@@ -9,6 +9,7 @@ import type {
   McpToolDescriptor,
   SlashCommandDescriptor,
 } from "@agentx/protocol";
+import { isBuiltinSlashCommand } from "./orchestrator-commands-parse.ts";
 
 export interface SlashCommandContext {
   orgId: string;
@@ -218,6 +219,12 @@ export class RuntimeRegistry {
       .sort((a, b) => a.kind.localeCompare(b.kind));
   }
 
+  async resetIdle(kind: string): Promise<void> {
+    const provider = this.runtimes.get(kind);
+    if (!provider?.resetIdle) return;
+    await provider.resetIdle();
+  }
+
   /**
    * Reclaims all registered runtime providers in parallel within a bounded timeout,
    * decoupled from serial business plugin cleanup during kernel shutdown.
@@ -256,6 +263,9 @@ export class CommandRegistry {
 
   register(command: RegisteredSlashCommand): Disposer {
     const key = command.name.toLowerCase();
+    if (isBuiltinSlashCommand(key)) {
+      return () => {};
+    }
     if (this.commands.has(key)) {
       throw new Error(`Slash command "/${key}" is already registered`);
     }
@@ -271,11 +281,14 @@ export class CommandRegistry {
   }
 
   get(name: string): RegisteredSlashCommand | undefined {
-    return this.commands.get(name.toLowerCase());
+    const key = name.toLowerCase();
+    if (isBuiltinSlashCommand(key)) return undefined;
+    return this.commands.get(key);
   }
 
   list(): SlashCommandDescriptor[] {
     return Array.from(this.commands.values())
+      .filter((cmd) => !isBuiltinSlashCommand(cmd.name))
       .map(({ execute: _, ...descriptor }) => descriptor)
       .sort((a, b) => a.name.localeCompare(b.name));
   }

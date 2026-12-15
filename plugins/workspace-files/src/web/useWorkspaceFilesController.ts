@@ -10,7 +10,11 @@ import { useWorkspaceTreeState } from "./useWorkspaceTreeState.ts";
 
 export type WorkspacePaneView = "files" | "changes";
 
-export function useWorkspaceFilesController(token?: string | null, projectId?: string | null) {
+export function useWorkspaceFilesController(
+  token?: string | null,
+  projectId?: string | null,
+  directWorkspace?: { workspaceId?: string | null; workspacePath?: string; initialPath?: string },
+) {
   const client = useMemo(
     () => createWorkspaceFilesClient("/api/plugins/workspace-files", token),
     [token],
@@ -183,6 +187,10 @@ export function useWorkspaceFilesController(token?: string | null, projectId?: s
     };
   }, [workspace?.id]);
 
+  const explicitWorkspaceId = directWorkspace?.workspaceId ?? null;
+  const explicitWorkspacePath = directWorkspace?.workspacePath ?? "";
+  const explicitInitialPath = directWorkspace?.initialPath;
+
   useEffect(() => {
     resetTree();
     resetTabs();
@@ -192,24 +200,50 @@ export function useWorkspaceFilesController(token?: string | null, projectId?: s
     setSearchResult(null);
     setSearchError(null);
     resetGitState();
-    if (!token || !projectId) return;
+    if (!token) return;
+    if (!explicitWorkspaceId && !projectId) return;
     let cancelled = false;
     void (async () => {
-      const res = await client.projects[":projectId"].workspace.$get({ param: { projectId } });
-      if (cancelled) return;
-      if (!res.ok) {
-        setErrorMessage(`Failed to resolve workspace (${res.status})`);
-        return;
+      let targetWs: { id: string; name: string; path: string } | null = null;
+      if (explicitWorkspaceId) {
+        targetWs = {
+          id: explicitWorkspaceId,
+          name: "Workspace",
+          path: explicitWorkspacePath,
+        };
+      } else if (projectId) {
+        const res = await client.projects[":projectId"].workspace.$get({ param: { projectId } });
+        if (cancelled) return;
+        if (!res.ok) {
+          setErrorMessage(`Failed to resolve workspace (${res.status})`);
+          return;
+        }
+        const data = await res.json();
+        targetWs = data.workspace;
       }
-      const data = await res.json();
-      if (cancelled) return;
-      setWorkspace(data.workspace);
-      await refreshTree(data.workspace.id);
+      if (cancelled || !targetWs) return;
+      setWorkspace(targetWs);
+      await refreshTree(targetWs.id);
+      if (!cancelled && explicitInitialPath) {
+        await openFile(targetWs.id, explicitInitialPath, { preview: false }).catch(() => {});
+      }
     })();
     return () => {
       cancelled = true;
     };
-  }, [client, token, projectId, refreshTree, resetTree, resetTabs, resetGitState]);
+  }, [
+    client,
+    token,
+    projectId,
+    explicitWorkspaceId,
+    explicitWorkspacePath,
+    explicitInitialPath,
+    openFile,
+    refreshTree,
+    resetTree,
+    resetTabs,
+    resetGitState,
+  ]);
 
   useEffect(() => {
     if (pluginBridgeActive) return;

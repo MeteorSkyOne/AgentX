@@ -167,18 +167,27 @@ describe("@agentx/protocol M-FE1 contracts", () => {
     });
     expect(resolved.questionId).toBe("q_1");
 
-    const providerShape: Pick<AgentRuntimeProvider, "getLimits" | "listSkills"> = {
-      getLimits: async ({ agent }) => ({
+    const providerShape: Pick<
+      AgentRuntimeProvider,
+      "getLimits" | "listSkills" | "listCommands" | "resetIdle"
+    > = {
+      getLimits: async ({ agent, force }) => ({
         agentId: agent.id,
         kind: agent.kind,
-        available: false,
+        available: Boolean(force ?? true),
         windows: [],
         fetchedAt: Date.now(),
       }),
       listSkills: async () => [],
+      listCommands: async () => [
+        { name: "askdemo", description: "Ask demo command", source: "extension" },
+      ],
+      resetIdle: async () => {},
     };
     expect(typeof providerShape.getLimits).toBe("function");
     expect(typeof providerShape.listSkills).toBe("function");
+    expect(typeof providerShape.listCommands).toBe("function");
+    expect(typeof providerShape.resetIdle).toBe("function");
   });
 
   test("instantiates runtime and background task error classes cleanly", () => {

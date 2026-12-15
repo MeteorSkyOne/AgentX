@@ -1,7 +1,9 @@
 import {
+  type AgentProviderLimits,
   type AgentRuntimeProvider,
   type BackgroundTask,
   BackgroundTaskNotFoundError,
+  type BackgroundTurnOfferOptions,
   definePlugin,
   type ManagedProcess,
   ProcessPool,
@@ -38,8 +40,10 @@ export * from "./tasks-parse.ts";
 export * from "./tasks-proc.ts";
 export * from "./updates.ts";
 
+const LIMITS_CACHE_TTL_MS = 45_000;
+
 export function createAgyRuntimePlugin(options: AgyRuntimeOptions = {}) {
-  const command = options.command ?? "agy";
+  const command = options.command?.trim() || "agy";
   const idleTimeoutMs = options.idleTimeoutMs ?? 30 * 60_000;
   const interruptTimeoutMs = options.interruptTimeoutMs ?? 5_000;
   const startupTimeoutMs = options.startupTimeoutMs ?? 90_000;
@@ -58,10 +62,23 @@ export function createAgyRuntimePlugin(options: AgyRuntimeOptions = {}) {
     async setup(ctx) {
       const registry = ctx.service("runtimes");
       const pool = new ProcessPool({ idleTimeoutMs });
+      const knownKeys = new Set<string>();
       const activeMonitors = new Set<AgyBrainMonitor>();
+      const limitsCache = new Map<string, { value: AgentProviderLimits; expiresAt: number }>();
 
       let quiesced = false;
+      let bgHandler:
+        | ((sessionKey: string, options?: BackgroundTurnOfferOptions) => boolean)
+        | null = null;
       let bgTasksHandler: ((sessionKey: string, tasks: BackgroundTask[]) => void) | null = null;
+
+      const offerBackgroundTurn = (owner: ManagedProcess, sessionKey: string): boolean => {
+        if (!owner.isAlive) return false;
+        const current = pool.get(sessionKey);
+        if (current && current !== owner) return false;
+        if (quiesced || !bgHandler) return false;
+        return bgHandler(sessionKey);
+      };
 
       const reportBackgroundTasks = (
         owner: ManagedProcess,
@@ -90,6 +107,8 @@ export function createAgyRuntimePlugin(options: AgyRuntimeOptions = {}) {
           agentId: req.agentId,
           appDataDir,
           pollIntervalMs: options.brainPollIntervalMs,
+          claimTimeoutMs: options.backgroundTurnClaimTimeoutMs,
+          offerBackgroundTurn: (sessionKey) => offerBackgroundTurn(managed, sessionKey),
           onTouch: () => managed.touch(),
           report: (sessionKey, tasks) => reportBackgroundTasks(managed, sessionKey, tasks),
         });
@@ -123,6 +142,18 @@ export function createAgyRuntimePlugin(options: AgyRuntimeOptions = {}) {
       const provider: AgentRuntimeProvider = {
         kind: "agy",
         displayName: "Antigravity",
+        onBackgroundTurn(handler) {
+          bgHandler = handler;
+          return () => {
+            if (bgHandler === handler) bgHandler = null;
+          };
+        },
+        abandonBackgroundTurn(sessionKey) {
+          const managed = pool.get(sessionKey);
+          if (managed) {
+            getExistingAgyBrainMonitor(managed)?.abandonUnadoptedClaim();
+          }
+        },
         onBackgroundTasks(handler) {
           bgTasksHandler = handler;
           return () => {
@@ -173,6 +204,7 @@ export function createAgyRuntimePlugin(options: AgyRuntimeOptions = {}) {
               : new Error("Antigravity startSession aborted");
           }
           const key = req.sessionKey || req.agentId;
+          knownKeys.add(key);
           const prevRawSessionId = req.freshContext
             ? ""
             : usablePreviousAgySessionId(req.previousSessionId, req.workspacePath);
@@ -230,10 +262,39 @@ export function createAgyRuntimePlugin(options: AgyRuntimeOptions = {}) {
           });
         },
         async shutdown() {
+          limitsCache.clear();
           disposeAllMonitors();
           await pool.shutdown();
         },
-        getLimits: ({ agent, signal }) => inspectAgyLimits(command, agent, signal),
+        async resetIdle() {
+          for (const key of Array.from(knownKeys)) {
+            const proc = pool.get(key);
+            if (!proc?.isAlive) {
+              knownKeys.delete(key);
+              continue;
+            }
+            if (!proc.isBusy && !proc.hasPendingBackgroundClaim) {
+              const mon = getExistingAgyBrainMonitor(proc);
+              if (mon) {
+                mon.processExited();
+                mon.dispose();
+                activeMonitors.delete(mon);
+              }
+              await pool.remove(key, proc);
+              knownKeys.delete(key);
+            }
+          }
+        },
+        async getLimits({ agent, force, signal }) {
+          const cacheKey = `${agent.id}:${agent.updatedAt}`;
+          if (!force) {
+            const hit = limitsCache.get(cacheKey);
+            if (hit && Date.now() < hit.expiresAt) return hit.value;
+          }
+          const result = await inspectAgyLimits(command, agent, signal);
+          limitsCache.set(cacheKey, { value: result, expiresAt: Date.now() + LIMITS_CACHE_TTL_MS });
+          return result;
+        },
         listSkills: ({ agent, workspace, configWorkspace }) =>
           inspectAgySkills(agent, workspace, configWorkspace),
       };

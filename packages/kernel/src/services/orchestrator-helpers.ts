@@ -34,6 +34,7 @@ export interface SendMessageInput {
   allowSteer?: boolean;
   hasAttachments?: boolean;
   signal?: AbortSignal;
+  beforeMessageEmit?: (message: Message) => Promise<void> | void;
   onMessageCreated?: (message: Message) => void;
 }
 
@@ -306,7 +307,13 @@ export async function runTrackedAgentExecution(params: {
   activeRuns: Map<string, ActiveRun>;
   pendingQuestions: Map<string, PendingQuestion>;
   isDbClosed: () => boolean;
+  isShuttingDown: () => boolean;
   onSteerReady: (key: string, runId: string) => void;
+  onDispatchMention?: (
+    reply: Message,
+    member: ResolvedConversationMember,
+    replyMetadata: Record<string, unknown>,
+  ) => void;
   key: string;
   message: Message;
   member: ResolvedConversationMember;
@@ -346,7 +353,9 @@ export async function runTrackedAgentExecution(params: {
         attachmentStorage: params.attachmentStorage,
         pendingQuestions,
         isDbClosed: params.isDbClosed,
+        isShuttingDown: params.isShuttingDown,
         onSteerReady: params.onSteerReady,
+        onDispatchMention: params.onDispatchMention,
       },
       key,
       message,

@@ -24,6 +24,7 @@ export interface RuntimeRegistryContract {
   register(provider: AgentRuntimeProvider): Disposer;
   get(kind: string): AgentRuntimeProvider | undefined;
   list(): Array<{ kind: string; displayName: string }>;
+  resetIdle?(kind: string): Promise<void>;
 }
 
 export interface SlashCommandContextContract {
@@ -35,6 +36,10 @@ export interface SlashCommandContextContract {
   targetHandles: string[];
 }
 
+/**
+ * Plugin slash-command registration contract.
+ * `supportsTargets` is inherited from `SlashCommandDescriptor` (defaults to `true` in schema).
+ */
 export interface SlashCommandRegistration extends SlashCommandDescriptor {
   execute(
     ctx: SlashCommandContextContract,
@@ -102,6 +107,7 @@ export interface PluginStorageContract {
 
 export interface AuthServiceContract {
   isOrgMember(userId: string, orgId: string): boolean;
+  /** Returns `true` if `userId` has `"owner"` or `"admin"` role in `orgId`. */
   isOrgAdmin?(userId: string, orgId: string): boolean;
   isInstanceAdmin?(userId: string): boolean;
   listOrganizationsForUser(userId: string): Organization[];
@@ -115,6 +121,13 @@ export interface SystemRuntimeServiceContract {
   readonly attachmentsDir: string;
   readonly runtimeCommands: Record<string, string>;
   readonly maxConcurrentRuns: number;
+  readonly startupBind?: {
+    listenIp: string;
+    listenPort: number;
+    tlsEnabled: boolean;
+    tlsListenPort?: number;
+    addrOverride?: string;
+  };
   requestRestart(): Promise<boolean>;
 }
 
@@ -217,6 +230,7 @@ export interface OrchestratorServiceContract {
   dispatchMessage?(
     input: OrchestratorSendMessageInputContract,
   ): Promise<DispatchedMessageHandleContract>;
+  getActiveRunCount?(): number;
   waitForIdle(timeoutMs?: number): Promise<boolean>;
 }
 

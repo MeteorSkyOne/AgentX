@@ -12,17 +12,19 @@ import {
   cancelConversationRuns,
   dispatchNextQueuedItem,
   enqueueOrStartRun,
+  isRunSlotOccupied,
   offerBackgroundTurn,
+  releaseOrchestratorRunSlot,
   retryConversationRun,
+  type SlotCoordParams,
+  settleQueueAfterRunSteer,
+  settleRunSlotAfterRunFailure,
   stopConversationSubagent,
   submitInputRequestAnswer,
   waitForOrchestratorIdle,
 } from "./orchestrator-actions.ts";
 import { BackgroundTurnCoordinator } from "./orchestrator-background.ts";
-import {
-  BackgroundTaskCoordinator,
-  type BackgroundTaskDeps,
-} from "./orchestrator-background-tasks.ts";
+import { BackgroundTaskCoordinator } from "./orchestrator-background-tasks.ts";
 import { dispatchIncomingMessage, launchManagedRun } from "./orchestrator-events.ts";
 import {
   type ActiveRun,
@@ -115,8 +117,8 @@ export class OrchestratorService {
       this.handleBackgroundTurnOffer(k, kind, opts),
     );
     this.backgroundTasksDisposer = this.runtimes.setBackgroundTasksHandler(
-      (k, kind, tasks) => this.backgroundTaskCoordinator.report(this.bgTaskDeps(), k, kind, tasks),
-      (kind) => this.backgroundTaskCoordinator.clearRuntime(this.bgTaskDeps(), kind),
+      (k, kind, tasks) => this.backgroundTaskCoordinator.report(this.coreDeps(), k, kind, tasks),
+      (kind) => this.backgroundTaskCoordinator.clearRuntime(this.coreDeps(), kind),
     );
   }
 
@@ -182,6 +184,10 @@ export class OrchestratorService {
     return buildActiveRunViews(this.activeRuns, type, id);
   }
 
+  getActiveRunCount(): number {
+    return this.activeRuns.size;
+  }
+
   listPendingInputRequests(type: ConversationType, id: string): PendingInputRequestView[] {
     return buildPendingInputRequestViews(this.pendingQuestions, type, id);
   }
@@ -241,13 +247,14 @@ export class OrchestratorService {
     );
   }
 
-  retryRun(type: ConversationType, id: string, messageId?: string) {
+  retryRun(type: ConversationType, id: string, messageId?: string, agentId?: string) {
     return retryConversationRun({
       ...this.coreDeps(),
-      startRun: (k, msg, mem) => this.startRun(k, msg, mem),
+      startRun: (k, msg, mem, extra) => this.startRun(k, msg, mem, extra),
       conversationType: type,
       conversationId: id,
       messageId,
+      agentId,
     });
   }
 
@@ -285,7 +292,7 @@ export class OrchestratorService {
 
   readBackgroundTaskOutput(type: ConversationType, id: string, agentId: string, taskId: string) {
     return this.backgroundTaskCoordinator.readOutput(
-      this.bgTaskDeps(),
+      this.coreDeps(),
       type,
       id,
       agentId,
@@ -296,17 +303,13 @@ export class OrchestratorService {
 
   stopBackgroundTask(type: ConversationType, id: string, agentId: string, taskId: string) {
     return this.backgroundTaskCoordinator.stop(
-      this.bgTaskDeps(),
+      this.coreDeps(),
       type,
       id,
       agentId,
       taskId,
       this.backgroundTaskOpTimeoutMs,
     );
-  }
-
-  private bgTaskDeps(): BackgroundTaskDeps {
-    return this.coreDeps();
   }
 
   private notifySteerReady(key: string, runId: string): void {
@@ -323,7 +326,7 @@ export class OrchestratorService {
     return offerBackgroundTurn({
       ...this.coreDeps(),
       backgroundCoordinator: this.backgroundCoordinator,
-      bgTaskDeps: this.bgTaskDeps(),
+      bgTaskDeps: this.coreDeps(),
       shutdownSignal: this.shutdownAbort.signal,
       teamCoordinator: this.teamCoordinator,
       inFlightSteers: this.inFlightSteers,
@@ -336,38 +339,33 @@ export class OrchestratorService {
     });
   }
 
+  private slotParams(): SlotCoordParams {
+    return {
+      activeRuns: this.activeRuns,
+      backgroundCoordinator: this.backgroundCoordinator,
+      teamCoordinator: this.teamCoordinator,
+      inFlightSteers: this.inFlightSteers,
+      queue: this.queue,
+      lastTerminalStatus: this.lastTerminalStatus,
+      isShuttingDown: () => this.shuttingDown,
+      dispatchNextQueued: (k) => this.dispatchNextQueued(k),
+    };
+  }
+
   private isSlotOccupied(key: string): boolean {
-    return (
-      this.activeRuns.has(key) ||
-      this.backgroundCoordinator.isSlotReserved(key) ||
-      this.teamCoordinator.isSlotReserved(key) ||
-      (this.inFlightSteers.get(key) ?? 0) > 0
-    );
+    return isRunSlotOccupied(this.slotParams(), key);
   }
 
   private releaseRunSlot(key: string): void {
-    if (this.shuttingDown || this.isSlotOccupied(key)) return;
-    if (this.backgroundCoordinator.tryWakeNextWaiter(key)) return;
-    if (this.teamCoordinator.tryWakeNextWaiter(key)) return;
-    this.dispatchNextQueued(key);
+    releaseOrchestratorRunSlot(this.slotParams(), key);
   }
 
   private settleRunSlotAfterFailure(key: string): void {
-    this.queue.clearKey(key, "canceled");
-    if (!this.queue.hasItems(key)) this.lastTerminalStatus.delete(key);
-    if (this.backgroundCoordinator.tryWakeNextWaiter(key)) return;
-    this.teamCoordinator.tryWakeNextWaiter(key);
+    settleRunSlotAfterRunFailure(this.slotParams(), key);
   }
 
   private settleQueueAfterSteer(key: string): void {
-    if (this.shuttingDown || this.activeRuns.has(key) || (this.inFlightSteers.get(key) ?? 0) > 0) {
-      return;
-    }
-    if (this.lastTerminalStatus.get(key) === "failed") {
-      this.settleRunSlotAfterFailure(key);
-      return;
-    }
-    this.releaseRunSlot(key);
+    settleQueueAfterRunSteer(this.slotParams(), key);
   }
 
   private dispatchNextQueued(key: string): void {
@@ -433,6 +431,10 @@ export class OrchestratorService {
       ...this.coreDeps(),
       attachmentStorage: this.attachmentStorage,
       onSteerReady: (sk, id) => this.notifySteerReady(sk, id),
+      onDispatchMention: (reply, targetMember, replyMetadata) => {
+        const enq = this.enqueueExternal(reply, targetMember, { options: { replyMetadata } });
+        if (enq.deliveredDirectly) this.queue.recordDeliveredMessage(reply.id);
+      },
       key,
       message,
       member,

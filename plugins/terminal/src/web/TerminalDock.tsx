@@ -1,4 +1,5 @@
-import { useLayoutStore } from "@agentx/web-core";
+import type { Role } from "@agentx/protocol";
+import { useAuthStore, useLayoutStore } from "@agentx/web-core";
 import { Button, cn } from "@agentx/web-core/ui";
 import { SquareTerminal } from "lucide-react";
 import { TerminalView } from "./TerminalView.tsx";
@@ -18,9 +19,25 @@ export function TerminalDock({ token, orgId, projectId, onClose }: TerminalDockP
   );
 }
 
-export function TerminalHeaderAction() {
+export interface TerminalHeaderActionProps {
+  orgRole?: Role | null;
+  hasWorkspace?: boolean;
+  workspaceId?: string | null;
+}
+
+export function TerminalHeaderAction({
+  orgRole,
+  hasWorkspace,
+  workspaceId,
+}: TerminalHeaderActionProps = {}) {
+  const storeOrgRole = useAuthStore((s) => s.orgRole);
   const bottomDockId = useLayoutStore((s) => s.bottomDockId);
   const setBottomDock = useLayoutStore((s) => s.setBottomDock);
+  const effectiveRole = orgRole !== undefined ? orgRole : storeOrgRole;
+  const effectiveHasWorkspace = hasWorkspace ?? Boolean(workspaceId);
+  if ((effectiveRole !== "owner" && effectiveRole !== "admin") || !effectiveHasWorkspace) {
+    return null;
+  }
   const isOpen = bottomDockId === "terminal";
 
   return (

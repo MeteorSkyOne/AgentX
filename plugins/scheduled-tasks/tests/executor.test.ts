@@ -275,6 +275,24 @@ describe("@agentx/plugin-scheduled-tasks executor & routes coverage", () => {
     });
     expect(wrongChannel.error).toContain("unavailable");
 
+    const archivedForumChat: ChatServiceContract = {
+      ...chat,
+      getChannel: (id) =>
+        id === "ch_frm"
+          ? { ...makeBaseChat().forumChannel, archivedAt: 12345 }
+          : chat.getChannel(id),
+    };
+    const archivedForum = await executeAgentOrForumTask({
+      chat: archivedForumChat,
+      orchestrator: sendOnlyOrch,
+      task: makeTask({ kind: "forum_post", conversationId: "ch_frm" }),
+      run: makeRun(),
+      signal: liveSignal,
+      nowMs: 1000,
+    });
+    expect(archivedForum.status).toBe("failed");
+    expect(archivedForum.error).toContain("archived");
+
     const missingAgent = await executeAgentOrForumTask({
       chat,
       orchestrator: sendOnlyOrch,

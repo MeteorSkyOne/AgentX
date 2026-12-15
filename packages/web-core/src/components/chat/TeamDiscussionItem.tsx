@@ -1,4 +1,4 @@
-import type { Agent, Message, TeamMetadata } from "@agentx/protocol";
+import type { Agent, Message, MessageReplyPreview, TeamMetadata } from "@agentx/protocol";
 import { ChevronDown, ChevronRight, MessageSquare, Reply } from "lucide-react";
 import { memo, useContext, useState } from "react";
 import { Badge } from "../../ui/badge.tsx";
@@ -134,26 +134,41 @@ export const TeamDiscussionItem = memo(function TeamDiscussionItem({
 export function MessageReferencePreview({
   replyToId,
   target,
+  preview,
   agentByID,
   onOpen,
 }: {
   replyToId: string;
   target?: Message;
+  preview?: MessageReplyPreview | null;
   agentByID: ReadonlyMap<string, Agent>;
   onOpen?: (messageID: string) => void;
 }) {
   const mentionLabels = useContext(MentionLabelsContext);
-  const label = !target
+  const deleted = Boolean(preview?.deleted);
+  const label = deleted
     ? "Referenced message"
-    : target.senderType === "user"
-      ? "You"
-      : target.senderType === "system"
-        ? "System"
-        : (agentByID.get(target.senderId)?.name ?? "Agent");
-  const body = !target
-    ? "Referenced message unavailable"
-    : displayMentionLabels(target.body, mentionLabels).replace(/\s+/g, " ").trim() ||
-      (target.attachments.length > 0 ? `${target.attachments.length} attachment(s)` : "(empty)");
+    : target
+      ? target.senderType === "user"
+        ? "You"
+        : target.senderType === "system"
+          ? "System"
+          : (agentByID.get(target.senderId)?.name ?? "Agent")
+      : preview
+        ? preview.senderType === "user"
+          ? "You"
+          : preview.senderType === "system"
+            ? "System"
+            : (preview.senderName ?? agentByID.get(preview.senderId)?.name ?? "Agent")
+        : "Referenced message";
+  const body = deleted
+    ? "Referenced message deleted"
+    : target
+      ? displayMentionLabels(target.body, mentionLabels).replace(/\s+/g, " ").trim() ||
+        (target.attachments.length > 0 ? `${target.attachments.length} attachment(s)` : "(empty)")
+      : preview
+        ? displayMentionLabels(preview.body, mentionLabels).replace(/\s+/g, " ").trim() || "(empty)"
+        : "Referenced message unavailable";
   const className =
     "flex min-w-0 max-w-full items-center gap-2 rounded-md border border-border bg-muted/35 px-2 py-1.5 text-left text-xs text-muted-foreground";
   const content = (
@@ -164,7 +179,7 @@ export function MessageReferencePreview({
     </>
   );
 
-  if (target && onOpen) {
+  if (!deleted && target && onOpen) {
     return (
       <button
         type="button"

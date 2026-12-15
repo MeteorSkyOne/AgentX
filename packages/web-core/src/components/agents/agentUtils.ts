@@ -101,3 +101,10 @@ export function systemPromptPlaceholder(mode: SystemPromptMode): string {
 export function formatWorkspaceLabel(ws: Workspace): string {
   return `${ws.name} (${ws.path})`;
 }
+
+export function defaultAgentInstructionPath(kind?: string): string {
+  const provider = kind ? agentProviderFromKind(kind) : "";
+  if (provider === "claude") return "CLAUDE.md";
+  if (provider === "codex" || provider === "pi" || provider === "agy") return "AGENTS.md";
+  return "README.md";
+}

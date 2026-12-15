@@ -1,6 +1,7 @@
 import type { PluginEngine } from "@agentx/core";
 import { type ConversationType, type Message, RuntimeSteerUncertainError } from "@agentx/protocol";
 import type { ChatService } from "./chat.ts";
+import { buildPromptWithReplyReference } from "./orchestrator-context.ts";
 import type { ActiveRun } from "./orchestrator-helpers.ts";
 import { runKey } from "./orchestrator-helpers.ts";
 import {
@@ -40,6 +41,7 @@ export function isQueuedPromptSteerable(
 
 export async function performSteerQueuedPrompt(params: {
   engine: PluginEngine;
+  chat: ChatService;
   queue: PromptQueueManager;
   activeRuns: Map<string, ActiveRun>;
   isShuttingDown: () => boolean;
@@ -52,6 +54,7 @@ export async function performSteerQueuedPrompt(params: {
 }): Promise<void> {
   const {
     engine,
+    chat,
     queue,
     activeRuns,
     isShuttingDown,
@@ -169,9 +172,13 @@ export async function performSteerQueuedPrompt(params: {
       hardTimer.unref?.();
     }
 
+    const effectivePrompt = item.message.replyToId
+      ? buildPromptWithReplyReference(chat, item.message, promptCtx.prompt)
+      : promptCtx.prompt;
+
     steerDispatched = true;
     await awaitSteerBounded(
-      session.steer({ prompt: promptCtx.prompt, attachments: [] }, steerAbort.signal),
+      session.steer({ prompt: effectivePrompt, attachments: [] }, steerAbort.signal),
       steerAbort.signal,
       settleGraceMs,
     );
@@ -272,6 +279,7 @@ async function awaitSteerBounded(
 
 export async function runTrackedSteerQueuedPrompt(params: {
   engine: PluginEngine;
+  chat: ChatService;
   queue: PromptQueueManager;
   activeRuns: Map<string, ActiveRun>;
   inFlightSteers: Map<string, number>;
@@ -306,6 +314,7 @@ export async function runTrackedSteerQueuedPrompt(params: {
 
   const steerTask = performSteerQueuedPrompt({
     engine: params.engine,
+    chat: params.chat,
     queue,
     activeRuns: params.activeRuns,
     isShuttingDown: params.isShuttingDown,
@@ -349,6 +358,7 @@ export async function performDeleteQueuedPrompt(params: {
     params;
   const removed = queue.deleteById(conversationType, conversationId, queueId);
   if (isDbClosed()) return;
+  if (removed.message.senderType !== "user") return;
 
   const msgId = removed.message.id;
   if (removed.deliveredBySibling || queue.isMessageDelivered(msgId)) return;

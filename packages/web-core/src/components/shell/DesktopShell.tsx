@@ -44,6 +44,7 @@ export interface DesktopShellProps {
 
 export function DesktopShell({
   projects,
+  activeProject,
   activeChannel,
   activeThread,
   boundAgents,
@@ -162,6 +163,7 @@ export function DesktopShell({
           >
             <div className="flex h-full min-h-0 min-w-0 flex-col bg-background">
               <ConversationHeader
+                activeProject={activeProject}
                 activeChannel={activeChannel}
                 activeThread={activeThread}
                 boundAgents={boundAgents}

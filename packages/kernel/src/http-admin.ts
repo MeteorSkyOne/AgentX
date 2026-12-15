@@ -54,6 +54,11 @@ export function createAdminRoutes(deps: HttpAdminDeps) {
       requireOrgMember(c.get("user").id, orgId);
       return c.json(chat.listProjects(orgId));
     })
+    .get("/orgs/:orgId/channels", (c) => {
+      const orgId = c.req.param("orgId");
+      requireOrgMember(c.get("user").id, orgId);
+      return c.json(chat.listChannelsByOrg(orgId));
+    })
     .post("/orgs/:orgId/projects", zJson(ProjectCreateSchema), (c) => {
       const orgId = c.req.param("orgId");
       requireOrgMember(c.get("user").id, orgId);

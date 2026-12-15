@@ -1,25 +1,13 @@
 import { subscribeWebAction } from "@agentx/web-core";
 import {
   Button,
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-  Input,
-  Label,
+  cn,
+  ResizableHandle,
+  ResizablePanel,
+  ResizablePanelGroup,
 } from "@agentx/web-core/ui";
-import {
-  type FormEvent,
-  lazy,
-  Suspense,
-  useCallback,
-  useEffect,
-  useMemo,
-  useRef,
-  useState,
-} from "react";
+import { Plus } from "lucide-react";
+import { type FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   DEFAULT_TERMINAL_COLS,
   DEFAULT_TERMINAL_ROWS,
@@ -27,19 +15,31 @@ import {
 } from "../schema.ts";
 import { createTerminalClient } from "./client.ts";
 import {
-  applyRunningResize,
+  assignSessionToPane,
+  compactPanesAfterClose,
+  createInitialTerminalPanes,
+  LEFT_PANE_ID,
+  PRIMARY_PANE_ID,
+  RIGHT_PANE_ID,
+  selectPaneSession,
+  splitTerminalPanes,
+  syncPanesWithSessions,
+  type TerminalPaneState,
+  type TerminalSplitSide,
+} from "./splitPaneState.ts";
+import {
   mergeTerminalSession,
   reconcileSessionList,
   terminalUiActions,
   useTerminalUiSnapshot,
 } from "./state.ts";
 import type { TerminalPaneControls } from "./TerminalPane.tsx";
+import { TerminalPaneHost } from "./TerminalPaneHost.tsx";
+import { TerminalRenameDialog } from "./TerminalRenameDialog.tsx";
+import { TerminalTabsBar } from "./TerminalTabsBar.tsx";
 import { TerminalToolbar } from "./TerminalToolbar.tsx";
+import { useTerminalSplitDrag } from "./useTerminalSplitDrag.ts";
 import type { TerminalConnState } from "./wsClient.ts";
-
-const LazyTerminalPane = lazy(() =>
-  import("./TerminalPane.tsx").then((m) => ({ default: m.TerminalPane })),
-);
 
 export interface TerminalViewProps {
   token?: string | null;
@@ -57,10 +57,11 @@ export function TerminalView({ token, projectId, compact = false, onClose }: Ter
     null,
   );
   const [sessions, setSessions] = useState<TerminalSessionSummary[]>([]);
-  const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
+  const [panes, setPanes] = useState<TerminalPaneState[]>(() => createInitialTerminalPanes());
+  const [activePaneId, setActivePaneId] = useState(PRIMARY_PANE_ID);
   const [colsInput, setColsInput] = useState(String(DEFAULT_TERMINAL_COLS));
   const [rowsInput, setRowsInput] = useState(String(DEFAULT_TERMINAL_ROWS));
-  const [connState, setConnState] = useState<TerminalConnState>("connecting");
+  const [connStateByPane, setConnStateByPane] = useState<Record<string, TerminalConnState>>({});
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [pendingCommands, setPendingCommands] = useState<Record<string, string>>({});
   const [renameTarget, setRenameTarget] = useState<TerminalSessionSummary | null>(null);
@@ -69,13 +70,21 @@ export function TerminalView({ token, projectId, compact = false, onClose }: Ter
   const createdIdsRef = useRef(new Set<string>());
   const closedIdsRef = useRef(new Set<string>());
   const projectSeqRef = useRef(0);
-  const paneControlsRef = useRef<TerminalPaneControls | null>(null);
+  const paneControlsMapRef = useRef<Record<string, TerminalPaneControls | null>>({});
+  const sessionsRef = useRef(sessions);
+  sessionsRef.current = sessions;
+  const panesRef = useRef(panes);
+  panesRef.current = panes;
   const { pendingOpen, pluginBridgeActive } = useTerminalUiSnapshot();
 
+  const splitMode = panes.length > 1;
+  const activePane = panes.find((p) => p.id === activePaneId) ?? panes[0];
+  const activeSessionId = activePane?.activeSessionId ?? null;
   const activeSession = useMemo(
     () => sessions.find((s) => s.id === activeSessionId) ?? null,
     [sessions, activeSessionId],
   );
+  const connState = connStateByPane[activePane?.id ?? PRIMARY_PANE_ID] ?? "connecting";
 
   const refreshSessions = useCallback(
     async (wsId: string, expectedSeq: number) => {
@@ -91,18 +100,9 @@ export function TerminalView({ token, projectId, compact = false, onClose }: Ter
       if (projectSeqRef.current !== expectedSeq) return;
       const created = createdIdsRef.current;
       const closed = closedIdsRef.current;
-      setSessions((prev) => reconcileSessionList(prev, data.sessions, created, closed));
-      setActiveSessionId((prev) => {
-        if (
-          prev &&
-          !closed.has(prev) &&
-          (created.has(prev) || data.sessions.some((s) => s.id === prev))
-        ) {
-          return prev;
-        }
-        const visible = data.sessions.filter((s) => !closed.has(s.id));
-        return visible.find((s) => s.status === "running")?.id ?? visible[0]?.id ?? null;
-      });
+      const reconciled = reconcileSessionList(sessionsRef.current, data.sessions, created, closed);
+      setSessions(reconciled);
+      setPanes((curPanes) => syncPanesWithSessions(curPanes, reconciled));
     },
     [client],
   );
@@ -113,7 +113,8 @@ export function TerminalView({ token, projectId, compact = false, onClose }: Ter
     closedIdsRef.current.clear();
     setWorkspace(null);
     setSessions([]);
-    setActiveSessionId(null);
+    setPanes(createInitialTerminalPanes());
+    setActivePaneId(PRIMARY_PANE_ID);
     setErrorMessage(null);
     if (!token || !projectId) return;
     void (async () => {
@@ -134,7 +135,7 @@ export function TerminalView({ token, projectId, compact = false, onClose }: Ter
   }, [client, token, projectId, refreshSessions]);
 
   const handleCreate = useCallback(
-    async (opts?: { title?: string; initialCommand?: string }) => {
+    async (opts?: { title?: string; initialCommand?: string; targetPaneId?: string }) => {
       if (!workspace) return;
       const expectedSeq = projectSeqRef.current;
       setErrorMessage(null);
@@ -157,14 +158,16 @@ export function TerminalView({ token, projectId, compact = false, onClose }: Ter
         const cmd = opts.initialCommand;
         setPendingCommands((prev) => ({ ...prev, [data.session.id]: cmd }));
       }
+      const destPaneId = opts?.targetPaneId ?? activePane?.id ?? PRIMARY_PANE_ID;
       setSessions((prev) =>
         prev.some((s) => s.id === data.session.id)
           ? prev.map((s) => (s.id === data.session.id ? mergeTerminalSession(s, data.session) : s))
           : [...prev, data.session],
       );
-      setActiveSessionId(data.session.id);
+      setPanes((prev) => assignSessionToPane(prev, destPaneId, data.session.id));
+      setActivePaneId(destPaneId);
     },
-    [client, workspace, colsInput, rowsInput],
+    [client, workspace, colsInput, rowsInput, activePane?.id],
   );
 
   useEffect(() => {
@@ -198,11 +201,36 @@ export function TerminalView({ token, projectId, compact = false, onClose }: Ter
       closedIdsRef.current.add(sessionId);
       createdIdsRef.current.delete(sessionId);
       const nextSessions = sessions.filter((s) => s.id !== sessionId);
+      const nextPanes = compactPanesAfterClose(panesRef.current, nextSessions, sessionId);
       setSessions(nextSessions);
-      setActiveSessionId((cur) => (cur === sessionId ? (nextSessions[0]?.id ?? null) : cur));
+      setPanes(nextPanes);
+      setActivePaneId((cur) =>
+        nextPanes.some((p) => p.id === cur) ? cur : (nextPanes[0]?.id ?? PRIMARY_PANE_ID),
+      );
     },
     [client, workspace, sessions],
   );
+
+  const handleSplitSession = useCallback(
+    (sessionId: string, side: TerminalSplitSide) => {
+      const targetId = side === "left" ? LEFT_PANE_ID : RIGHT_PANE_ID;
+      setPanes((prev) => splitTerminalPanes(prev, sessions, sessionId, side));
+      setActivePaneId(targetId);
+    },
+    [sessions],
+  );
+
+  const handleSplitRight = useCallback(() => {
+    if (!activeSession) return;
+    if (sessions.length >= 2) {
+      handleSplitSession(activeSession.id, "right");
+      return;
+    }
+    void handleCreate({ targetPaneId: RIGHT_PANE_ID });
+  }, [activeSession, sessions.length, handleSplitSession, handleCreate]);
+
+  const { dropSide, splitDropzoneRef, suppressTabClickRef, startTabMouseDrag } =
+    useTerminalSplitDrag(sessions.length, handleSplitSession);
 
   const handleRenameSubmit = async (e: FormEvent) => {
     e.preventDefault();
@@ -222,6 +250,10 @@ export function TerminalView({ token, projectId, compact = false, onClose }: Ter
     setRenameTarget(null);
   };
 
+  const handlePaneConnStateChange = useCallback((pid: string, st: TerminalConnState) => {
+    setConnStateByPane((prev) => (prev[pid] === st ? prev : { ...prev, [pid]: st }));
+  }, []);
+
   if (!projectId) {
     return (
       <div className="p-4 text-xs text-muted-foreground">
@@ -229,6 +261,33 @@ export function TerminalView({ token, projectId, compact = false, onClose }: Ter
       </div>
     );
   }
+
+  const renderHost = (pane: TerminalPaneState) => (
+    <TerminalPaneHost
+      pane={pane}
+      workspaceId={workspace?.id}
+      token={token}
+      sessions={sessions}
+      colsInput={colsInput}
+      rowsInput={rowsInput}
+      compact={compact}
+      pendingCommands={pendingCommands}
+      client={client}
+      paneControlsMapRef={paneControlsMapRef}
+      onConnStateChange={handlePaneConnStateChange}
+      onColsChange={setColsInput}
+      onRowsChange={setRowsInput}
+      onSessionsChange={setSessions}
+      onError={setErrorMessage}
+      onInitialCommandSent={(sid) =>
+        setPendingCommands((prev) => {
+          const next = { ...prev };
+          delete next[sid];
+          return next;
+        })
+      }
+    />
+  );
 
   return (
     <div
@@ -238,6 +297,7 @@ export function TerminalView({ token, projectId, compact = false, onClose }: Ter
       <TerminalToolbar
         compact={compact}
         workspaceReady={Boolean(workspace)}
+        splitMode={splitMode}
         sessions={sessions}
         activeSession={activeSession}
         activeSessionId={activeSessionId}
@@ -245,128 +305,114 @@ export function TerminalView({ token, projectId, compact = false, onClose }: Ter
         colsInput={colsInput}
         rowsInput={rowsInput}
         errorMessage={errorMessage}
-        onSelectSession={setActiveSessionId}
+        onSelectSession={(id) => {
+          if (suppressTabClickRef.current) return;
+          setPanes((prev) => selectPaneSession(prev, activePane?.id ?? PRIMARY_PANE_ID, id));
+        }}
         onCreateSession={() => void handleCreate()}
+        onSplitRight={handleSplitRight}
         onRenameSession={(s) => {
           setRenameTarget(s);
           setRenameTitle(s.title);
         }}
         onCloseSession={(id) => void handleCloseSession(id)}
+        onTabMouseDown={startTabMouseDrag}
+        onSplitSession={handleSplitSession}
         onColsChange={setColsInput}
         onRowsChange={setRowsInput}
         onResize={() => {
           const cols = Number.parseInt(colsInput, 10);
           const rows = Number.parseInt(rowsInput, 10);
           if (!Number.isFinite(cols) || !Number.isFinite(rows)) return;
-          paneControlsRef.current?.sendResize(cols, rows);
+          paneControlsMapRef.current[activePane?.id ?? PRIMARY_PANE_ID]?.sendResize(cols, rows);
         }}
-        onCtrlC={() => paneControlsRef.current?.sendCtrlC()}
+        onCtrlC={() => paneControlsMapRef.current[activePane?.id ?? PRIMARY_PANE_ID]?.sendCtrlC()}
         onCloseDock={onClose}
       />
 
-      {activeSession && workspace && token ? (
-        <Suspense
-          fallback={
-            <div className="flex min-h-0 flex-1 items-center justify-center bg-background text-xs text-muted-foreground">
-              Loading terminal…
-            </div>
-          }
-        >
-          <LazyTerminalPane
-            workspaceId={workspace.id}
-            token={token}
-            session={activeSession}
-            colsInput={colsInput}
-            rowsInput={rowsInput}
-            compact={compact}
-            hideToolbar
-            controlsRef={paneControlsRef}
-            onConnStateChange={setConnState}
-            initialCommand={pendingCommands[activeSession.id]}
-            onColsChange={setColsInput}
-            onRowsChange={setRowsInput}
-            onSessionUpdate={(sess) =>
-              setSessions((prev) =>
-                prev.map((s) => (s.id === sess.id ? mergeTerminalSession(s, sess) : s)),
-              )
-            }
-            onResized={(cols, rows) =>
-              setSessions((prev) =>
-                prev.map((s) =>
-                  s.id === activeSession.id ? applyRunningResize(s, cols, rows) : s,
-                ),
-              )
-            }
-            onExit={(exitCode, err) =>
-              setSessions((prev) =>
-                prev.map((s) =>
-                  s.id === activeSession.id
-                    ? { ...s, status: "exited", exitCode, ...(err ? { error: err } : {}) }
-                    : s,
-                ),
-              )
-            }
-            onError={setErrorMessage}
-            onHttpResize={(cols, rows) => {
-              void client.workspaces[":workspaceId"].sessions[":sessionId"].resize
-                .$post({
-                  param: { workspaceId: workspace.id, sessionId: activeSession.id },
-                  json: { cols, rows },
-                })
-                .then(async (res) => {
-                  if (!res.ok) return;
-                  const data = await res.json();
-                  setSessions((prev) =>
-                    prev.map((s) =>
-                      s.id === data.session.id
-                        ? applyRunningResize(s, data.session.cols, data.session.rows)
-                        : s,
-                    ),
-                  );
-                });
-            }}
-            onInitialCommandSent={() =>
-              setPendingCommands((prev) => {
-                const next = { ...prev };
-                delete next[activeSession.id];
-                return next;
-              })
-            }
-          />
-        </Suspense>
-      ) : (
-        <div className="flex min-h-0 flex-1 items-center justify-center bg-background text-xs text-muted-foreground">
-          Click &ldquo;+&rdquo; to start a shell in this workspace.
-        </div>
-      )}
+      <div
+        ref={splitDropzoneRef}
+        data-testid="terminal-split-dropzone"
+        className="relative flex min-h-0 flex-1 flex-col"
+      >
+        {splitMode ? (
+          <ResizablePanelGroup direction="horizontal" className="h-full min-h-0">
+            {panes.map((pane, idx) => {
+              const paneSessions = pane.terminalIds
+                .map((id) => sessions.find((s) => s.id === id))
+                .filter((s): s is TerminalSessionSummary => Boolean(s));
+              return (
+                <div key={pane.id} className="contents">
+                  {idx > 0 ? <ResizableHandle withHandle /> : null}
+                  <ResizablePanel id={pane.id} order={idx + 1} defaultSize={50} minSize={25}>
+                    <div
+                      data-testid="terminal-pane-group"
+                      className={cn(
+                        "flex h-full min-h-0 flex-col",
+                        activePaneId === pane.id && "ring-1 ring-inset ring-primary/30",
+                      )}
+                      onPointerDown={() => setActivePaneId(pane.id)}
+                    >
+                      <div className="flex h-8 shrink-0 items-center gap-1 border-b border-border bg-sidebar px-2">
+                        <TerminalTabsBar
+                          sessions={paneSessions}
+                          activeSessionId={pane.activeSessionId}
+                          compact={compact}
+                          onSelect={(id) => {
+                            if (suppressTabClickRef.current) return;
+                            setActivePaneId(pane.id);
+                            setPanes((prev) => selectPaneSession(prev, pane.id, id));
+                          }}
+                          onRename={(s) => {
+                            setRenameTarget(s);
+                            setRenameTitle(s.title);
+                          }}
+                          onClose={(id) => void handleCloseSession(id)}
+                          onTabMouseDown={startTabMouseDrag}
+                          onSplit={handleSplitSession}
+                        />
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="icon-sm"
+                          className="h-6 w-6 shrink-0"
+                          title={`New terminal in ${pane.id}`}
+                          aria-label={`New terminal in ${pane.id}`}
+                          disabled={!workspace}
+                          onClick={() => void handleCreate({ targetPaneId: pane.id })}
+                        >
+                          <Plus className="h-3 w-3" />
+                        </Button>
+                      </div>
+                      {renderHost(pane)}
+                    </div>
+                  </ResizablePanel>
+                </div>
+              );
+            })}
+          </ResizablePanelGroup>
+        ) : panes[0] ? (
+          renderHost(panes[0])
+        ) : null}
 
-      <Dialog open={renameTarget !== null} onOpenChange={(open) => !open && setRenameTarget(null)}>
-        <DialogContent>
-          <DialogHeader>
-            <DialogTitle>Rename terminal</DialogTitle>
-            <DialogDescription>Update the terminal tab label.</DialogDescription>
-          </DialogHeader>
-          <form onSubmit={(e) => void handleRenameSubmit(e)} className="grid gap-3">
-            <div className="grid gap-1.5">
-              <Label htmlFor="term-rename-input">Name</Label>
-              <Input
-                id="term-rename-input"
-                value={renameTitle}
-                onChange={(e) => setRenameTitle(e.target.value)}
-                autoFocus
-              />
-            </div>
-            <DialogFooter>
-              <Button type="button" variant="outline" onClick={() => setRenameTarget(null)}>
-                Cancel
-              </Button>
-              <Button type="submit" disabled={!renameTitle.trim()}>
-                Save
-              </Button>
-            </DialogFooter>
-          </form>
-        </DialogContent>
-      </Dialog>
+        {dropSide ? (
+          <div
+            data-testid={`terminal-drop-preview-${dropSide}`}
+            className={cn(
+              "pointer-events-none absolute inset-y-0 z-20 border-2 border-primary/70 bg-primary/10",
+              dropSide === "left" ? "left-0 w-1/2" : "right-0 w-1/2",
+            )}
+          />
+        ) : null}
+      </div>
+
+      <TerminalRenameDialog
+        open={renameTarget !== null}
+        title={renameTitle}
+        onTitleChange={setRenameTitle}
+        onClose={() => setRenameTarget(null)}
+        onSubmit={(e) => void handleRenameSubmit(e)}
+      />
     </div>
   );
 }

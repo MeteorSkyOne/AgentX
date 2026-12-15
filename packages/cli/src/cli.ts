@@ -1,10 +1,12 @@
 import { mkdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
-import { type AgentXKernel, createKernel } from "@agentx/kernel";
+import { type AgentXKernel, type CreateKernelOptions, createKernel } from "@agentx/kernel";
 import { BridgeProcessTracker } from "@agentx/plugin-sdk";
+import { runAuthCommand } from "./auth-cmd.ts";
 import { getBuiltinPlugins, loadLocalDirectoryPluginEntries } from "./builtins.ts";
 import { loadSystemOpsBootConfig } from "./cli-settings.ts";
+import { runDevCommand } from "./dev-cmd.ts";
 import { runMcpCommand } from "./mcp-cmd.ts";
 import { runMigrateV1Command } from "./migrate-v1-cmd.ts";
 import { runPluginCommand } from "./plugin-cmd.ts";
@@ -22,6 +24,8 @@ export interface AssembleOptions {
   processTracker?: BridgeProcessTracker;
   runtimeCommands?: Record<string, string>;
   maxConcurrentRuns?: number;
+  passwordHashCost?: number;
+  startupBind?: CreateKernelOptions["startupBind"];
   onRestartRequested?: () => Promise<boolean> | boolean;
 }
 
@@ -35,13 +39,17 @@ export async function assembleAgentX(options: AssembleOptions): Promise<AgentXKe
     mkdirSync(dirname(options.dbPath), { recursive: true });
   }
   const savedBoot = loadSystemOpsBootConfig(options.dbPath);
+  const setupToken = options.setupToken ?? (process.env.AGENTX_ADMIN_TOKEN?.trim() || undefined);
+  const runtimeCommands = options.runtimeCommands ?? savedBoot.runtimeCommands;
   const kernel = createKernel({
     dbPath: options.dbPath,
     dataDir: options.dataDir,
     buildVersion: resolveAgentXBuildVersion(),
-    setupToken: options.setupToken,
-    runtimeCommands: options.runtimeCommands ?? savedBoot.runtimeCommands,
+    setupToken,
+    runtimeCommands,
     maxConcurrentRuns: options.maxConcurrentRuns ?? savedBoot.maxConcurrentRuns,
+    passwordHashCost: options.passwordHashCost,
+    startupBind: options.startupBind,
     onRestartRequested: options.onRestartRequested,
     staticHandler: createStaticWebHandler(),
   });
@@ -50,6 +58,7 @@ export async function assembleAgentX(options: AssembleOptions): Promise<AgentXKe
     dbPath: options.dbPath,
     dataDir: options.dataDir,
     startupSignal: options.startupSignal,
+    runtimeCommands,
   })) {
     kernel.pluginManager.registerPlugin(plugin, { source: "builtin" });
   }
@@ -90,7 +99,7 @@ export async function runCli(argv: string[], io: CliIO = {}): Promise<number> {
 
   if (!cmd || cmd === "--help" || cmd === "-h" || cmd === "help") {
     writeOut(
-      `AgentX v${AGENTX_VERSION}\n\nUsage:\n  agentx start [--port 3000] [--host 127.0.0.1] [--db <path>] [--plugins-dir <dir>]\n  agentx plugin <list|install|remove|enable|disable> [args...]\n  agentx mcp [--db <path>] [--data-dir <dir>] [--org <orgId>] [--project <projectId>] [--agent <agentId>] [--workspace <workspaceId>]\n  agentx migrate-v1 <v1.db> --to <v2.db> [--dry-run] [--core-only] [--attachments-dir <dir>]\n  agentx --version\n`,
+      `AgentX v${AGENTX_VERSION}\n\nUsage:\n  agentx start [--port 3000] [--host 127.0.0.1] [--db <path>] [--plugins-dir <dir>]\n  agentx dev [--port 3000] [--host 127.0.0.1] [--db <path>] [--plugins-dir <dir>] [--watch-dir <dir>] [--no-watch]\n  agentx auth reset-admin [--db <path>] [--data-dir <dir>] --username <name> --password-stdin\n  agentx plugin <list|install|remove|enable|disable> [args...]\n  agentx mcp [--db <path>] [--data-dir <dir>] [--org <orgId>] [--project <projectId>] [--agent <agentId>] [--workspace <workspaceId>]\n  agentx migrate-v1 <v1.db> --to <v2.db> [--dry-run] [--core-only] [--attachments-dir <dir>]\n  agentx --version\n`,
     );
     return 0;
   }
@@ -98,6 +107,10 @@ export async function runCli(argv: string[], io: CliIO = {}): Promise<number> {
   if (cmd === "--version" || cmd === "-v" || cmd === "version") {
     writeOut(`agentx ${AGENTX_VERSION}\n`);
     return 0;
+  }
+
+  if (cmd === "auth") {
+    return runAuthCommand(argv.slice(1), io);
   }
 
   if (cmd === "plugin") {
@@ -110,6 +123,10 @@ export async function runCli(argv: string[], io: CliIO = {}): Promise<number> {
 
   if (cmd === "mcp") {
     return runMcpCommand(argv.slice(1), io);
+  }
+
+  if (cmd === "dev") {
+    return runDevCommand(argv.slice(1), io, runStart);
   }
 
   if (cmd === "start") {
@@ -131,8 +148,8 @@ async function runStart(
   let host = process.env.AGENTX_HOST ?? "127.0.0.1";
   let dbPath = process.env.AGENTX_DB_PATH ?? "";
   let pluginsDir = "";
-  let hasExplicitPort = Boolean(process.env.AGENTX_PORT);
-  let hasExplicitHost = Boolean(process.env.AGENTX_HOST);
+  let hasExplicitPort = Boolean(process.env.AGENTX_PORT?.trim());
+  let hasExplicitHost = Boolean(process.env.AGENTX_HOST?.trim());
 
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
@@ -156,11 +173,19 @@ async function runStart(
 
   const savedBoot = loadSystemOpsBootConfig(dbPath, { clearRestartFlag: true });
   const listenHost = hasExplicitHost ? host : (savedBoot.listenIp ?? host);
-  const listenPort = hasExplicitPort
-    ? port
-    : savedBoot.tls
-      ? (savedBoot.tlsListenPort ?? port)
-      : (savedBoot.listenPort ?? port);
+  const httpPort = hasExplicitPort ? port : (savedBoot.listenPort ?? port);
+  const tlsListenPort = savedBoot.tlsListenPort ?? 8443;
+  const formatHostPort = (h: string, p: number): string =>
+    h.includes(":") && !h.startsWith("[") ? `[${h}]:${p}` : `${h}:${p}`;
+  const startupBind: CreateKernelOptions["startupBind"] = {
+    listenIp: savedBoot.listenIp ?? "127.0.0.1",
+    listenPort: savedBoot.listenPort ?? 3000,
+    tlsEnabled: Boolean(savedBoot.tls),
+    tlsListenPort,
+    ...(hasExplicitHost || hasExplicitPort
+      ? { addrOverride: formatHostPort(listenHost, httpPort) }
+      : {}),
+  };
 
   const controller = new AbortController();
   let resolveWait: (() => void) | null = null;
@@ -192,6 +217,7 @@ async function runStart(
       processTracker,
       runtimeCommands: savedBoot.runtimeCommands,
       maxConcurrentRuns: savedBoot.maxConcurrentRuns,
+      startupBind,
       onRestartRequested: () => {
         restartRequested = true;
         setTimeout(() => triggerStop(), 50);
@@ -210,11 +236,14 @@ async function runStart(
       writeOut(`Initial admin setup token: ${kernel.auth.setupToken}\n`);
     }
 
-    const server = kernel.listen(listenPort, listenHost, savedBoot.tls);
-    const scheme = savedBoot.tls ? "https" : "http";
-    writeOut(
-      `AgentX v${AGENTX_VERSION} listening on ${scheme}://${server.hostname}:${server.port}\n`,
-    );
+    const server = kernel.listen(httpPort, listenHost);
+    writeOut(`AgentX v${AGENTX_VERSION} listening on http://${server.hostname}:${server.port}\n`);
+    if (savedBoot.tls) {
+      const tlsServer = kernel.listenSecondary(tlsListenPort, listenHost, savedBoot.tls);
+      writeOut(
+        `AgentX v${AGENTX_VERSION} listening on https://${tlsServer.hostname}:${tlsServer.port}\n`,
+      );
+    }
 
     if (!controller.signal.aborted) {
       await new Promise<void>((resolve) => {

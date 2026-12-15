@@ -37,6 +37,7 @@ export function AppShell() {
   const threadId = useNavStore((s) => s.threadId);
   const activeViewId = useNavStore((s) => s.activeViewId);
   const selectProject = useNavStore((s) => s.selectProject);
+  const selectChannel = useNavStore((s) => s.selectChannel);
   const selectThread = useNavStore((s) => s.selectThread);
   const projectViews = useSlotStore((s) => s.slots["nav.projectViews"]);
   const setRightPanel = useLayoutStore((s) => s.setRightPanel);
@@ -93,6 +94,8 @@ export function AppShell() {
     threadId,
     setOrgId,
     selectProject,
+    selectChannel,
+    selectThread,
   });
 
   useEffect(() => {

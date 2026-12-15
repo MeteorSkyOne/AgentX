@@ -1,4 +1,5 @@
 import {
+  type AgentProviderLimits,
   type AgentRuntimeProvider,
   definePlugin,
   ProcessPool,
@@ -9,8 +10,10 @@ import { buildCodexArgs, type CodexRuntimeOptions, computeCodexSignature } from 
 import { getOrCreateCodexRpc } from "./rpc.ts";
 import { CodexPersistentSession } from "./session.ts";
 
+const LIMITS_CACHE_TTL_MS = 45_000;
+
 export function createCodexRuntimePlugin(options: CodexRuntimeOptions = {}) {
-  const command = options.command ?? "codex";
+  const command = options.command?.trim() || "codex";
 
   return definePlugin({
     manifest: {
@@ -27,6 +30,8 @@ export function createCodexRuntimePlugin(options: CodexRuntimeOptions = {}) {
       const pool = new ProcessPool({
         idleTimeoutMs: options.idleTimeoutMs ?? 30 * 60 * 1000,
       });
+      const knownKeys = new Set<string>();
+      const limitsCache = new Map<string, { value: AgentProviderLimits; expiresAt: number }>();
 
       let quiesced = false;
       ctx.onQuiesce(() => {
@@ -50,6 +55,7 @@ export function createCodexRuntimePlugin(options: CodexRuntimeOptions = {}) {
           }
           const args = buildCodexArgs(req, options);
           const signature = computeCodexSignature(req, options);
+          knownKeys.add(req.sessionKey);
           const managed = await pool.getOrCreate(req.sessionKey, {
             cmd: [command, ...args],
             cwd: req.workspacePath,
@@ -77,9 +83,32 @@ export function createCodexRuntimePlugin(options: CodexRuntimeOptions = {}) {
           });
         },
         async shutdown() {
+          limitsCache.clear();
           await pool.shutdown();
         },
-        getLimits: ({ agent, signal }) => inspectCodexLimits(command, agent, signal),
+        async resetIdle() {
+          for (const key of Array.from(knownKeys)) {
+            const proc = pool.get(key);
+            if (!proc?.isAlive) {
+              knownKeys.delete(key);
+              continue;
+            }
+            if (!proc.isBusy && !proc.hasPendingBackgroundClaim) {
+              await pool.remove(key, proc);
+              knownKeys.delete(key);
+            }
+          }
+        },
+        async getLimits({ agent, force, signal }) {
+          const cacheKey = `${agent.id}:${agent.updatedAt}`;
+          if (!force) {
+            const hit = limitsCache.get(cacheKey);
+            if (hit && Date.now() < hit.expiresAt) return hit.value;
+          }
+          const result = await inspectCodexLimits(command, agent, signal);
+          limitsCache.set(cacheKey, { value: result, expiresAt: Date.now() + LIMITS_CACHE_TTL_MS });
+          return result;
+        },
         listSkills: ({ agent, workspace, configWorkspace }) =>
           inspectCodexSkills(agent, workspace, configWorkspace),
       };

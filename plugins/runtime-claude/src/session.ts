@@ -6,9 +6,7 @@ import type {
   RuntimeInput,
 } from "@agentx/plugin-sdk";
 import {
-  abandonPendingClaudeBackgroundTurn,
   type ClaudeBackgroundTurnOffer,
-  clearPendingClaimForForegroundTurn,
   type DetachedBackgroundQueue,
   drainIdleBufferedLines,
   flushBufferedLines,
@@ -19,22 +17,28 @@ import {
 } from "./background.ts";
 import { probeClaudeContextUsage } from "./context.ts";
 import {
+  encodeClaudeAskUserResponse,
   encodeClaudeControlResponse,
   encodeClaudeInterruptRequest,
-  encodeClaudeUserMessage,
-  parseClaudeStreamLine,
+  encodeClaudeSetPermissionModeRequest,
+  encodeClaudeUserPrompt,
 } from "./protocol.ts";
 import {
-  consumeDetachedClaudeTurnLines,
-  isClaudeTerminalEvent,
+  acquireClaudeTurnWithReacquire,
+  adoptClaudeBackgroundTurn,
+  cancelClaudeTurnAndSync,
+  type PendingClaudeControl,
   processClaudeTurnLine,
+  stopClaudeSubagentByToolCall,
 } from "./session-helpers.ts";
-import { drainStreamUntilTerminal } from "./stream.ts";
+import { ClaudeTurnState } from "./turn-state.ts";
 
 export interface ClaudeSessionOptions {
   fallbackSessionId: string;
   resumedSessionId?: string;
   planMode?: boolean;
+  baseMode?: string;
+  modeOverride?: string;
   interruptTimeoutMs: number;
   backgroundTurnClaimTimeoutMs?: number;
   offerBackgroundTurn?: ClaudeBackgroundTurnOffer;
@@ -44,6 +48,7 @@ export interface ClaudeSessionOptions {
 }
 
 const TURN_COUNT_KEY = "claude.turnCount";
+const PERM_MODE_KEY = "claude.permissionMode";
 
 export class ClaudePersistentSession implements AgentSessionHandle {
   private managed: ManagedProcess;
@@ -61,7 +66,10 @@ export class ClaudePersistentSession implements AgentSessionHandle {
   private interruptRequested = false;
   private interruptSent = false;
   private activeSendPromise: Promise<void> | null = null;
-  private readonly pendingControls = new Map<string, Record<string, unknown>>();
+  private activeTurnState: ClaudeTurnState | null = null;
+  private modeOverride: string;
+  private readonly baseMode: string;
+  private readonly pendingControls = new Map<string, PendingClaudeControl>();
 
   constructor(managed: ManagedProcess, options: ClaudeSessionOptions) {
     this.managed = managed;
@@ -70,6 +78,8 @@ export class ClaudePersistentSession implements AgentSessionHandle {
     this.interruptTimeoutMs = options.interruptTimeoutMs;
     this.onRecycle = options.onRecycle;
     this.reacquireManaged = options.reacquireManaged;
+    this.baseMode = options.baseMode ?? "acceptEdits";
+    this.modeOverride = options.modeOverride ?? "";
     this.stream = this.bindLineStream(managed);
   }
 
@@ -118,6 +128,27 @@ export class ClaudePersistentSession implements AgentSessionHandle {
     }
   }
 
+  private async sendSetPermissionMode(mode: string): Promise<void> {
+    const trimmed = mode.trim();
+    if (!trimmed || !this.managed.isAlive) return;
+    try {
+      this.managed.proc.stdin.write(
+        encodeClaudeSetPermissionModeRequest(
+          `mode_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+          trimmed,
+        ),
+      );
+      await this.managed.proc.stdin.flush();
+      this.managed.userData.set(PERM_MODE_KEY, trimmed);
+    } catch {
+      // ignore if process exited
+    }
+  }
+
+  stopSubagent(toolCallId: string): Promise<void> {
+    return stopClaudeSubagentByToolCall(this.managed, this.activeTurnState, toolCallId);
+  }
+
   getContextUsage(signal?: AbortSignal): Promise<ContextUsage | null> {
     return probeClaudeContextUsage({
       managed: this.managed,
@@ -141,65 +172,36 @@ export class ClaudePersistentSession implements AgentSessionHandle {
     return this.trackActiveSend(this.runTurn(input, combinedSignal));
   }
 
-  async adoptBackgroundTurn(signal?: AbortSignal): Promise<void> {
+  adoptBackgroundTurn(signal?: AbortSignal): Promise<void> {
     const combinedSignal = signal
       ? AbortSignal.any([signal, this.closeAbort.signal])
       : this.closeAbort.signal;
-
-    const detachedLines = this.options.detachedTurns?.adopt(this.managed.key) ?? null;
-    if (detachedLines !== null) {
-      if (combinedSignal.aborted) {
-        this.options.detachedTurns?.clearKey(this.managed.key);
-        abandonPendingClaudeBackgroundTurn(this.managed);
-        throw new Error("Background turn adoption aborted");
-      }
-      // Defer by one microtask so host adoption state commits before any next-turn offer fires.
-      this.trackActiveSend(
-        Promise.resolve().then(() => {
+    return adoptClaudeBackgroundTurn({
+      managed: this.managed,
+      stream: this.stream,
+      detachedTurns: this.options.detachedTurns,
+      signal: combinedSignal,
+      isTurnDone: () => this.turnDone,
+      resetForAdoptedTurn: (markDispatched) => {
+        if (this.turnDone) {
           this.turnDone = false;
-          consumeDetachedClaudeTurnLines({
-            managed: this.managed,
-            stream: this.stream,
-            detachedTurns: this.options.detachedTurns,
-            lines: detachedLines,
-            signal: combinedSignal,
-            isTurnDone: () => this.turnDone,
-            pushEvent: (ev) => this.pushEvent(ev),
-          });
-        }),
-      );
-      return;
-    }
-
-    const releaseTurn = this.managed.adoptBackgroundClaim();
-    if (!releaseTurn) {
-      throw new Error("No claimed Claude background turn to adopt");
-    }
-    this.stream.streamingOfferDeferred = false;
-    if (combinedSignal.aborted) {
-      this.options.detachedTurns?.clearKey(this.managed.key);
-      this.stream.lines.length = 0;
-      void this.managed.kill();
-      releaseTurn();
-      await this.onRecycle(this.managed);
-      throw new Error("Background turn adoption aborted");
-    }
-
-    // Defer by one microtask so host adoption state commits before a result-only turn completes.
-    if (this.turnDone) {
-      this.turnDone = false;
-      this.interruptRequested = false;
-      this.interruptSent = false;
-    }
-    this.promptDispatched = true;
-    this.trackActiveSend(
-      Promise.resolve().then(async () => {
+          this.interruptRequested = false;
+          this.interruptSent = false;
+        }
+        if (markDispatched) this.promptDispatched = true;
+      },
+      pushEvent: (ev) => this.pushEvent(ev),
+      onRecycle: this.onRecycle,
+      consumeStream: async (releaseTurn, sig) => {
         if (this.interruptRequested && !this.interruptSent) {
           await this.writeInterruptRequest();
         }
-        await this.consumeTurnStream(releaseTurn, combinedSignal, false);
-      }),
-    );
+        await this.consumeTurnStream(releaseTurn, sig, false);
+      },
+      trackActiveSend: (p) => {
+        void this.trackActiveSend(p);
+      },
+    });
   }
 
   private trackActiveSend(task: Promise<void>): Promise<void> {
@@ -242,10 +244,15 @@ export class ClaudePersistentSession implements AgentSessionHandle {
         return;
       }
 
-      const prompt = input.context
-        ? `${input.context}\n\nCurrent user message:\n${input.prompt}`
-        : input.prompt;
-      this.managed.proc.stdin.write(encodeClaudeUserMessage(prompt));
+      const currentMode = this.managed.userData.get(PERM_MODE_KEY) as string | undefined;
+      if (this.modeOverride) {
+        if (currentMode !== this.modeOverride) {
+          await this.sendSetPermissionMode(this.modeOverride);
+        }
+      } else if (currentMode && currentMode !== this.baseMode) {
+        await this.sendSetPermissionMode(this.baseMode);
+      }
+      this.managed.proc.stdin.write(encodeClaudeUserPrompt(input));
       this.promptDispatched = true;
       await this.managed.proc.stdin.flush();
       if (this.interruptRequested && !this.interruptSent) {
@@ -273,9 +280,8 @@ export class ClaudePersistentSession implements AgentSessionHandle {
     signal: AbortSignal,
     isFreshResumeTurn: boolean,
   ): Promise<void> {
-    const state: { sawAssistantOutput: boolean; lastContext?: ContextUsage } = {
-      sawAssistantOutput: false,
-    };
+    const state = new ClaudeTurnState();
+    this.activeTurnState = state;
 
     try {
       while (!this.turnDone) {
@@ -287,6 +293,8 @@ export class ClaudePersistentSession implements AgentSessionHandle {
         if (read.kind === "eof") {
           if (signal.aborted || this.interruptRequested || this.interruptSent) {
             this.pushEvent({ type: "canceled" });
+          } else if (state.accumulatedText) {
+            this.pushEvent(state.finalizeEof());
           } else {
             this.pushEvent({
               type: "failed",
@@ -295,17 +303,23 @@ export class ClaudePersistentSession implements AgentSessionHandle {
           }
           return;
         }
-        if (read.kind === "timeout") continue;
+        if (read.kind !== "line") continue;
 
         await processClaudeTurnLine({
           line: read.line,
           managed: this.managed,
           stream: this.stream,
-          planMode: Boolean(this.options.planMode),
+          planMode: Boolean(this.options.planMode) || this.modeOverride.toLowerCase() === "plan",
           isFreshResumeTurn,
           interrupted: this.interruptRequested || this.interruptSent,
           pendingControls: this.pendingControls,
           state,
+          onExitPlanMode: async () => {
+            if (this.modeOverride) {
+              this.modeOverride = "";
+              await this.sendSetPermissionMode(this.baseMode);
+            }
+          },
           onRecycle: this.onRecycle,
           pushEvent: (ev) => this.pushEvent(ev),
         });
@@ -320,6 +334,7 @@ export class ClaudePersistentSession implements AgentSessionHandle {
         });
       }
     } finally {
+      this.activeTurnState = null;
       this.promptDispatched = false;
       this.pendingControls.clear();
       if (signal.aborted) {
@@ -334,42 +349,29 @@ export class ClaudePersistentSession implements AgentSessionHandle {
     }
   }
 
-  private async acquireTurnWithReacquire(signal: AbortSignal): Promise<() => void> {
-    clearPendingClaimForForegroundTurn(this.managed, this.stream);
-    try {
-      return await this.managed.acquireTurn(signal);
-    } catch (err) {
-      if (signal.aborted || this.managed.isAlive || !this.reacquireManaged) {
-        throw err;
-      }
-      // Process was recycled before our foreground prompt was written to stdin: transparently respawn.
-      const fresh = await this.reacquireManaged();
-      this.managed = fresh;
-      this.stream = this.bindLineStream(fresh);
-      return await this.managed.acquireTurn(signal);
-    }
-  }
-
-  private async cancelActiveTurnAndSynchronize(): Promise<void> {
-    await this.interrupt();
-    const boundaryConfirmed = await drainStreamUntilTerminal({
+  private acquireTurnWithReacquire(signal: AbortSignal): Promise<() => void> {
+    return acquireClaudeTurnWithReacquire({
+      managed: this.managed,
       stream: this.stream,
-      isAlive: () => this.managed.isAlive,
-      timeoutMs: this.interruptTimeoutMs,
-      parseLine: (line) => {
-        const parsed = parseClaudeStreamLine(line);
-        return parsed
-          ? {
-              sessionId: parsed.sessionId,
-              terminal: Boolean(parsed.event && isClaudeTerminalEvent(parsed.event)),
-            }
-          : null;
+      signal,
+      reacquireManaged: this.reacquireManaged,
+      bindStream: (proc) => this.bindLineStream(proc),
+      onManagedReplaced: (proc, stream) => {
+        this.managed = proc;
+        this.stream = stream;
       },
     });
-    if (!boundaryConfirmed) {
-      await this.onRecycle(this.managed);
-    }
-    this.pushEvent({ type: "canceled" });
+  }
+
+  private cancelActiveTurnAndSynchronize(): Promise<void> {
+    return cancelClaudeTurnAndSync({
+      managed: this.managed,
+      stream: this.stream,
+      interruptTimeoutMs: this.interruptTimeoutMs,
+      interrupt: () => this.interrupt(),
+      onRecycle: this.onRecycle,
+      pushCanceled: () => this.pushEvent({ type: "canceled" }),
+    });
   }
 
   async *events(): AsyncIterable<RuntimeEvent> {
@@ -395,6 +397,11 @@ export class ClaudePersistentSession implements AgentSessionHandle {
   }
 
   async close(): Promise<void> {
+    if (this.modeOverride && this.modeOverride !== this.baseMode) {
+      const targetBase = this.baseMode;
+      this.modeOverride = "";
+      await this.sendSetPermissionMode(targetBase);
+    }
     if (!this.closeAbort.signal.aborted) {
       this.closeAbort.abort(new Error("Claude session closed"));
     }
@@ -411,14 +418,18 @@ export class ClaudePersistentSession implements AgentSessionHandle {
   }
 
   async respondToInputRequest(questionId: string, answer: string): Promise<void> {
-    const toolInput = this.pendingControls.get(questionId);
-    if (!toolInput) {
+    const pending = this.pendingControls.get(questionId);
+    if (!pending) {
       throw new Error(`No pending Claude control request "${questionId}"`);
     }
     if (!this.managed.isAlive) {
       throw new Error("Claude process is no longer alive");
     }
-    this.managed.proc.stdin.write(encodeClaudeControlResponse(questionId, answer, toolInput));
+    const payload =
+      pending.toolName === "AskUserQuestion"
+        ? encodeClaudeAskUserResponse(questionId, pending.questionKey, answer, pending.toolInput)
+        : encodeClaudeControlResponse(questionId, answer, pending.toolInput);
+    this.managed.proc.stdin.write(payload);
     await this.managed.proc.stdin.flush();
     this.pendingControls.delete(questionId);
   }

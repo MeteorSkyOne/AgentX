@@ -1,27 +1,62 @@
-import type {
-  SelfUpdateChannel,
-  SelfUpdateOverview,
-  SelfUpdateSettings,
-  SelfUpdateState,
-} from "../../schema.ts";
+import type { SelfUpdateOverview, SelfUpdateSettings, SelfUpdateState } from "../../schema.ts";
 import { combineAbortSignals } from "./exec.ts";
+import {
+  buildFetchInit,
+  type FetchImpl,
+  type GitHubReleasePayload,
+  type SelfUpdateInstallerFn,
+} from "./self-update-installer.ts";
 import { isNewerVersion } from "./tool-versions.ts";
+
+export {
+  atomicReplaceExecutable,
+  createGitHubSelfUpdateInstaller,
+  type FetchImpl,
+  type SelfUpdateInstallerFn,
+  verifySha256Sums,
+} from "./self-update-installer.ts";
 
 const DEFAULT_FETCH_TIMEOUT_MS = 15_000;
 const DEFAULT_GITHUB_REPO = "MeteorSkyOne/AgentX";
 
-export type FetchImpl = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
+function looksLikeSemverTag(v: string): boolean {
+  const clean = v.trim().replace(/^v/i, "");
+  return /^\d+\.\d+/.test(clean);
+}
 
-export type SelfUpdateInstallerFn = (opts: {
-  targetVersion: string;
-  channel: SelfUpdateChannel;
-  signal: AbortSignal;
-}) => Promise<{ updated: boolean; version?: string; message?: string }>;
+function selectReleaseForChannel(
+  payload: GitHubReleasePayload | GitHubReleasePayload[],
+  channel: SelfUpdateSettings["channel"],
+): GitHubReleasePayload | undefined {
+  if (!Array.isArray(payload)) {
+    return payload;
+  }
+  if (channel === "dev") {
+    return payload.find((r) => !r.draft && r.tag_name === "dev");
+  }
+  return payload.find((r) => !r.draft && !r.prerelease && Boolean(r.tag_name));
+}
+
+function resolveReleaseVersion(
+  release: GitHubReleasePayload | undefined,
+  channel: SelfUpdateSettings["channel"],
+): string {
+  if (!release) return "";
+  if (channel === "dev" && release.tag_name === "dev") {
+    const name = release.name?.trim() ?? "";
+    if (looksLikeSemverTag(name)) return name;
+    const commit = release.target_commitish?.trim() ?? "";
+    if (commit) return `dev+${commit.slice(0, 12)}`;
+    return "dev";
+  }
+  return release.tag_name?.trim() ?? "";
+}
 
 export class SelfUpdateManager {
   private readonly currentVersion: string;
   private readonly lifecycleSignal: AbortSignal;
   private readonly fetchImpl: FetchImpl;
+  private readonly strictProxyCa: boolean;
   private readonly installer?: SelfUpdateInstallerFn;
   private readonly now: () => number;
   private state: Partial<SelfUpdateState>;
@@ -30,13 +65,14 @@ export class SelfUpdateManager {
   constructor(options: {
     currentVersion: string;
     lifecycleSignal: AbortSignal;
-    fetchImpl: FetchImpl;
+    fetchImpl?: FetchImpl;
     installer?: SelfUpdateInstallerFn;
     now: () => number;
   }) {
     this.currentVersion = options.currentVersion;
     this.lifecycleSignal = options.lifecycleSignal;
-    this.fetchImpl = options.fetchImpl;
+    this.strictProxyCa = !options.fetchImpl;
+    this.fetchImpl = options.fetchImpl ?? globalThis.fetch.bind(globalThis);
     this.installer = options.installer;
     this.now = options.now;
     this.state = {
@@ -70,16 +106,21 @@ export class SelfUpdateManager {
     const endpoint =
       settings.channel === "release"
         ? `https://api.github.com/repos/${DEFAULT_GITHUB_REPO}/releases/latest`
-        : `https://api.github.com/repos/${DEFAULT_GITHUB_REPO}/releases?per_page=5`;
+        : `https://api.github.com/repos/${DEFAULT_GITHUB_REPO}/releases?per_page=100`;
 
     try {
-      const res = await this.fetchImpl(endpoint, {
-        signal,
-        headers: {
-          Accept: "application/vnd.github+json",
-          "User-Agent": "AgentX/self-update",
-        },
-      });
+      const res = await this.fetchImpl(
+        endpoint,
+        buildFetchInit(signal, {
+          headers: {
+            Accept: "application/vnd.github+json",
+            "User-Agent": "AgentX/self-update",
+          },
+          proxyUrl: settings.proxyUrl,
+          proxyCaFile: settings.proxyCaFile,
+          strictProxyCa: this.strictProxyCa,
+        }),
+      );
       if (!res.ok) {
         this.state = {
           ...this.state,
@@ -89,14 +130,14 @@ export class SelfUpdateManager {
         };
         return this.getOverview(settings);
       }
-      const payload = (await res.json()) as
-        | { tag_name?: string; draft?: boolean }
-        | Array<{ tag_name?: string; draft?: boolean }>;
-      const release = Array.isArray(payload)
-        ? payload.find((r) => !r.draft && Boolean(r.tag_name))
-        : payload;
-      const latestTag = release?.tag_name?.trim() ?? "";
-      const hasNewer = Boolean(latestTag) && isNewerVersion(this.currentVersion, latestTag);
+      const payload = (await res.json()) as GitHubReleasePayload | GitHubReleasePayload[];
+      const release = selectReleaseForChannel(payload, settings.channel);
+      const latestTag = resolveReleaseVersion(release, settings.channel);
+      const hasNewer =
+        Boolean(latestTag) &&
+        (looksLikeSemverTag(latestTag)
+          ? isNewerVersion(this.currentVersion, latestTag)
+          : latestTag !== this.currentVersion);
       this.state = {
         ...this.state,
         latestVersion: latestTag || undefined,
@@ -124,9 +165,7 @@ export class SelfUpdateManager {
     }
 
     const execute = async (): Promise<SelfUpdateOverview> => {
-      if (!this.state.latestVersion) {
-        await this.check(settings, reqSignal);
-      }
+      await this.check(settings, reqSignal);
       if (this.state.state === "error") {
         return this.getOverview(settings);
       }
@@ -152,24 +191,37 @@ export class SelfUpdateManager {
         return this.getOverview(settings);
       }
 
-      const signal = combineAbortSignals([this.lifecycleSignal, reqSignal], 60_000);
-      const installed = await this.installer({
-        targetVersion: this.state.latestVersion,
-        channel: settings.channel,
-        signal,
-      });
-      const updatedAt = new Date(this.now()).toISOString();
-      this.state = {
-        ...this.state,
-        state: installed.updated ? "updated" : "up_to_date",
-        updateAvailable: false,
-        ...(installed.updated ? { lastUpdatedAt: updatedAt } : {}),
-        restartRequired: installed.updated,
-        message:
-          installed.message ??
-          (installed.updated ? "Updated; restart AgentX to apply" : "AgentX is already up to date"),
-        lastError: undefined,
-      };
+      try {
+        const signal = combineAbortSignals([this.lifecycleSignal, reqSignal], 60_000);
+        const installed = await this.installer({
+          targetVersion: this.state.latestVersion,
+          channel: settings.channel,
+          signal,
+          proxyUrl: settings.proxyUrl,
+          proxyCaFile: settings.proxyCaFile,
+        });
+        const updatedAt = new Date(this.now()).toISOString();
+        this.state = {
+          ...this.state,
+          state: installed.updated ? "updated" : "up_to_date",
+          updateAvailable: false,
+          ...(installed.updated ? { lastUpdatedAt: updatedAt } : {}),
+          restartRequired: installed.updated,
+          message:
+            installed.message ??
+            (installed.updated
+              ? "Updated; restart AgentX to apply"
+              : "AgentX is already up to date"),
+          lastError: undefined,
+        };
+      } catch (err) {
+        this.state = {
+          ...this.state,
+          state: "error",
+          restartRequired: false,
+          lastError: err instanceof Error ? err.message : "Self-update failed",
+        };
+      }
       return this.getOverview(settings);
     };
 

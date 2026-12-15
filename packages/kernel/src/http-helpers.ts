@@ -14,6 +14,7 @@ import type { Context } from "hono";
 import { validator } from "hono/validator";
 import { z } from "zod";
 import { mapPluginManagementError } from "./http-plugins.ts";
+import { MAX_MESSAGE_ATTACHMENTS } from "./services/attachment-storage.ts";
 import type { AuthService } from "./services/auth.ts";
 import type { ChatService } from "./services/chat.ts";
 import {
@@ -49,7 +50,10 @@ export const ProjectPatchSchema = z.object({
 export const AgentCreateSchema = z.object({
   kind: z.string().min(1),
   name: z.string().min(1),
-  handle: z.string().min(1),
+  handle: z
+    .string()
+    .trim()
+    .regex(/^[a-z0-9][a-z0-9_-]*$/i, "Invalid agent handle"),
   description: z.string().optional(),
   systemPrompt: z.string().optional(),
   systemPromptMode: z.enum(["append", "replace"]).optional(),
@@ -63,6 +67,11 @@ export const AgentCreateSchema = z.object({
 });
 export const AgentUpdateSchema = z.object({
   name: z.string().min(1).optional(),
+  handle: z
+    .string()
+    .trim()
+    .regex(/^[a-z0-9][a-z0-9_-]*$/i, "Invalid agent handle")
+    .optional(),
   kind: z.string().min(1).optional(),
   description: z.string().optional(),
   systemPrompt: z.string().optional(),
@@ -89,11 +98,11 @@ export const ChannelPatchSchema = z.object({
   settings: ChannelSettingsPatchSchema.optional(),
 });
 export const ThreadCreateSchema = z.object({
-  title: z.string().min(1),
+  title: z.string().trim().min(1).max(200),
   body: z.string().optional(),
 });
 export const ThreadPatchSchema = z.object({
-  title: z.string().min(1).optional(),
+  title: z.string().trim().min(1).max(200).optional(),
   archived: z.boolean().optional(),
 });
 export const MembersUpdateSchema = z.object({
@@ -114,6 +123,7 @@ export const MessagePatchSchema = z.object({
 });
 export const RetryBodySchema = z.object({
   messageId: z.string().min(1).optional(),
+  agentId: z.string().min(1).optional(),
 });
 export const SubagentStopSchema = z.object({
   agentId: z.string().min(1).optional(),
@@ -153,6 +163,32 @@ export function sanitizeAgentForApi(agent: Agent): Agent {
 export function isMultipartContentType(c: Context): boolean {
   const ct = c.req.header("content-type")?.toLowerCase() ?? "";
   return ct.includes("multipart/form-data");
+}
+
+export function validateUploadedFiles(
+  files: ReadonlyArray<{ filename: string; data: Uint8Array }>,
+): void {
+  if (files.length > MAX_MESSAGE_ATTACHMENTS) {
+    throw new HttpError(400, `Too many attachments (maximum ${MAX_MESSAGE_ATTACHMENTS})`);
+  }
+  for (const f of files) {
+    if (f.data.byteLength === 0) {
+      throw new HttpError(400, `Empty attachment "${f.filename}" is not allowed`);
+    }
+  }
+}
+
+export function formatContentDisposition(
+  dispositionType: "inline" | "attachment",
+  filename: string,
+): string {
+  const safeName = filename.replace(/["\\\r\n]/g, "_") || "attachment";
+  const asciiFallback = safeName.replace(/[^\x20-\x7e]/g, "_").slice(0, 128) || "attachment";
+  const encoded = encodeURIComponent(safeName).replace(
+    /['()*!]/g,
+    (ch) => `%${ch.charCodeAt(0).toString(16).toUpperCase()}`,
+  );
+  return `${dispositionType}; filename="${asciiFallback}"; filename*=UTF-8''${encoded}`;
 }
 
 export async function parseMultipartFiles(

@@ -231,6 +231,18 @@ export async function launchDiscussTeam(deps: {
     body: formatDiscussMessageBody(roster, prompt, startsOnNewLine),
     replyToId: input.replyToId ?? null,
   });
+  if (input.beforeMessageEmit) {
+    try {
+      await input.beforeMessageEmit(message);
+    } catch (err) {
+      try {
+        chat.deleteMessage(message.id);
+      } catch {
+        // Preserve original error from beforeMessageEmit.
+      }
+      throw err;
+    }
+  }
   await engine.events.emit("message.created", {
     orgId: message.orgId,
     conversationType: message.conversationType,
@@ -318,6 +330,7 @@ export async function executeSerializedTeamStep(deps: {
         promptOverride: req.prompt,
         runtimeContext: req.runtimeContext,
         team: req.team,
+        isTeam: true,
         resolveCompletionTeam: req.resolveCompletionTeam,
       },
       req.signal,

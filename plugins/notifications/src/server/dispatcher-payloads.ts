@@ -1,7 +1,9 @@
+import type { ChatServiceContract } from "@agentx/plugin-sdk";
 import {
   type ConversationType,
   type InputRequestOption,
   type Message,
+  type MessageReplyPreview,
   newId,
 } from "@agentx/protocol";
 import type { WebhookNotificationPayload } from "./webhook.ts";
@@ -58,7 +60,9 @@ export function buildMessageWebhookBasePayload(
   message: Message,
   agentName: string,
   createdAt: number,
+  replyTo?: MessageReplyPreview | null,
 ): Omit<WebhookNotificationPayload, "delivery"> {
+  const resolvedReplyTo = replyTo !== undefined ? replyTo : message.replyTo;
   return {
     event: "agent.message.created",
     title: agentName,
@@ -76,10 +80,71 @@ export function buildMessageWebhookBasePayload(
       body: message.body,
       metadata: message.metadata,
       replyToId: message.replyToId,
+      ...(resolvedReplyTo !== undefined ? { replyTo: resolvedReplyTo } : {}),
+      ...(message.attachments && message.attachments.length > 0
+        ? { attachments: message.attachments }
+        : {}),
       createdAt,
     },
     createdAt,
   };
+}
+
+export function resolveAgentNameFromChat(
+  chat: ChatServiceContract,
+  agentId: string,
+  fallback = "Agent",
+): string {
+  try {
+    return chat.getAgent?.(agentId)?.name.trim() || fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+export function resolveProjectIdFromChat(
+  chat: ChatServiceContract,
+  type: ConversationType,
+  id: string,
+): string | null {
+  try {
+    return chat.resolveConversationProject(type, id)?.id ?? null;
+  } catch {
+    return null;
+  }
+}
+
+export function resolveReplyToPreviewFromChat(
+  chat: ChatServiceContract,
+  message: Message,
+): MessageReplyPreview | null | undefined {
+  if (message.replyTo !== undefined) return message.replyTo;
+  if (!message.replyToId) return undefined;
+  try {
+    const parent = chat.getMessage?.(message.replyToId);
+    if (!parent || parent.orgId !== message.orgId) {
+      return {
+        id: message.replyToId,
+        senderType: "system",
+        senderId: "",
+        body: "",
+        deleted: true,
+      };
+    }
+    const senderName =
+      parent.senderType === "agent"
+        ? resolveAgentNameFromChat(chat, parent.senderId, "Agent")
+        : undefined;
+    return {
+      id: parent.id,
+      senderType: parent.senderType,
+      senderId: parent.senderId,
+      ...(senderName ? { senderName } : {}),
+      body: parent.body,
+    };
+  } catch {
+    return undefined;
+  }
 }
 
 export function buildInputRequestWebhookBasePayload(params: {

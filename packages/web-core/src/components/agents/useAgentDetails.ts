@@ -1,6 +1,6 @@
 import type { Agent, AgentEnvPatch, SystemPromptMode } from "@agentx/protocol";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { createApiClient } from "../../api/client.ts";
 import { useAuthStore } from "../../stores/authStore.ts";
 import { agentKindColor, getAgentAvatar, setAgentAvatar } from "../AgentAvatar.tsx";
@@ -8,6 +8,7 @@ import { isProviderLimitAgent } from "./agentUtils.ts";
 
 export interface AgentDraftState {
   name: string;
+  handle: string;
   description: string;
   kind: string;
   model: string;
@@ -24,6 +25,7 @@ export interface AgentDraftState {
 
 const initialDraft = (): AgentDraftState => ({
   name: "",
+  handle: "",
   description: "",
   kind: "claude",
   model: "",
@@ -51,6 +53,7 @@ export function useAgentDetails(agents: Agent[], selectedAgentId?: string | null
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
+  const forceNextLimitsFetch = useRef(false);
 
   useEffect(() => {
     if (selectedAgentId) setActiveAgentId(selectedAgentId);
@@ -65,6 +68,7 @@ export function useAgentDetails(agents: Agent[], selectedAgentId?: string | null
     setActiveAgentId(selected.id);
     setDraft({
       name: selected.name,
+      handle: selected.handle,
       description: selected.description,
       kind: selected.kind,
       model: selected.model,
@@ -87,8 +91,18 @@ export function useAgentDetails(agents: Agent[], selectedAgentId?: string | null
   const limitsQuery = useQuery({
     queryKey: ["agent-limits", userId, resolvedId],
     enabled: Boolean(token && userId && resolvedId && supportsLimits),
-    queryFn: () => api.agentLimits(resolvedId),
+    queryFn: () => {
+      const force = forceNextLimitsFetch.current;
+      forceNextLimitsFetch.current = false;
+      return api.agentLimits(resolvedId, force ? { force: true } : undefined);
+    },
+    refetchInterval: supportsLimits ? 60_000 : false,
+    refetchIntervalInBackground: false,
   });
+  const refreshLimits = () => {
+    forceNextLimitsFetch.current = true;
+    return limitsQuery.refetch();
+  };
   const channelsQuery = useQuery({
     queryKey: ["agent-channels", userId, resolvedId],
     enabled: Boolean(token && userId && resolvedId),
@@ -107,8 +121,10 @@ export function useAgentDetails(agents: Agent[], selectedAgentId?: string | null
     setError(null);
     setStatus(null);
     try {
+      const nextHandle = draft.handle.trim();
       await api.updateAgent(selected.id, {
         name: draft.name.trim() || selected.name,
+        ...(nextHandle && nextHandle !== selected.handle ? { handle: nextHandle } : {}),
         description: draft.description,
         kind: draft.kind,
         model: draft.model.trim(),
@@ -175,6 +191,7 @@ export function useAgentDetails(agents: Agent[], selectedAgentId?: string | null
     setActiveAgentId,
     supportsLimits,
     limitsQuery,
+    refreshLimits,
     channelsQuery,
     saveBasicSettings,
     saveEnvPatch,

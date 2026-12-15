@@ -70,24 +70,33 @@ export function reduceStreamEvent<K extends KernelEventType>(
     const p = payload as KernelEventPayloads["run.started"];
     const nextEndedRunSeq = { ...state.endedRunSeq };
     delete nextEndedRunSeq[p.runId];
+    const nextRuns: Record<string, ActiveStreamRun> = {};
+    for (const [rid, run] of Object.entries(state.runs)) {
+      const sameAgentError =
+        Boolean(run.error) &&
+        run.agentId === p.agentId &&
+        run.conversationType === scope?.conversationType &&
+        run.conversationId === scope?.conversationId;
+      if (!sameAgentError) {
+        nextRuns[rid] = run;
+      }
+    }
+    nextRuns[p.runId] = {
+      runId: p.runId,
+      agentId: p.agentId,
+      conversationType: scope?.conversationType,
+      conversationId: scope?.conversationId,
+      text: "",
+      thinking: "",
+      process: [],
+      team: p.team,
+      startedAt: Date.now(),
+    };
     return {
       convSeq: nextSeq,
       runSeq: scopeKey ? { ...state.runSeq, [p.runId]: seq } : state.runSeq,
       endedRunSeq: nextEndedRunSeq,
-      runs: {
-        ...state.runs,
-        [p.runId]: {
-          runId: p.runId,
-          agentId: p.agentId,
-          conversationType: scope?.conversationType,
-          conversationId: scope?.conversationId,
-          text: "",
-          thinking: "",
-          process: [],
-          team: p.team,
-          startedAt: Date.now(),
-        },
-      },
+      runs: nextRuns,
     };
   }
 
@@ -181,9 +190,34 @@ export function reduceStreamEvent<K extends KernelEventType>(
   }
 
   if (type === "run.completed" || type === "run.canceled" || type === "run.failed") {
-    const p = payload as { runId: string };
+    const p = payload as {
+      runId: string;
+      agentId?: string;
+      error?: string;
+      persisted?: boolean;
+      team?: KernelEventPayloads["run.failed"]["team"];
+    };
     const nextRuns = { ...state.runs };
-    delete nextRuns[p.runId];
+    if (type === "run.failed" && !p.persisted) {
+      const prev = state.runs[p.runId];
+      nextRuns[p.runId] = {
+        runId: p.runId,
+        agentId: prev?.agentId ?? p.agentId ?? "",
+        conversationType: prev?.conversationType ?? scope?.conversationType,
+        conversationId: prev?.conversationId ?? scope?.conversationId,
+        text: prev?.text ?? "",
+        thinking: prev?.thinking ?? "",
+        process: prev?.process ?? [],
+        goal: prev?.goal,
+        plan: prev?.plan,
+        team: p.team ?? prev?.team,
+        startedAt: prev?.startedAt,
+        endedAt: Date.now(),
+        error: p.error?.trim() ? p.error : "Run failed",
+      };
+    } else {
+      delete nextRuns[p.runId];
+    }
     const nextQuestions: Record<string, ScopedPendingQuestion> = {};
     const nextResolved = { ...state.resolvedQuestionSeq };
     const terminalSeq = scopeKey ? seq : Math.max(1, state.endedRunSeq[p.runId] ?? 0);

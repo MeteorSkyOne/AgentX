@@ -31,6 +31,11 @@ export interface MobileShellProps {
   onOpenAgentModal?: (mode: "create" | "edit", agent?: Agent) => void;
   onToggleTheme?: () => void;
   onSignOut: () => void | Promise<void>;
+  onUpdateThread?: (
+    threadId: string,
+    patch: { title?: string; archived?: boolean },
+  ) => Promise<unknown>;
+  onArchiveThread?: (threadId: string) => Promise<void>;
   children: ReactNode;
 }
 
@@ -51,6 +56,8 @@ export function MobileShell({
   onOpenAgentModal,
   onToggleTheme,
   onSignOut,
+  onUpdateThread,
+  onArchiveThread,
   children,
 }: MobileShellProps) {
   const token = useAuthStore((s) => s.token);
@@ -187,11 +194,14 @@ export function MobileShell({
       className="flex h-dvh w-screen flex-col overflow-hidden bg-background text-foreground"
     >
       <MobileHeader
+        activeProject={activeProject}
         activeChannel={activeChannel}
         activeThread={activeThread}
         boundAgents={boundAgents}
         wsStatus={wsStatus}
         onOpenNav={() => setNavOpen(true)}
+        onUpdateThread={onUpdateThread}
+        onArchiveThread={onArchiveThread}
       />
 
       <main className="flex min-h-0 flex-1 flex-col overflow-hidden">{children}</main>

@@ -57,6 +57,7 @@ export function SidebarPanels({
   const projectViews = useSlotStore((s) => s.slots["nav.projectViews"]);
   const badges = useSlotStore((s) => s.badges);
   const unreadDividerByConv = useChatStore((s) => s.unreadDividerByConv);
+  const unreadCountByChannel = useChatStore((s) => s.unreadCountByChannel);
   const activeRuns = useStreamStore((s) => s.runs);
   const pendingQuestions = useStreamStore((s) => s.pendingQuestions);
 
@@ -148,17 +149,23 @@ export function SidebarPanels({
 
   const unreadByChannel = useMemo(() => {
     const counts: Record<string, number> = {};
+    for (const [chId, unreadCount] of Object.entries(unreadCountByChannel)) {
+      if (chId && chId !== channelId && unreadCount > 0) {
+        counts[chId] = (counts[chId] ?? 0) + unreadCount;
+      }
+    }
     for (const [key, msgId] of Object.entries(unreadDividerByConv)) {
       if (!msgId) continue;
       const idx = key.indexOf(":channel:");
       if (idx === -1) continue;
       const chId = key.slice(idx + ":channel:".length);
-      if (chId && chId !== channelId) {
+      if (chId && chId !== channelId && !(counts[chId] && counts[chId] > 0)) {
         counts[chId] = (counts[chId] ?? 0) + 1;
       }
     }
     for (const run of Object.values(activeRuns)) {
       if (
+        !run.error &&
         run.conversationType === "channel" &&
         run.conversationId &&
         run.conversationId !== channelId
@@ -172,7 +179,7 @@ export function SidebarPanels({
       }
     }
     return counts;
-  }, [activeRuns, channelId, pendingQuestions, unreadDividerByConv]);
+  }, [activeRuns, channelId, pendingQuestions, unreadCountByChannel, unreadDividerByConv]);
 
   const handleSelectChannel = (ch: Channel) => {
     if (projectId) selectChannel(projectId, ch.id);

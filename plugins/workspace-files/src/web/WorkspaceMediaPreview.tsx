@@ -170,13 +170,17 @@ export function WorkspaceMarkdownPreview({
   content,
   workspaceId,
   workspacePath,
+  relativeLinkBasePath,
   onOpenWorkspacePath,
+  onFetchWorkspaceFile,
   className,
 }: {
   content: string;
   workspaceId: string;
   workspacePath?: string;
+  relativeLinkBasePath?: string;
   onOpenWorkspacePath?: (target: WorkspacePathTarget) => void;
+  onFetchWorkspaceFile?: (path: string) => Promise<Blob>;
   className?: string;
 }) {
   return (
@@ -191,7 +195,9 @@ export function WorkspaceMarkdownPreview({
         text={content}
         workspaceId={workspaceId}
         workspacePath={workspacePath}
+        relativeLinkBasePath={relativeLinkBasePath}
         onOpenWorkspacePath={onOpenWorkspacePath}
+        onFetchWorkspaceFile={onFetchWorkspaceFile}
       />
     </div>
   );

@@ -1,5 +1,5 @@
 import type { Agent, ConversationSkill, ConversationType, Thread } from "@agentx/protocol";
-import { MessageSquare, Pencil, Save, Search, Trash2, X } from "lucide-react";
+import { MessageSquare, Pencil, RotateCcw, Save, Search, Trash2, X } from "lucide-react";
 import { useMemo, useState } from "react";
 import type { CreateThreadOptions } from "../../api/types.ts";
 import { Button } from "../../ui/button.tsx";
@@ -72,13 +72,25 @@ export function ThreadForum({
         : typeof globalThis.confirm === "function"
           ? globalThis.confirm
           : null;
-    if (confirmFn && !confirmFn(`Delete "${thread.title}"?`)) return;
+    if (confirmFn && !confirmFn(`Archive "${thread.title}"?`)) return;
     setPendingId(thread.id);
     setError(null);
     try {
       await onArchiveThread(thread);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Archive post failed");
+    } finally {
+      setPendingId(null);
+    }
+  }
+
+  async function reopenPost(thread: Thread) {
+    setPendingId(thread.id);
+    setError(null);
+    try {
+      await onUpdateThread(thread.id, { archived: false });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Reopen post failed");
     } finally {
       setPendingId(null);
     }
@@ -196,18 +208,33 @@ export function ThreadForum({
                   >
                     <Pencil className="h-4 w-4" />
                   </Button>
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="icon"
-                    className="h-9 w-9 text-muted-foreground opacity-100 transition-opacity hover:text-destructive focus:opacity-100 md:h-8 md:w-8 md:opacity-0 md:group-hover:opacity-100"
-                    title="Delete post"
-                    aria-label="Archive post"
-                    disabled={pendingId === thread.id}
-                    onClick={() => void archivePost(thread)}
-                  >
-                    <Trash2 className="h-4 w-4" />
-                  </Button>
+                  {thread.archivedAt !== null ? (
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="icon"
+                      className="h-9 w-9 text-muted-foreground opacity-100 transition-opacity hover:text-primary focus:opacity-100 md:h-8 md:w-8 md:opacity-0 md:group-hover:opacity-100"
+                      title="Reopen post"
+                      aria-label="Reopen post"
+                      disabled={pendingId === thread.id}
+                      onClick={() => void reopenPost(thread)}
+                    >
+                      <RotateCcw className="h-4 w-4" />
+                    </Button>
+                  ) : (
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="icon"
+                      className="h-9 w-9 text-muted-foreground opacity-100 transition-opacity hover:text-destructive focus:opacity-100 md:h-8 md:w-8 md:opacity-0 md:group-hover:opacity-100"
+                      title="Archive post"
+                      aria-label="Archive post"
+                      disabled={pendingId === thread.id}
+                      onClick={() => void archivePost(thread)}
+                    >
+                      <Trash2 className="h-4 w-4" />
+                    </Button>
+                  )}
                 </>
               )}
             </div>

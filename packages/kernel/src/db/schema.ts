@@ -138,6 +138,7 @@ export const agents = sqliteTable("agents", {
   envJson: text("env_json").notNull().default("{}"),
   mcpConfigJson: text("mcp_config_json").notNull().default("{}"),
   runtimeConfigJson: text("runtime_config_json").notNull().default("{}"),
+  deletedAt: integer("deleted_at"),
   createdAt: integer("created_at").notNull(),
   updatedAt: integer("updated_at").notNull(),
 });
