@@ -1,5 +1,11 @@
 import { createHash } from "node:crypto";
-import type { ProcessItem, RuntimeEvent, StartSessionRequest } from "@agentx/plugin-sdk";
+import type {
+  ContextUsage,
+  ProcessItem,
+  RuntimeEvent,
+  StartSessionRequest,
+} from "@agentx/plugin-sdk";
+import { extractClaudeAssistantContextUsage } from "./context.ts";
 
 export interface ClaudeRuntimeOptions {
   command?: string;
@@ -18,7 +24,10 @@ export interface ClaudeRuntimeOptions {
 export interface ParsedClaudeLine {
   sessionId?: string;
   controlRequestId?: string;
+  controlToolName?: string;
   controlToolInput?: Record<string, unknown>;
+  assistantContext?: ContextUsage;
+  rawResult?: Record<string, unknown>;
   event?: RuntimeEvent;
 }
 
@@ -53,9 +62,13 @@ export function buildClaudeArgs(
     args.push("--thinking-display", opts.thinkingDisplay.trim());
   }
 
-  const mode = req.yoloMode
-    ? "bypassPermissions"
-    : req.permissionMode.trim() || opts.permissionMode?.trim() || "";
+  const requestedMode = req.permissionMode.trim();
+  const mode =
+    requestedMode.toLowerCase() === "plan"
+      ? "plan"
+      : req.yoloMode
+        ? "bypassPermissions"
+        : requestedMode || opts.permissionMode?.trim() || "";
   if (mode) {
     args.push("--permission-mode", mode);
   }
@@ -199,6 +212,7 @@ export function parseClaudeStreamLine(line: string): ParsedClaudeLine | null {
 
     return {
       sessionId,
+      assistantContext: extractClaudeAssistantContextUsage(obj),
       event: {
         type: "delta",
         text,
@@ -216,6 +230,7 @@ export function parseClaudeStreamLine(line: string): ParsedClaudeLine | null {
     return {
       sessionId,
       controlRequestId: requestId,
+      controlToolName: toolName,
       controlToolInput: toolInput,
       event: {
         type: "input_request",
@@ -252,6 +267,7 @@ export function parseClaudeStreamLine(line: string): ParsedClaudeLine | null {
     const usageObj = asRecord(obj.usage);
     return {
       sessionId,
+      rawResult: obj,
       event: {
         type: "completed",
         text: resultText,

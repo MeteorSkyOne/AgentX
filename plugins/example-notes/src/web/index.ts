@@ -11,6 +11,7 @@ export const exampleNotesWebManifest = {
   slot: "nav.projectViews" as const,
   viewId: "example-notes",
   label: "Notes",
+  icon: "StickyNote",
   order: 50,
 };
 
@@ -21,6 +22,7 @@ export interface WebPluginHostRegistrar {
       id: string;
       pluginId: string;
       label: string;
+      icon?: string;
       order?: number;
       component: ComponentType<NotesViewProps>;
     },
@@ -32,6 +34,7 @@ export function registerExampleNotesWebPlugin(host: WebPluginHostRegistrar): Dis
     id: exampleNotesWebManifest.viewId,
     pluginId: exampleNotesWebManifest.pluginId,
     label: exampleNotesWebManifest.label,
+    icon: exampleNotesWebManifest.icon,
     order: exampleNotesWebManifest.order,
     component: NotesView,
   });

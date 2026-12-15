@@ -7,6 +7,7 @@ import {
   type StartSessionRequest,
 } from "@agentx/plugin-sdk";
 import { ensurePiExtensionFile } from "./extension-source.ts";
+import { inspectPiLimits, inspectPiSkills } from "./inspect.ts";
 import {
   buildPiArgs,
   computePiSignature,
@@ -126,6 +127,9 @@ export function createPiRuntimePlugin(options: PiRuntimeOptions = {}) {
           });
         },
         shutdown: () => pool.shutdown(),
+        getLimits: ({ agent }) => inspectPiLimits(agent),
+        listSkills: ({ agent, workspace, configWorkspace }) =>
+          inspectPiSkills(agent, workspace, configWorkspace),
       };
 
       await ctx.effect(() => registry.register(provider));

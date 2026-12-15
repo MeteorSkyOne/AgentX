@@ -473,6 +473,9 @@ describe("plugins/runtime-agy background tasks & v1 ghost-task bug fixes (TDD)",
     const appDataDir = join(tmpDir, "appdata");
     const sessionId = "sess-e2e-bg-1";
     const layout = makeBrainLayout(appDataDir, sessionId);
+    const bgWorker = join(tmpDir, "bg-worker.ts");
+    writeFileSync(bgWorker, "setInterval(() => {}, 1000);\n");
+    const bgCmdLine = `${process.execPath} run ${bgWorker} --agy-bg-marker-50`;
     const mockScript = join(tmpDir, "mock-agy.ts");
 
     // Mock agy acp that spawns a real descendant background process and writes transcript entries
@@ -489,69 +492,95 @@ const transcriptPath = join(sysGen, "logs", "transcript_full.jsonl");
 const taskLogPath = join(sysGen, "tasks", "task-50.log");
 let childProc: ReturnType<typeof Bun.spawn> | null = null;
 
+function cleanupChild() {
+  if (!childProc) return;
+  try {
+    process.kill(-childProc.pid, "SIGKILL");
+  } catch {
+    // process group already exited
+  }
+  try {
+    childProc.kill("SIGKILL");
+  } catch {
+    // process already exited
+  }
+}
+
+process.on("SIGTERM", () => {
+  cleanupChild();
+  process.exit(0);
+});
+process.on("SIGINT", () => {
+  cleanupChild();
+  process.exit(0);
+});
+
 function send(obj: unknown) {
   process.stdout.write(JSON.stringify(obj) + "\\n");
 }
 
 const decoder = new TextDecoder();
 let buf = "";
-for await (const chunk of Bun.stdin.stream()) {
-  buf += decoder.decode(chunk, { stream: true });
-  let nl: number;
-  while ((nl = buf.indexOf("\\n")) >= 0) {
-    const line = buf.slice(0, nl).trim();
-    buf = buf.slice(nl + 1);
-    if (!line) continue;
-    const req = JSON.parse(line);
-    if (req.method === "initialize") {
-      send({ jsonrpc: "2.0", id: req.id, result: { protocolVersion: 1 } });
-    } else if (req.method === "session/new") {
-      send({
-        jsonrpc: "2.0",
-        id: req.id,
-        result: {
-          sessionId,
-          modes: { currentModeId: "default", availableModes: [{ id: "default" }] },
-        },
-      });
-    } else if (req.method === "session/set_mode") {
-      send({ jsonrpc: "2.0", id: req.id, result: {} });
-    } else if (req.method === "session/prompt") {
-      const cmdLine = "bun -e \\"setInterval(() => {}, 1000)\\" --agy-bg-marker-50";
-      childProc = Bun.spawn(["bash", "-c", cmdLine], {
-        stdout: "ignore",
-        stderr: "ignore",
-        detached: true,
-      });
-      writeFileSync(taskLogPath, "started background worker\\nready\\n");
-      appendFileSync(
-        transcriptPath,
-        JSON.stringify({
-          step_index: 49,
-          type: "PLANNER_RESPONSE",
-          created_at: new Date().toISOString(),
-          tool_calls: [{ id: "tc50", name: "run_command", args: { CommandLine: cmdLine, toolSummary: "BG worker" } }],
-        }) + "\\n" +
-        JSON.stringify({
-          step_index: 50,
-          type: "GENERIC",
-          created_at: new Date().toISOString(),
-          content:
-            "Tool is running as a background task with task id: " + sessionId + "/task-50\\n" +
-            "Task Description: " + cmdLine + "\\n" +
-            "Task logs are available at: file://" + taskLogPath,
-        }) + "\\n",
-      );
-      send({
-        jsonrpc: "2.0",
-        method: "session/update",
-        params: { sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "spawned" } } },
-      });
-      send({ jsonrpc: "2.0", id: req.id, result: { stopReason: "end_turn" } });
+try {
+  for await (const chunk of Bun.stdin.stream()) {
+    buf += decoder.decode(chunk, { stream: true });
+    let nl: number;
+    while ((nl = buf.indexOf("\\n")) >= 0) {
+      const line = buf.slice(0, nl).trim();
+      buf = buf.slice(nl + 1);
+      if (!line) continue;
+      const req = JSON.parse(line);
+      if (req.method === "initialize") {
+        send({ jsonrpc: "2.0", id: req.id, result: { protocolVersion: 1 } });
+      } else if (req.method === "session/new") {
+        send({
+          jsonrpc: "2.0",
+          id: req.id,
+          result: {
+            sessionId,
+            modes: { currentModeId: "default", availableModes: [{ id: "default" }] },
+          },
+        });
+      } else if (req.method === "session/set_mode") {
+        send({ jsonrpc: "2.0", id: req.id, result: {} });
+      } else if (req.method === "session/prompt") {
+        const cmdLine = ${JSON.stringify(bgCmdLine)};
+        childProc = Bun.spawn(["bash", "-c", "exec " + cmdLine], {
+          stdout: "ignore",
+          stderr: "ignore",
+          detached: true,
+        });
+        writeFileSync(taskLogPath, "started background worker\\nready\\n");
+        appendFileSync(
+          transcriptPath,
+          JSON.stringify({
+            step_index: 49,
+            type: "PLANNER_RESPONSE",
+            created_at: new Date().toISOString(),
+            tool_calls: [{ id: "tc50", name: "run_command", args: { CommandLine: cmdLine, toolSummary: "BG worker" } }],
+          }) + "\\n" +
+          JSON.stringify({
+            step_index: 50,
+            type: "GENERIC",
+            created_at: new Date().toISOString(),
+            content:
+              "Tool is running as a background task with task id: " + sessionId + "/task-50\\n" +
+              "Task Description: " + cmdLine + "\\n" +
+              "Task logs are available at: file://" + taskLogPath,
+          }) + "\\n",
+        );
+        send({
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: { sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "spawned" } } },
+        });
+        send({ jsonrpc: "2.0", id: req.id, result: { stopReason: "end_turn" } });
+      }
     }
   }
+} finally {
+  cleanupChild();
 }
-childProc?.kill();
 `,
     );
 

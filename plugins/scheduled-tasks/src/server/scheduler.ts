@@ -107,6 +107,7 @@ export class ScheduledTaskScheduler {
 
   removeTask(taskId: string): void {
     this.clearTaskTimer(taskId);
+    this.timerGenerations.delete(taskId);
     const active = this.activeRuns.get(taskId);
     if (active) {
       active.abort.abort(new Error("Scheduled task deleted"));

@@ -1,11 +1,15 @@
-import type { StartSessionRequest } from "@agentx/plugin-sdk";
+import type { ContextUsage, ManagedProcess, StartSessionRequest } from "@agentx/plugin-sdk";
 import {
   type AgyRecord,
   isMethodNotFoundAgyError,
   isMissingAgySessionError,
   strVal,
 } from "./model.ts";
-import { type AgyRuntimeOptions, buildAgySessionParams } from "./protocol.ts";
+import {
+  type AgyRuntimeOptions,
+  buildAgySessionParams,
+  usablePreviousAgySessionId,
+} from "./protocol.ts";
 import type { AgyRpcClient, AgyRpcMessage } from "./rpc.ts";
 
 export class StaleAgySessionError extends Error {
@@ -257,5 +261,88 @@ export async function synchronizeAgyPromptCancel(params: {
     return wait.kind === "ok" || wait.kind === "error" || wait.kind === "eof";
   } finally {
     clearTimeout(timer);
+  }
+}
+
+export async function probeAgyContextUsage(params: {
+  managed: ManagedProcess;
+  rpc: AgyRpcClient;
+  req: StartSessionRequest;
+  options: AgyRuntimeOptions;
+  startupTimeoutMs: number;
+  closeSessionTimeoutMs: number;
+  closeSignal: AbortSignal;
+  signal?: AbortSignal;
+  onMessage: (msg: AgyRpcMessage) => Promise<void>;
+  onSessionActivated?: (sessionId: string, resumed: boolean) => void;
+  onSessionClosed?: () => void;
+}): Promise<ContextUsage | null> {
+  const {
+    managed,
+    rpc,
+    req,
+    options,
+    startupTimeoutMs,
+    closeSessionTimeoutMs,
+    closeSignal,
+    signal,
+    onMessage,
+    onSessionActivated,
+    onSessionClosed,
+  } = params;
+  if (rpc.isClosed || !managed.isAlive) return null;
+
+  const combined = signal ? AbortSignal.any([signal, closeSignal]) : closeSignal;
+  if (combined.aborted) return null;
+
+  let releaseTurn: (() => void) | undefined;
+  try {
+    releaseTurn = await managed.acquireTurn(combined);
+  } catch {
+    return null;
+  }
+
+  try {
+    rpc.discardStaleMessages();
+    const cached = rpc.contextUsage();
+    const { activeSessionId } = rpc.sessionState();
+    const prevRaw = usablePreviousAgySessionId(req.previousSessionId, req.workspacePath);
+    if (cached && (!prevRaw || activeSessionId === prevRaw)) {
+      return cached;
+    }
+    if (!prevRaw) return null;
+
+    try {
+      await ensureAgySession({
+        rpc,
+        req,
+        options,
+        needsNewSession: false,
+        desiredRawSessionId: prevRaw,
+        startupTimeoutMs,
+        closeSessionTimeoutMs,
+        signal: combined,
+        onMessage,
+        onSessionActivated,
+        onSessionClosed,
+      });
+    } catch (err) {
+      if (err instanceof StaleAgySessionError) return null;
+      return rpc.contextUsage() ?? null;
+    }
+
+    // Wait briefly for `agy acp` to deliver its initial `usage_update` notification.
+    const deadline = Date.now() + 500;
+    while (!rpc.contextUsage() && !combined.aborted) {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) break;
+      const read = await rpc.nextMessage(combined, remaining);
+      if (read.kind !== "message") break;
+      await onMessage(read.msg);
+    }
+    rpc.discardStaleMessages();
+    return rpc.contextUsage() ?? null;
+  } finally {
+    releaseTurn();
   }
 }

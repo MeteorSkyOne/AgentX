@@ -4,6 +4,7 @@ import {
   type AgentGoal,
   type AgentPlan,
   type AgentSessionHandle,
+  type ContextUsage,
   type ConversationType,
   IdPrefix,
   type InputRequestOption,
@@ -12,10 +13,11 @@ import {
   type ProcessItem,
   type TeamMetadata,
 } from "@agentx/protocol";
+import type { AttachmentStorageService } from "./attachment-storage.ts";
 import type { ChatService } from "./chat.ts";
 import type { ResolvedConversationMember } from "./chat-records.ts";
 import { runAgentTurn, type TurnExecutionOptions } from "./orchestrator-runner.ts";
-import type { CommandRegistry, RuntimeRegistry } from "./registries.ts";
+import type { RuntimeRegistry } from "./registries.ts";
 
 export interface SendMessageInput {
   orgId: string;
@@ -30,6 +32,7 @@ export interface SendMessageInput {
   freshContext?: boolean;
   skipCommands?: boolean;
   allowSteer?: boolean;
+  hasAttachments?: boolean;
   signal?: AbortSignal;
   onMessageCreated?: (message: Message) => void;
 }
@@ -93,6 +96,9 @@ export interface ActiveRun extends ActiveRunView {
   completedMessageId?: string;
   completedBody?: string;
   interruptPromise?: Promise<void>;
+  softCancelRequested?: boolean;
+  latestContextUsage?: ContextUsage;
+  latestContextUsageAt?: number;
   session?: AgentSessionHandle;
 }
 
@@ -276,103 +282,11 @@ export function buildPendingInputRequestViews(
   return result;
 }
 
-export async function dispatchSlashCommand(deps: {
-  engine: PluginEngine;
-  chat: ChatService;
-  commands: CommandRegistry;
-  input: SendMessageInput;
-  trimmed: string;
-}): Promise<Message | null> {
-  const { engine, chat, commands, input, trimmed } = deps;
-  const parts = trimmed.slice(1).split(/\s+/);
-  const name = parts[0]?.toLowerCase();
-  if (!name) return null;
-
-  const cmd = commands.get(name);
-  if (!cmd) return null;
-
-  const targetHandles: string[] = [];
-  const argParts: string[] = [];
-  for (const part of parts.slice(1)) {
-    if (part.startsWith("@") && part.length > 1) {
-      targetHandles.push(part.slice(1).toLowerCase());
-    } else {
-      argParts.push(part);
-    }
-  }
-
-  const result = await cmd.execute({
-    orgId: input.orgId,
-    conversationType: input.conversationType,
-    conversationId: input.conversationId,
-    senderId: input.senderId,
-    rawArgs: argParts.join(" "),
-    targetHandles,
-  });
-
-  const reply = chat.createMessage({
-    orgId: input.orgId,
-    conversationType: input.conversationType,
-    conversationId: input.conversationId,
-    senderType: "system",
-    senderId: cmd.pluginId,
-    kind: "event",
-    body: result.body,
-    metadata: { command: name, ...(result.metadata ?? {}) },
-  });
-  await engine.events.emit("message.created", {
-    orgId: reply.orgId,
-    conversationType: reply.conversationType,
-    conversationId: reply.conversationId,
-    message: reply,
-  });
-  return reply;
-}
-
-export async function submitInputRequestAnswer(
-  engine: PluginEngine,
-  pendingQuestions: Map<string, PendingQuestion>,
-  conversationType: ConversationType,
-  conversationId: string,
-  questionId: string,
-  answer: string,
-): Promise<void> {
-  const pending = pendingQuestions.get(questionId);
-  if (
-    !pending ||
-    pending.conversationType !== conversationType ||
-    pending.conversationId !== conversationId
-  ) {
-    throw new Error(`No pending input request "${questionId}"`);
-  }
-  if (pending.submitting) {
-    throw new Error(`Input request "${questionId}" is already being submitted`);
-  }
-
-  pending.submitting = true;
-  try {
-    await pending.session.respondToInputRequest(pending.runtimeQuestionId, answer);
-    pendingQuestions.delete(questionId);
-  } catch (err) {
-    pending.submitting = false;
-    throw err;
-  }
-  const { orgId, runId, agentId, team } = pending;
-  await engine.events.emit("run.input_resolved", {
-    orgId,
-    conversationType,
-    conversationId,
-    runId,
-    agentId,
-    questionId,
-    ...(team ? { team } : {}),
-  });
-}
-
 export async function runTrackedAgentExecution(params: {
   engine: PluginEngine;
   chat: ChatService;
   runtimes: RuntimeRegistry;
+  attachmentStorage?: AttachmentStorageService;
   activeRuns: Map<string, ActiveRun>;
   pendingQuestions: Map<string, PendingQuestion>;
   isDbClosed: () => boolean;
@@ -413,6 +327,7 @@ export async function runTrackedAgentExecution(params: {
         engine: params.engine,
         chat: params.chat,
         runtimes: params.runtimes,
+        attachmentStorage: params.attachmentStorage,
         pendingQuestions,
         isDbClosed: params.isDbClosed,
         onSteerReady: params.onSteerReady,

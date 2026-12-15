@@ -1,12 +1,16 @@
 import { z } from "zod";
 import {
+  type Agent,
   AgentGoalSchema,
   AgentPlanSchema,
+  type AgentProviderLimits,
   type BackgroundTaskOutput,
   type BackgroundTaskSchema,
   ContextUsageSchema,
+  type ConversationSkill,
   ProcessItemSchema,
   SystemPromptModeSchema,
+  type Workspace,
 } from "./domain.ts";
 import { InputRequestOptionSchema } from "./events.ts";
 
@@ -162,7 +166,7 @@ export interface AgentSessionHandle {
   interrupt?(): Promise<void>;
   stopSubagent?(toolCallId: string): Promise<void>;
   adoptBackgroundTurn?(signal?: AbortSignal): Promise<void>;
-  getContextUsage?(): Promise<z.infer<typeof ContextUsageSchema> | null>;
+  getContextUsage?(signal?: AbortSignal): Promise<z.infer<typeof ContextUsageSchema> | null>;
 }
 
 export interface BackgroundTurnOfferOptions {
@@ -194,5 +198,16 @@ export interface AgentRuntimeProvider {
     taskId: string,
     signal?: AbortSignal,
   ): Promise<BackgroundTaskOutput>;
+  getLimits?(ctx: {
+    agent: Agent;
+    workspace: Workspace;
+    signal?: AbortSignal;
+  }): Promise<AgentProviderLimits>;
+  listSkills?(ctx: {
+    agent: Agent;
+    workspace: Workspace;
+    configWorkspace?: Workspace;
+    signal?: AbortSignal;
+  }): Promise<ConversationSkill[]>;
   shutdown?(): Promise<void>;
 }

@@ -335,6 +335,118 @@ describe("@agentx/plugin-workspace-files (North Star #1 TDD)", () => {
         expect(Date.now() - t0).toBeLessThan(300);
       }
 
+      // --- In-workspace symlinks (allowed) vs escaping/broken symlinks (strictly blocked) ---
+      symlinkSync("README.md", join(wsDir, "CLAUDE.md"));
+      symlinkSync("../README.md", join(wsDir, "src", "up-readme.md"));
+      symlinkSync("src", join(wsDir, "src-link"));
+      symlinkSync(outsideSecret, join(wsDir, "escape2.txt"));
+      symlinkSync("escape2.txt", join(wsDir, "chained-escape.txt"));
+      symlinkSync("../ws-secret/secret.txt", join(wsDir, "rel-escape.txt"));
+      symlinkSync("does-not-exist.md", join(wsDir, "broken-link.md"));
+
+      const symTreeRes = await app.request("/api/plugins/workspace-files/workspaces/ws_a/tree", {
+        headers: aliceHeaders,
+      });
+      expect(symTreeRes.status).toBe(200);
+      const symTree = (await symTreeRes.json()) as WorkspaceTreeResponse;
+      const claudeEntry = symTree.entries.find((e) => e.name === "CLAUDE.md");
+      const srcLinkEntry = symTree.entries.find((e) => e.name === "src-link");
+      const escEntry = symTree.entries.find((e) => e.name === "escape2.txt");
+      const escDirEntry = symTree.entries.find((e) => e.name === "escape-dir");
+      const brokenEntry = symTree.entries.find((e) => e.name === "broken-link.md");
+      expect(claudeEntry?.type).toBe("symlink");
+      expect(claudeEntry?.targetType).toBe("file");
+      expect(srcLinkEntry?.type).toBe("symlink");
+      expect(srcLinkEntry?.targetType).toBe("directory");
+      expect(srcLinkEntry?.hasChildren).toBe(true);
+      // Escaping and broken symlinks MUST NOT expose targetType/hasChildren
+      expect(escEntry?.targetType).toBeUndefined();
+      expect(escDirEntry?.targetType).toBeUndefined();
+      expect(escDirEntry?.hasChildren).toBeUndefined();
+      expect(brokenEntry?.targetType).toBeUndefined();
+
+      // Reading & downloading in-workspace file symlinks (direct + relative .. staying inside root)
+      const readLinkRes = await app.request(
+        "/api/plugins/workspace-files/workspaces/ws_a/files?path=CLAUDE.md",
+        { headers: aliceHeaders },
+      );
+      expect(readLinkRes.status).toBe(200);
+      expect(((await readLinkRes.json()) as WorkspaceFileResponse).content).toContain(
+        "Hello AgentX v2",
+      );
+      const readRelLinkRes = await app.request(
+        "/api/plugins/workspace-files/workspaces/ws_a/files?path=src/up-readme.md",
+        { headers: aliceHeaders },
+      );
+      expect(readRelLinkRes.status).toBe(200);
+      expect(((await readRelLinkRes.json()) as WorkspaceFileResponse).content).toContain(
+        "Hello AgentX v2",
+      );
+
+      // Listing & reading through in-workspace directory symlink
+      const linkDirTreeRes = await app.request(
+        "/api/plugins/workspace-files/workspaces/ws_a/tree?path=src-link",
+        { headers: aliceHeaders },
+      );
+      expect(linkDirTreeRes.status).toBe(200);
+      expect(
+        ((await linkDirTreeRes.json()) as WorkspaceTreeResponse).entries.some(
+          (e) => e.name === "app.ts",
+        ),
+      ).toBe(true);
+      const linkDirFileRes = await app.request(
+        "/api/plugins/workspace-files/workspaces/ws_a/files?path=src-link/app.ts",
+        { headers: aliceHeaders },
+      );
+      expect(linkDirFileRes.status).toBe(200);
+
+      // Writing through in-workspace file symlink updates the canonical target inside workspace
+      const saveLinkRes = await app.request("/api/plugins/workspace-files/workspaces/ws_a/files", {
+        method: "PUT",
+        headers: aliceHeaders,
+        body: JSON.stringify({
+          path: "CLAUDE.md",
+          content: "# Hello AgentX v2\nsearchable needle line\n",
+        }),
+      });
+      expect(saveLinkRes.status).toBe(200);
+      expect(readFileSync(join(wsDir, "README.md"), "utf8")).toContain("Hello AgentX v2");
+
+      // Chained escaping, relative escaping, and broken symlinks MUST all fail with 403 on read & write
+      for (const badLink of [
+        "escape2.txt",
+        "chained-escape.txt",
+        "rel-escape.txt",
+        "broken-link.md",
+      ]) {
+        expect(
+          (
+            await app.request(
+              `/api/plugins/workspace-files/workspaces/ws_a/files?path=${encodeURIComponent(badLink)}`,
+              { headers: aliceHeaders },
+            )
+          ).status,
+        ).toBe(403);
+        expect(
+          (
+            await app.request("/api/plugins/workspace-files/workspaces/ws_a/files", {
+              method: "PUT",
+              headers: aliceHeaders,
+              body: JSON.stringify({ path: badLink, content: "PWNED" }),
+            })
+          ).status,
+        ).toBe(403);
+      }
+      expect(readFileSync(outsideSecret, "utf8")).toBe("TOP_SECRET_SIBLING_DATA\n");
+      // Clean up temporary symlinks so subsequent git/search assertions see clean expectations
+      rmSync(join(wsDir, "CLAUDE.md"));
+      rmSync(join(wsDir, "src", "up-readme.md"));
+      rmSync(join(wsDir, "src-link"));
+      rmSync(join(wsDir, "escape2.txt"));
+      rmSync(join(wsDir, "chained-escape.txt"));
+      rmSync(join(wsDir, "rel-escape.txt"));
+      rmSync(join(wsDir, "broken-link.md"));
+
       // Deleting escaping symlink deletes ONLY the symlink, NOT the outside secret!
       const delLinkRes = await app.request(
         "/api/plugins/workspace-files/workspaces/ws_a/entries?path=escape.txt",

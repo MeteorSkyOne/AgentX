@@ -1,38 +1,29 @@
 import type { Disposer } from "@agentx/plugin-sdk";
 import type { UiSlotId } from "@agentx/protocol";
-import type { ComponentType } from "react";
 import { create } from "zustand";
+import { ALL_UI_SLOT_IDS, type UiSlotEntry } from "./slotTypes.ts";
 
-export interface UiSlotEntry {
-  id: string;
-  pluginId: string;
-  label: string;
-  order?: number;
-  component: ComponentType<Record<string, unknown>>;
-}
+export type { UiSlotEntry } from "./slotTypes.ts";
 
 export interface SlotState {
   rawSlots: Record<UiSlotId, UiSlotEntry[]>;
   inactivePluginIds: ReadonlySet<string>;
   slots: Record<UiSlotId, UiSlotEntry[]>;
+  badges: Record<string, number | string>;
   register(slotId: UiSlotId, entry: UiSlotEntry): Disposer;
   unregisterPlugin(pluginId: string): void;
   setInactivePluginIds(pluginIds: Iterable<string>): void;
+  setBadge(key: string, value: number | string | undefined): void;
   getSlot(slotId: UiSlotId): UiSlotEntry[];
   clear(): void;
 }
 
 function emptySlots(): Record<UiSlotId, UiSlotEntry[]> {
-  return {
-    "nav.projectViews": [],
-    "conversation.headerActions": [],
-    "conversation.rightPanels": [],
-    "composer.actions": [],
-    "composer.banners": [],
-    "message.renderers": [],
-    "markdown.codeBlocks": [],
-    "settings.sections": [],
-  };
+  const result = {} as Record<UiSlotId, UiSlotEntry[]>;
+  for (const slotId of ALL_UI_SLOT_IDS) {
+    result[slotId] = [];
+  }
+  return result;
 }
 
 function filterVisibleSlots(
@@ -43,7 +34,7 @@ function filterVisibleSlots(
     return { ...rawSlots };
   }
   const filtered = emptySlots();
-  for (const key of Object.keys(rawSlots) as UiSlotId[]) {
+  for (const key of ALL_UI_SLOT_IDS) {
     filtered[key] = rawSlots[key].filter((item) => !inactivePluginIds.has(item.pluginId));
   }
   return filtered;
@@ -53,6 +44,7 @@ export const useSlotStore = create<SlotState>((set, get) => ({
   rawSlots: emptySlots(),
   inactivePluginIds: new Set<string>(),
   slots: emptySlots(),
+  badges: {},
   register(slotId, entry) {
     set((state) => {
       const current = state.rawSlots[slotId].filter(
@@ -87,7 +79,7 @@ export const useSlotStore = create<SlotState>((set, get) => ({
   unregisterPlugin(pluginId) {
     set((state) => {
       const nextRaw = { ...state.rawSlots };
-      for (const key of Object.keys(nextRaw) as UiSlotId[]) {
+      for (const key of ALL_UI_SLOT_IDS) {
         nextRaw[key] = nextRaw[key].filter((item) => item.pluginId !== pluginId);
       }
       return {
@@ -111,6 +103,17 @@ export const useSlotStore = create<SlotState>((set, get) => ({
       };
     });
   },
+  setBadge(key, value) {
+    set((state) => {
+      const nextBadges = { ...state.badges };
+      if (value === undefined) {
+        delete nextBadges[key];
+      } else {
+        nextBadges[key] = value;
+      }
+      return { badges: nextBadges };
+    });
+  },
   getSlot(slotId) {
     return get().slots[slotId];
   },
@@ -119,5 +122,6 @@ export const useSlotStore = create<SlotState>((set, get) => ({
       rawSlots: emptySlots(),
       inactivePluginIds: new Set<string>(),
       slots: emptySlots(),
+      badges: {},
     }),
 }));

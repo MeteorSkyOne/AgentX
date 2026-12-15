@@ -11,6 +11,7 @@ import fakeRuntimePlugin from "@agentx/plugin-runtime-fake";
 import piRuntimePlugin from "@agentx/plugin-runtime-pi";
 import scheduledTasksPlugin from "@agentx/plugin-scheduled-tasks";
 import type { PluginDefinition } from "@agentx/plugin-sdk";
+import systemOpsPlugin from "@agentx/plugin-system-ops";
 import terminalPlugin from "@agentx/plugin-terminal";
 import workspaceFilesPlugin from "@agentx/plugin-workspace-files";
 
@@ -55,6 +56,7 @@ export function getBuiltinPlugins(
     }) as PluginDefinition<unknown>,
     workspaceFilesPlugin as PluginDefinition<unknown>,
     terminalPlugin as PluginDefinition<unknown>,
+    systemOpsPlugin as PluginDefinition<unknown>,
   ];
 }
 

@@ -1,0 +1,40 @@
+import { useLayoutStore } from "@agentx/web-core";
+import { Button, cn } from "@agentx/web-core/ui";
+import { SquareTerminal } from "lucide-react";
+import { TerminalView } from "./TerminalView.tsx";
+
+export interface TerminalDockProps {
+  token?: string | null;
+  orgId?: string | null;
+  projectId?: string | null;
+  onClose?: () => void;
+}
+
+export function TerminalDock({ token, orgId, projectId, onClose }: TerminalDockProps) {
+  return (
+    <div data-testid="terminal-dock" className="flex h-full min-h-0 flex-col bg-background">
+      <TerminalView token={token} orgId={orgId} projectId={projectId} compact onClose={onClose} />
+    </div>
+  );
+}
+
+export function TerminalHeaderAction() {
+  const bottomDockId = useLayoutStore((s) => s.bottomDockId);
+  const setBottomDock = useLayoutStore((s) => s.setBottomDock);
+  const isOpen = bottomDockId === "terminal";
+
+  return (
+    <Button
+      type="button"
+      variant="ghost"
+      size="icon"
+      className={cn("h-10 w-10 md:h-8 md:w-8", isOpen && "bg-accent text-accent-foreground")}
+      title="Toggle Terminal Dock"
+      aria-label="Toggle Terminal Dock"
+      aria-pressed={isOpen}
+      onClick={() => setBottomDock(isOpen ? null : "terminal")}
+    >
+      <SquareTerminal className="h-5 w-5 md:h-4 md:w-4" />
+    </Button>
+  );
+}

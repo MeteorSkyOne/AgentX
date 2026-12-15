@@ -1353,4 +1353,250 @@ if (tag === "v1") {
       await h.host.close();
     }
   });
+
+  test("downstream-proxy helpers handle scope filters, stale reconciliation, server validation routes, and cross-org tool execution guards", async () => {
+    const proxy = await import("../src/server/downstream-proxy.ts");
+
+    expect(proxy.matchesDownstreamScope(undefined, "org_a", "prj_a")).toBe(true);
+    expect(
+      proxy.matchesDownstreamScope({ orgId: "org_a", projectId: "prj_a" }, "org_a", "prj_a"),
+    ).toBe(true);
+    expect(
+      proxy.matchesDownstreamScope({ orgId: "org_a", projectId: "prj_b" }, "org_a", "prj_a"),
+    ).toBe(false);
+
+    const record = {
+      id: "msv_1",
+      orgId: "org_a",
+      projectId: "prj_a",
+      name: "Demo",
+      slug: "demo",
+      command: "echo",
+      args: [],
+      env: { SECRET_VAL: "s3cr3t" },
+      workspaceId: null,
+      enabled: true,
+      timeoutMs: 1000,
+      createdAt: 1,
+      updatedAt: 1,
+    };
+    const stoppedView = proxy.createStoppedView(record);
+    expect(stoppedView.status).toBe("stopped");
+
+    const states = new Map<
+      string,
+      import("../src/server/downstream-proxy.ts").RuntimeServerState
+    >();
+    const activeSyncs = new Map<
+      string,
+      import("../src/server/downstream-proxy.ts").ActiveSyncEntry
+    >();
+    const sig = proxy.computeServerConfigSignature(record);
+    const fakeState: import("../src/server/downstream-proxy.ts").RuntimeServerState = {
+      record,
+      configSignature: sig,
+      status: "connected",
+      lastError: null,
+      client: {
+        isAlive: true,
+        callTool: async () => {
+          throw new Error("request timed out SECRET_VAL");
+        },
+      } as never,
+      tools: [],
+    };
+    states.set(record.id, fakeState);
+    expect(
+      proxy.isServerStateUpToDate({
+        existing: fakeState,
+        target: record,
+        targetSig: sig,
+        enabled: true,
+        stopped: false,
+      }),
+    ).toBe(true);
+
+    // Disabled record with outdated signature resets state to disabled cleanly
+    const disabledRec = { ...record, enabled: false, updatedAt: 2 };
+    fakeState.client = null;
+    fakeState.status = "stopped";
+    const plan = proxy.planScopeReconciliation(
+      "org_a",
+      "prj_a",
+      [disabledRec],
+      states,
+      activeSyncs,
+    );
+    expect(plan.toSync).toHaveLength(0);
+    expect((fakeState as { status: string }).status).toBe("disabled");
+
+    // Cross-org/project/stale store guards on buildDownstreamProxyTools execute
+    const proxied = proxy.buildDownstreamProxyTools({
+      record,
+      discovered: [{ rawName: "ping", description: "Ping", inputJsonSchema: { type: "object" } }],
+      client: fakeState.client as never,
+      store: {
+        getServerById: () => ({ ...record, updatedAt: 999 }),
+      } as never,
+      reconcileScope: async () => {},
+    });
+    expect(proxied).toHaveLength(1);
+    const tool = proxied[0];
+    if (!tool) throw new Error("expected proxied tool");
+    await expect(tool.execute({}, { orgId: "org_other" } as never)).rejects.toThrow(
+      "Cross-organization",
+    );
+    await expect(
+      tool.execute({}, { orgId: "org_a", projectId: "prj_other" } as never),
+    ).rejects.toThrow("Cross-project");
+    await expect(tool.execute({}, { orgId: "org_a", projectId: "prj_a" } as never)).rejects.toThrow(
+      "disabled or outdated",
+    );
+
+    const proxiedTimeout = proxy.buildDownstreamProxyTools({
+      record,
+      discovered: [{ rawName: "ping", description: "", inputJsonSchema: { type: "object" } }],
+      client: {
+        callTool: async () => {
+          throw new Error("request timed out s3cr3t");
+        },
+      } as never,
+      store: {} as never,
+      reconcileScope: async () => {},
+    });
+    await expect(proxiedTimeout[0]?.execute({}, {} as never)).rejects.toThrow("[REDACTED]");
+
+    // planStaleReapActions handles removed, disabled, and superseded servers cleanly
+    const reapStates = new Map<
+      string,
+      import("../src/server/downstream-proxy.ts").RuntimeServerState
+    >([
+      [
+        "msv_removed",
+        {
+          record: { ...record, id: "msv_removed" },
+          configSignature: sig,
+          status: "starting",
+          lastError: null,
+          client: { isAlive: true } as never,
+          tools: [],
+        },
+      ],
+      [
+        "msv_disabled",
+        {
+          record: { ...record, id: "msv_disabled" },
+          configSignature: sig,
+          status: "starting",
+          lastError: null,
+          client: { isAlive: true } as never,
+          tools: [],
+        },
+      ],
+      [
+        "msv_stale",
+        {
+          record: { ...record, id: "msv_stale" },
+          configSignature: "old_sig",
+          status: "connected",
+          lastError: null,
+          client: { isAlive: true } as never,
+          tools: [],
+        },
+      ],
+    ]);
+    const reap = proxy.planStaleReapActions(
+      "org_a",
+      "prj_a",
+      [
+        { ...record, id: "msv_disabled", enabled: false },
+        { ...record, id: "msv_stale", updatedAt: 99 },
+      ],
+      reapStates,
+      new Map(),
+    );
+    expect(reap.removeIds).toEqual(["msv_removed"]);
+    expect(reap.disableRecords).toHaveLength(1);
+    expect(reap.stopStale).toHaveLength(1);
+    expect(reap.abortClients).toHaveLength(2);
+
+    // Downstream server route validation/error branches (enabled mode)
+    const h = createDownstreamHarness(true);
+    await h.host.start();
+    try {
+      const badJson = await h.app.request("/api/plugins/mcp-bridge/projects/prj_a1/servers", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: "{bad",
+      });
+      expect(badJson.status).toBe(400);
+
+      const badSchema = await h.app.request("/api/plugins/mcp-bridge/projects/prj_a1/servers", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name: "", slug: "BAD SLUG!", command: "" }),
+      });
+      expect(badSchema.status).toBe(400);
+
+      const badWs = await h.app.request("/api/plugins/mcp-bridge/projects/prj_a1/servers", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          name: "Bad WS",
+          slug: "badws",
+          command: "echo",
+          workspaceId: "ws_missing",
+        }),
+      });
+      expect(badWs.status).toBe(400);
+
+      // Create valid disabled server, then test slug conflict (409) and PATCH validation/restart
+      const createOk = await h.app.request("/api/plugins/mcp-bridge/projects/prj_a1/servers", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          name: "Disabled One",
+          slug: "dis1",
+          command: "echo",
+          enabled: false,
+        }),
+      });
+      expect(createOk.status).toBe(201);
+      const { server: created } = (await createOk.json()) as { server: DownstreamServerPublicView };
+
+      const dupSlug = await h.app.request("/api/plugins/mcp-bridge/projects/prj_a1/servers", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          name: "Dup",
+          slug: "dis1",
+          command: "echo",
+          enabled: false,
+        }),
+      });
+      expect(dupSlug.status).toBe(409);
+
+      const badPatchJson = await h.app.request(`/api/plugins/mcp-bridge/servers/${created.id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: "{bad",
+      });
+      expect(badPatchJson.status).toBe(400);
+
+      const badPatchWs = await h.app.request(`/api/plugins/mcp-bridge/servers/${created.id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ workspaceId: "ws_missing" }),
+      });
+      expect(badPatchWs.status).toBe(400);
+
+      const restartRes = await h.app.request(
+        `/api/plugins/mcp-bridge/servers/${created.id}/restart`,
+        { method: "POST" },
+      );
+      expect(restartRes.status).toBe(200);
+    } finally {
+      await h.host.close();
+    }
+  });
 });

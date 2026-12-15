@@ -1,271 +1,269 @@
-import type { ConversationType, Message } from "@agentx/protocol";
-import { type InfiniteData, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useMemo } from "react";
+import type { Agent } from "@agentx/protocol";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useEffect, useMemo, useState } from "react";
 import { createApiClient } from "../api/client.ts";
-import { useExternalWebPlugins } from "../plugins/externalLoader.ts";
+import type { CreateThreadOptions } from "../api/types.ts";
 import { useAuthStore } from "../stores/authStore.ts";
-import {
-  hasMessageInPages,
-  type MessagePage,
-  removeMessageFromPages,
-  upsertMessageInPages,
-} from "../stores/messagePages.ts";
+import { useLayoutStore } from "../stores/layoutStore.ts";
 import { useNavStore } from "../stores/navStore.ts";
+import { usePreferencesStore } from "../stores/preferencesStore.ts";
 import { destroyClientSession } from "../stores/sessionLifecycle.ts";
 import { useSlotStore } from "../stores/slotStore.ts";
-import { useStreamStore } from "../stores/streamStore.ts";
-import { emitWebKernelEvent, emitWebSessionReset } from "../stores/webEventHub.ts";
+import { emitWebAction, subscribeWebAction } from "../stores/webEventHub.ts";
+import { AgentManagerModal } from "./agents/AgentManagerModal.tsx";
 import { ChatView } from "./ChatView.tsx";
+import { getSystemCommandName, isSystemCommandMessage } from "./chat/commandMetadata.ts";
 import { PluginsSettingsView } from "./PluginsSettingsView.tsx";
-import { SidebarPanels } from "./SidebarPanels.tsx";
-
-interface WsEnvelope {
-  type: string;
-  orgId?: string;
-  conversationType?: ConversationType;
-  conversationId?: string;
-  payload: unknown;
-}
+import { AccountSettingsDialog } from "./settings/AccountSettingsDialog.tsx";
+import { CommandPalette } from "./shell/CommandPalette.tsx";
+import { DesktopShell } from "./shell/DesktopShell.tsx";
+import { MobileShell } from "./shell/MobileShell.tsx";
+import { ProjectSearchDialog } from "./shell/ProjectSearchDialog.tsx";
+import { useIsMobileLayout } from "./shell/shellUtils.ts";
+import { ThreadForum } from "./shell/ThreadForum.tsx";
+import { toggleAndPersistTheme } from "./shell/themeToggle.ts";
+import { useAppShellQueries } from "./shell/useAppShellQueries.ts";
+import { useKernelWsBridge } from "./shell/useKernelWsBridge.ts";
+import { useServerVersionPoller } from "./shell/useReloadOnServerVersionChange.ts";
 
 export function AppShell() {
   const token = useAuthStore((s) => s.token);
-  const userId = useAuthStore((s) => s.user?.id ?? null);
+  const user = useAuthStore((s) => s.user);
+  const userId = user?.id ?? null;
   const orgId = useAuthStore((s) => s.orgId);
   const setOrgId = useAuthStore((s) => s.setOrgId);
   const projectId = useNavStore((s) => s.projectId);
+  const channelId = useNavStore((s) => s.channelId);
+  const threadId = useNavStore((s) => s.threadId);
   const activeViewId = useNavStore((s) => s.activeViewId);
   const selectProject = useNavStore((s) => s.selectProject);
-  const setActiveView = useNavStore((s) => s.setActiveView);
+  const selectThread = useNavStore((s) => s.selectThread);
   const projectViews = useSlotStore((s) => s.slots["nav.projectViews"]);
-  const applyEvent = useStreamStore((s) => s.applyEvent);
+  const setRightPanel = useLayoutStore((s) => s.setRightPanel);
+  const setBottomDock = useLayoutStore((s) => s.setBottomDock);
   const queryClient = useQueryClient();
 
+  const isMobile = useIsMobileLayout();
+  const [projectSearchOpen, setProjectSearchOpen] = useState(false);
+  const [accountSettingsOpen, setAccountSettingsOpen] = useState(false);
+  const [inspectedAgentId, setInspectedAgentId] = useState<string | null>(null);
+  const [agentModal, setAgentModal] = useState<{
+    open: boolean;
+    mode: "create" | "edit";
+    agent?: Agent;
+  }>({ open: false, mode: "create" });
+
   const api = useMemo(() => createApiClient(() => token), [token]);
+  const { wsStatus, reconnectCount } = useKernelWsBridge(token);
+  useServerVersionPoller({ enabled: Boolean(token), reconnectCount });
 
-  const orgsQuery = useQuery({
-    queryKey: ["orgs", userId],
+  const preferencesQuery = useQuery({
+    queryKey: ["preferences", userId],
     enabled: Boolean(token && userId),
-    queryFn: () => api.orgs(),
+    queryFn: () => api.preferences(),
+    staleTime: 60_000,
   });
 
   useEffect(() => {
-    const firstOrg = orgsQuery.data?.[0]?.id;
-    if (!orgId && firstOrg) setOrgId(firstOrg);
-  }, [orgId, orgsQuery.data, setOrgId]);
+    const data = preferencesQuery.data;
+    if (data && typeof data === "object" && !Array.isArray(data) && "theme" in data) {
+      usePreferencesStore.getState().setPreferences(data);
+    }
+  }, [preferencesQuery.data]);
 
-  const projectsQuery = useQuery({
-    queryKey: ["projects", userId, orgId],
-    enabled: Boolean(token && userId && orgId),
-    queryFn: () => (orgId ? api.projects(orgId) : Promise.resolve([])),
+  const {
+    orgs,
+    projects,
+    channels,
+    threads,
+    agents,
+    workspaces,
+    runtimes,
+    activeProject,
+    activeChannel,
+    activeThread,
+    boundAgents,
+  } = useAppShellQueries({
+    api,
+    token,
+    userId,
+    orgId,
+    projectId,
+    channelId,
+    threadId,
+    setOrgId,
+    selectProject,
   });
 
-  const pluginsQuery = useQuery({
-    queryKey: ["plugins", userId],
-    enabled: Boolean(token && userId),
-    queryFn: () => api.plugins(),
-  });
-  useExternalWebPlugins(pluginsQuery.data, token);
-
   useEffect(() => {
-    if (!pluginsQuery.data) return;
-    const inactive = pluginsQuery.data
-      .filter((p) => p.state !== "active" || !p.enabled)
-      .map((p) => p.id);
-    useSlotStore.getState().setInactivePluginIds(inactive);
-  }, [pluginsQuery.data]);
-
-  useEffect(() => {
-    const firstProject = projectsQuery.data?.[0]?.id;
-    if (!projectId && firstProject) selectProject(firstProject);
-  }, [projectId, projectsQuery.data, selectProject]);
-
-  // Live WebSocket bridge with envelope scoping, reconnect recovery, and expiry handling
-  useEffect(() => {
-    if (!token) return;
-    let disposed = false;
-    let ws: WebSocket | undefined;
-    let retryTimer: ReturnType<typeof setTimeout> | undefined;
-    let backoffMs = 250;
-    let connectedOnce = false;
-
-    const connect = () => {
-      if (disposed) return;
-      const proto = location.protocol === "https:" ? "wss:" : "ws:";
-      ws = new WebSocket(`${proto}//${location.host}/api/ws?token=${encodeURIComponent(token)}`);
-      ws.onopen = () => {
-        backoffMs = 250;
-        // Cancel any stale in-flight initial GET before invalidating so a slow pre-open snapshot
-        // cannot resolve after first WS connect and hide tasks or plugin changes made while WS was retrying.
-        void queryClient
-          .cancelQueries({ queryKey: ["background-tasks"] })
-          .then(() => queryClient.invalidateQueries({ queryKey: ["background-tasks"] }));
-        void queryClient
-          .cancelQueries({ queryKey: ["plugins"] })
-          .then(() => queryClient.invalidateQueries({ queryKey: ["plugins"] }));
-        // On reconnect, re-sync active conversation messages, pending questions, active runs, and queues
-        if (connectedOnce) {
-          void queryClient.invalidateQueries({ queryKey: ["messages"], refetchType: "active" });
-          void queryClient.invalidateQueries({ queryKey: ["pending-input-requests"] });
-          void queryClient.invalidateQueries({ queryKey: ["active-runs"] });
-          void queryClient.invalidateQueries({ queryKey: ["queued-prompts"] });
-        }
-        connectedOnce = true;
-      };
-      ws.onmessage = (ev) => {
-        try {
-          const env = JSON.parse(String(ev.data)) as WsEnvelope;
-          applyEvent(env.type as never, env.payload as never, {
-            conversationType: env.conversationType,
-            conversationId: env.conversationId,
-          });
-          emitWebKernelEvent(env);
-          const currentUserId = useAuthStore.getState().user?.id ?? null;
-          const scopedMsgKey =
-            currentUserId && env.conversationType && env.conversationId
-              ? (["messages", currentUserId, env.conversationType, env.conversationId] as const)
-              : null;
-          if (env.type === "message.created" || env.type === "message.updated") {
-            const payload = env.payload as { message?: Message } | null;
-            if (scopedMsgKey && payload?.message?.id) {
-              const incoming = payload.message;
-              queryClient.setQueryData<InfiniteData<MessagePage>>(scopedMsgKey, (old) =>
-                upsertMessageInPages(old, incoming),
-              );
-            } else if (scopedMsgKey) {
-              void queryClient.invalidateQueries({ queryKey: scopedMsgKey });
-            }
-          }
-          if (env.type === "message.deleted") {
-            const payload = env.payload as { messageId?: string } | null;
-            if (scopedMsgKey && payload?.messageId) {
-              const deletedId = payload.messageId;
-              queryClient.setQueryData<InfiniteData<MessagePage>>(scopedMsgKey, (old) =>
-                removeMessageFromPages(old, deletedId),
-              );
-            } else if (scopedMsgKey) {
-              void queryClient.invalidateQueries({ queryKey: scopedMsgKey });
-            }
-          }
-          if (env.type === "run.completed" && scopedMsgKey) {
-            const payload = env.payload as { messageId?: string } | null;
-            const cached = queryClient.getQueryData<InfiniteData<MessagePage>>(scopedMsgKey);
-            if (payload?.messageId && cached && !hasMessageInPages(cached, payload.messageId)) {
-              void queryClient.invalidateQueries({ queryKey: scopedMsgKey });
-            }
-          }
-          if (
-            env.type === "run.started" ||
-            env.type === "run.completed" ||
-            env.type === "run.canceled" ||
-            env.type === "run.failed"
-          ) {
-            void queryClient.invalidateQueries({ queryKey: ["queued-prompts"] });
-          }
-          if (
-            env.type === "run.completed" ||
-            env.type === "run.canceled" ||
-            env.type === "run.failed"
-          ) {
-            void queryClient.invalidateQueries({ queryKey: ["pending-input-requests"] });
-            void queryClient.invalidateQueries({ queryKey: ["active-runs"] });
-          }
-          if (env.type === "plugin.state_changed" || env.type === "plugin.management_updated") {
-            void queryClient
-              .cancelQueries({ queryKey: ["plugins"] })
-              .then(() => queryClient.invalidateQueries({ queryKey: ["plugins"] }));
-          }
-        } catch {
-          // ignore malformed frames
-        }
-      };
-      ws.onclose = (ev) => {
-        if (disposed) return;
-        if (ev.code === 4001 || ev.code === 4002) {
-          void destroyClientSession(queryClient);
-          return;
-        }
-        retryTimer = setTimeout(connect, backoffMs);
-        backoffMs = Math.min(backoffMs * 2, 3_000);
-      };
+    const onKeyDown = (event: KeyboardEvent) => {
+      const target = event.target as { closest?: (selector: string) => Element | null } | null;
+      if (
+        !event.metaKey &&
+        event.ctrlKey &&
+        typeof target?.closest === "function" &&
+        target.closest(".xterm, .monaco-editor")
+      ) {
+        return;
+      }
+      if (
+        (event.metaKey || event.ctrlKey) &&
+        !event.altKey &&
+        !event.shiftKey &&
+        event.key.toLowerCase() === "k"
+      ) {
+        event.preventDefault();
+        emitWebAction("commandPalette:toggle", {});
+      }
     };
-
-    connect();
+    window.addEventListener("keydown", onKeyDown);
+    const unsubRight = subscribeWebAction("rightPanel:open", ({ panelId, props }) => {
+      if (props && typeof props.agentId === "string") {
+        setInspectedAgentId(props.agentId);
+      }
+      setRightPanel(panelId);
+    });
+    const unsubDock = subscribeWebAction("bottomDock:open", ({ dockId }) => setBottomDock(dockId));
     return () => {
-      disposed = true;
-      if (retryTimer !== undefined) clearTimeout(retryTimer);
-      ws?.close();
-      emitWebSessionReset();
+      window.removeEventListener("keydown", onKeyDown);
+      void unsubRight();
+      void unsubDock();
     };
-  }, [token, applyEvent, queryClient]);
+  }, [setBottomDock, setRightPanel]);
 
   const activePluginView = projectViews.find((v) => v.id === activeViewId);
   const ActivePluginComponent = activePluginView?.component;
 
+  async function handleSignOut() {
+    await api.logout().catch(() => {});
+    await destroyClientSession(queryClient);
+  }
+
+  async function handleUpdateThread(id: string, patch: { title?: string; archived?: boolean }) {
+    const updated = await api.updateThread(id, patch);
+    void queryClient.invalidateQueries({ queryKey: ["threads", userId, channelId] });
+    return updated;
+  }
+
+  async function handleArchiveThread(id: string) {
+    await api.archiveThread(id);
+    void queryClient.invalidateQueries({ queryKey: ["threads", userId, channelId] });
+    if (threadId === id) selectThread(null);
+  }
+
+  async function handleCreateThread(targetChannelId: string, opts: CreateThreadOptions) {
+    const res = await api.createThread(targetChannelId, opts);
+    void queryClient.invalidateQueries({ queryKey: ["threads", userId, targetChannelId] });
+    if (res.message && isSystemCommandMessage(res.message)) {
+      void queryClient.invalidateQueries({ queryKey: ["conversation-context"] });
+      const cmdName = getSystemCommandName(res.message);
+      if (cmdName === "model" || cmdName === "effort" || !cmdName) {
+        void queryClient.invalidateQueries({ queryKey: ["agents", userId, orgId] });
+      }
+    }
+    return res.thread ?? res;
+  }
+
+  const workspaceContent =
+    activeViewId === "settings" ? (
+      <PluginsSettingsView />
+    ) : ActivePluginComponent ? (
+      <ActivePluginComponent
+        token={token}
+        orgId={orgId}
+        projectId={projectId}
+        channelId={channelId}
+        threadId={threadId}
+      />
+    ) : activeChannel?.type === "forum" && !activeThread && channelId ? (
+      <ThreadForum
+        channelId={channelId}
+        threads={threads}
+        mentionAgents={agents}
+        fetchSkills={(t, id) => api.conversationSkills(t, id)}
+        onSelectThread={(thr) => selectThread(thr.id)}
+        onCreateThread={(opts) => handleCreateThread(channelId, opts)}
+        onUpdateThread={handleUpdateThread}
+        onArchiveThread={(thr) => handleArchiveThread(thr.id)}
+      />
+    ) : (
+      <ChatView
+        conversationLabel={
+          activeThread ? activeThread.title : activeChannel ? `#${activeChannel.name}` : undefined
+        }
+      />
+    );
+
+  const openProjectSearch = () => setProjectSearchOpen(true);
+  const openAccountSettings = () => setAccountSettingsOpen(true);
+  const handleToggleTheme = () => {
+    void toggleAndPersistTheme({ token, userId, queryClient });
+  };
+  const activeOrg = orgs.find((o) => o.id === orgId);
+  const Shell = isMobile ? MobileShell : DesktopShell;
+
   return (
-    <div style={{ display: "flex", height: "100vh", fontFamily: "system-ui, sans-serif" }}>
-      <aside
-        style={{
-          width: 260,
-          borderRight: "1px solid #e5e7eb",
-          padding: 12,
-          overflowY: "auto",
-          display: "flex",
-          flexDirection: "column",
-          gap: 12,
-        }}
+    <>
+      <Shell
+        orgs={orgs}
+        projects={projects}
+        activeProject={activeProject}
+        activeChannel={activeChannel}
+        activeThread={activeThread}
+        boundAgents={boundAgents}
+        agents={agents}
+        workspaces={workspaces}
+        runtimes={runtimes}
+        inspectedAgentId={inspectedAgentId}
+        onSelectInspectedAgentId={setInspectedAgentId}
+        wsStatus={wsStatus}
+        onOpenSearch={openProjectSearch}
+        onOpenAccountSettings={openAccountSettings}
+        onOpenAgentModal={(mode, agent) => setAgentModal({ open: true, mode, agent })}
+        onToggleTheme={handleToggleTheme}
+        onSignOut={handleSignOut}
+        onUpdateThread={handleUpdateThread}
+        onArchiveThread={handleArchiveThread}
       >
-        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-          <h3 style={{ margin: 0 }}>AgentX v2</h3>
-          <button
-            type="button"
-            onClick={async () => {
-              await api.logout().catch(() => {});
-              await destroyClientSession(queryClient);
-            }}
-          >
-            Sign Out
-          </button>
-        </div>
+        {workspaceContent}
+      </Shell>
 
-        <div style={{ display: "grid", gap: 6 }}>
-          <button
-            type="button"
-            onClick={() => setActiveView("chat")}
-            style={{ fontWeight: activeViewId === "chat" ? 700 : 400, textAlign: "left" }}
-          >
-            # Chat
-          </button>
-          {projectViews.map((view) => (
-            <button
-              key={view.id}
-              type="button"
-              onClick={() => setActiveView(view.id)}
-              style={{ fontWeight: activeViewId === view.id ? 700 : 400, textAlign: "left" }}
-            >
-              {view.label}
-            </button>
-          ))}
-          <button
-            type="button"
-            onClick={() => setActiveView("settings")}
-            style={{ fontWeight: activeViewId === "settings" ? 700 : 400, textAlign: "left" }}
-          >
-            # Settings
-          </button>
-        </div>
+      <CommandPalette
+        projects={projects}
+        channels={channels}
+        threads={threads}
+        token={token}
+        orgId={orgId}
+        projectId={projectId}
+        onOpenProjectSearch={openProjectSearch}
+        onOpenAccountSettings={openAccountSettings}
+        onToggleTheme={handleToggleTheme}
+      />
 
-        <SidebarPanels />
-      </aside>
+      <ProjectSearchDialog
+        open={projectSearchOpen}
+        onOpenChange={setProjectSearchOpen}
+        projectId={projectId}
+        projectName={activeProject?.name}
+      />
 
-      <main style={{ flex: 1, minWidth: 0 }}>
-        {activeViewId === "settings" ? (
-          <PluginsSettingsView />
-        ) : ActivePluginComponent ? (
-          <ActivePluginComponent token={token} orgId={orgId} projectId={projectId} />
-        ) : (
-          <ChatView />
-        )}
-      </main>
-    </div>
+      <AccountSettingsDialog
+        open={accountSettingsOpen}
+        onOpenChange={setAccountSettingsOpen}
+        user={user}
+        organization={activeOrg}
+        project={activeProject}
+        onSignOut={handleSignOut}
+      />
+
+      <AgentManagerModal
+        open={agentModal.open}
+        mode={agentModal.mode}
+        agent={agentModal.agent}
+        workspaces={workspaces}
+        runtimes={runtimes}
+        onOpenChange={(open) => setAgentModal((s) => ({ ...s, open }))}
+      />
+    </>
   );
 }

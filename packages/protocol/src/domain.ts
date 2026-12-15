@@ -257,3 +257,103 @@ export const TeamMetadataSchema = z.object({
   sourceMessageId: NonEmptyIdSchema.optional(),
 });
 export type TeamMetadata = z.infer<typeof TeamMetadataSchema>;
+
+export const UserPreferencesSchema = z.object({
+  showTtft: z.boolean().default(true),
+  showTps: z.boolean().default(true),
+  hideAvatars: z.boolean().default(false),
+  theme: z.enum(["light", "dark", "system"]).default("dark"),
+  density: z.enum(["comfortable", "compact"]).default("comfortable"),
+});
+export type UserPreferences = z.infer<typeof UserPreferencesSchema>;
+
+export const AgentEnvPatchSchema = z.object({
+  set: z.record(z.string()).default({}),
+  unset: z.array(z.string()).default([]),
+});
+export type AgentEnvPatch = z.infer<typeof AgentEnvPatchSchema>;
+
+export const MessageMetricsSchema = z.object({
+  ttftMs: z.number().nonnegative().optional(),
+  tps: z.number().nonnegative().optional(),
+  inputTokens: z.number().int().nonnegative().optional(),
+  outputTokens: z.number().int().nonnegative().optional(),
+  costUsd: z.number().nonnegative().optional(),
+  durationMs: z.number().nonnegative().optional(),
+});
+export type MessageMetrics = z.infer<typeof MessageMetricsSchema>;
+
+export const AgentProviderLimitWindowSchema = z.object({
+  label: z.string(),
+  usedPercent: z.number().min(0).max(100).optional(),
+  remainingPercent: z.number().min(0).max(100).optional(),
+  resetAt: z.number().int().nullable().optional(),
+  detail: z.string().optional(),
+});
+export type AgentProviderLimitWindow = z.infer<typeof AgentProviderLimitWindowSchema>;
+
+export const AgentProviderAuthSchema = z.object({
+  loggedIn: z.boolean(),
+  method: z.string().optional(),
+  provider: z.string().optional(),
+  plan: z.string().optional(),
+});
+export type AgentProviderAuth = z.infer<typeof AgentProviderAuthSchema>;
+
+export const AgentProviderLimitsSchema = z.object({
+  agentId: z.string(),
+  kind: z.string(),
+  available: z.boolean(),
+  plan: z.string().optional(),
+  auth: AgentProviderAuthSchema.optional(),
+  windows: z.array(AgentProviderLimitWindowSchema).default([]),
+  error: z.string().optional(),
+  fetchedAt: z.number().int(),
+});
+export type AgentProviderLimits = z.infer<typeof AgentProviderLimitsSchema>;
+
+export const ConversationSkillSchema = z.object({
+  name: z.string(),
+  displayName: z.string().optional(),
+  description: z.string().default(""),
+  prompt: z.string().optional(),
+  filePath: z.string().optional(),
+  source: z.string().optional(),
+  conflictsWithBuiltin: z.boolean().optional(),
+  agentId: z.string().optional(),
+  agentHandle: z.string().optional(),
+  agentName: z.string().optional(),
+});
+export type ConversationSkill = z.infer<typeof ConversationSkillSchema>;
+
+export const ConversationContextSessionSchema = z.object({
+  agentId: z.string(),
+  agentName: z.string(),
+  kind: z.string(),
+  sessionId: z.string(),
+  model: z.string().nullable().optional(),
+  contextTokens: z.number().int().nonnegative().optional(),
+  contextWindow: z.number().int().positive().optional(),
+  totalCostUsd: z.number().nonnegative().optional(),
+  updatedAt: z.number().int(),
+});
+export type ConversationContextSession = z.infer<typeof ConversationContextSessionSchema>;
+
+export const ConversationContextSchema = z.object({
+  conversationType: ConversationTypeSchema,
+  conversationId: z.string(),
+  sessions: z.array(ConversationContextSessionSchema),
+});
+export type ConversationContext = z.infer<typeof ConversationContextSchema>;
+
+export const ProjectSearchHitSchema = z.object({
+  kind: z.enum(["thread", "message"]),
+  threadId: NonEmptyIdSchema,
+  channelId: NonEmptyIdSchema,
+  channelName: z.string(),
+  threadTitle: z.string(),
+  messageId: NonEmptyIdSchema.optional(),
+  snippet: z.string(),
+  createdAt: TimestampMsSchema,
+});
+export type ProjectSearchHit = z.infer<typeof ProjectSearchHitSchema>;

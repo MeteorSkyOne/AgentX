@@ -11,7 +11,12 @@
   "dependencies": {
     "@agentx/plugin-sdk": "workspace:*",
     "@agentx/protocol": "workspace:*",
+    "@agentx/web-core": "workspace:*",
+    "@xterm/addon-fit": "^0.11.0",
+    "@xterm/xterm": "^6.0.0",
     "hono": "^4.7.10",
+    "lucide-react": "^1.91.0",
+    "react-resizable-panels": "^2.1.9",
     "zod": "^3.24.4"
   },
   "peerDependencies": {

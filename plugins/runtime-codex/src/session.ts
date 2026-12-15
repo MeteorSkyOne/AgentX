@@ -7,20 +7,22 @@ import {
   RuntimeSteerUncertainError,
   type StartSessionRequest,
 } from "@agentx/plugin-sdk";
+import { parseCodexGoalPrompt, runCodexGoalTurn } from "./goal.ts";
 import { PendingInputTracker } from "./input-requests.ts";
 import { applyCodexNotification, createTurnNotificationState } from "./notifications.ts";
 import {
-  buildCodexApprovalResponse,
-  buildCodexThreadParams,
-  buildCodexThreadResumeParams,
   buildCodexTurnParams,
   buildCodexUserInput,
   extractThreadTokenTotals,
   isForeignCodexMessage,
-  isStaleCodexThreadError,
   strField,
 } from "./protocol.ts";
 import { type CodexRpcClient, JsonRpcError, type JsonRpcMessage } from "./rpc.ts";
+import {
+  ensureCodexThread,
+  handleCodexServerRequest,
+  synchronizeCodexTurnCancel,
+} from "./session-helpers.ts";
 
 export interface CodexSessionOptions {
   req: StartSessionRequest;
@@ -28,6 +30,7 @@ export interface CodexSessionOptions {
   resumedThreadId?: string;
   interruptTimeoutMs: number;
   steerTimeoutMs?: number;
+  goalContinuationGraceMs?: number;
   onRecycle: () => Promise<void>;
 }
 
@@ -37,6 +40,7 @@ export class CodexPersistentSession implements AgentSessionHandle {
   private readonly req: StartSessionRequest;
   private readonly interruptTimeoutMs: number;
   private readonly steerTimeoutMs: number;
+  private readonly goalContinuationGraceMs: number;
   private readonly onRecycle: () => Promise<void>;
   private readonly eventQueue: RuntimeEvent[] = [];
   private readonly closeAbort = new AbortController();
@@ -46,6 +50,7 @@ export class CodexPersistentSession implements AgentSessionHandle {
   private sessionId: string;
   private activeTurnId = "";
   private turnDone = false;
+  private interruptRequested = false;
   private interruptSent = false;
   private recycledForSteer = false;
   private activeSendPromise: Promise<void> | null = null;
@@ -57,6 +62,7 @@ export class CodexPersistentSession implements AgentSessionHandle {
     this.req = options.req;
     this.interruptTimeoutMs = options.interruptTimeoutMs;
     this.steerTimeoutMs = options.steerTimeoutMs ?? 10_000;
+    this.goalContinuationGraceMs = options.goalContinuationGraceMs ?? 90_000;
     this.onRecycle = options.onRecycle;
     this.threadId = options.resumedThreadId ?? "";
     this.sessionId = options.resumedThreadId || options.fallbackSessionId;
@@ -74,7 +80,9 @@ export class CodexPersistentSession implements AgentSessionHandle {
   }
 
   async interrupt(): Promise<void> {
-    if (this.interruptSent || !this.managed.isAlive || !this.threadId || !this.activeTurnId) {
+    if (!this.managed.isAlive) return;
+    this.interruptRequested = true;
+    if (this.interruptSent || !this.threadId || !this.activeTurnId) {
       return;
     }
     this.interruptSent = true;
@@ -92,7 +100,11 @@ export class CodexPersistentSession implements AgentSessionHandle {
 
   canSteer(): boolean {
     return Boolean(
-      this.managed.isAlive && this.threadId && this.activeTurnId && !this.interruptSent,
+      this.managed.isAlive &&
+        this.threadId &&
+        this.activeTurnId &&
+        !this.interruptRequested &&
+        !this.interruptSent,
     );
   }
 
@@ -163,13 +175,14 @@ export class CodexPersistentSession implements AgentSessionHandle {
     }
 
     this.turnDone = false;
+    this.interruptRequested = false;
     this.interruptSent = false;
     this.recycledForSteer = false;
     this.activeTurnId = "";
     let turnStartSent = false;
 
     try {
-      if (signal.aborted) {
+      if (signal.aborted || this.interruptRequested) {
         this.pushEvent({ type: "canceled" });
         return;
       }
@@ -177,49 +190,61 @@ export class CodexPersistentSession implements AgentSessionHandle {
       // Drop stale notifications from previous turns ONLY after holding the turn lock.
       this.rpc.drainNotifications();
 
-      if (!this.threadId) {
-        const res = await this.rpc.call("thread/start", buildCodexThreadParams(this.req), signal);
-        const thread = res.thread as Record<string, unknown> | undefined;
-        const tid = strField(thread, "id");
-        if (!tid) {
-          throw new Error("Codex thread/start returned missing thread id");
-        }
-        this.threadId = tid;
-        this.sessionId = tid;
-        this.rpc.recordLoadedThread(tid, strField(res, "model"), true);
-      } else if (!this.rpc.loadedThreads.has(this.threadId)) {
-        // Fresh/rebuilt process with an existing persisted threadId: explicitly resume via thread/resume.
-        try {
-          const res = await this.rpc.call(
-            "thread/resume",
-            buildCodexThreadResumeParams(this.req, this.threadId),
-            signal,
-          );
-          const thread = res.thread as Record<string, unknown> | undefined;
-          const resumedId = strField(thread, "id") || this.threadId;
-          this.threadId = resumedId;
-          this.sessionId = resumedId;
-          this.rpc.recordLoadedThread(resumedId, strField(res, "model"));
-        } catch (err) {
-          if (signal.aborted) {
-            this.pushEvent({ type: "canceled" });
-            return;
-          }
-          const message = err instanceof Error ? err.message : String(err);
-          const stale = isStaleCodexThreadError(message);
-          if (stale) {
-            await this.onRecycle();
-          }
-          this.pushEvent({
-            type: "failed",
-            error: message,
-            staleSession: stale || undefined,
-          });
-          return;
-        }
-      }
+      const ensuredThreadId = await ensureCodexThread({
+        rpc: this.rpc,
+        req: this.req,
+        threadId: this.threadId,
+        signal,
+        onRecycle: this.onRecycle,
+        pushEvent: (ev) => this.pushEvent(ev),
+      });
+      if (!ensuredThreadId) return;
+      this.threadId = ensuredThreadId;
+      this.sessionId = ensuredThreadId;
 
       const resolvedModel = this.req.model.trim() || this.rpc.getThreadModel(this.threadId);
+      const parsedGoal = parseCodexGoalPrompt(input.prompt);
+      if (parsedGoal?.kind === "clear") {
+        await this.rpc.call("thread/goal/clear", { threadId: this.threadId }, signal);
+        this.pushEvent({ type: "completed", text: "Goal cleared." });
+        return;
+      }
+      if (parsedGoal?.kind === "set") {
+        await runCodexGoalTurn({
+          rpc: this.rpc,
+          threadId: this.threadId,
+          resolvedModel,
+          objective: parsedGoal.objective,
+          input,
+          signal,
+          graceMs: this.goalContinuationGraceMs,
+          getActiveTurnId: () => this.activeTurnId,
+          setActiveTurnId: (id) => {
+            this.activeTurnId = id;
+          },
+          getLastGoal: () => this.lastGoal,
+          setLastGoal: (goal) => {
+            this.lastGoal = goal;
+          },
+          isInterruptSent: () => this.interruptRequested || this.interruptSent,
+          startTurn: async (goalInput) => {
+            const turnRes = await this.rpc.call(
+              "turn/start",
+              buildCodexTurnParams(this.req, this.threadId, resolvedModel, goalInput),
+              signal,
+            );
+            const startedTurn = turnRes.turn as Record<string, unknown> | undefined;
+            this.activeTurnId = strField(startedTurn, "id");
+            if (this.activeTurnId) this.pushEvent({ type: "steer_ready" });
+          },
+          handleServerRequest: (msg, foreign, aborted) =>
+            this.handleServerRequest(msg, foreign, aborted),
+          cancelActiveTurn: (sent) => this.cancelActiveTurnAndSynchronize(sent),
+          pushEvent: (ev) => this.pushEvent(ev),
+        });
+        return;
+      }
+
       const notifState = createTurnNotificationState(
         this.lastGoal,
         resolvedModel,
@@ -234,7 +259,7 @@ export class CodexPersistentSession implements AgentSessionHandle {
       );
       const startedTurn = turnRes.turn as Record<string, unknown> | undefined;
       this.activeTurnId = strField(startedTurn, "id");
-      if (signal.aborted) {
+      if (signal.aborted || this.interruptRequested) {
         await this.cancelActiveTurnAndSynchronize(turnStartSent);
         return;
       }
@@ -247,7 +272,7 @@ export class CodexPersistentSession implements AgentSessionHandle {
           return;
         }
         if (read.kind === "eof") {
-          if (signal.aborted || this.recycledForSteer) {
+          if (signal.aborted || this.recycledForSteer || this.interruptRequested) {
             this.pushEvent({ type: "canceled" });
           } else {
             const detail = this.rpc.stderrText
@@ -260,9 +285,18 @@ export class CodexPersistentSession implements AgentSessionHandle {
         if (read.kind === "timeout") continue;
 
         const msg = read.msg;
-        if (signal.aborted || this.interruptSent) {
+        if (signal.aborted || this.interruptRequested || this.interruptSent) {
           if (msg.id !== undefined && msg.method) {
             await this.handleServerRequest(msg, true, true);
+          }
+          const isBoundary =
+            !isForeignCodexMessage(msg.params, this.threadId, this.activeTurnId) &&
+            (msg.method === "turn/completed" ||
+              msg.method === "thread/closed" ||
+              (msg.method === "error" && msg.params?.willRetry !== true));
+          if (isBoundary) {
+            this.pushEvent({ type: "canceled" });
+            return;
           }
           await this.cancelActiveTurnAndSynchronize(turnStartSent);
           return;
@@ -320,75 +354,34 @@ export class CodexPersistentSession implements AgentSessionHandle {
     foreign: boolean,
     aborted = false,
   ): Promise<void> {
-    if (msg.id === undefined || !msg.method) return;
-    const allow = !foreign && !aborted && !this.interruptSent && !this.closeAbort.signal.aborted;
-    const approvalResp = buildCodexApprovalResponse(msg.method, msg.params, allow);
-    if (approvalResp) {
-      await this.safeRespond(msg.id, approvalResp);
-      return;
-    }
-    if (msg.method === "item/tool/requestUserInput") {
-      if (!allow) {
-        // Never leak sub-agent / foreign-thread / canceled user input requests to the main conversation.
-        await this.safeRespond(msg.id, { answers: {} });
-        return;
-      }
-      for (const request of this.pendingInputs.enqueue(msg.id, msg.params ?? {})) {
-        this.pushEvent({ type: "input_request", request });
-      }
-      return;
-    }
-    await this.safeRespond(msg.id, {});
+    const allow =
+      !foreign &&
+      !aborted &&
+      !this.interruptRequested &&
+      !this.interruptSent &&
+      !this.closeAbort.signal.aborted;
+    await handleCodexServerRequest({
+      rpc: this.rpc,
+      pendingInputs: this.pendingInputs,
+      msg,
+      allow,
+      pushEvent: (ev) => this.pushEvent(ev),
+    });
   }
 
-  private async safeRespond(id: string | number, result: Record<string, unknown>): Promise<void> {
-    try {
-      await this.rpc.respond(id, result);
-    } catch {
-      // ignore if process exited
-    }
-  }
-
-  /**
-   * Sends `turn/interrupt`, drains notifications until `turn/completed`, non-retrying `error`,
-   * or `thread/closed` confirms the turn boundary for our active turn, and recycles the process
-   * if unresponsive within `interruptTimeoutMs`. Must complete BEFORE releasing the Turn lock.
-   */
   private async cancelActiveTurnAndSynchronize(turnStartSent: boolean): Promise<void> {
     if (this.activeTurnId) {
       await this.interrupt();
     }
-    const deadline = Date.now() + this.interruptTimeoutMs;
-    let boundaryConfirmed = this.rpc.isClosed || !turnStartSent;
-
-    while (!boundaryConfirmed && this.activeTurnId) {
-      const remaining = deadline - Date.now();
-      if (remaining <= 0) break;
-
-      const read = await this.rpc.nextNotification(undefined, remaining);
-      if (read.kind === "eof") {
-        boundaryConfirmed = true;
-        break;
-      }
-      if (read.kind === "timeout") break;
-      if (read.kind === "message") {
-        const msg = read.msg;
-        if (msg.id !== undefined && msg.method) {
-          await this.handleServerRequest(msg, true, true);
-          continue;
-        }
-        if (isForeignCodexMessage(msg.params, this.threadId, this.activeTurnId)) continue;
-        if (msg.method === "turn/completed" || msg.method === "thread/closed") {
-          boundaryConfirmed = true;
-          break;
-        }
-        if (msg.method === "error" && msg.params?.willRetry !== true) {
-          boundaryConfirmed = true;
-          break;
-        }
-      }
-    }
-
+    const boundaryConfirmed = await synchronizeCodexTurnCancel({
+      rpc: this.rpc,
+      threadId: this.threadId,
+      activeTurnId: this.activeTurnId,
+      turnStartSent,
+      interruptTimeoutMs: this.interruptTimeoutMs,
+      handleServerRequest: (msg, foreign, aborted) =>
+        this.handleServerRequest(msg, foreign, aborted),
+    });
     if (!boundaryConfirmed) {
       await this.onRecycle();
     }

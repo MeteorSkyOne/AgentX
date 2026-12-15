@@ -9,6 +9,7 @@ import {
   type StartSessionRequest,
 } from "@agentx/plugin-sdk";
 import { abandonPendingClaudeBackgroundTurn, DetachedBackgroundQueue } from "./background.ts";
+import { inspectClaudeLimits, inspectClaudeSkills } from "./inspect.ts";
 import {
   buildClaudeArgs,
   type ClaudeRuntimeOptions,
@@ -182,6 +183,7 @@ export function createClaudeRuntimePlugin(options: ClaudeRuntimeOptions = {}) {
           return new ClaudePersistentSession(managed, {
             fallbackSessionId: resumedWithId || `claude:${req.sessionKey}`,
             resumedSessionId: resumedWithId,
+            planMode: req.permissionMode.trim().toLowerCase() === "plan",
             interruptTimeoutMs: options.interruptTimeoutMs ?? 1_500,
             backgroundTurnClaimTimeoutMs: options.backgroundTurnClaimTimeoutMs ?? 30_000,
             offerBackgroundTurn,
@@ -197,6 +199,9 @@ export function createClaudeRuntimePlugin(options: ClaudeRuntimeOptions = {}) {
           detachedTurns.clearAll();
           await pool.shutdown();
         },
+        getLimits: ({ agent, signal }) => inspectClaudeLimits(command, agent, signal),
+        listSkills: ({ agent, workspace, configWorkspace }) =>
+          inspectClaudeSkills(agent, workspace, configWorkspace),
       };
 
       await ctx.effect(() => registry.register(provider));

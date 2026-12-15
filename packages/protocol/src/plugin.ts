@@ -20,6 +20,9 @@ export const PermissionSchema = z.enum([
   "storage:secrets",
   "db:tables",
   "system:read",
+  "system:admin",
+  "process:exec",
+  "network:outbound",
 ]);
 export type Permission = z.infer<typeof PermissionSchema>;
 
@@ -69,8 +72,26 @@ export const UiSlotIdSchema = z.enum([
   "message.renderers",
   "markdown.codeBlocks",
   "settings.sections",
+  "shell.bottomDocks",
+  "shell.overlays",
+  "shell.commandPalette",
 ]);
 export type UiSlotId = z.infer<typeof UiSlotIdSchema>;
+
+export const UiSlotGroupSchema = z.enum(["primary", "tools", "admin", "footer"]);
+export type UiSlotGroup = z.infer<typeof UiSlotGroupSchema>;
+
+export const UiSlotContributionMetaSchema = z.object({
+  slot: UiSlotIdSchema,
+  id: z.string().min(1),
+  label: z.string().min(1),
+  icon: z.string().optional(),
+  group: UiSlotGroupSchema.optional(),
+  order: z.number().int().optional(),
+  shortcut: z.string().optional(),
+  badgeKey: z.string().optional(),
+});
+export type UiSlotContributionMeta = z.infer<typeof UiSlotContributionMetaSchema>;
 
 export const PluginManifestSchema = z
   .object({

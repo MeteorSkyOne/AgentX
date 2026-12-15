@@ -1,0 +1,285 @@
+import { subscribeWebAction } from "@agentx/web-core";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type { WorkspaceGitScope, WorkspaceSearchResponse } from "../schema.ts";
+import { createWorkspaceFilesClient } from "./client.ts";
+import { disposeWorkspaceModels } from "./monacoSetup.ts";
+import { useWorkspaceFilesUiSnapshot, workspaceFilesUiActions } from "./state.ts";
+import { useWorkspaceGitController } from "./useWorkspaceGitController.ts";
+import { useWorkspaceTabsState } from "./useWorkspaceTabsState.ts";
+import { useWorkspaceTreeState } from "./useWorkspaceTreeState.ts";
+
+export type WorkspacePaneView = "files" | "changes";
+
+export function useWorkspaceFilesController(token?: string | null, projectId?: string | null) {
+  const client = useMemo(
+    () => createWorkspaceFilesClient("/api/plugins/workspace-files", token),
+    [token],
+  );
+  const [workspace, setWorkspace] = useState<{ id: string; name: string; path: string } | null>(
+    null,
+  );
+  const [paneView, setPaneView] = useState<WorkspacePaneView>("files");
+  const [statusMessage, setStatusMessage] = useState<string | null>(null);
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+
+  const [searchQuery, setSearchQuery] = useState("");
+  const [searchMode, setSearchMode] = useState<"content" | "files">("content");
+  const [caseSensitive, setCaseSensitive] = useState(false);
+  const [wholeWord, setWholeWord] = useState(false);
+  const [regex, setRegex] = useState(false);
+  const [searchLoading, setSearchLoading] = useState(false);
+  const [searchError, setSearchError] = useState<string | null>(null);
+  const [searchResult, setSearchResult] = useState<WorkspaceSearchResponse | null>(null);
+
+  const onPaneFiles = useCallback(() => setPaneView("files"), []);
+  const tree = useWorkspaceTreeState(client, setErrorMessage);
+  const git = useWorkspaceGitController(client, token, workspace?.id);
+  const tabsState = useWorkspaceTabsState(
+    client,
+    workspace?.id,
+    onPaneFiles,
+    setStatusMessage,
+    setErrorMessage,
+  );
+
+  const { resetGitState, loadGitStatus, loadGitDiff, setGitScope } = git;
+  const { resetTree, refreshTree, includeHidden } = tree;
+  const { openFile, removeTabsMatching, resetTabs } = tabsState;
+
+  const searchSeqRef = useRef(0);
+  const { pendingOpen, pendingDiff, pluginBridgeActive } = useWorkspaceFilesUiSnapshot();
+
+  const createEntry = useCallback(
+    async (path: string, type: "file" | "directory") => {
+      if (!workspace) return;
+      const res = await client.workspaces[":workspaceId"].entries.$post({
+        param: { workspaceId: workspace.id },
+        json: { path, type },
+      });
+      if (!res.ok) throw new Error(`Create failed (${res.status})`);
+      await refreshTree(workspace.id);
+      if (type === "file") {
+        await openFile(workspace.id, path, { preview: false });
+      }
+    },
+    [client, workspace, refreshTree, openFile],
+  );
+
+  const moveEntry = useCallback(
+    async (fromPath: string, toPath: string) => {
+      if (!workspace) return;
+      const res = await client.workspaces[":workspaceId"].entries.$patch({
+        param: { workspaceId: workspace.id },
+        json: { fromPath, toPath },
+      });
+      if (!res.ok) throw new Error(`Rename failed (${res.status})`);
+      await refreshTree(workspace.id);
+    },
+    [client, workspace, refreshTree],
+  );
+
+  const deleteEntry = useCallback(
+    async (path: string, recursive: boolean) => {
+      if (!workspace) return;
+      const wsId = workspace.id;
+      const res = await client.workspaces[":workspaceId"].entries.$delete({
+        param: { workspaceId: wsId },
+        query: { path, recursive: recursive ? "true" : "false" },
+      });
+      if (!res.ok) throw new Error(`Delete failed (${res.status})`);
+      removeTabsMatching(wsId, path, recursive);
+      setStatusMessage(`Deleted ${path}`);
+      await refreshTree(wsId);
+    },
+    [client, workspace, removeTabsMatching, refreshTree],
+  );
+
+  const runSearch = useCallback(
+    async (overrideQuery?: string) => {
+      const q = (overrideQuery ?? searchQuery).trim();
+      if (!workspace || !q) {
+        searchSeqRef.current += 1;
+        setSearchResult(null);
+        setSearchError(null);
+        setSearchLoading(false);
+        return;
+      }
+      const seq = ++searchSeqRef.current;
+      setSearchLoading(true);
+      setSearchError(null);
+      try {
+        const res = await client.workspaces[":workspaceId"].search.$get({
+          param: { workspaceId: workspace.id },
+          query: {
+            q,
+            mode: searchMode,
+            caseSensitive: caseSensitive ? "true" : "false",
+            wholeWord: wholeWord ? "true" : "false",
+            regex: regex ? "true" : "false",
+            includeHidden: includeHidden ? "true" : "false",
+          },
+        });
+        if (searchSeqRef.current !== seq) return;
+        if (res.ok) {
+          setSearchResult(await res.json());
+        } else {
+          setSearchError(`Search failed (${res.status})`);
+        }
+      } catch (err) {
+        if (searchSeqRef.current === seq) {
+          setSearchError(err instanceof Error ? err.message : "Search failed");
+        }
+      } finally {
+        if (searchSeqRef.current === seq) setSearchLoading(false);
+      }
+    },
+    [client, workspace, searchQuery, searchMode, caseSensitive, wholeWord, regex, includeHidden],
+  );
+
+  const clearSearch = useCallback(() => {
+    searchSeqRef.current += 1;
+    setSearchQuery("");
+    setSearchResult(null);
+    setSearchError(null);
+    setSearchLoading(false);
+  }, []);
+
+  const fetchFileBlob = useCallback(
+    async (relPath: string): Promise<Blob> => {
+      if (!workspace) throw new Error("No workspace");
+      const url = `/api/plugins/workspace-files/workspaces/${encodeURIComponent(workspace.id)}/files/content?path=${encodeURIComponent(relPath)}`;
+      const res = await fetch(url, {
+        headers: token ? { authorization: `Bearer ${token}` } : undefined,
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      return res.blob();
+    },
+    [workspace, token],
+  );
+
+  const handleDownload = useCallback(
+    async (relPath: string) => {
+      if (!workspace) return;
+      const url = `/api/plugins/workspace-files/workspaces/${encodeURIComponent(workspace.id)}/files/content?path=${encodeURIComponent(relPath)}&download=1`;
+      const res = await fetch(url, {
+        headers: token ? { authorization: `Bearer ${token}` } : undefined,
+      });
+      if (!res.ok) return;
+      const blob = await res.blob();
+      const objUrl = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = objUrl;
+      a.download = relPath.split("/").pop() || "file";
+      a.click();
+      URL.revokeObjectURL(objUrl);
+    },
+    [workspace, token],
+  );
+
+  useEffect(() => {
+    const wsId = workspace?.id;
+    return () => {
+      if (wsId) queueMicrotask(() => disposeWorkspaceModels(wsId));
+    };
+  }, [workspace?.id]);
+
+  useEffect(() => {
+    resetTree();
+    resetTabs();
+    setWorkspace(null);
+    setStatusMessage(null);
+    setErrorMessage(null);
+    setSearchResult(null);
+    setSearchError(null);
+    resetGitState();
+    if (!token || !projectId) return;
+    let cancelled = false;
+    void (async () => {
+      const res = await client.projects[":projectId"].workspace.$get({ param: { projectId } });
+      if (cancelled) return;
+      if (!res.ok) {
+        setErrorMessage(`Failed to resolve workspace (${res.status})`);
+        return;
+      }
+      const data = await res.json();
+      if (cancelled) return;
+      setWorkspace(data.workspace);
+      await refreshTree(data.workspace.id);
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [client, token, projectId, refreshTree, resetTree, resetTabs, resetGitState]);
+
+  useEffect(() => {
+    if (pluginBridgeActive) return;
+    const unsubOpen = subscribeWebAction("workspace:openPath", (payload) =>
+      workspaceFilesUiActions.requestOpenPath(payload),
+    );
+    const unsubDiff = subscribeWebAction("workspace:openDiff", (payload) =>
+      workspaceFilesUiActions.requestOpenDiff(payload),
+    );
+    return () => {
+      void unsubOpen();
+      void unsubDiff();
+    };
+  }, [pluginBridgeActive]);
+
+  useEffect(() => {
+    if (!workspace || !pendingOpen) return;
+    if (pendingOpen.workspaceId && pendingOpen.workspaceId !== workspace.id) return;
+    workspaceFilesUiActions.clearPendingOpen();
+    void openFile(workspace.id, pendingOpen.path, {
+      line: pendingOpen.line,
+      column: pendingOpen.column,
+      preview: false,
+    });
+  }, [workspace, pendingOpen, openFile]);
+
+  useEffect(() => {
+    if (!workspace || !pendingDiff) return;
+    if (pendingDiff.workspaceId && pendingDiff.workspaceId !== workspace.id) return;
+    const scope = (pendingDiff.scope as WorkspaceGitScope | undefined) ?? "working_tree";
+    workspaceFilesUiActions.clearPendingDiff();
+    setPaneView("changes");
+    setGitScope(scope);
+    void loadGitStatus(workspace.id, scope);
+    void loadGitDiff(workspace.id, { path: pendingDiff.path, scope });
+  }, [workspace, pendingDiff, setGitScope, loadGitStatus, loadGitDiff]);
+
+  return {
+    client,
+    workspace,
+    paneView,
+    setPaneView,
+    ...tree,
+    ...tabsState,
+    statusMessage,
+    setStatusMessage,
+    errorMessage,
+    setErrorMessage,
+    searchQuery,
+    setSearchQuery,
+    searchMode,
+    setSearchMode,
+    caseSensitive,
+    setCaseSensitive,
+    wholeWord,
+    setWholeWord,
+    regex,
+    setRegex,
+    searchLoading,
+    searchError,
+    searchResult,
+    runSearch,
+    clearSearch,
+    ...git,
+    createEntry,
+    moveEntry,
+    deleteEntry,
+    fetchFileBlob,
+    handleDownload,
+  };
+}
+
+export type WorkspaceFilesController = ReturnType<typeof useWorkspaceFilesController>;

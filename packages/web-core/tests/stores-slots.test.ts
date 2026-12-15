@@ -176,6 +176,9 @@ describe("@agentx/web-core Zustand stores & UI Slot Registry (TDD)", () => {
     useNavStore.getState().setActiveView("example-notes");
     expect(useNavStore.getState().activeViewId).toBe("example-notes");
 
+    expect(useLayoutStore.getState().theme).toBe("dark");
+    useLayoutStore.getState().toggleTheme();
+    expect(useLayoutStore.getState().theme).toBe("light");
     useLayoutStore.getState().toggleTheme();
     expect(useLayoutStore.getState().theme).toBe("dark");
 

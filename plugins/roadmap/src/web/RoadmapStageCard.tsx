@@ -1,5 +1,18 @@
-import { useState } from "react";
+import { Badge, Button, Card, Input } from "@agentx/web-core/ui";
+import {
+  ArrowDown,
+  ArrowUp,
+  ChevronDown,
+  ChevronRight,
+  GripVertical,
+  Pencil,
+  Plus,
+  SlidersHorizontal,
+  Trash2,
+} from "lucide-react";
+import { useRef, useState } from "react";
 import type { RoadmapStage, RoadmapStageWithTasks, RoadmapTask } from "../schema.ts";
+import { RoadmapTaskRow } from "./RoadmapTaskRow.tsx";
 
 export interface RoadmapStageCardProps {
   entry: RoadmapStageWithTasks;
@@ -10,11 +23,15 @@ export interface RoadmapStageCardProps {
   onAddTask: (stageId: string, title: string) => void;
   onToggleStageStatus: (stage: RoadmapStage) => void;
   onRenameStage: (stageId: string, name: string) => void;
+  onEditStageDetails: (stage: RoadmapStage) => void;
   onMoveStage: (stageId: string, direction: -1 | 1) => void;
+  onDragStartStage: (stageId: string) => void;
+  onDropOnStage: (targetStageId: string) => void;
   onDeleteStage: (stageId: string) => void;
   onToggleTask: (task: RoadmapTask) => void;
   onRenameTask: (taskId: string, title: string) => void;
   onMoveTask: (stageId: string, taskId: string, direction: -1 | 1) => void;
+  onReorderTasks: (stageId: string, ids: string[]) => void;
   onDeleteTask: (taskId: string) => void;
 }
 
@@ -27,48 +44,74 @@ export function RoadmapStageCard({
   onAddTask,
   onToggleStageStatus,
   onRenameStage,
+  onEditStageDetails,
   onMoveStage,
+  onDragStartStage,
+  onDropOnStage,
   onDeleteStage,
   onToggleTask,
   onRenameTask,
   onMoveTask,
+  onReorderTasks,
   onDeleteTask,
 }: RoadmapStageCardProps) {
   const { stage, tasks } = entry;
   const [collapsed, setCollapsed] = useState(false);
   const [editingStage, setEditingStage] = useState(false);
   const [stageNameDraft, setStageNameDraft] = useState(stage.name);
-  const [editingTaskId, setEditingTaskId] = useState<string | null>(null);
-  const [taskTitleDraft, setTaskTitleDraft] = useState("");
+  const draggedTaskIdRef = useRef<string | null>(null);
 
   const completedCount = tasks.filter((t) => t.completed).length;
   const totalCount = tasks.length;
+  const pct = totalCount > 0 ? Math.round((completedCount / totalCount) * 100) : 0;
+
+  const handleDropOnTask = (targetTaskId: string) => {
+    const draggedId = draggedTaskIdRef.current;
+    draggedTaskIdRef.current = null;
+    if (!draggedId || draggedId === targetTaskId) return;
+    const currentIds = tasks.map((t) => t.id);
+    const fromIdx = currentIds.indexOf(draggedId);
+    const toIdx = currentIds.indexOf(targetTaskId);
+    if (fromIdx < 0 || toIdx < 0) return;
+    const reordered = [...currentIds];
+    const [moved] = reordered.splice(fromIdx, 1);
+    if (!moved) return;
+    reordered.splice(toIdx, 0, moved);
+    onReorderTasks(stage.id, reordered);
+  };
 
   return (
-    <div
+    <Card
       data-testid={`roadmap-stage-${stage.id}`}
-      style={{
-        border: "1px solid #d1d5db",
-        borderRadius: 8,
-        padding: 12,
-        background: "#ffffff",
-        display: "flex",
-        flexDirection: "column",
-        gap: 8,
+      draggable={!editingStage}
+      onDragStart={(e) => {
+        e.dataTransfer?.setData("text/plain", stage.id);
+        onDragStartStage(stage.id);
       }}
+      onDragOver={(e) => {
+        e.preventDefault();
+      }}
+      onDrop={(e) => {
+        e.preventDefault();
+        onDropOnStage(stage.id);
+      }}
+      className="gap-3 p-4"
     >
-      <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-        <button
+      <div className="flex flex-wrap items-center gap-2">
+        <GripVertical className="size-4 shrink-0 cursor-grab text-muted-foreground/70" />
+        <Button
           type="button"
+          variant="ghost"
+          size="icon-sm"
           aria-label={collapsed ? `Expand ${stage.name}` : `Collapse ${stage.name}`}
           onClick={() => setCollapsed((c) => !c)}
         >
-          {collapsed ? "▸" : "▾"}
-        </button>
+          {collapsed ? <ChevronRight className="size-4" /> : <ChevronDown className="size-4" />}
+        </Button>
 
         {editingStage ? (
           <form
-            style={{ display: "inline-flex", gap: 4, flex: 1 }}
+            className="flex flex-1 items-center gap-1.5"
             onSubmit={(e) => {
               e.preventDefault();
               const trimmed = stageNameDraft.trim();
@@ -77,19 +120,29 @@ export function RoadmapStageCard({
               onRenameStage(stage.id, trimmed);
             }}
           >
-            <input
+            <Input
               aria-label={`Edit stage ${stage.name}`}
               value={stageNameDraft}
               onChange={(e) => setStageNameDraft(e.target.value)}
-              style={{ flex: 1 }}
+              className="h-8 flex-1"
             />
-            <button type="submit">Save</button>
-            <button type="button" onClick={() => setEditingStage(false)}>
+            <Button type="submit" size="sm">
+              Save
+            </Button>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={() => setEditingStage(false)}
+            >
               Cancel
-            </button>
+            </Button>
           </form>
         ) : (
-          <strong data-testid={`roadmap-stage-name-${stage.id}`} style={{ flex: 1 }}>
+          <strong
+            data-testid={`roadmap-stage-name-${stage.id}`}
+            className="flex-1 font-display text-base font-bold text-foreground"
+          >
             {stage.name}
           </strong>
         )}
@@ -98,136 +151,105 @@ export function RoadmapStageCard({
           type="button"
           data-testid={`roadmap-stage-status-${stage.id}`}
           onClick={() => onToggleStageStatus(stage)}
-          style={{ fontSize: 12 }}
+          className="cursor-pointer rounded-full focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
         >
-          {stage.status}
+          <Badge variant={stage.status === "completed" ? "default" : "secondary"}>
+            {stage.status}
+          </Badge>
         </button>
 
-        <span style={{ fontSize: 12, color: "#6b7280" }}>
+        <span className="font-mono text-xs text-muted-foreground">
           {completedCount}/{totalCount}
         </span>
 
-        <button
-          type="button"
-          aria-label={`Move stage ${stage.name} up`}
-          disabled={index === 0}
-          onClick={() => onMoveStage(stage.id, -1)}
-        >
-          ↑
-        </button>
-        <button
-          type="button"
-          aria-label={`Move stage ${stage.name} down`}
-          disabled={index >= totalStages - 1}
-          onClick={() => onMoveStage(stage.id, 1)}
-        >
-          ↓
-        </button>
-        <button
-          type="button"
-          aria-label={`Rename ${stage.name}`}
-          onClick={() => {
-            setStageNameDraft(stage.name);
-            setEditingStage(true);
-          }}
-        >
-          Edit
-        </button>
-        <button
-          type="button"
-          aria-label={`Delete ${stage.name}`}
-          onClick={() => onDeleteStage(stage.id)}
-        >
-          Delete
-        </button>
+        <div className="flex items-center gap-1">
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon-sm"
+            aria-label={`Move stage ${stage.name} up`}
+            disabled={index === 0}
+            onClick={() => onMoveStage(stage.id, -1)}
+          >
+            <ArrowUp className="size-3.5" />
+          </Button>
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon-sm"
+            aria-label={`Move stage ${stage.name} down`}
+            disabled={index >= totalStages - 1}
+            onClick={() => onMoveStage(stage.id, 1)}
+          >
+            <ArrowDown className="size-3.5" />
+          </Button>
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon-sm"
+            aria-label={`Rename ${stage.name}`}
+            onClick={() => {
+              setStageNameDraft(stage.name);
+              setEditingStage(true);
+            }}
+          >
+            <Pencil className="size-3.5" />
+          </Button>
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon-sm"
+            aria-label={`Stage details for ${stage.name}`}
+            onClick={() => onEditStageDetails(stage)}
+          >
+            <SlidersHorizontal className="size-3.5" />
+          </Button>
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon-sm"
+            aria-label={`Delete ${stage.name}`}
+            onClick={() => onDeleteStage(stage.id)}
+            className="text-destructive hover:text-destructive"
+          >
+            <Trash2 className="size-3.5" />
+          </Button>
+        </div>
+      </div>
+
+      {stage.description ? (
+        <p className="pl-9 text-xs text-muted-foreground">{stage.description}</p>
+      ) : null}
+
+      <div className="h-1.5 w-full overflow-hidden rounded-full bg-muted">
+        <div
+          className="h-full rounded-full bg-primary transition-[width] duration-200"
+          style={{ width: `${pct}%` }}
+        />
       </div>
 
       {!collapsed ? (
-        <div style={{ display: "flex", flexDirection: "column", gap: 6, paddingLeft: 18 }}>
+        <div className="flex flex-col gap-2 pl-4 md:pl-7">
           {tasks.map((task, taskIdx) => (
-            <div
+            <RoadmapTaskRow
               key={task.id}
-              data-testid={`roadmap-task-${task.id}`}
-              style={{ display: "flex", alignItems: "center", gap: 8 }}
-            >
-              <input
-                type="checkbox"
-                aria-label={`Complete ${task.title}`}
-                checked={task.completed}
-                onChange={() => onToggleTask(task)}
-              />
-              {editingTaskId === task.id ? (
-                <form
-                  style={{ display: "inline-flex", gap: 4, flex: 1 }}
-                  onSubmit={(e) => {
-                    e.preventDefault();
-                    const trimmed = taskTitleDraft.trim();
-                    if (!trimmed) return;
-                    setEditingTaskId(null);
-                    onRenameTask(task.id, trimmed);
-                  }}
-                >
-                  <input
-                    aria-label={`Edit task ${task.title}`}
-                    value={taskTitleDraft}
-                    onChange={(e) => setTaskTitleDraft(e.target.value)}
-                    style={{ flex: 1 }}
-                  />
-                  <button type="submit">Save</button>
-                  <button type="button" onClick={() => setEditingTaskId(null)}>
-                    Cancel
-                  </button>
-                </form>
-              ) : (
-                <span
-                  style={{
-                    flex: 1,
-                    textDecoration: task.completed ? "line-through" : "none",
-                    color: task.completed ? "#6b7280" : "inherit",
-                  }}
-                >
-                  {task.title}
-                </span>
-              )}
-
-              <button
-                type="button"
-                aria-label={`Move task ${task.title} up`}
-                disabled={taskIdx === 0}
-                onClick={() => onMoveTask(stage.id, task.id, -1)}
-              >
-                ↑
-              </button>
-              <button
-                type="button"
-                aria-label={`Move task ${task.title} down`}
-                disabled={taskIdx >= tasks.length - 1}
-                onClick={() => onMoveTask(stage.id, task.id, 1)}
-              >
-                ↓
-              </button>
-              <button
-                type="button"
-                aria-label={`Rename task ${task.title}`}
-                onClick={() => {
-                  setTaskTitleDraft(task.title);
-                  setEditingTaskId(task.id);
-                }}
-              >
-                Edit
-              </button>
-              <button
-                type="button"
-                aria-label={`Delete task ${task.title}`}
-                onClick={() => onDeleteTask(task.id)}
-              >
-                ×
-              </button>
-            </div>
+              task={task}
+              index={taskIdx}
+              totalTasks={tasks.length}
+              stageId={stage.id}
+              onToggle={onToggleTask}
+              onRename={onRenameTask}
+              onMove={onMoveTask}
+              onDelete={onDeleteTask}
+              onDragStartTask={(taskId) => {
+                draggedTaskIdRef.current = taskId;
+              }}
+              onDropOnTask={handleDropOnTask}
+            />
           ))}
 
           <form
-            style={{ display: "flex", gap: 6, marginTop: 4 }}
+            className="mt-1 flex gap-2"
             onSubmit={(e) => {
               e.preventDefault();
               const trimmed = newTaskDraft.trim();
@@ -235,17 +257,20 @@ export function RoadmapStageCard({
               onAddTask(stage.id, trimmed);
             }}
           >
-            <input
+            <Input
               aria-label={`New task for ${stage.name}`}
               placeholder="Add task…"
               value={newTaskDraft}
               onChange={(e) => onNewTaskDraftChange(e.target.value)}
-              style={{ flex: 1 }}
+              className="h-8 flex-1 text-sm"
             />
-            <button type="submit">Add task</button>
+            <Button type="submit" size="sm" variant="secondary">
+              <Plus className="size-3.5" />
+              Add task
+            </Button>
           </form>
         </div>
       ) : null}
-    </div>
+    </Card>
   );
 }

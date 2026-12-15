@@ -1,6 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import {
+  AgentProviderLimitsSchema,
   AgentSchema,
+  ConversationSkillSchema,
   IdPrefix,
   MessageSchema,
   newId,
@@ -78,5 +80,38 @@ describe("@agentx/protocol", () => {
       },
     });
     expect(ev.type).toBe("delta");
+  });
+
+  test("validates ConversationSkill and AgentProviderLimits optional parity fields", () => {
+    const skill = ConversationSkillSchema.parse({
+      name: "code-review",
+      displayName: "Code Review",
+      description: "Review diffs carefully",
+      prompt: "Inspect every changed line.",
+      filePath: "/ws/.claude/skills/code-review/SKILL.md",
+      source: "workspace",
+      conflictsWithBuiltin: false,
+    });
+    expect(skill.displayName).toBe("Code Review");
+    expect(skill.prompt).toBe("Inspect every changed line.");
+    expect(skill.filePath).toBe("/ws/.claude/skills/code-review/SKILL.md");
+    expect(skill.conflictsWithBuiltin).toBe(false);
+
+    const limits = AgentProviderLimitsSchema.parse({
+      agentId: "agt_1",
+      kind: "claude",
+      available: true,
+      plan: "max",
+      auth: {
+        loggedIn: true,
+        method: "oauth",
+        provider: "anthropic",
+        plan: "max",
+      },
+      windows: [{ label: "5h", usedPercent: 25 }],
+      fetchedAt: Date.now(),
+    });
+    expect(limits.auth?.loggedIn).toBe(true);
+    expect(limits.auth?.method).toBe("oauth");
   });
 });

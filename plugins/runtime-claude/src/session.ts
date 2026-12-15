@@ -1,5 +1,6 @@
 import type {
   AgentSessionHandle,
+  ContextUsage,
   ManagedProcess,
   RuntimeEvent,
   RuntimeInput,
@@ -13,20 +14,27 @@ import {
   flushBufferedLines,
   getOrStartLineStream,
   type LineReadResult,
-  offerPendingBackgroundTurns,
   readNextStreamLine,
   type SharedLineStream,
 } from "./background.ts";
+import { probeClaudeContextUsage } from "./context.ts";
 import {
   encodeClaudeControlResponse,
   encodeClaudeInterruptRequest,
   encodeClaudeUserMessage,
   parseClaudeStreamLine,
 } from "./protocol.ts";
+import {
+  consumeDetachedClaudeTurnLines,
+  isClaudeTerminalEvent,
+  processClaudeTurnLine,
+} from "./session-helpers.ts";
+import { drainStreamUntilTerminal } from "./stream.ts";
 
 export interface ClaudeSessionOptions {
   fallbackSessionId: string;
   resumedSessionId?: string;
+  planMode?: boolean;
   interruptTimeoutMs: number;
   backgroundTurnClaimTimeoutMs?: number;
   offerBackgroundTurn?: ClaudeBackgroundTurnOffer;
@@ -49,6 +57,8 @@ export class ClaudePersistentSession implements AgentSessionHandle {
   private readonly closeAbort = new AbortController();
   private eventWaiter: (() => void) | null = null;
   private turnDone = false;
+  private promptDispatched = false;
+  private interruptRequested = false;
   private interruptSent = false;
   private activeSendPromise: Promise<void> | null = null;
   private readonly pendingControls = new Map<string, Record<string, unknown>>();
@@ -85,9 +95,18 @@ export class ClaudePersistentSession implements AgentSessionHandle {
   }
 
   async interrupt(): Promise<void> {
-    if (this.interruptSent || this.turnDone || !this.activeSendPromise || !this.managed.isAlive) {
+    if (this.turnDone || !this.managed.isAlive) {
       return;
     }
+    this.interruptRequested = true;
+    if (this.interruptSent || !this.promptDispatched) {
+      return;
+    }
+    await this.writeInterruptRequest();
+  }
+
+  private async writeInterruptRequest(): Promise<void> {
+    if (this.interruptSent || !this.managed.isAlive) return;
     this.interruptSent = true;
     try {
       this.managed.proc.stdin.write(
@@ -99,7 +118,23 @@ export class ClaudePersistentSession implements AgentSessionHandle {
     }
   }
 
+  getContextUsage(signal?: AbortSignal): Promise<ContextUsage | null> {
+    return probeClaudeContextUsage({
+      managed: this.managed,
+      stream: this.stream,
+      acquireTurn: (sig) => this.acquireTurnWithReacquire(sig),
+      closeSignal: this.closeAbort.signal,
+      signal,
+    });
+  }
+
   send(input: RuntimeInput, signal?: AbortSignal): Promise<void> {
+    if (this.turnDone) {
+      this.turnDone = false;
+      this.interruptRequested = false;
+      this.interruptSent = false;
+    }
+    this.promptDispatched = false;
     const combinedSignal = signal
       ? AbortSignal.any([signal, this.closeAbort.signal])
       : this.closeAbort.signal;
@@ -120,7 +155,18 @@ export class ClaudePersistentSession implements AgentSessionHandle {
       }
       // Defer by one microtask so host adoption state commits before any next-turn offer fires.
       this.trackActiveSend(
-        Promise.resolve().then(() => this.consumeDetachedTurnLines(detachedLines, combinedSignal)),
+        Promise.resolve().then(() => {
+          this.turnDone = false;
+          consumeDetachedClaudeTurnLines({
+            managed: this.managed,
+            stream: this.stream,
+            detachedTurns: this.options.detachedTurns,
+            lines: detachedLines,
+            signal: combinedSignal,
+            isTurnDone: () => this.turnDone,
+            pushEvent: (ev) => this.pushEvent(ev),
+          });
+        }),
       );
       return;
     }
@@ -140,8 +186,19 @@ export class ClaudePersistentSession implements AgentSessionHandle {
     }
 
     // Defer by one microtask so host adoption state commits before a result-only turn completes.
+    if (this.turnDone) {
+      this.turnDone = false;
+      this.interruptRequested = false;
+      this.interruptSent = false;
+    }
+    this.promptDispatched = true;
     this.trackActiveSend(
-      Promise.resolve().then(() => this.consumeTurnStream(releaseTurn, combinedSignal, false)),
+      Promise.resolve().then(async () => {
+        if (this.interruptRequested && !this.interruptSent) {
+          await this.writeInterruptRequest();
+        }
+        await this.consumeTurnStream(releaseTurn, combinedSignal, false);
+      }),
     );
   }
 
@@ -153,47 +210,8 @@ export class ClaudePersistentSession implements AgentSessionHandle {
     return promise;
   }
 
-  private async consumeDetachedTurnLines(lines: string[], signal: AbortSignal): Promise<void> {
-    this.turnDone = false;
-    let canceled = false;
-    try {
-      for (const line of lines) {
-        if (this.turnDone) break;
-        if (signal.aborted) {
-          canceled = true;
-          this.pushEvent({ type: "canceled" });
-          return;
-        }
-        const parsed = parseClaudeStreamLine(line);
-        if (!parsed) continue;
-        if (parsed.sessionId) {
-          this.stream.sessionId = parsed.sessionId;
-        }
-        if (parsed.event) {
-          if (parsed.event.type === "failed" && parsed.event.staleSession) {
-            this.pushEvent({ type: "failed", error: parsed.event.error });
-          } else {
-            this.pushEvent(parsed.event);
-          }
-        }
-      }
-      if (!this.turnDone) {
-        canceled = signal.aborted;
-        this.pushEvent({ type: canceled ? "canceled" : "completed" });
-      }
-    } finally {
-      if (canceled || signal.aborted) {
-        this.options.detachedTurns?.clearKey(this.managed.key);
-        abandonPendingClaudeBackgroundTurn(this.managed);
-      } else {
-        offerPendingBackgroundTurns(this.managed, this.stream);
-        drainIdleBufferedLines(this.managed, this.stream);
-      }
-    }
-  }
-
   private async runTurn(input: RuntimeInput, signal: AbortSignal): Promise<void> {
-    if (signal.aborted) {
+    if (signal.aborted || this.interruptRequested) {
       this.pushEvent({ type: "canceled" });
       return;
     }
@@ -202,7 +220,7 @@ export class ClaudePersistentSession implements AgentSessionHandle {
     try {
       releaseTurn = await this.acquireTurnWithReacquire(signal);
     } catch (err) {
-      if (signal.aborted) {
+      if (signal.aborted || this.interruptRequested) {
         this.pushEvent({ type: "canceled" });
       } else {
         this.pushEvent({
@@ -218,7 +236,7 @@ export class ClaudePersistentSession implements AgentSessionHandle {
     const isFreshResumeTurn = turnNumber === 1 && Boolean(this.resumedSessionId);
 
     try {
-      if (signal.aborted) {
+      if (signal.aborted || this.interruptRequested) {
         this.pushEvent({ type: "canceled" });
         releaseTurn();
         return;
@@ -228,9 +246,14 @@ export class ClaudePersistentSession implements AgentSessionHandle {
         ? `${input.context}\n\nCurrent user message:\n${input.prompt}`
         : input.prompt;
       this.managed.proc.stdin.write(encodeClaudeUserMessage(prompt));
+      this.promptDispatched = true;
       await this.managed.proc.stdin.flush();
+      if (this.interruptRequested && !this.interruptSent) {
+        await this.writeInterruptRequest();
+      }
     } catch (err) {
-      if (signal.aborted) {
+      this.promptDispatched = false;
+      if (signal.aborted || this.interruptRequested) {
         this.pushEvent({ type: "canceled" });
       } else {
         this.pushEvent({
@@ -250,9 +273,9 @@ export class ClaudePersistentSession implements AgentSessionHandle {
     signal: AbortSignal,
     isFreshResumeTurn: boolean,
   ): Promise<void> {
-    this.turnDone = false;
-    this.interruptSent = false;
-    let sawAssistantOutput = false;
+    const state: { sawAssistantOutput: boolean; lastContext?: ContextUsage } = {
+      sawAssistantOutput: false,
+    };
 
     try {
       while (!this.turnDone) {
@@ -262,7 +285,7 @@ export class ClaudePersistentSession implements AgentSessionHandle {
           return;
         }
         if (read.kind === "eof") {
-          if (signal.aborted) {
+          if (signal.aborted || this.interruptRequested || this.interruptSent) {
             this.pushEvent({ type: "canceled" });
           } else {
             this.pushEvent({
@@ -272,41 +295,23 @@ export class ClaudePersistentSession implements AgentSessionHandle {
           }
           return;
         }
-        if (read.kind === "timeout") {
-          continue;
-        }
+        if (read.kind === "timeout") continue;
 
-        const parsed = parseClaudeStreamLine(read.line);
-        if (!parsed) continue;
-        if (parsed.sessionId) {
-          this.stream.sessionId = parsed.sessionId;
-        }
-        if (parsed.controlRequestId) {
-          this.pendingControls.set(parsed.controlRequestId, parsed.controlToolInput ?? {});
-        }
-        if (parsed.event) {
-          if (
-            (parsed.event.type === "delta" &&
-              (parsed.event.text || parsed.event.thinking || parsed.event.process?.length)) ||
-            parsed.event.type === "input_request"
-          ) {
-            sawAssistantOutput = true;
-          }
-          if (parsed.event.type === "failed" && parsed.event.staleSession) {
-            if (isFreshResumeTurn && !sawAssistantOutput) {
-              await this.onRecycle(this.managed);
-              this.pushEvent(parsed.event);
-            } else {
-              // Do not flag staleSession on an already-running process or after assistant output started.
-              this.pushEvent({ type: "failed", error: parsed.event.error });
-            }
-          } else {
-            this.pushEvent(parsed.event);
-          }
-        }
+        await processClaudeTurnLine({
+          line: read.line,
+          managed: this.managed,
+          stream: this.stream,
+          planMode: Boolean(this.options.planMode),
+          isFreshResumeTurn,
+          interrupted: this.interruptRequested || this.interruptSent,
+          pendingControls: this.pendingControls,
+          state,
+          onRecycle: this.onRecycle,
+          pushEvent: (ev) => this.pushEvent(ev),
+        });
       }
     } catch (err) {
-      if (signal.aborted) {
+      if (signal.aborted || this.interruptRequested) {
         await this.cancelActiveTurnAndSynchronize();
       } else {
         this.pushEvent({
@@ -315,6 +320,7 @@ export class ClaudePersistentSession implements AgentSessionHandle {
         });
       }
     } finally {
+      this.promptDispatched = false;
       this.pendingControls.clear();
       if (signal.aborted) {
         this.options.detachedTurns?.clearKey(this.managed.key);
@@ -344,41 +350,22 @@ export class ClaudePersistentSession implements AgentSessionHandle {
     }
   }
 
-  /**
-   * Sends protocol interrupt, drains stdout until a turn-ending `result` line confirms
-   * the turn boundary, and recycles (kills) the process if it fails to settle within
-   * `interruptTimeoutMs`. Must complete BEFORE releasing the turn lock so stale output
-   * can never leak into a queued turn.
-   */
   private async cancelActiveTurnAndSynchronize(): Promise<void> {
     await this.interrupt();
-    const deadline = Date.now() + this.interruptTimeoutMs;
-    let boundaryConfirmed = this.stream.ended || !this.managed.isAlive;
-
-    while (!boundaryConfirmed) {
-      const remaining = deadline - Date.now();
-      if (remaining <= 0) break;
-
-      const read = await this.nextLine(undefined, remaining);
-      if (read.kind === "eof") {
-        boundaryConfirmed = true;
-        break;
-      }
-      if (read.kind === "timeout") {
-        break;
-      }
-      if (read.kind === "line") {
-        const parsed = parseClaudeStreamLine(read.line);
-        if (parsed?.sessionId) {
-          this.stream.sessionId = parsed.sessionId;
-        }
-        if (parsed?.event && isTerminalEvent(parsed.event)) {
-          boundaryConfirmed = true;
-          break;
-        }
-      }
-    }
-
+    const boundaryConfirmed = await drainStreamUntilTerminal({
+      stream: this.stream,
+      isAlive: () => this.managed.isAlive,
+      timeoutMs: this.interruptTimeoutMs,
+      parseLine: (line) => {
+        const parsed = parseClaudeStreamLine(line);
+        return parsed
+          ? {
+              sessionId: parsed.sessionId,
+              terminal: Boolean(parsed.event && isClaudeTerminalEvent(parsed.event)),
+            }
+          : null;
+      },
+    });
     if (!boundaryConfirmed) {
       await this.onRecycle(this.managed);
     }
@@ -439,8 +426,4 @@ export class ClaudePersistentSession implements AgentSessionHandle {
   private nextLine(signal?: AbortSignal, timeoutMs?: number): Promise<LineReadResult> {
     return readNextStreamLine(this.stream, signal, timeoutMs);
   }
-}
-
-function isTerminalEvent(ev: RuntimeEvent): boolean {
-  return ev.type === "completed" || ev.type === "failed" || ev.type === "canceled";
 }

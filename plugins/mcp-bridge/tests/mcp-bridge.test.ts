@@ -971,4 +971,141 @@ describe("@agentx/plugin-mcp-bridge (sandboxed built-in tools, isolation, RBAC &
       await h.host.close();
     }
   });
+
+  test("enforces route validation, RBAC, external-server opt-in, limit/conflict checks, and RPC header/size guards", async () => {
+    const dataDir = makeTempDir("agentx-mcp-routes-cov-");
+    const h = createMcpHarness({ dataDir });
+    await h.host.start();
+    try {
+      // Unauthenticated -> 401
+      h.activeUser.current = null;
+      const unauthRes = await h.app.request(
+        `/api/plugins/mcp-bridge/projects/${h.projA.id}/overview`,
+      );
+      expect(unauthRes.status).toBe(401);
+
+      // Member role -> 403 on all admin policy/server mutation routes
+      h.activeUser.current = h.member;
+      for (const [path, method, body] of [
+        [`/api/plugins/mcp-bridge/projects/${h.projA.id}/policy`, "PUT", { disabledTools: [] }],
+        [
+          `/api/plugins/mcp-bridge/projects/${h.projA.id}/policy/tools`,
+          "PATCH",
+          { toolName: "get_post", enabled: false },
+        ],
+        [
+          `/api/plugins/mcp-bridge/projects/${h.projA.id}/agents/${h.agentA.id}/policy`,
+          "PUT",
+          { disabledTools: [] },
+        ],
+        [
+          `/api/plugins/mcp-bridge/projects/${h.projA.id}/agents/${h.agentA.id}/policy/tools`,
+          "PATCH",
+          { toolName: "get_post", enabled: false },
+        ],
+        [`/api/plugins/mcp-bridge/projects/${h.projA.id}/servers`, "POST", {}],
+      ] as const) {
+        const res = await h.app.request(path, {
+          method,
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+        });
+        expect(res.status).toBe(403);
+      }
+
+      // Admin role -> invalid JSON (400), validation failure (400), agent_not_found (404), external_mcp_disabled (403)
+      h.activeUser.current = h.alice;
+      for (const [path, method] of [
+        [`/api/plugins/mcp-bridge/projects/${h.projA.id}/policy`, "PUT"],
+        [`/api/plugins/mcp-bridge/projects/${h.projA.id}/policy/tools`, "PATCH"],
+        [`/api/plugins/mcp-bridge/projects/${h.projA.id}/agents/${h.agentA.id}/policy`, "PUT"],
+        [
+          `/api/plugins/mcp-bridge/projects/${h.projA.id}/agents/${h.agentA.id}/policy/tools`,
+          "PATCH",
+        ],
+      ] as const) {
+        const badJson = await h.app.request(path, {
+          method,
+          headers: { "Content-Type": "application/json" },
+          body: "{bad",
+        });
+        expect(badJson.status).toBe(400);
+
+        const badSchema = await h.app.request(path, {
+          method,
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ disabledTools: [""], toolName: "", enabled: "nope" }),
+        });
+        expect(badSchema.status).toBe(400);
+      }
+
+      const missingAgentPut = await h.app.request(
+        `/api/plugins/mcp-bridge/projects/${h.projA.id}/agents/agt_missing/policy`,
+        {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ disabledTools: [] }),
+        },
+      );
+      expect(missingAgentPut.status).toBe(404);
+
+      const missingAgentPatch = await h.app.request(
+        `/api/plugins/mcp-bridge/projects/${h.projA.id}/agents/agt_missing/policy/tools`,
+        {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ toolName: "get_post", enabled: false }),
+        },
+      );
+      expect(missingAgentPatch.status).toBe(404);
+
+      const disabledPost = await h.app.request(
+        `/api/plugins/mcp-bridge/projects/${h.projA.id}/servers`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ name: "S", slug: "s", command: "echo" }),
+        },
+      );
+      expect(disabledPost.status).toBe(403);
+
+      // RPC workspace_not_found, invalid_session_id, and payload_too_large guards
+      const badWs = await h.app.request(
+        `/api/plugins/mcp-bridge/projects/${h.projA.id}/rpc?workspaceId=ws_missing`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+        },
+      );
+      expect(badWs.status).toBe(404);
+
+      const badSess = await h.app.request(`/api/plugins/mcp-bridge/projects/${h.projA.id}/rpc`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "Mcp-Session-Id": "bad session with spaces",
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+      });
+      expect(badSess.status).toBe(400);
+
+      const tooLarge = await h.app.request(`/api/plugins/mcp-bridge/projects/${h.projA.id}/rpc`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "Content-Length": String(20 * 1024 * 1024),
+        },
+        body: "{}",
+      });
+      expect(tooLarge.status).toBe(413);
+
+      const missingServerDel = await h.app.request("/api/plugins/mcp-bridge/servers/msv_none", {
+        method: "DELETE",
+      });
+      expect(missingServerDel.status).toBe(404);
+    } finally {
+      await h.host.close();
+    }
+  });
 });

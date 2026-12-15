@@ -1,6 +1,10 @@
 import type { PluginConfigScopeType } from "@agentx/protocol";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { createApiClient } from "../api/client.ts";
+import { Button } from "../ui/button.tsx";
+import { Card, CardContent, CardHeader, CardTitle } from "../ui/card.tsx";
+import { Select } from "../ui/select.tsx";
+import { extractSchemaProperties, PluginConfigFields } from "./PluginConfigFields.tsx";
 import {
   applyConfigFieldEdit,
   applyConfigLoadFailure,
@@ -15,18 +19,7 @@ import {
   createInitialPluginConfigFormState,
   enqueuePluginConfigRead,
   enqueuePluginConfigWrite,
-  resolveTypedEnumValue,
 } from "./pluginConfigFormState.ts";
-
-interface JsonSchemaProperty {
-  type?: string;
-  title?: string;
-  description?: string;
-  enum?: unknown[];
-  default?: unknown;
-  minimum?: number;
-  maximum?: number;
-}
 
 interface PluginConfigFormProps {
   pluginId: string;
@@ -34,19 +27,6 @@ interface PluginConfigFormProps {
   orgId: string | null;
   configJsonSchema?: Record<string, unknown>;
   onClose?: () => void;
-}
-
-function extractSchemaProperties(
-  schema?: Record<string, unknown>,
-): Array<[string, JsonSchemaProperty]> {
-  if (!schema || typeof schema.properties !== "object" || schema.properties === null) return [];
-  const entries: Array<[string, JsonSchemaProperty]> = [];
-  for (const [key, raw] of Object.entries(schema.properties as Record<string, unknown>)) {
-    if (typeof raw === "object" && raw !== null && !Array.isArray(raw)) {
-      entries.push([key, raw as JsonSchemaProperty]);
-    }
-  }
-  return entries;
 }
 
 export function PluginConfigForm({
@@ -128,6 +108,14 @@ export function PluginConfigForm({
     });
   };
 
+  const updateRawJson = (val: string) => {
+    setFormState((prev) => {
+      const updated = applyConfigRawJsonEdit(prev, targetKey, val);
+      formStateRef.current = updated;
+      return updated;
+    });
+  };
+
   const handleSave = async () => {
     const started = beginConfigSave(formStateRef.current);
     if (!started) return;
@@ -175,186 +163,77 @@ export function PluginConfigForm({
   };
 
   return (
-    <div
-      data-testid={`plugin-config-form-${pluginId}`}
-      style={{
-        marginTop: 10,
-        padding: 12,
-        borderRadius: 6,
-        border: "1px solid #d1d5db",
-        background: "#f9fafb",
-        display: "grid",
-        gap: 10,
-      }}
-    >
-      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-        <strong>Configure {pluginId}</strong>
-        <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
-          <label style={{ fontSize: 12 }}>
-            Scope:{" "}
-            <select
+    <Card data-testid={`plugin-config-form-${pluginId}`} className="mt-2.5 gap-3 bg-muted/40 p-3">
+      <CardHeader className="flex flex-row items-center justify-between gap-2">
+        <CardTitle className="text-sm">Configure {pluginId}</CardTitle>
+        <div className="flex items-center gap-2">
+          <div className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
+            <label htmlFor={`plugin-scope-${pluginId}`}>Scope:</label>
+            <Select
+              id={`plugin-scope-${pluginId}`}
               aria-label={`Config scope for ${pluginId}`}
+              className="w-32"
+              selectClassName="h-8 text-xs"
               value={scopeType}
               onChange={(e) => setScopeType(e.target.value as PluginConfigScopeType)}
             >
               {orgId ? <option value="org">Organization</option> : null}
               <option value="global">Global</option>
-            </select>
-          </label>
-          {onClose ? (
-            <button type="button" onClick={onClose}>
-              Close
-            </button>
-          ) : null}
-        </div>
-      </div>
-
-      {formState.loading ? (
-        <div style={{ fontSize: 12, color: "#6b7280" }}>Loading config…</div>
-      ) : null}
-      {formState.error ? (
-        <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-          <div role="alert" style={{ fontSize: 12, color: "#b91c1c" }}>
-            {formState.error}
+            </Select>
           </div>
-          {showRetry ? (
-            <button type="button" onClick={triggerLoad}>
-              Retry
-            </button>
+          {onClose ? (
+            <Button type="button" variant="outline" size="sm" onClick={onClose}>
+              Close
+            </Button>
           ) : null}
         </div>
-      ) : null}
-      {formState.savedNotice ? (
-        <div style={{ fontSize: 12, color: "#15803d" }}>{formState.savedNotice}</div>
-      ) : null}
+      </CardHeader>
 
-      {schemaProps.length > 0 ? (
-        <div style={{ display: "grid", gap: 8 }}>
-          {schemaProps.map(([key, prop]) => {
-            const label = prop.title ?? key;
-            const currentVal = formState.draft[key];
-            const isReq = requiredSet.has(key);
-            if (Array.isArray(prop.enum) && prop.enum.length > 0) {
-              const enumValues = prop.enum;
-              const selectedIdx =
-                currentVal === undefined
-                  ? -1
-                  : enumValues.findIndex((opt) => Object.is(opt, currentVal));
-              return (
-                <label key={key} style={{ display: "grid", gap: 4, fontSize: 13 }}>
-                  <span>
-                    {label}
-                    {isReq ? " *" : ""}
-                  </span>
-                  <select
-                    aria-label={label}
-                    disabled={!isLoaded}
-                    value={selectedIdx === -1 ? "" : `opt:${selectedIdx}`}
-                    onChange={(e) =>
-                      updateField(
-                        key,
-                        resolveTypedEnumValue(enumValues, e.target.selectedIndex, e.target.value),
-                        { allowEmptyString: true },
-                      )
-                    }
-                  >
-                    <option value="">(inherit / unset)</option>
-                    {enumValues.map((opt, idx) => (
-                      <option key={`${typeof opt}:${JSON.stringify(opt)}`} value={`opt:${idx}`}>
-                        {opt === "" ? "(empty string)" : String(opt)}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-              );
-            }
-            if (prop.type === "boolean") {
-              return (
-                <label
-                  key={key}
-                  style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 13 }}
-                >
-                  <input
-                    type="checkbox"
-                    aria-label={label}
-                    disabled={!isLoaded}
-                    checked={Boolean(currentVal)}
-                    onChange={(e) => updateField(key, e.target.checked)}
-                  />
-                  <span>{label}</span>
-                </label>
-              );
-            }
-            if (prop.type === "number" || prop.type === "integer") {
-              return (
-                <label key={key} style={{ display: "grid", gap: 4, fontSize: 13 }}>
-                  <span>
-                    {label}
-                    {isReq ? " *" : ""}
-                  </span>
-                  <input
-                    type="number"
-                    aria-label={label}
-                    disabled={!isLoaded}
-                    min={prop.minimum}
-                    max={prop.maximum}
-                    step={prop.type === "integer" ? 1 : "any"}
-                    value={currentVal === undefined ? "" : String(currentVal)}
-                    onChange={(e) => {
-                      const v = e.target.value.trim();
-                      updateField(key, v === "" ? undefined : Number(v));
-                    }}
-                  />
-                </label>
-              );
-            }
-            return (
-              <label key={key} style={{ display: "grid", gap: 4, fontSize: 13 }}>
-                <span>
-                  {label}
-                  {isReq ? " *" : ""}
-                </span>
-                <input
-                  type="text"
-                  aria-label={label}
-                  disabled={!isLoaded}
-                  placeholder={prop.description ?? ""}
-                  value={currentVal === undefined ? "" : String(currentVal)}
-                  onChange={(e) => updateField(key, e.target.value)}
-                />
-              </label>
-            );
-          })}
+      <CardContent className="gap-3">
+        {formState.loading ? (
+          <div className="text-xs text-muted-foreground">Loading config…</div>
+        ) : null}
+
+        {formState.error ? (
+          <div className="flex items-center gap-2">
+            <div role="alert" className="text-xs font-semibold text-destructive">
+              {formState.error}
+            </div>
+            {showRetry ? (
+              <Button type="button" variant="outline" size="sm" onClick={triggerLoad}>
+                Retry
+              </Button>
+            ) : null}
+          </div>
+        ) : null}
+
+        {formState.savedNotice ? (
+          <div className="text-xs font-semibold text-primary">{formState.savedNotice}</div>
+        ) : null}
+
+        <PluginConfigFields
+          pluginId={pluginId}
+          schemaProps={schemaProps}
+          requiredSet={requiredSet}
+          draft={formState.draft}
+          rawJson={formState.rawJson}
+          isLoaded={isLoaded}
+          onUpdateField={updateField}
+          onUpdateRawJson={updateRawJson}
+        />
+
+        <div className="flex flex-wrap items-center gap-2 pt-1">
+          <Button type="button" size="sm" disabled={!saveAllowed} onClick={() => void handleSave()}>
+            {formState.saving ? "Saving…" : "Save Config"}
+          </Button>
+          <span className="text-[11px] text-muted-foreground">
+            Effective:{" "}
+            <code className="rounded bg-muted px-1 py-0.5 font-mono">
+              {JSON.stringify(formState.effectiveConfig)}
+            </code>
+          </span>
         </div>
-      ) : (
-        <label style={{ display: "grid", gap: 4, fontSize: 13 }}>
-          <span>JSON Configuration</span>
-          <textarea
-            aria-label={`JSON configuration for ${pluginId}`}
-            disabled={!isLoaded}
-            rows={5}
-            value={formState.rawJson}
-            onChange={(e) => {
-              const val = e.target.value;
-              setFormState((prev) => {
-                const updated = applyConfigRawJsonEdit(prev, targetKey, val);
-                formStateRef.current = updated;
-                return updated;
-              });
-            }}
-            style={{ fontFamily: "monospace", fontSize: 12 }}
-          />
-        </label>
-      )}
-
-      <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
-        <button type="button" disabled={!saveAllowed} onClick={() => void handleSave()}>
-          {formState.saving ? "Saving…" : "Save Config"}
-        </button>
-        <span style={{ fontSize: 11, color: "#6b7280" }}>
-          Effective: <code>{JSON.stringify(formState.effectiveConfig)}</code>
-        </span>
-      </div>
-    </div>
+      </CardContent>
+    </Card>
   );
 }

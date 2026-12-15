@@ -11,11 +11,11 @@ import {
 } from "@agentx/protocol";
 import type { ChatService } from "./chat.ts";
 import type { ResolvedConversationMember } from "./chat-records.ts";
+import { dispatchIncomingSlashCommand } from "./orchestrator-commands.ts";
 import {
   type ActiveRun,
   type DispatchedAgentRunResult,
   type DispatchedMessageHandle,
-  dispatchSlashCommand,
   isAgentEnabled,
   type PendingQuestion,
   type SendMessageInput,
@@ -23,9 +23,8 @@ import {
 } from "./orchestrator-helpers.ts";
 import type { RunDispatchExtra } from "./orchestrator-queue.ts";
 import type { TurnExecutionOptions } from "./orchestrator-runner.ts";
-import { launchDiscussTeam, type TeamCoordinator } from "./orchestrator-team-coordinator.ts";
-import { parseDiscussCommand } from "./orchestrator-team-protocol.ts";
-import type { CommandRegistry } from "./registries.ts";
+import type { TeamCoordinator } from "./orchestrator-team-coordinator.ts";
+import type { CommandRegistry, RuntimeRegistry } from "./registries.ts";
 
 export interface RunEventScope {
   orgId: string;
@@ -40,6 +39,7 @@ export interface StreamAccumulator {
   lastGoal?: unknown;
   lastPlan?: unknown;
   sawAssistantOutput: boolean;
+  firstTokenAt?: number;
 }
 
 export async function handleDeltaEvent(params: {
@@ -54,6 +54,9 @@ export async function handleDeltaEvent(params: {
   const { runId, agentId } = activeRun;
   if (ev.text || ev.thinking || ev.process?.length) {
     acc.sawAssistantOutput = true;
+    if (acc.firstTokenAt === undefined) {
+      acc.firstTokenAt = Date.now();
+    }
   }
   if (ev.clearText) acc.text = "";
   acc.text += ev.text;
@@ -146,14 +149,20 @@ export async function handleInputRequestEvent(params: {
 export async function dispatchIncomingMessage(params: {
   engine: PluginEngine;
   chat: ChatService;
+  runtimes: RuntimeRegistry;
   commands: CommandRegistry;
+  activeRuns: Map<string, ActiveRun>;
+  pendingQuestions: Map<string, PendingQuestion>;
   teamCoordinator: TeamCoordinator;
   inFlightPromises: Set<Promise<void>>;
   shutdownSignal: AbortSignal;
   isShuttingDown: () => boolean;
+  isDbClosed: () => boolean;
   isTeamSlotBusy: (key: string) => boolean;
   onBeforeTeamStart: (key: string, msgId: string) => void;
   onReleaseSlot: (key: string) => void;
+  cancelBackground: (type: ConversationType, id: string, agentId?: string) => void;
+  clearQueuedForKey: (key: string, status: "canceled") => number;
   executeRun: (
     key: string,
     msg: Message,
@@ -202,74 +211,137 @@ export async function dispatchIncomingMessage(params: {
     throw abortError(input.signal);
   }
 
-  const skipCommands = Boolean(input.skipCommands || input.targetAgentIds !== undefined);
-  if (!skipCommands) {
-    const discuss = parseDiscussCommand(beforeSend.body);
-    if (discuss.isDiscuss) {
-      const msg = await launchDiscussTeam({
-        engine,
-        chat,
-        teamCoordinator: params.teamCoordinator,
-        inFlightPromises: params.inFlightPromises,
-        shutdownSignal: params.shutdownSignal,
-        isShuttingDown: params.isShuttingDown,
-        isSlotBusy: params.isTeamSlotBusy,
-        onBeforeStart: params.onBeforeTeamStart,
-        onReleaseSlot: params.onReleaseSlot,
-        executeRun: params.executeRun,
-        input,
-        targetHandles: discuss.targetHandles,
-        prompt: discuss.prompt,
-        startsOnNewLine: discuss.startsOnNewLine,
-      });
+  const createAndEnqueue = async (
+    messageBody: string,
+    targets: ResolvedConversationMember[],
+    turnOptions?: TurnExecutionOptions,
+  ): Promise<DispatchedMessageHandle> => {
+    const message = chat.createMessage({
+      orgId: input.orgId,
+      conversationType: input.conversationType,
+      conversationId: input.conversationId,
+      senderType: "user",
+      senderId: input.senderId,
+      body: messageBody,
+      replyToId: input.replyToId ?? null,
+      metadata: input.metadata,
+    });
+    try {
+      void Promise.resolve(input.onMessageCreated?.(message)).catch(() => {});
+    } catch {
+      // Never allow a caller notification callback to disrupt message event emission
+    }
+    const { orgId, conversationType, conversationId } = message;
+    await engine.events.emit("message.created", {
+      orgId,
+      conversationType,
+      conversationId,
+      message,
+    });
+
+    if (input.signal?.aborted || params.isShuttingDown()) {
+      const reason = input.signal?.aborted
+        ? abortError(input.signal).message
+        : "Orchestrator is shutting down";
       return {
-        message: msg,
-        targetAgentIds: [],
-        completion: Promise.resolve([]),
+        message,
+        targetAgentIds: targets.map((m) => m.agent.id),
+        completion: Promise.resolve(
+          targets.map((m) => ({
+            agentId: m.agent.id,
+            status: "canceled" as const,
+            error: reason,
+          })),
+        ),
         cancel: async () => {},
       };
     }
 
-    const trimmed = beforeSend.body.trim();
-    if (trimmed.startsWith("/")) {
-      const cmdResult = await dispatchSlashCommand({
-        engine,
-        chat,
-        commands: params.commands,
-        input,
-        trimmed,
-      });
-      if (cmdResult) {
-        return {
-          message: cmdResult,
-          targetAgentIds: [],
-          completion: Promise.resolve([]),
-          cancel: async () => {},
-        };
-      }
-    }
-  }
+    const dispatchAbort = new AbortController();
+    const queuedIds: string[] = [];
+    const targetPromises: Promise<DispatchedAgentRunResult>[] = [];
+    let deliveredDirectly = false;
 
-  const message = chat.createMessage({
-    orgId: input.orgId,
-    conversationType: input.conversationType,
-    conversationId: input.conversationId,
-    senderType: "user",
-    senderId: input.senderId,
-    body: beforeSend.body,
-    replyToId: input.replyToId ?? null,
-    metadata: input.metadata,
-  });
-  try {
-    void Promise.resolve(input.onMessageCreated?.(message)).catch(() => {});
-  } catch {
-    // Never allow a caller notification callback to disrupt message event emission
+    const abortDispatch = (reason: string) => {
+      if (!dispatchAbort.signal.aborted) {
+        dispatchAbort.abort(new Error(reason));
+      }
+      for (const qid of queuedIds) {
+        params.cancelQueuedPrompt(qid, reason);
+      }
+    };
+    const onInputAbort = () => abortDispatch(abortError(input.signal).message);
+    input.signal?.addEventListener("abort", onInputAbort, { once: true });
+
+    for (const member of targets) {
+      let settle!: (result: DispatchedAgentRunResult) => void;
+      let settled = false;
+      const p = new Promise<DispatchedAgentRunResult>((resolve) => {
+        settle = (res) => {
+          if (settled) return;
+          settled = true;
+          resolve(res);
+        };
+      });
+      targetPromises.push(p);
+
+      const enq = params.enqueueExternal(message, member, {
+        options: turnOptions,
+        dispatchSignal: dispatchAbort.signal,
+        onSettled: settle,
+        allowSteer: input.allowSteer,
+      });
+      if (enq.deliveredDirectly) deliveredDirectly = true;
+      if (enq.queueId) queuedIds.push(enq.queueId);
+    }
+    if (deliveredDirectly) params.onDirectDelivery(message.id);
+
+    const completion = Promise.all(targetPromises).finally(() => {
+      input.signal?.removeEventListener("abort", onInputAbort);
+    });
+    const cancel = async (reason = "Dispatch canceled"): Promise<void> => {
+      abortDispatch(reason);
+      await Promise.race([completion, Bun.sleep(1_000)]);
+    };
+
+    return {
+      message,
+      targetAgentIds: targets.map((m) => m.agent.id),
+      completion,
+      cancel,
+    };
+  };
+
+  const skipCommands = Boolean(input.skipCommands || input.targetAgentIds !== undefined);
+  if (!skipCommands) {
+    const cmdHandle = await dispatchIncomingSlashCommand({
+      engine,
+      chat,
+      runtimes: params.runtimes,
+      commands: params.commands,
+      activeRuns: params.activeRuns,
+      pendingQuestions: params.pendingQuestions,
+      teamCoordinator: params.teamCoordinator,
+      inFlightPromises: params.inFlightPromises,
+      shutdownSignal: params.shutdownSignal,
+      isShuttingDown: params.isShuttingDown,
+      isDbClosed: params.isDbClosed,
+      isTeamSlotBusy: params.isTeamSlotBusy,
+      onBeforeTeamStart: params.onBeforeTeamStart,
+      onReleaseSlot: params.onReleaseSlot,
+      cancelBackground: params.cancelBackground,
+      clearQueuedForKey: params.clearQueuedForKey,
+      executeRun: params.executeRun,
+      launchSingleTargetRun: (msgBody, target, options) =>
+        createAndEnqueue(msgBody, [target], options),
+      input,
+      body: beforeSend.body,
+    });
+    if (cmdHandle) return cmdHandle;
   }
-  const { orgId, conversationType, conversationId } = message;
-  await engine.events.emit("message.created", { orgId, conversationType, conversationId, message });
 
   const members = chat
-    .resolveConversationMembers(conversationType, conversationId)
+    .resolveConversationMembers(input.conversationType, input.conversationId)
     .filter((m) => isAgentEnabled(m.agent));
 
   let targets: ResolvedConversationMember[];
@@ -287,24 +359,6 @@ export async function dispatchIncomingMessage(params: {
     targets = selectTargetMembers(members, beforeSend.body);
   }
 
-  if (input.signal?.aborted || params.isShuttingDown()) {
-    const reason = input.signal?.aborted
-      ? abortError(input.signal).message
-      : "Orchestrator is shutting down";
-    return {
-      message,
-      targetAgentIds: targets.map((m) => m.agent.id),
-      completion: Promise.resolve(
-        targets.map((m) => ({
-          agentId: m.agent.id,
-          status: "canceled" as const,
-          error: reason,
-        })),
-      ),
-      cancel: async () => {},
-    };
-  }
-
   const turnOptions: TurnExecutionOptions | undefined =
     input.freshContext || input.replyMetadata
       ? {
@@ -313,59 +367,7 @@ export async function dispatchIncomingMessage(params: {
         }
       : undefined;
 
-  const dispatchAbort = new AbortController();
-  const queuedIds: string[] = [];
-  const targetPromises: Promise<DispatchedAgentRunResult>[] = [];
-  let deliveredDirectly = false;
-
-  const abortDispatch = (reason: string) => {
-    if (!dispatchAbort.signal.aborted) {
-      dispatchAbort.abort(new Error(reason));
-    }
-    for (const qid of queuedIds) {
-      params.cancelQueuedPrompt(qid, reason);
-    }
-  };
-  const onInputAbort = () => abortDispatch(abortError(input.signal).message);
-  input.signal?.addEventListener("abort", onInputAbort, { once: true });
-
-  for (const member of targets) {
-    let settle!: (result: DispatchedAgentRunResult) => void;
-    let settled = false;
-    const p = new Promise<DispatchedAgentRunResult>((resolve) => {
-      settle = (res) => {
-        if (settled) return;
-        settled = true;
-        resolve(res);
-      };
-    });
-    targetPromises.push(p);
-
-    const enq = params.enqueueExternal(message, member, {
-      options: turnOptions,
-      dispatchSignal: dispatchAbort.signal,
-      onSettled: settle,
-      allowSteer: input.allowSteer,
-    });
-    if (enq.deliveredDirectly) deliveredDirectly = true;
-    if (enq.queueId) queuedIds.push(enq.queueId);
-  }
-  if (deliveredDirectly) params.onDirectDelivery(message.id);
-
-  const completion = Promise.all(targetPromises).finally(() => {
-    input.signal?.removeEventListener("abort", onInputAbort);
-  });
-  const cancel = async (reason = "Dispatch canceled"): Promise<void> => {
-    abortDispatch(reason);
-    await Promise.race([completion, Bun.sleep(1_000)]);
-  };
-
-  return {
-    message,
-    targetAgentIds: targets.map((m) => m.agent.id),
-    completion,
-    cancel,
-  };
+  return createAndEnqueue(beforeSend.body, targets, turnOptions);
 }
 
 export function launchManagedRun(params: {

@@ -1,3 +1,5 @@
+import { Badge, Button, Card, Select } from "@agentx/web-core/ui";
+import { RefreshCw } from "lucide-react";
 import type { DiagramFormat, DiagramRecord } from "../schema.ts";
 
 export interface DiagramHeaderBarProps {
@@ -18,27 +20,31 @@ export function DiagramHeaderBar({
   onRefresh,
 }: DiagramHeaderBarProps) {
   return (
-    <>
-      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+    <div className="grid gap-3">
+      <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h2 style={{ margin: 0 }}>Diagrams</h2>
-          <div data-testid="diagrams-count" style={{ fontSize: 12, color: "#6b7280" }}>
+          <h2 className="font-display text-xl font-bold tracking-tight text-foreground">
+            Diagrams
+          </h2>
+          <div data-testid="diagrams-count" className="text-xs text-muted-foreground">
             {totalCount} diagram(s)
           </div>
         </div>
-        <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
-          <select
+        <div className="flex items-center gap-2">
+          <Select
             aria-label="Filter diagram format"
             value={formatFilter}
             onChange={(e) => onChangeFilter(e.target.value as "" | DiagramFormat)}
+            className="w-36"
           >
             <option value="">All formats</option>
             <option value="mermaid">Mermaid</option>
             <option value="d2">D2</option>
-          </select>
-          <button type="button" onClick={onRefresh}>
+          </Select>
+          <Button type="button" variant="outline" size="sm" onClick={onRefresh}>
+            <RefreshCw className="size-3.5" />
             Refresh
-          </button>
+          </Button>
         </div>
       </div>
 
@@ -46,13 +52,7 @@ export function DiagramHeaderBar({
         <div
           role="alert"
           data-testid="diagrams-error-banner"
-          style={{
-            padding: 10,
-            borderRadius: 6,
-            background: "#fef2f2",
-            color: "#991b1b",
-            border: "1px solid #fecaca",
-          }}
+          className="rounded-xl border-2 border-destructive/40 bg-destructive/10 px-3 py-2 text-sm text-destructive"
         >
           {errorMessage}
         </div>
@@ -62,18 +62,12 @@ export function DiagramHeaderBar({
         <div
           role="status"
           data-testid="diagrams-status-banner"
-          style={{
-            padding: 10,
-            borderRadius: 6,
-            background: "#ecfdf5",
-            color: "#065f46",
-            border: "1px solid #a7f3d0",
-          }}
+          className="rounded-xl border-2 border-primary/40 bg-primary/10 px-3 py-2 text-sm text-foreground"
         >
           {statusMessage}
         </div>
       ) : null}
-    </>
+    </div>
   );
 }
 
@@ -95,55 +89,55 @@ export function DiagramListPanel({
   onLoadMore,
 }: DiagramListPanelProps) {
   return (
-    <div
-      data-testid="diagrams-list"
-      style={{
-        border: "1px solid #e5e7eb",
-        borderRadius: 6,
-        padding: 8,
-        display: "grid",
-        gap: 6,
-        alignContent: "start",
-      }}
-    >
+    <Card data-testid="diagrams-list" className="gap-2 p-2.5">
       {diagrams.length === 0 ? (
-        <div style={{ fontSize: 13, color: "#6b7280", padding: 6 }}>No diagrams yet.</div>
+        <div className="p-2 text-xs text-muted-foreground">No diagrams yet.</div>
       ) : (
         <>
-          {diagrams.map((d) => (
-            <button
-              key={d.id}
-              type="button"
-              data-testid={`diagram-item-${d.id}`}
-              onClick={() => onSelect(d)}
-              style={{
-                textAlign: "left",
-                padding: "8px 10px",
-                borderRadius: 4,
-                border: d.id === selectedId ? "1px solid #2563eb" : "1px solid #e5e7eb",
-                background: d.id === selectedId ? "#eff6ff" : "#ffffff",
-                cursor: "pointer",
-              }}
-            >
-              <div style={{ fontWeight: 600, fontSize: 13 }}>{d.title}</div>
-              <div style={{ fontSize: 11, color: "#6b7280" }}>
-                {d.format} · v{d.version}
-              </div>
-            </button>
-          ))}
+          {diagrams.map((d) => {
+            const active = d.id === selectedId;
+            return (
+              <button
+                key={d.id}
+                type="button"
+                data-testid={`diagram-item-${d.id}`}
+                onClick={() => onSelect(d)}
+                className={
+                  active
+                    ? "flex w-full cursor-pointer flex-col gap-1 rounded-xl border-2 border-primary bg-primary/12 px-3 py-2 text-left shadow-chunk-xs transition-colors"
+                    : "flex w-full cursor-pointer flex-col gap-1 rounded-xl border-2 border-border bg-background/60 px-3 py-2 text-left transition-colors hover:bg-accent/40"
+                }
+              >
+                <div className="truncate font-display text-sm font-bold text-foreground">
+                  {d.title}
+                </div>
+                <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
+                  <Badge
+                    variant={active ? "default" : "secondary"}
+                    className="px-1.5 py-0 text-[10px] uppercase"
+                  >
+                    {d.format}
+                  </Badge>
+                  <span>v{d.version}</span>
+                </div>
+              </button>
+            );
+          })}
           {hasMore && onLoadMore ? (
-            <button
+            <Button
               type="button"
+              variant="outline"
+              size="sm"
               data-testid="diagrams-load-more"
               onClick={onLoadMore}
               disabled={loadingMore}
-              style={{ padding: "6px 10px", fontSize: 12, cursor: "pointer" }}
+              className="w-full"
             >
               {loadingMore ? "Loading..." : "Load more"}
-            </button>
+            </Button>
           ) : null}
         </>
       )}
-    </div>
+    </Card>
   );
 }

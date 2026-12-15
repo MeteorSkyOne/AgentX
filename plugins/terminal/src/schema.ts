@@ -74,6 +74,17 @@ export const TerminalFrameSchema = z.discriminatedUnion("type", [
     historyTruncated: z.boolean(),
   }),
   z.object({
+    type: z.literal("replay"),
+    session: TerminalSessionSummarySchema,
+    historyTruncated: z.boolean(),
+    history: z.array(
+      z.object({
+        seq: z.number().int().positive(),
+        data: z.string(),
+      }),
+    ),
+  }),
+  z.object({
     type: z.literal("output"),
     seq: z.number().int().positive(),
     data: z.string(),
@@ -88,8 +99,34 @@ export const TerminalFrameSchema = z.discriminatedUnion("type", [
     exitCode: z.number().int().nullable(),
     error: z.string().optional(),
   }),
+  z.object({
+    type: z.literal("error"),
+    code: z.string(),
+    message: z.string(),
+  }),
 ]);
 export type TerminalFrame = z.infer<typeof TerminalFrameSchema>;
+
+export const TerminalWsClientFrameSchema = z.discriminatedUnion("type", [
+  z.object({
+    type: z.literal("input"),
+    data: z.string(),
+    encoding: z.enum(["utf8", "base64"]).optional(),
+  }),
+  z.object({
+    type: z.literal("resize"),
+    cols: z.number().int().min(MIN_TERMINAL_COLS).max(MAX_TERMINAL_COLS),
+    rows: z.number().int().min(MIN_TERMINAL_ROWS).max(MAX_TERMINAL_ROWS),
+  }),
+  z.object({
+    type: z.literal("rename"),
+    title: z
+      .string()
+      .min(1)
+      .max(MAX_TERMINAL_TITLE_CHARS * 2),
+  }),
+]);
+export type TerminalWsClientFrame = z.infer<typeof TerminalWsClientFrameSchema>;
 
 export const TerminalSessionListResponseSchema = z.object({
   workspaceId: z.string(),

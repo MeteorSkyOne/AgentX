@@ -19,6 +19,7 @@ export interface ActiveStreamRun {
   goal?: AgentGoal;
   plan?: AgentPlan;
   team?: TeamMetadata;
+  startedAt?: number;
 }
 
 export interface ScopedPendingQuestion extends InputRequestPayload {

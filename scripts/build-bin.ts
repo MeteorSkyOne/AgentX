@@ -17,9 +17,20 @@ const MIME_TYPES: Record<string, string> = {
   ".jpg": "image/jpeg",
   ".jpeg": "image/jpeg",
   ".ico": "image/x-icon",
+  ".woff": "font/woff",
   ".woff2": "font/woff2",
+  ".ttf": "font/ttf",
+  ".otf": "font/otf",
+  ".wasm": "application/wasm",
+  ".webp": "image/webp",
   ".txt": "text/plain; charset=utf-8",
 };
+
+interface EmbeddedWebAssetPayload {
+  contentType: string;
+  base64: string;
+  gzip?: boolean;
+}
 
 function collectFiles(dir: string): string[] {
   const results: string[] = [];
@@ -34,45 +45,68 @@ function collectFiles(dir: string): string[] {
   return results;
 }
 
-function buildEmbeddedMap(): Record<string, { contentType: string; base64: string }> {
+function buildEmbeddedMap(): Record<string, EmbeddedWebAssetPayload> {
   if (!existsSync(join(WEB_DIST_DIR, "index.html"))) {
     throw new Error(`Built web dist not found at ${WEB_DIST_DIR}. Run bun run build:web first.`);
   }
-  const map: Record<string, { contentType: string; base64: string }> = {};
+  const map: Record<string, EmbeddedWebAssetPayload> = {};
   for (const file of collectFiles(WEB_DIST_DIR)) {
     const rel = `/${relative(WEB_DIST_DIR, file).replaceAll("\\", "/")}`;
     const contentType = MIME_TYPES[extname(file).toLowerCase()] ?? "application/octet-stream";
-    map[rel] = {
-      contentType,
-      base64: readFileSync(file).toString("base64"),
-    };
+    const raw = readFileSync(file);
+    const gz = Bun.gzipSync(raw, { level: 9 });
+    if (gz.length < raw.length) {
+      map[rel] = {
+        contentType,
+        base64: Buffer.from(gz).toString("base64"),
+        gzip: true,
+      };
+    } else {
+      map[rel] = {
+        contentType,
+        base64: raw.toString("base64"),
+      };
+    }
   }
   return map;
 }
+
+const skipWebBuild =
+  process.env.SKIP_WEB_BUILD === "1" || process.argv.slice(2).includes("--skip-web");
 
 const originalStub = existsSync(EMBEDDED_JSON_PATH)
   ? readFileSync(EMBEDDED_JSON_PATH, "utf8")
   : "{}\n";
 
 try {
-  // 1. Build assembled Vite web bundle
-  const webProc = Bun.spawnSync(["bun", "run", "--cwd", "packages/cli", "build:web"], {
-    cwd: ROOT,
-    stdout: "inherit",
-    stderr: "inherit",
-  });
-  if (webProc.exitCode !== 0) {
-    process.exit(webProc.exitCode ?? 1);
+  // 1. Build assembled Vite web bundle (unless SKIP_WEB_BUILD=1 / --skip-web)
+  if (!skipWebBuild) {
+    const webProc = Bun.spawnSync(["bun", "run", "--cwd", "packages/cli", "build:web"], {
+      cwd: ROOT,
+      stdout: "inherit",
+      stderr: "inherit",
+    });
+    if (webProc.exitCode !== 0) {
+      process.exit(webProc.exitCode ?? 1);
+    }
   }
 
-  // 2. Embed built SPA assets into embedded-web.json for compilation
+  // 2. Embed built SPA assets (gzipped when smaller) into embedded-web.json for compilation
   const map = buildEmbeddedMap();
   writeFileSync(EMBEDDED_JSON_PATH, JSON.stringify(map));
 
   // 3. Compile single binary into dist/ (on project filesystem, never /tmp tmpfs)
   mkdirSync(resolve(ROOT, "dist"), { recursive: true });
   const binProc = Bun.spawnSync(
-    ["bun", "build", "--compile", "--minify", "packages/cli/src/index.ts", "--outfile", OUT_BIN],
+    [
+      "bun",
+      "build",
+      "--compile",
+      "--minify-whitespace",
+      "packages/cli/src/index.ts",
+      "--outfile",
+      OUT_BIN,
+    ],
     {
       cwd: ROOT,
       stdout: "inherit",

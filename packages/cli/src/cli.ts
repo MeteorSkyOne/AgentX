@@ -4,12 +4,14 @@ import { dirname, join } from "node:path";
 import { type AgentXKernel, createKernel } from "@agentx/kernel";
 import { BridgeProcessTracker } from "@agentx/plugin-sdk";
 import { getBuiltinPlugins, loadLocalDirectoryPluginEntries } from "./builtins.ts";
+import { loadSystemOpsBootConfig } from "./cli-settings.ts";
 import { runMcpCommand } from "./mcp-cmd.ts";
 import { runMigrateV1Command } from "./migrate-v1-cmd.ts";
 import { runPluginCommand } from "./plugin-cmd.ts";
-import { createStaticWebHandler } from "./web-assets.ts";
+import { createStaticWebHandler, resolveWebBuildFingerprint } from "./web-assets.ts";
 
 export const AGENTX_VERSION = "2.0.0";
+export const RESTART_EXIT_CODE = 75;
 
 export interface AssembleOptions {
   dbPath: string;
@@ -18,15 +20,29 @@ export interface AssembleOptions {
   pluginsDir?: string;
   startupSignal?: AbortSignal;
   processTracker?: BridgeProcessTracker;
+  runtimeCommands?: Record<string, string>;
+  maxConcurrentRuns?: number;
+  onRestartRequested?: () => Promise<boolean> | boolean;
+}
+
+export function resolveAgentXBuildVersion(): string {
+  const fingerprint = resolveWebBuildFingerprint();
+  return fingerprint ? `${AGENTX_VERSION}-${fingerprint}` : AGENTX_VERSION;
 }
 
 export async function assembleAgentX(options: AssembleOptions): Promise<AgentXKernel> {
   if (options.dbPath !== ":memory:") {
     mkdirSync(dirname(options.dbPath), { recursive: true });
   }
+  const savedBoot = loadSystemOpsBootConfig(options.dbPath);
   const kernel = createKernel({
     dbPath: options.dbPath,
+    dataDir: options.dataDir,
+    buildVersion: resolveAgentXBuildVersion(),
     setupToken: options.setupToken,
+    runtimeCommands: options.runtimeCommands ?? savedBoot.runtimeCommands,
+    maxConcurrentRuns: options.maxConcurrentRuns ?? savedBoot.maxConcurrentRuns,
+    onRestartRequested: options.onRestartRequested,
     staticHandler: createStaticWebHandler(),
   });
 
@@ -115,13 +131,17 @@ async function runStart(
   let host = process.env.AGENTX_HOST ?? "127.0.0.1";
   let dbPath = process.env.AGENTX_DB_PATH ?? "";
   let pluginsDir = "";
+  let hasExplicitPort = Boolean(process.env.AGENTX_PORT);
+  let hasExplicitHost = Boolean(process.env.AGENTX_HOST);
 
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
     if (a === "--port" && args[i + 1]) {
       port = Number(args[++i]);
+      hasExplicitPort = true;
     } else if (a === "--host" && args[i + 1]) {
       host = args[++i] ?? host;
+      hasExplicitHost = true;
     } else if (a === "--data-dir" && args[i + 1]) {
       dataDir = args[++i] ?? dataDir;
     } else if (a === "--db" && args[i + 1]) {
@@ -134,8 +154,17 @@ async function runStart(
   if (!dbPath) dbPath = join(dataDir, "agentx.db");
   if (!pluginsDir) pluginsDir = join(dataDir, "plugins");
 
+  const savedBoot = loadSystemOpsBootConfig(dbPath, { clearRestartFlag: true });
+  const listenHost = hasExplicitHost ? host : (savedBoot.listenIp ?? host);
+  const listenPort = hasExplicitPort
+    ? port
+    : savedBoot.tls
+      ? (savedBoot.tlsListenPort ?? port)
+      : (savedBoot.listenPort ?? port);
+
   const controller = new AbortController();
   let resolveWait: (() => void) | null = null;
+  let restartRequested = false;
   const triggerStop = () => {
     controller.abort();
     resolveWait?.();
@@ -148,8 +177,6 @@ async function runStart(
     if (externalSignal.aborted) controller.abort();
     else externalSignal.addEventListener("abort", onExternalAbort, { once: true });
   }
-  // Register idempotent signal handlers BEFORE assembling/starting out-of-process plugins
-  // and keep them attached until kernel.shutdown() finishes reaping detached process groups.
   process.on("SIGINT", onSigInt);
   process.on("SIGTERM", onSigTerm);
 
@@ -163,6 +190,13 @@ async function runStart(
       pluginsDir,
       startupSignal: controller.signal,
       processTracker,
+      runtimeCommands: savedBoot.runtimeCommands,
+      maxConcurrentRuns: savedBoot.maxConcurrentRuns,
+      onRestartRequested: () => {
+        restartRequested = true;
+        setTimeout(() => triggerStop(), 50);
+        return true;
+      },
     });
     if (controller.signal.aborted) return 0;
 
@@ -176,8 +210,11 @@ async function runStart(
       writeOut(`Initial admin setup token: ${kernel.auth.setupToken}\n`);
     }
 
-    const server = kernel.listen(port, host);
-    writeOut(`AgentX v${AGENTX_VERSION} listening on http://${server.hostname}:${server.port}\n`);
+    const server = kernel.listen(listenPort, listenHost, savedBoot.tls);
+    const scheme = savedBoot.tls ? "https" : "http";
+    writeOut(
+      `AgentX v${AGENTX_VERSION} listening on ${scheme}://${server.hostname}:${server.port}\n`,
+    );
 
     if (!controller.signal.aborted) {
       await new Promise<void>((resolve) => {
@@ -185,9 +222,9 @@ async function runStart(
         if (controller.signal.aborted) resolve();
       });
     }
-    return 0;
+    return restartRequested ? RESTART_EXIT_CODE : 0;
   } catch (err) {
-    if (controller.signal.aborted) return 0;
+    if (controller.signal.aborted) return restartRequested ? RESTART_EXIT_CODE : 0;
     writeErr(`AgentX start failed: ${err instanceof Error ? err.message : String(err)}\n`);
     return 1;
   } finally {

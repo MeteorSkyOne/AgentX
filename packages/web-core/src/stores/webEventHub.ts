@@ -9,11 +9,56 @@ export interface WebKernelEvent {
   payload: unknown;
 }
 
+export interface WebActionPayloads {
+  "workspace:openPath": {
+    workspaceId: string;
+    path: string;
+    line?: number;
+    column?: number;
+  };
+  "workspace:openDiff": {
+    workspaceId: string;
+    path: string;
+    scope?: string;
+  };
+  "terminal:open": {
+    workspaceId: string;
+    command?: string;
+    title?: string;
+  };
+  "composer:insertText": {
+    text: string;
+    focus?: boolean;
+  };
+  "composer:quoteMessage": {
+    messageId: string;
+    author: string;
+    excerpt: string;
+  };
+  "rightPanel:open": {
+    panelId: string;
+    props?: Record<string, unknown>;
+  };
+  "bottomDock:open": {
+    dockId: string;
+  };
+  "commandPalette:toggle": {
+    open?: boolean;
+  };
+}
+
+export type WebActionType = keyof WebActionPayloads;
+export type WebActionListener<K extends WebActionType = WebActionType> = (
+  payload: WebActionPayloads[K],
+) => void | Promise<void>;
+
 type WebKernelEventListener = (event: WebKernelEvent) => void | Promise<void>;
 type WebSessionResetListener = () => void | Promise<void>;
+type AnyActionListener = (payload: unknown) => void | Promise<void>;
 
 const eventListeners = new Set<WebKernelEventListener>();
 const sessionResetListeners = new Set<WebSessionResetListener>();
+const actionListeners = new Map<WebActionType, Set<AnyActionListener>>();
 
 export function subscribeWebKernelEvent(listener: WebKernelEventListener): Disposer {
   eventListeners.add(listener);
@@ -55,9 +100,70 @@ export function emitWebSessionReset(): void {
   }
 }
 
-export function getWebEventHubListenerCount(): { events: number; sessionResets: number } {
+export function subscribeWebAction<K extends WebActionType>(
+  type: K,
+  listener: WebActionListener<K>,
+): Disposer {
+  let set = actionListeners.get(type);
+  if (!set) {
+    set = new Set();
+    actionListeners.set(type, set);
+  }
+  const wrapped = listener as AnyActionListener;
+  set.add(wrapped);
+  let active = true;
+  return () => {
+    if (!active) return;
+    active = false;
+    const current = actionListeners.get(type);
+    if (!current) return;
+    current.delete(wrapped);
+    if (current.size === 0) {
+      actionListeners.delete(type);
+    }
+  };
+}
+
+export function emitWebAction<K extends WebActionType>(
+  type: K,
+  payload: WebActionPayloads[K],
+): void {
+  const listeners = actionListeners.get(type);
+  if (!listeners) return;
+  for (const listener of Array.from(listeners)) {
+    try {
+      void Promise.resolve(listener(payload)).catch(() => {});
+    } catch {
+      // Isolate action listener errors
+    }
+  }
+}
+
+export function getWebActionListenerCount(): number {
+  let actions = 0;
+  for (const set of actionListeners.values()) {
+    actions += set.size;
+  }
+  return actions;
+}
+
+export function getWebEventHubListenerCount(): {
+  events: number;
+  sessionResets: number;
+} {
   return {
     events: eventListeners.size,
     sessionResets: sessionResetListeners.size,
   };
 }
+
+export const webEventHub = {
+  emitWebKernelEvent,
+  subscribeWebKernelEvent,
+  emitWebSessionReset,
+  subscribeWebSessionReset,
+  emitWebAction,
+  subscribeWebAction,
+  getWebEventHubListenerCount,
+  getWebActionListenerCount,
+};

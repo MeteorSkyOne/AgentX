@@ -1,16 +1,14 @@
 import type { Disposer } from "@agentx/plugin-sdk";
-import type { UiSlotId } from "@agentx/protocol";
+import type { UiSlotGroup, UiSlotId } from "@agentx/protocol";
+import { subscribeWebAction, useLayoutStore } from "@agentx/web-core";
 import type { ComponentType } from "react";
 import { TERMINAL_PLUGIN_ID } from "../schema.ts";
-import { TerminalView, type TerminalViewProps } from "./TerminalView.tsx";
+import { terminalUiActions } from "./state.ts";
+import { TerminalDock, TerminalHeaderAction } from "./TerminalDock.tsx";
+import { TerminalView } from "./TerminalView.tsx";
 
 export { createTerminalClient } from "./client.ts";
-export {
-  clearCachedTerminalSession,
-  getCachedTerminalText,
-  stripAnsiForDisplay,
-  syncTerminalAuthScope,
-} from "./stream.ts";
+export { TerminalDock } from "./TerminalDock.tsx";
 export { TerminalView, type TerminalViewProps } from "./TerminalView.tsx";
 
 export const terminalWebManifest = {
@@ -28,18 +26,57 @@ export interface WebPluginHostRegistrar {
       id: string;
       pluginId: string;
       label: string;
+      icon?: string;
+      group?: UiSlotGroup;
+      shortcut?: string;
       order?: number;
-      component: ComponentType<TerminalViewProps>;
+      props?: Record<string, unknown>;
+      component: ComponentType<Record<string, unknown>>;
     },
   ): Disposer;
 }
 
 export function registerTerminalWebPlugin(host: WebPluginHostRegistrar): Disposer {
-  return host.registerSlot(terminalWebManifest.slot, {
-    id: terminalWebManifest.viewId,
-    pluginId: terminalWebManifest.pluginId,
-    label: terminalWebManifest.label,
-    order: terminalWebManifest.order,
-    component: TerminalView,
-  });
+  terminalUiActions.setPluginBridgeActive(true);
+
+  const disposers: Disposer[] = [
+    host.registerSlot(terminalWebManifest.slot, {
+      id: terminalWebManifest.viewId,
+      pluginId: terminalWebManifest.pluginId,
+      label: terminalWebManifest.label,
+      icon: "SquareTerminal",
+      group: "tools",
+      order: terminalWebManifest.order,
+      props: { sidebarHidden: true },
+      component: TerminalView as ComponentType<Record<string, unknown>>,
+    }),
+    host.registerSlot("shell.bottomDocks", {
+      id: "terminal",
+      pluginId: TERMINAL_PLUGIN_ID,
+      label: "Terminal",
+      icon: "SquareTerminal",
+      order: 30,
+      props: { selfHeader: true },
+      component: TerminalDock as ComponentType<Record<string, unknown>>,
+    }),
+    host.registerSlot("conversation.headerActions", {
+      id: "terminal-toggle",
+      pluginId: TERMINAL_PLUGIN_ID,
+      label: "Terminal",
+      icon: "SquareTerminal",
+      order: 30,
+      component: TerminalHeaderAction as ComponentType<Record<string, unknown>>,
+    }),
+    subscribeWebAction("terminal:open", (payload) => {
+      terminalUiActions.requestOpen(payload);
+      useLayoutStore.getState().setBottomDock("terminal");
+    }),
+  ];
+
+  return async () => {
+    terminalUiActions.setPluginBridgeActive(false);
+    for (const dispose of disposers.reverse()) {
+      await dispose();
+    }
+  };
 }

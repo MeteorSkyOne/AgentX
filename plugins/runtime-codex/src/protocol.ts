@@ -15,6 +15,7 @@ export interface CodexRuntimeOptions {
   interruptTimeoutMs?: number;
   initializeTimeoutMs?: number;
   steerTimeoutMs?: number;
+  goalContinuationGraceMs?: number;
 }
 
 export function resolveCodexInstructionsFile(req: StartSessionRequest): string {

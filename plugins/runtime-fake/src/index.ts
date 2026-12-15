@@ -6,6 +6,7 @@ import {
   type RuntimeInput,
   type StartSessionRequest,
 } from "@agentx/plugin-sdk";
+import { inspectFakeLimits, inspectFakeSkills } from "./inspect.ts";
 
 export interface FakeRuntimeOptions {
   chunkDelayMs?: number;
@@ -222,6 +223,9 @@ export function createFakeRuntimePlugin(options: FakeRuntimeOptions = {}) {
         async startSession(req: StartSessionRequest) {
           return new FakeSession(req.sessionKey, chunkDelayMs);
         },
+        getLimits: ({ agent }) => inspectFakeLimits(agent),
+        listSkills: ({ agent, workspace, configWorkspace }) =>
+          inspectFakeSkills(agent, workspace, configWorkspace),
       };
       await ctx.effect(() => registry.register(provider));
     },

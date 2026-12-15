@@ -1,3 +1,4 @@
+import { useSyncExternalStore } from "react";
 import type { TerminalSessionSummary } from "../schema.ts";
 
 /**
@@ -23,10 +24,7 @@ export function mergeTerminalSession(
     };
   }
   if (incoming.status === "exited") {
-    return {
-      ...incoming,
-      latestSeq,
-    };
+    return { ...incoming, latestSeq };
   }
   const newer = incoming.updatedAt >= existing.updatedAt ? incoming : existing;
   return {
@@ -78,4 +76,48 @@ export function applyRunningResize(
 ): TerminalSessionSummary {
   if (existing.status !== "running") return existing;
   return { ...existing, cols, rows };
+}
+
+export interface PendingTerminalOpenRequest {
+  workspaceId?: string;
+  command?: string;
+  title?: string;
+  seq: number;
+}
+
+interface TerminalUiSnapshot {
+  pluginBridgeActive: boolean;
+  pendingOpen: PendingTerminalOpenRequest | null;
+}
+
+let openSeq = 0;
+let snapshot: TerminalUiSnapshot = { pluginBridgeActive: false, pendingOpen: null };
+const listeners = new Set<() => void>();
+
+function updateSnapshot(patch: Partial<TerminalUiSnapshot>): void {
+  snapshot = { ...snapshot, ...patch };
+  for (const l of listeners) l();
+}
+
+export const terminalUiActions = {
+  setPluginBridgeActive(pluginBridgeActive: boolean) {
+    updateSnapshot({ pluginBridgeActive });
+  },
+  requestOpen(req: Omit<PendingTerminalOpenRequest, "seq">) {
+    updateSnapshot({ pendingOpen: { ...req, seq: ++openSeq } });
+  },
+  clearPendingOpen() {
+    if (snapshot.pendingOpen !== null) updateSnapshot({ pendingOpen: null });
+  },
+};
+
+export function useTerminalUiSnapshot(): TerminalUiSnapshot {
+  return useSyncExternalStore(
+    (cb) => {
+      listeners.add(cb);
+      return () => listeners.delete(cb);
+    },
+    () => snapshot,
+    () => snapshot,
+  );
 }

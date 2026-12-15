@@ -21,19 +21,32 @@ export interface SearchWorkspaceOptions {
   mode: "files" | "content";
   includeHidden: boolean;
   caseSensitive: boolean;
+  wholeWord?: boolean;
   regex: boolean;
   limit: number;
 }
 
+function escapeRegExp(str: string): string {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
 function buildLineMatcher(opts: SearchWorkspaceOptions): (line: string) => number {
   const q = opts.query;
+  const flags = opts.caseSensitive ? "" : "i";
   if (opts.regex) {
-    let re: RegExp;
     try {
-      re = new RegExp(q, opts.caseSensitive ? "" : "i");
+      new RegExp(q, flags);
     } catch {
       throw new WorkspaceFilesError(400, "invalid_regex", "Invalid search regular expression");
     }
+    const re = opts.wholeWord ? new RegExp(`(?<!\\w)(?:${q})(?!\\w)`, flags) : new RegExp(q, flags);
+    return (line: string) => {
+      const m = re.exec(line);
+      return m ? m.index + 1 : 0;
+    };
+  }
+  if (opts.wholeWord) {
+    const re = new RegExp(`(?<!\\w)${escapeRegExp(q)}(?!\\w)`, flags);
     return (line: string) => {
       const m = re.exec(line);
       return m ? m.index + 1 : 0;

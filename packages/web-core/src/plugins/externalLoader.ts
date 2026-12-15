@@ -3,9 +3,15 @@ import type { PluginLifecycleState } from "@agentx/protocol";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import * as React from "react";
 import { useEffect } from "react";
+import type { AgentAvatar } from "../components/AgentAvatar.tsx";
 import type { WebPluginHost, WebPluginRegistrar } from "../components/RootApp.tsx";
 import { useSlotStore } from "../stores/slotStore.ts";
-import { subscribeWebKernelEvent, subscribeWebSessionReset } from "../stores/webEventHub.ts";
+import {
+  subscribeWebKernelEvent,
+  subscribeWebSessionReset,
+  webEventHub,
+} from "../stores/webEventHub.ts";
+import type * as uiPrimitives from "../ui/index.ts";
 
 export interface ExternalWebPluginDescriptor {
   id: string;
@@ -18,17 +24,32 @@ export interface ExternalWebPluginDescriptor {
   webEntryUrl?: string;
 }
 
+export type AgentXSharedUi = typeof uiPrimitives & {
+  AgentAvatar: typeof AgentAvatar;
+};
+
 export interface AgentXSharedRuntime {
   React: typeof React;
   useQuery: typeof useQuery;
   useMutation: typeof useMutation;
   useQueryClient: typeof useQueryClient;
   useSlotStore: typeof useSlotStore;
+  ui?: AgentXSharedUi;
+  webEventHub: typeof webEventHub;
 }
 
 declare global {
   interface Window {
     __AGENTX_SHARED__?: AgentXSharedRuntime;
+  }
+}
+
+let cachedSharedUi: AgentXSharedUi | undefined;
+
+export function registerAgentXSharedUi(ui: AgentXSharedUi): void {
+  cachedSharedUi = ui;
+  if (typeof window !== "undefined" && window.__AGENTX_SHARED__) {
+    window.__AGENTX_SHARED__.ui = ui;
   }
 }
 
@@ -41,8 +62,30 @@ export function ensureAgentXSharedRuntime(): void {
       useMutation,
       useQueryClient,
       useSlotStore,
+      webEventHub,
+      ...(cachedSharedUi ? { ui: cachedSharedUi } : {}),
+    };
+  } else {
+    window.__AGENTX_SHARED__.webEventHub ??= webEventHub;
+    if (cachedSharedUi && !window.__AGENTX_SHARED__.ui) {
+      window.__AGENTX_SHARED__.ui = cachedSharedUi;
+    }
+  }
+}
+
+export async function ensureAgentXSharedRuntimeReady(): Promise<void> {
+  if (typeof window === "undefined") return;
+  if (!cachedSharedUi) {
+    const [uiMod, avatarMod] = await Promise.all([
+      import("../ui/index.ts"),
+      import("../components/AgentAvatar.tsx"),
+    ]);
+    cachedSharedUi = {
+      ...uiMod,
+      AgentAvatar: avatarMod.AgentAvatar,
     };
   }
+  ensureAgentXSharedRuntime();
 }
 
 export type ExternalModuleImporter = (
@@ -150,7 +193,7 @@ export class ExternalPluginWebLoader {
       this.reset();
       return;
     }
-    ensureAgentXSharedRuntime();
+    await ensureAgentXSharedRuntimeReady();
 
     const nextDesired = new Map<string, { signature: string; url: string }>();
     for (const p of plugins ?? []) {

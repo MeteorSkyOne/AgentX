@@ -1,0 +1,396 @@
+import {
+  existsSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  unlinkSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join, relative } from "node:path";
+
+interface TestBatch {
+  pkgDir: string;
+  label: string;
+  targets: string[];
+  timeoutMs: number;
+}
+
+interface PackageBucket {
+  pkgDir: string;
+  totalFiles: number;
+  remainingBatches: number;
+  startedAt: number;
+  pass: number;
+  fail: number;
+}
+
+interface PackageSummary {
+  pkgDir: string;
+  pass: number;
+  fail: number;
+  files: number;
+  durationMs: number;
+}
+
+const TEST_FILE_RE = /\.(test|spec)\.(ts|tsx)$/;
+const DEFAULT_BATCH_SIZE = 4;
+const DEFAULT_JOBS = 4;
+const DEFAULT_TIMEOUT_MS = 90_000;
+const HEAVY_CLI_TIMEOUT_MS = 150_000;
+
+let nextTaskId = 0;
+
+function collectTestFiles(dir: string): string[] {
+  const results: string[] = [];
+  if (!existsSync(dir)) return results;
+  for (const entry of readdirSync(dir)) {
+    if (entry === "node_modules" || entry === "dist" || entry === "dist-web" || entry === ".git") {
+      continue;
+    }
+    const full = join(dir, entry);
+    const st = statSync(full);
+    if (st.isDirectory()) {
+      results.push(...collectTestFiles(full));
+    } else if (TEST_FILE_RE.test(entry)) {
+      results.push(relative(process.cwd(), full).replaceAll("\\", "/"));
+    }
+  }
+  return results.sort();
+}
+
+function discoverWorkspaceDirs(): string[] {
+  const dirs: string[] = [];
+  for (const parent of ["packages", "plugins"]) {
+    if (!existsSync(parent)) continue;
+    for (const entry of readdirSync(parent).sort()) {
+      const full = join(parent, entry);
+      if (statSync(full).isDirectory()) {
+        dirs.push(full);
+      }
+    }
+  }
+  return dirs;
+}
+
+function chunkArray<T>(items: readonly T[], size: number): T[][] {
+  const chunks: T[][] = [];
+  for (let i = 0; i < items.length; i += size) {
+    chunks.push(items.slice(i, i + size));
+  }
+  return chunks;
+}
+
+function buildBatchesForPackage(pkgDir: string, files: string[]): TestBatch[] {
+  const tsFiles = files.filter((f) => f.endsWith(".ts"));
+  const tsxFiles = files.filter((f) => f.endsWith(".tsx"));
+  const batches: TestBatch[] = [];
+  const timeoutMs = pkgDir === "packages/cli" ? HEAVY_CLI_TIMEOUT_MS : DEFAULT_TIMEOUT_MS;
+
+  for (const [extLabel, group] of [
+    [".ts", tsFiles],
+    [".tsx", tsxFiles],
+  ] as const) {
+    if (group.length === 0) continue;
+    const batchSize =
+      pkgDir === "packages/cli"
+        ? 1
+        : pkgDir === "packages/kernel" || pkgDir === "packages/web-core"
+          ? DEFAULT_BATCH_SIZE
+          : group.length;
+    const chunks = chunkArray(group, batchSize);
+    for (const [idx, targets] of chunks.entries()) {
+      const suffix = chunks.length > 1 ? ` ${extLabel}#${idx + 1}` : extLabel;
+      batches.push({
+        pkgDir,
+        label: `${pkgDir}${tsFiles.length > 0 && tsxFiles.length > 0 ? suffix : chunks.length > 1 ? ` #${idx + 1}` : ""}`,
+        targets,
+        timeoutMs,
+      });
+    }
+  }
+
+  return batches;
+}
+
+function parseBunTestCounts(output: string): { pass: number; fail: number } {
+  const passMatch = output.match(/^\s*(\d+)\s+pass\s*$/m);
+  const failMatch = output.match(/^\s*(\d+)\s+fail\s*$/m);
+  return {
+    pass: passMatch?.[1] ? Number.parseInt(passMatch[1], 10) : 0,
+    fail: failMatch?.[1] ? Number.parseInt(failMatch[1], 10) : 0,
+  };
+}
+
+function parseCliArgs(argv: string[]): { filters: string[]; jobs: number } {
+  const filters: string[] = [];
+  let jobsRaw = process.env.AGENTX_TEST_JOBS;
+
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i] ?? "";
+    if (arg.startsWith("--jobs=")) {
+      jobsRaw = arg.slice("--jobs=".length);
+    } else if (arg === "--jobs" && argv[i + 1]) {
+      jobsRaw = argv[++i];
+    } else if (!arg.startsWith("-")) {
+      filters.push(arg);
+    }
+  }
+
+  const parsedJobs = jobsRaw ? Number.parseInt(jobsRaw, 10) : DEFAULT_JOBS;
+  const jobs =
+    Number.isFinite(parsedJobs) && parsedJobs >= 1 ? Math.floor(parsedJobs) : DEFAULT_JOBS;
+  return { filters, jobs };
+}
+
+function safeUnlink(path: string): void {
+  try {
+    if (existsSync(path)) unlinkSync(path);
+  } catch {
+    // ignore cleanup errors
+  }
+}
+
+async function spawnBunTest(
+  targets: string[],
+  timeoutMs: number,
+  scratchDir: string,
+): Promise<{
+  exitCode: number;
+  timedOut: boolean;
+  stdout: string;
+  stderr: string;
+  durationMs: number;
+}> {
+  const taskId = ++nextTaskId;
+  const stdoutPath = join(scratchDir, `stdout-${taskId}.log`);
+  const stderrPath = join(scratchDir, `stderr-${taskId}.log`);
+  const startedAt = performance.now();
+
+  const proc = Bun.spawn(["bun", "test", ...targets], {
+    cwd: process.cwd(),
+    stdin: "ignore",
+    stdout: Bun.file(stdoutPath),
+    stderr: Bun.file(stderrPath),
+  });
+
+  let timedOut = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let forceKillTimer: ReturnType<typeof setTimeout> | undefined;
+
+  const exitCode = await Promise.race([
+    proc.exited,
+    new Promise<number>((resolve) => {
+      timer = setTimeout(() => {
+        timedOut = true;
+        proc.kill("SIGTERM");
+        forceKillTimer = setTimeout(() => {
+          proc.kill("SIGKILL");
+          resolve(124);
+        }, 3_000);
+      }, timeoutMs);
+    }),
+  ]);
+
+  if (timer) clearTimeout(timer);
+  if (forceKillTimer) clearTimeout(forceKillTimer);
+
+  const stdout = existsSync(stdoutPath) ? readFileSync(stdoutPath, "utf8") : "";
+  const stderr = existsSync(stderrPath) ? readFileSync(stderrPath, "utf8") : "";
+  safeUnlink(stdoutPath);
+  safeUnlink(stderrPath);
+
+  return {
+    exitCode,
+    timedOut,
+    stdout,
+    stderr,
+    durationMs: performance.now() - startedAt,
+  };
+}
+
+class BatchFailureError extends Error {
+  constructor(
+    message: string,
+    readonly exitCode: number,
+    readonly stdout: string,
+    readonly stderr: string,
+  ) {
+    super(message);
+  }
+}
+
+async function runBatch(
+  batch: TestBatch,
+  scratchDir: string,
+): Promise<{ pass: number; fail: number }> {
+  let result = await spawnBunTest(batch.targets, batch.timeoutMs, scratchDir);
+
+  if (result.timedOut && batch.targets.length > 1) {
+    let pass = 0;
+    let fail = 0;
+    for (const file of batch.targets) {
+      let fileResult = await spawnBunTest([file], batch.timeoutMs, scratchDir);
+      if (fileResult.timedOut) {
+        fileResult = await spawnBunTest([file], batch.timeoutMs, scratchDir);
+      }
+      const counts = parseBunTestCounts(`${fileResult.stdout}\n${fileResult.stderr}`);
+      if (fileResult.timedOut || fileResult.exitCode !== 0) {
+        throw new BatchFailureError(
+          `FAIL ${file} (${fileResult.timedOut ? "timeout" : `exit=${fileResult.exitCode}`}, ${counts.pass} pass, ${counts.fail} fail)`,
+          fileResult.exitCode === 0 ? 1 : fileResult.exitCode,
+          fileResult.stdout,
+          fileResult.stderr,
+        );
+      }
+      pass += counts.pass;
+      fail += counts.fail;
+    }
+    return { pass, fail };
+  }
+
+  if (result.timedOut && batch.targets.length === 1) {
+    result = await spawnBunTest(batch.targets, batch.timeoutMs, scratchDir);
+  }
+
+  const counts = parseBunTestCounts(`${result.stdout}\n${result.stderr}`);
+  if (result.timedOut || result.exitCode !== 0) {
+    const reason = result.timedOut ? `timeout=${batch.timeoutMs}ms` : `exit=${result.exitCode}`;
+    throw new BatchFailureError(
+      `FAIL ${batch.label} (${reason}, ${counts.pass} pass, ${counts.fail} fail, ${(result.durationMs / 1000).toFixed(2)}s)`,
+      result.exitCode === 0 ? 1 : result.exitCode,
+      result.stdout,
+      result.stderr,
+    );
+  }
+
+  return counts;
+}
+
+async function main(): Promise<void> {
+  const { filters, jobs } = parseCliArgs(process.argv.slice(2));
+  const workspaceDirs = discoverWorkspaceDirs();
+  const filteredDirs =
+    filters.length > 0
+      ? workspaceDirs.filter((dir) =>
+          filters.some((f) => dir === f || dir.startsWith(`${f}/`) || f.startsWith(`${dir}/`)),
+        )
+      : workspaceDirs;
+
+  const buckets = new Map<string, PackageBucket>();
+  const queue: TestBatch[] = [];
+
+  for (const pkgDir of filteredDirs) {
+    const files = collectTestFiles(pkgDir);
+    if (files.length === 0) continue;
+    const filteredFiles =
+      filters.length > 0
+        ? files.filter((file) =>
+            filters.some(
+              (f) =>
+                file === f ||
+                file.startsWith(`${f}/`) ||
+                pkgDir === f ||
+                pkgDir.startsWith(`${f}/`),
+            ),
+          )
+        : files;
+    if (filteredFiles.length === 0) continue;
+
+    const batches = buildBatchesForPackage(pkgDir, filteredFiles);
+    buckets.set(pkgDir, {
+      pkgDir,
+      totalFiles: filteredFiles.length,
+      remainingBatches: batches.length,
+      startedAt: 0,
+      pass: 0,
+      fail: 0,
+    });
+    queue.push(...batches);
+  }
+
+  if (queue.length === 0) {
+    console.error("No test suites found matching filters.");
+    process.exit(1);
+  }
+
+  const workerCount = Math.min(jobs, queue.length);
+  console.log(
+    `Running ${buckets.size} workspace package(s) (${queue.length} batch(es), jobs=${workerCount})...`,
+  );
+
+  const scratchDir = mkdtempSync(join(tmpdir(), "agentx-test-runner-"));
+  const summaries: PackageSummary[] = [];
+  const totalStart = performance.now();
+  let queueIndex = 0;
+  let failure: BatchFailureError | null = null;
+
+  async function worker(): Promise<void> {
+    for (;;) {
+      if (failure) return;
+      const idx = queueIndex++;
+      const batch = queue[idx];
+      if (!batch) return;
+
+      const bucket = buckets.get(batch.pkgDir);
+      if (bucket && bucket.startedAt === 0) {
+        bucket.startedAt = performance.now();
+      }
+
+      try {
+        const counts = await runBatch(batch, scratchDir);
+        if (!bucket) continue;
+        bucket.pass += counts.pass;
+        bucket.fail += counts.fail;
+        bucket.remainingBatches -= 1;
+        if (bucket.remainingBatches === 0) {
+          const durationMs = performance.now() - bucket.startedAt;
+          console.log(
+            `PASS ${bucket.pkgDir}: ${bucket.pass} pass, ${bucket.fail} fail across ${bucket.totalFiles} file(s) [${(durationMs / 1000).toFixed(2)}s]`,
+          );
+          summaries.push({
+            pkgDir: bucket.pkgDir,
+            pass: bucket.pass,
+            fail: bucket.fail,
+            files: bucket.totalFiles,
+            durationMs,
+          });
+        }
+      } catch (err) {
+        if (!failure) {
+          failure =
+            err instanceof BatchFailureError
+              ? err
+              : new BatchFailureError(err instanceof Error ? err.message : String(err), 1, "", "");
+        }
+        return;
+      }
+    }
+  }
+
+  try {
+    await Promise.all(Array.from({ length: workerCount }, () => worker()));
+  } finally {
+    rmSync(scratchDir, { recursive: true, force: true });
+  }
+
+  if (failure !== null) {
+    const err = failure as BatchFailureError;
+    if (err.stdout) process.stdout.write(err.stdout);
+    if (err.stderr) process.stderr.write(err.stderr);
+    console.error(err.message);
+    process.exit(err.exitCode);
+  }
+
+  const totalPass = summaries.reduce((sum, s) => sum + s.pass, 0);
+  const totalFail = summaries.reduce((sum, s) => sum + s.fail, 0);
+  const totalFiles = summaries.reduce((sum, s) => sum + s.files, 0);
+  const totalSecs = ((performance.now() - totalStart) / 1000).toFixed(2);
+
+  console.log(
+    `\nAll ${summaries.length} workspace package(s) passed: ${totalPass} pass, ${totalFail} fail across ${totalFiles} file(s) in ${totalSecs}s.`,
+  );
+}
+
+await main();

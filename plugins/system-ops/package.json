@@ -1,0 +1,27 @@
+{
+  "name": "@agentx/plugin-system-ops",
+  "version": "2.0.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/server/index.ts",
+    "./web": "./src/web/index.ts",
+    "./schema": "./schema.ts",
+    "./manifest": "./manifest.ts"
+  },
+  "dependencies": {
+    "@agentx/plugin-sdk": "workspace:*",
+    "@agentx/protocol": "workspace:*",
+    "@agentx/web-core": "workspace:*",
+    "hono": "^4.7.10",
+    "lucide-react": "^1.91.0",
+    "zod": "^3.24.4"
+  },
+  "peerDependencies": {
+    "react": "^19.1.0"
+  },
+  "devDependencies": {
+    "@types/react": "^19.1.0",
+    "react": "^19.1.0"
+  }
+}

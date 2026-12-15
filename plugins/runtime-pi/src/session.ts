@@ -125,12 +125,12 @@ export class PiPersistentSession implements AgentSessionHandle {
     }
   }
 
-  async getContextUsage(): Promise<ContextUsage | null> {
+  async getContextUsage(signal?: AbortSignal): Promise<ContextUsage | null> {
     if (this.rpc.isClosed) return null;
     try {
       const stats = await this.rpc.callMap(
         { type: "get_session_stats" },
-        undefined,
+        signal,
         this.opts.statsTimeoutMs,
       );
       return contextUsageFromStats(stats, this.model || this.rpc.model) ?? null;
@@ -312,8 +312,14 @@ export class PiPersistentSession implements AgentSessionHandle {
 
       const rec = read.rec;
       if (signal.aborted || this.interruptSent) {
-        if (strVal(rec, "type") === "extension_ui_request") {
+        const recType = strVal(rec, "type");
+        if (recType === "extension_ui_request") {
           await this.dialogs.decline(rec, this.rpc);
+        }
+        if (recType === "agent_settled") {
+          await this.dialogs.cancelAll(this.rpc);
+          this.pushEvent({ type: "canceled" });
+          return;
         }
         await this.cancelRunningTurn();
         return;

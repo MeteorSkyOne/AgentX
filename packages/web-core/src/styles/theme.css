@@ -1,0 +1,241 @@
+@import "@fontsource/baloo-2/600.css";
+@import "@fontsource/baloo-2/700.css";
+@import "@fontsource/nunito/400.css";
+@import "@fontsource/nunito/500.css";
+@import "@fontsource/nunito/600.css";
+@import "@fontsource/nunito/700.css";
+
+@import "tailwindcss";
+@import "tw-animate-css";
+@plugin "@tailwindcss/typography";
+
+@custom-variant dark (&:is(.dark *));
+
+@source "../**/*.{ts,tsx}";
+@source "../../../cli/web/**/*.{ts,tsx}";
+@source "../../../../plugins/*/src/web/**/*.{ts,tsx}";
+
+:root {
+  --background: oklch(0.958 0.02 78);
+  --foreground: oklch(0.3 0.035 278);
+  --card: oklch(0.995 0.005 85);
+  --card-foreground: oklch(0.3 0.035 278);
+  --popover: oklch(0.995 0.005 85);
+  --popover-foreground: oklch(0.3 0.035 278);
+  --primary: oklch(0.7 0.19 148);
+  --primary-foreground: oklch(0.99 0.005 85);
+  --secondary: oklch(0.85 0.05 220);
+  --secondary-foreground: oklch(0.3 0.035 278);
+  --muted: oklch(0.93 0.02 78);
+  --muted-foreground: oklch(0.5 0.035 277);
+  --accent: oklch(0.9 0.1 135);
+  --accent-foreground: oklch(0.3 0.035 278);
+  --destructive: oklch(0.6 0.21 25);
+  --destructive-foreground: oklch(0.6 0.21 25);
+  --border: oklch(0.3 0.035 278);
+  --input: oklch(0.3 0.035 278);
+  --ring: oklch(0.7 0.19 148);
+  --chart-1: oklch(0.7 0.19 148);
+  --chart-2: oklch(0.7 0.12 230);
+  --chart-3: oklch(0.68 0.19 35);
+  --chart-4: oklch(0.85 0.16 90);
+  --chart-5: oklch(0.65 0.17 300);
+  --radius: 0.875rem;
+  --shadow-ink: oklch(0.3 0.035 278);
+  --sidebar: oklch(0.935 0.025 78);
+  --sidebar-foreground: oklch(0.3 0.035 278);
+  --sidebar-primary: oklch(0.7 0.19 148);
+  --sidebar-primary-foreground: oklch(0.99 0.005 85);
+  --sidebar-accent: oklch(0.9 0.1 135);
+  --sidebar-accent-foreground: oklch(0.3 0.035 278);
+  --sidebar-border: oklch(0.3 0.035 278);
+  --sidebar-ring: oklch(0.7 0.19 148);
+
+  --codex-color: oklch(0.55 0.17 148);
+  --claude-color: oklch(0.62 0.15 50);
+}
+
+.dark {
+  --background: oklch(0.23 0.03 277);
+  --foreground: oklch(0.95 0.015 80);
+  --card: oklch(0.29 0.032 277);
+  --card-foreground: oklch(0.95 0.015 80);
+  --popover: oklch(0.27 0.032 277);
+  --popover-foreground: oklch(0.95 0.015 80);
+  --primary: oklch(0.74 0.19 148);
+  --primary-foreground: oklch(0.2 0.03 277);
+  --secondary: oklch(0.38 0.05 230);
+  --secondary-foreground: oklch(0.95 0.015 80);
+  --muted: oklch(0.32 0.03 277);
+  --muted-foreground: oklch(0.72 0.025 277);
+  --accent: oklch(0.37 0.06 150);
+  --accent-foreground: oklch(0.95 0.015 80);
+  --destructive: oklch(0.62 0.2 25);
+  --destructive-foreground: oklch(0.72 0.17 25);
+  --border: oklch(0.16 0.02 277);
+  --input: oklch(0.16 0.02 277);
+  --ring: oklch(0.74 0.19 148);
+  --chart-1: oklch(0.74 0.19 148);
+  --chart-2: oklch(0.72 0.12 230);
+  --chart-3: oklch(0.72 0.17 35);
+  --chart-4: oklch(0.85 0.16 90);
+  --chart-5: oklch(0.68 0.16 300);
+  --shadow-ink: oklch(0.62 0.18 152);
+  --sidebar: oklch(0.2 0.028 277);
+  --sidebar-foreground: oklch(0.95 0.015 80);
+  --sidebar-primary: oklch(0.74 0.19 148);
+  --sidebar-primary-foreground: oklch(0.2 0.03 277);
+  --sidebar-accent: oklch(0.34 0.05 150);
+  --sidebar-accent-foreground: oklch(0.95 0.015 80);
+  --sidebar-border: oklch(0.16 0.02 277);
+  --sidebar-ring: oklch(0.74 0.19 148);
+
+  --codex-color: oklch(0.7 0.2 145);
+  --claude-color: oklch(0.75 0.15 50);
+}
+
+@theme inline {
+  --font-sans:
+    "Nunito", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Segoe UI", system-ui,
+    sans-serif;
+  --font-display:
+    "Baloo 2", "Nunito", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", "Fira Code", "Cascadia Code", monospace;
+  --shadow-chunk-xs: 1px 1px 0 0 var(--shadow-ink);
+  --shadow-chunk-sm: 2px 2px 0 0 var(--shadow-ink);
+  --shadow-chunk: 4px 4px 0 0 var(--shadow-ink);
+  --shadow-chunk-lg: 6px 6px 0 0 var(--shadow-ink);
+  --shadow-chunk-xl: 9px 9px 0 0 var(--shadow-ink);
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+  --color-popover: var(--popover);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-destructive: var(--destructive);
+  --color-destructive-foreground: var(--destructive-foreground);
+  --color-border: var(--border);
+  --color-input: var(--input);
+  --color-ring: var(--ring);
+  --color-chart-1: var(--chart-1);
+  --color-chart-2: var(--chart-2);
+  --color-chart-3: var(--chart-3);
+  --color-chart-4: var(--chart-4);
+  --color-chart-5: var(--chart-5);
+  --radius-sm: calc(var(--radius) - 4px);
+  --radius-md: calc(var(--radius) - 2px);
+  --radius-lg: var(--radius);
+  --radius-xl: calc(var(--radius) + 4px);
+  --color-sidebar: var(--sidebar);
+  --color-sidebar-foreground: var(--sidebar-foreground);
+  --color-sidebar-primary: var(--sidebar-primary);
+  --color-sidebar-primary-foreground: var(--sidebar-primary-foreground);
+  --color-sidebar-accent: var(--sidebar-accent);
+  --color-sidebar-accent-foreground: var(--sidebar-accent-foreground);
+  --color-sidebar-border: var(--sidebar-border);
+  --color-sidebar-ring: var(--sidebar-ring);
+}
+
+@layer base {
+  * {
+    @apply border-border outline-ring/50;
+  }
+  body {
+    @apply bg-background text-foreground;
+    font-weight: 500;
+  }
+  h1,
+  h2,
+  h3 {
+    font-family: var(--font-display);
+    letter-spacing: 0.01em;
+  }
+  ::selection {
+    background: color-mix(in oklch, var(--primary) 30%, transparent);
+  }
+}
+
+.prose code:not(pre code) {
+  background: var(--muted);
+  padding: 0.2rem 0.4rem;
+  border-radius: 0.25rem;
+  font-size: 0.85em;
+  font-weight: 500;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+.prose code:not(pre code)::before,
+.prose code:not(pre code)::after {
+  content: none;
+}
+.prose {
+  --tw-prose-bold: var(--muted-foreground);
+  --tw-prose-quotes: var(--muted-foreground);
+}
+.prose :where(a, p, li, blockquote, td, th):not(:where(pre *, code *)) {
+  overflow-wrap: anywhere;
+}
+.prose :where(input[type="checkbox"]) {
+  appearance: none;
+  width: 1rem;
+  height: 1rem;
+  margin-right: 0.4rem;
+  vertical-align: -0.15rem;
+  border: 1px solid var(--input);
+  border-radius: 0.25rem;
+  background: var(--background);
+  accent-color: var(--primary);
+  box-shadow: 0 1px 2px color-mix(in oklch, var(--foreground) 8%, transparent);
+}
+.prose :where(input[type="checkbox"]:checked) {
+  border-color: var(--primary);
+  background-color: var(--primary);
+  background-image: url("data:image/svg+xml,%3Csvg viewBox='0 0 16 16' fill='none' xmlns='http://www.w3.org/2000/svg'%3E%3Cpath d='M3.5 8.5L6.5 11.5L12.5 4.5' stroke='white' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+  background-position: center;
+  background-repeat: no-repeat;
+  background-size: 0.85rem 0.85rem;
+}
+.prose :where(table) {
+  border-collapse: collapse;
+  max-width: 100%;
+  table-layout: fixed;
+  width: 100%;
+}
+.prose table th,
+.prose table td {
+  border: 1px solid color-mix(in oklch, var(--muted-foreground) 50%, transparent);
+  overflow-wrap: anywhere;
+  padding: 0.5rem 0.75rem;
+  text-align: left;
+  word-break: break-word;
+}
+.prose :where(th) {
+  background: color-mix(in oklch, var(--muted) 50%, transparent);
+}
+.prose :where(.katex) {
+  overflow-wrap: normal;
+  word-break: normal;
+}
+.prose :where(.katex-display) {
+  overflow-x: auto;
+  overflow-y: hidden;
+  padding-block: 0.25rem;
+}
+
+.dark .prose {
+  --chat-emphasis-foreground: color-mix(in oklch, var(--foreground) 80%, var(--muted-foreground));
+  --tw-prose-bold: var(--chat-emphasis-foreground);
+  --tw-prose-quotes: var(--chat-emphasis-foreground);
+}
+
+.dark .prose :where(em, strong):not(:where(pre *, code *)) {
+  color: var(--chat-emphasis-foreground);
+}

@@ -131,7 +131,9 @@ describe("@agentx/plugin-notifications browser helpers (TDD)", () => {
   });
 
   test("P1 #1: registerNotificationsWebPlugin drives browser alerts strictly from authoritative plugin.custom events, ignores raw WS events, deduplicates, resets, and disposes cleanly", async () => {
-    const { registerNotificationsWebPlugin } = await import("../src/web/index.ts");
+    const { registerNotificationsWebPluginHeadless: registerNotificationsWebPlugin } = await import(
+      "../src/web/register.ts"
+    );
     const { NOTIFICATION_CREATED_CUSTOM_EVENT, NOTIFICATIONS_PLUGIN_ID } = await import(
       "../src/schema.ts"
     );
@@ -139,13 +141,15 @@ describe("@agentx/plugin-notifications browser helpers (TDD)", () => {
     const inactiveDoc = { hidden: true, hasFocus: () => false };
 
     let slotRegistered = false;
+    const capture: { view?: (props: Record<string, unknown>) => unknown } = {};
     const eventListeners = new Set<(event: { type: string; payload: unknown }) => void>();
     const resetListeners = new Set<() => void>();
 
     const dispose = registerNotificationsWebPlugin(
       {
-        registerSlot() {
+        registerSlot(_slotId, entry) {
           slotRegistered = true;
+          capture.view = entry.component as (props: Record<string, unknown>) => unknown;
           return () => {
             slotRegistered = false;
           };
@@ -167,6 +171,7 @@ describe("@agentx/plugin-notifications browser helpers (TDD)", () => {
     );
 
     expect(slotRegistered).toBe(true);
+    expect(capture.view?.({})).toBeNull();
     expect(eventListeners.size).toBe(1);
     expect(resetListeners.size).toBe(1);
 

@@ -12,6 +12,7 @@ import { AgyPermissionTracker } from "./permissions.ts";
 import {
   awaitAgyRpcWithMessages,
   ensureAgySession,
+  probeAgyContextUsage,
   StaleAgySessionError,
   synchronizeAgyPromptCancel,
 } from "./prepare.ts";
@@ -20,7 +21,6 @@ import {
   buildAgyPromptBlocks,
   effectiveAgySkipPermissions,
   encodeAgyProviderSessionId,
-  usablePreviousAgySessionId,
 } from "./protocol.ts";
 import { assertAgyPermissionMode, reconcileAgyConfig } from "./reconcile.ts";
 import type { AgyRpcClient, AgyRpcMessage } from "./rpc.ts";
@@ -111,18 +111,20 @@ export class AgyPersistentSession implements AgentSessionHandle {
     await this.permissions.flushCancels(this.rpc);
   }
 
-  async getContextUsage(): Promise<ContextUsage | null> {
-    if (this.rpc.isClosed) return null;
-    const cached = this.rpc.contextUsage();
-    const { activeSessionId } = this.rpc.sessionState();
-    const prevRaw = usablePreviousAgySessionId(
-      this.opts.req.previousSessionId,
-      this.opts.req.workspacePath,
-    );
-    if (cached && (!prevRaw || activeSessionId === prevRaw)) {
-      return cached;
-    }
-    return cached ?? null;
+  getContextUsage(signal?: AbortSignal): Promise<ContextUsage | null> {
+    return probeAgyContextUsage({
+      managed: this.managed,
+      rpc: this.rpc,
+      req: this.opts.req,
+      options: this.opts.runtimeOptions,
+      startupTimeoutMs: this.opts.startupTimeoutMs,
+      closeSessionTimeoutMs: this.opts.closeSessionTimeoutMs,
+      closeSignal: this.closeAbort.signal,
+      signal,
+      onMessage: (msg) => this.handleSetupMessage(msg),
+      onSessionActivated: (sid, resumed) => this.opts.monitor?.activateSession(sid, resumed),
+      onSessionClosed: () => this.opts.monitor?.closeSession(),
+    });
   }
 
   send(input: RuntimeInput, signal?: AbortSignal): Promise<void> {

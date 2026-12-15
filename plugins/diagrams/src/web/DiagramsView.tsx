@@ -14,7 +14,7 @@ export function DiagramsView({ token = null, projectId = null }: DiagramsViewPro
 
   if (!token || !projectId) {
     return (
-      <div data-testid="diagrams-view" style={{ padding: 16, color: "#6b7280" }}>
+      <div data-testid="diagrams-view" className="p-6 text-sm text-muted-foreground">
         Select a project to manage diagrams.
       </div>
     );
@@ -23,7 +23,7 @@ export function DiagramsView({ token = null, projectId = null }: DiagramsViewPro
   return (
     <div
       data-testid="diagrams-view"
-      style={{ padding: 16, display: "grid", gap: 14, maxWidth: 1120 }}
+      className="mx-auto flex h-full w-full max-w-6xl flex-col gap-4 overflow-y-auto p-4 md:p-6"
     >
       <DiagramHeaderBar
         totalCount={studio.totalCount}
@@ -36,7 +36,7 @@ export function DiagramsView({ token = null, projectId = null }: DiagramsViewPro
 
       <DiagramCreateForm creating={studio.creating} onCreate={studio.handleCreate} />
 
-      <div style={{ display: "grid", gridTemplateColumns: "240px 1fr", gap: 16 }}>
+      <div className="grid grid-cols-1 gap-4 md:grid-cols-[260px_1fr] md:items-start">
         <DiagramListPanel
           diagrams={studio.diagrams}
           selectedId={studio.selectedId}
@@ -76,7 +76,7 @@ export function DiagramsView({ token = null, projectId = null }: DiagramsViewPro
             onReloadLatest={studio.reloadLatest}
           />
         ) : (
-          <div style={{ color: "#6b7280", padding: 16 }}>
+          <div className="rounded-xl border-2 border-dashed border-border bg-card/50 p-6 text-center text-sm text-muted-foreground">
             Select or create a diagram to edit and preview.
           </div>
         )}

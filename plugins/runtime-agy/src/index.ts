@@ -12,6 +12,7 @@ import {
   getExistingAgyBrainMonitor,
   getOrAttachAgyBrainMonitor,
 } from "./brain-monitor.ts";
+import { inspectAgyLimits, inspectAgySkills } from "./inspect.ts";
 import {
   type AgyRuntimeOptions,
   buildAgyArgs,
@@ -232,6 +233,9 @@ export function createAgyRuntimePlugin(options: AgyRuntimeOptions = {}) {
           disposeAllMonitors();
           await pool.shutdown();
         },
+        getLimits: ({ agent, signal }) => inspectAgyLimits(command, agent, signal),
+        listSkills: ({ agent, workspace, configWorkspace }) =>
+          inspectAgySkills(agent, workspace, configWorkspace),
       };
 
       await ctx.effect(() => registry.register(provider));

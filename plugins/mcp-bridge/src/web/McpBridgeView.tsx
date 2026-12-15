@@ -1,3 +1,5 @@
+import { Button, Card, cn } from "@agentx/web-core/ui";
+import { Plug, RefreshCw } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
   CreateDownstreamServerInput,
@@ -5,63 +7,20 @@ import type {
   McpBridgeOverviewResponse,
 } from "../schema.ts";
 import { createMcpBridgeClient } from "./client.ts";
-import { McpPolicyPanel } from "./McpPolicyPanel.tsx";
-import { McpServersPanel } from "./McpServersPanel.tsx";
+import { McpPolicySection } from "./McpPolicySection.tsx";
+import { McpServersSection } from "./McpServersSection.tsx";
+import { McpSetupSection } from "./McpSetupSection.tsx";
+import {
+  bumpMutationGenAndNotify,
+  enqueueMcpMutation,
+  getMutationGen,
+  subscribeMcpMutations,
+} from "./mcpQueue.ts";
 
 export interface McpBridgeViewProps {
-  orgId?: string;
-  projectId?: string;
+  orgId?: string | null;
+  projectId?: string | null;
   token?: string | null;
-}
-
-const mutationQueues = new Map<string, Promise<unknown>>();
-const mutationGenByScope = new Map<string, number>();
-const mutationListenersByScope = new Map<string, Set<() => void>>();
-
-function getMutationGen(scopeKey: string): number {
-  return mutationGenByScope.get(scopeKey) ?? 0;
-}
-
-function bumpMutationGenAndNotify(scopeKey: string): void {
-  mutationGenByScope.set(scopeKey, getMutationGen(scopeKey) + 1);
-  const listeners = mutationListenersByScope.get(scopeKey);
-  if (!listeners) return;
-  for (const listener of Array.from(listeners)) {
-    try {
-      listener();
-    } catch {
-      // isolate subscriber errors
-    }
-  }
-}
-
-function subscribeMcpMutations(scopeKey: string, listener: () => void): () => void {
-  let bucket = mutationListenersByScope.get(scopeKey);
-  if (!bucket) {
-    bucket = new Set();
-    mutationListenersByScope.set(scopeKey, bucket);
-  }
-  bucket.add(listener);
-  return () => {
-    const current = mutationListenersByScope.get(scopeKey);
-    if (!current) return;
-    current.delete(listener);
-    if (current.size === 0) mutationListenersByScope.delete(scopeKey);
-  };
-}
-
-function enqueueMcpMutation<T>(scopeKey: string, task: () => Promise<T>): Promise<T> {
-  const prev = mutationQueues.get(scopeKey) ?? Promise.resolve();
-  const next = prev.catch(() => undefined).then(() => task());
-  mutationQueues.set(scopeKey, next);
-  void next
-    .catch(() => undefined)
-    .finally(() => {
-      if (mutationQueues.get(scopeKey) === next) {
-        mutationQueues.delete(scopeKey);
-      }
-    });
-  return next;
 }
 
 export function McpBridgeView({ projectId, token = null }: McpBridgeViewProps) {
@@ -108,8 +67,6 @@ export function McpBridgeView({ projectId, token = null }: McpBridgeViewProps) {
         ) {
           return;
         }
-        // If a cross-mount or concurrent mutation settled while this GET was in flight,
-        // discard the stale snapshot and re-fetch authoritative state immediately.
         if (getMutationGen(expectedOwner) !== startGen) {
           void loadOverview(signal);
           return;
@@ -165,7 +122,6 @@ export function McpBridgeView({ projectId, token = null }: McpBridgeViewProps) {
       try {
         await enqueueMcpMutation(expectedOwner, async () => {
           await fn();
-          // Notify BOTH current and any newly remounted instance for this scope
           bumpMutationGenAndNotify(expectedOwner);
         });
         return true;
@@ -183,116 +139,115 @@ export function McpBridgeView({ projectId, token = null }: McpBridgeViewProps) {
     [projectId],
   );
 
-  const handleToggleProjectTool = (toolName: string, currentlyDisabled: boolean) => {
-    if (!projectId) return;
-    void runMutation(async () => {
-      await client.toggleProjectTool(projectId, { toolName, enabled: currentlyDisabled });
-    });
-  };
-
-  const handleToggleAgentTool = (agentId: string, toolName: string, currentlyBlocked: boolean) => {
-    if (!projectId) return;
-    void runMutation(async () => {
-      await client.toggleAgentTool(projectId, agentId, { toolName, enabled: currentlyBlocked });
-    });
-  };
-
-  const handleCreateServer = (input: CreateDownstreamServerInput): Promise<boolean> => {
-    if (!projectId) return Promise.resolve(false);
-    return runMutation(async () => {
-      await client.createServer(projectId, input);
-    });
-  };
-
-  const handleToggleServerEnabled = (server: DownstreamServerPublicView) => {
-    void runMutation(async () => {
-      await client.updateServer(server.id, { enabled: !server.enabled });
-    });
-  };
-
-  const handleRestartServer = (serverId: string) => {
-    void runMutation(async () => {
-      await client.restartServer(serverId);
-    });
-  };
-
-  const handleDeleteServer = (serverId: string) => {
-    void runMutation(async () => {
-      await client.deleteServer(serverId);
-    });
-  };
-
   if (!projectId) {
     return (
-      <div className="p-6 text-sm text-slate-400">
-        Select a project to view and configure MCP Bridge tools.
+      <div
+        data-testid="mcp-bridge-view"
+        className="flex h-full flex-col items-center justify-center gap-3 bg-background p-6 text-sm text-muted-foreground"
+      >
+        <Plug className="h-9 w-9 opacity-60" />
+        <span>Select a project to view and configure MCP Bridge tools.</span>
       </div>
     );
   }
 
   return (
-    <div data-testid="mcp-bridge-view" className="mx-auto max-w-4xl space-y-4 p-4">
-      <div className="flex items-center justify-between gap-2">
+    <div
+      data-testid="mcp-bridge-view"
+      className="mx-auto grid max-w-4xl gap-4 bg-background p-4 text-foreground md:p-5"
+    >
+      <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h2 className="text-base font-semibold text-slate-100">MCP Bridge</h2>
-          <p className="text-xs text-slate-400">
+          <h2 className="font-display text-lg font-bold">MCP Bridge</h2>
+          <p className="text-xs text-muted-foreground">
             Unified Model Context Protocol endpoint &amp; tool governance for this project.
           </p>
         </div>
-        <button
+        <Button
           type="button"
+          variant="outline"
+          size="sm"
           disabled={loading || busy}
           onClick={() => void loadOverview()}
-          className="rounded border border-slate-700 bg-slate-800 px-3 py-1 text-xs text-slate-200 hover:bg-slate-700 disabled:opacity-50"
         >
+          <RefreshCw className={cn("h-3.5 w-3.5", loading && "animate-spin")} />
           {loading ? "Refreshing..." : "Refresh"}
-        </button>
+        </Button>
       </div>
 
-      {loadError && (
+      {loadError ? (
         <div
           role="alert"
-          className="rounded border border-rose-800 bg-rose-950/60 px-3 py-2 text-xs text-rose-200"
+          className="rounded-xl border-2 border-destructive/40 bg-destructive/10 px-3 py-2 text-xs font-semibold text-destructive"
         >
           {loadError}
         </div>
-      )}
+      ) : null}
 
-      {actionError && (
+      {actionError ? (
         <div
           role="alert"
-          className="rounded border border-amber-800 bg-amber-950/60 px-3 py-2 text-xs text-amber-200"
+          className="rounded-xl border-2 border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs font-semibold text-amber-700 dark:text-amber-300"
         >
           {actionError}
         </div>
-      )}
+      ) : null}
 
       {overview ? (
         <>
-          <McpPolicyPanel
+          <McpPolicySection
             tools={overview.tools}
             projectPolicy={overview.projectPolicy}
             agents={overview.agents}
-            setup={overview.setup}
             canManage={overview.canManage}
             busy={busy}
-            onToggleProjectTool={handleToggleProjectTool}
-            onToggleAgentTool={handleToggleAgentTool}
+            onToggleProjectTool={(toolName, currentlyDisabled) => {
+              void runMutation(async () => {
+                await client.toggleProjectTool(projectId, { toolName, enabled: currentlyDisabled });
+              });
+            }}
+            onToggleAgentTool={(agentId, toolName, currentlyBlocked) => {
+              void runMutation(async () => {
+                await client.toggleAgentTool(projectId, agentId, {
+                  toolName,
+                  enabled: currentlyBlocked,
+                });
+              });
+            }}
           />
-          <McpServersPanel
+          <McpSetupSection setup={overview.setup} />
+          <McpServersSection
             servers={overview.servers}
             externalServersEnabled={overview.externalServersEnabled}
             canManage={overview.canManage}
             busy={busy}
-            onCreate={handleCreateServer}
-            onToggleEnabled={handleToggleServerEnabled}
-            onRestart={handleRestartServer}
-            onDelete={handleDeleteServer}
+            onCreate={(input: CreateDownstreamServerInput) =>
+              runMutation(async () => {
+                await client.createServer(projectId, input);
+              })
+            }
+            onToggleEnabled={(server: DownstreamServerPublicView) => {
+              void runMutation(async () => {
+                await client.updateServer(server.id, { enabled: !server.enabled });
+              });
+            }}
+            onRestart={(serverId: string) => {
+              void runMutation(async () => {
+                await client.restartServer(serverId);
+              });
+            }}
+            onDelete={(serverId: string) => {
+              void runMutation(async () => {
+                await client.deleteServer(serverId);
+              });
+            }}
           />
         </>
-      ) : (
-        !loadError && <div className="text-xs text-slate-400">Loading MCP bridge...</div>
-      )}
+      ) : !loadError ? (
+        <Card className="items-center justify-center py-8 text-xs text-muted-foreground">
+          Loading MCP bridge...
+        </Card>
+      ) : null}
     </div>
   );
 }

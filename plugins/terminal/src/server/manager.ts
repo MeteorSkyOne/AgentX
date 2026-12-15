@@ -110,6 +110,13 @@ export class TerminalManager {
     };
   }
 
+  hasSession(workspace: Workspace, sessionId: string): boolean {
+    const session = this.sessions.get(sessionId);
+    return Boolean(
+      session && session.orgId === workspace.orgId && session.workspaceId === workspace.id,
+    );
+  }
+
   listSessions(workspace: Workspace): TerminalSessionSummary[] {
     return Array.from(this.sessions.values())
       .filter((s) => s.orgId === workspace.orgId && s.workspaceId === workspace.id)

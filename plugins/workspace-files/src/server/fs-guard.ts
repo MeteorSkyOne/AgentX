@@ -223,11 +223,32 @@ export function resolveWritableTarget(
           throw new WorkspaceFilesError(409, "already_exists", "Target entry already exists");
         }
         if (lst.isSymbolicLink()) {
-          throw new WorkspaceFilesError(
-            403,
-            "symlink_write_denied",
-            "Cannot write through symlink",
-          );
+          let targetReal: string;
+          try {
+            targetReal = realpathSync(next);
+          } catch {
+            throw new WorkspaceFilesError(403, "symlink_escape", "Symlink target is inaccessible");
+          }
+          if (!isInsideRealRoot(rootReal, targetReal)) {
+            throw new WorkspaceFilesError(
+              403,
+              "symlink_escape",
+              "Cannot write through symlink outside workspace root",
+            );
+          }
+          let targetStat: ReturnType<typeof lstatSync>;
+          try {
+            targetStat = lstatSync(targetReal);
+          } catch {
+            throw new WorkspaceFilesError(403, "access_denied", "Cannot inspect symlink target");
+          }
+          if (targetStat.isDirectory()) {
+            throw new WorkspaceFilesError(400, "is_directory", "Target path is a directory");
+          }
+          if (!targetStat.isFile()) {
+            throw new WorkspaceFilesError(403, "not_regular_file", "Target is not a regular file");
+          }
+          return { relPath, fullPath: targetReal };
         }
         if (lst.isDirectory()) {
           throw new WorkspaceFilesError(400, "is_directory", "Target path is a directory");

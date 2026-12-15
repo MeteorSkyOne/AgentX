@@ -970,4 +970,112 @@ describe("@agentx/plugin-metrics (North Star #1 TDD)", () => {
       await host.close();
     }
   });
+
+  test("collector tracks run.progress/input_request/input_resolved and store-sql mappers handle null overview & fallback status", async () => {
+    const { mapMetricRow, mapOverviewRow } = await import("../src/server/store-sql.ts");
+    const emptyOverview = mapOverviewRow(null);
+    expect(emptyOverview.totalRuns).toBe(0);
+    expect(emptyOverview.avgTtftMs).toBeNull();
+
+    const mapped = mapMetricRow(
+      {
+        run_id: "r_x",
+        org_id: "org_1",
+        project_id: "prj_1",
+        channel_id: "ch_1",
+        thread_id: "",
+        conversation_type: "dm",
+        conversation_id: "dm_1",
+        message_id: "m1",
+        response_message_id: "m2",
+        agent_id: "agt_1",
+        agent_name: "Bot",
+        provider: "fake",
+        model: "m",
+        status: "other_unknown",
+        started_at: 100,
+        first_token_at: null,
+        completed_at: 200,
+        ttft_ms: null,
+        duration_ms: 100,
+        tps: null,
+        input_tokens: 0,
+        cached_input_tokens: 0,
+        cache_creation_input_tokens: 0,
+        cache_read_input_tokens: 0,
+        output_tokens: 0,
+        reasoning_output_tokens: 0,
+        total_tokens: 0,
+        cache_hit_rate: 0,
+        total_cost_usd: 0,
+        raw_usage_json: "{}",
+        created_at: 200,
+      },
+      "",
+    );
+    expect(mapped.status).toBe("mixed");
+    expect(mapped.conversationType).toBe("");
+
+    let clock = 500_000;
+    const host = createTestHost();
+    const { auth, chat } = makeFixtureServices();
+    host.engine.provideHostService("auth", auth);
+    host.engine.provideHostService("chat", chat);
+    host.register(createMetricsPlugin({ now: () => clock }));
+    await host.start();
+    try {
+      await host.engine.events.emit("run.started", {
+        orgId: "org_1",
+        conversationType: "channel",
+        conversationId: "ch_text",
+        runId: "run_prog",
+        agentId: "agt_claude",
+      });
+      clock += 200;
+      await host.engine.events.emit("run.progress", {
+        runId: "run_prog",
+        plan: [{ step: "Inspect", status: "in_progress" }],
+      });
+      clock += 100;
+      await host.engine.events.emit("run.input_request", {
+        runId: "run_prog",
+        questionId: "q_1",
+      });
+      clock += 1_000;
+      await host.engine.events.emit("run.input_resolved", {
+        runId: "run_prog",
+        questionId: "q_1",
+      });
+      clock += 300;
+      await host.engine.events.emit("run.completed", {
+        orgId: "org_1",
+        conversationType: "channel",
+        conversationId: "ch_text",
+        runId: "run_prog",
+        agentId: "agt_claude",
+        messageId: "msg_prog",
+      });
+      const app = new Hono<{ Variables: { user?: User } }>();
+      app.use("/api/plugins/*", async (c, next) => {
+        c.set("user", {
+          id: "usr_alice",
+          username: "alice",
+          displayName: "Alice",
+          createdAt: 1,
+          updatedAt: 1,
+        });
+        await next();
+      });
+      app.route("/api/plugins", host.routers.createDispatcher());
+      const res = await app.request("/api/plugins/metrics/projects/prj_1");
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as {
+        metrics: Array<{ runId: string; ttftMs: number | null }>;
+      };
+      expect(body.metrics[0]?.runId).toBe("run_prog");
+      expect(body.metrics[0]?.ttftMs).toBe(200);
+    } finally {
+      await host.close();
+    }
+  });
 });

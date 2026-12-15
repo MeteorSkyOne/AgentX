@@ -1,0 +1,1408 @@
+import { afterEach, beforeAll, describe, expect, test } from "bun:test";
+import { installDomTestEnvironment } from "../../../packages/web-core/tests/setup-dom.ts";
+
+installDomTestEnvironment();
+
+let ReactMod: typeof import("react");
+let rtl: typeof import("@testing-library/react/pure");
+let userEventMod: typeof import("@testing-library/user-event");
+let webCore: typeof import("@agentx/web-core");
+
+const testSpies = {
+  editorDisposed: 0,
+  diffDisposed: 0,
+  revealedPos: null as { lineNumber: number; column: number } | null,
+  lastDiffOriginal: "",
+  lastDiffModified: "",
+  goToDiffCalls: [] as string[],
+  diffLifecycleEvents: [] as string[],
+  lastKeepCurrentModels: {
+    original: undefined as boolean | undefined,
+    modified: undefined as boolean | undefined,
+  },
+  editorOptionsRefs: [] as Array<Record<string, unknown> | undefined>,
+  diffOptionsRefs: [] as Array<Record<string, unknown> | undefined>,
+  lastSaveCommand: null as (() => void) | null,
+  disposedModelUris: [] as string[],
+};
+
+const fakeModelRegistry = new Map<
+  string,
+  { uri: { toString: () => string }; isDisposed: () => boolean; dispose: () => void }
+>();
+
+function ensureFakeModel(uriStr: string) {
+  let existing = fakeModelRegistry.get(uriStr);
+  if (!existing || existing.isDisposed()) {
+    let disposed = false;
+    existing = {
+      uri: { toString: () => uriStr },
+      isDisposed: () => disposed,
+      dispose: () => {
+        if (disposed) return;
+        disposed = true;
+        testSpies.disposedModelUris.push(uriStr);
+      },
+    };
+    fakeModelRegistry.set(uriStr, existing);
+  }
+  return existing;
+}
+
+function FakeMonacoEditor(props: {
+  path?: string;
+  value?: string;
+  language?: string;
+  options?: Record<string, unknown>;
+  onChange?: (val: string | undefined) => void;
+  onMount?: (editor: unknown, monaco: unknown) => void;
+}) {
+  testSpies.editorOptionsRefs.push(props.options);
+  if (props.path) ensureFakeModel(props.path);
+  const onMountRef = ReactMod.useRef(props.onMount);
+  onMountRef.current = props.onMount;
+
+  ReactMod.useEffect(() => {
+    const disposeCallbacks: Array<() => void> = [];
+    const instance = {
+      getModel: () => ({
+        getLineCount: () => 50,
+        getLineMaxColumn: () => 80,
+      }),
+      setPosition: (pos: { lineNumber: number; column: number }) => {
+        testSpies.revealedPos = pos;
+      },
+      revealPositionInCenter: () => {},
+      focus: () => {},
+      addCommand: (_key: number, cb: () => void) => {
+        testSpies.lastSaveCommand = cb;
+        return 0;
+      },
+      onDidDispose: (cb: () => void) => {
+        disposeCallbacks.push(cb);
+        return { dispose: () => {} };
+      },
+    };
+    const monacoStub = {
+      KeyMod: { CtrlCmd: 2048 },
+      KeyCode: { KeyS: 49 },
+      Uri: {
+        parse: (u: string) => ({ toString: () => u }),
+      },
+      editor: {
+        getModel: (uri: { toString: () => string }) =>
+          fakeModelRegistry.get(uri.toString()) ?? null,
+        getModels: () => Array.from(fakeModelRegistry.values()),
+      },
+    };
+    onMountRef.current?.(instance, monacoStub);
+    return () => {
+      testSpies.editorDisposed += 1;
+      for (const cb of disposeCallbacks) cb();
+    };
+  }, []);
+
+  return (
+    <textarea
+      data-testid="mock-monaco-editor"
+      data-language={props.language ?? ""}
+      value={props.value ?? ""}
+      onChange={(e) => props.onChange?.(e.target.value)}
+    />
+  );
+}
+
+function FakeMonacoDiffEditor(props: {
+  original?: string;
+  modified?: string;
+  options?: Record<string, unknown>;
+  keepCurrentOriginalModel?: boolean;
+  keepCurrentModifiedModel?: boolean;
+  onMount?: (diffEditor: unknown) => void;
+}) {
+  testSpies.diffOptionsRefs.push(props.options);
+  testSpies.lastDiffOriginal = props.original ?? "";
+  testSpies.lastDiffModified = props.modified ?? "";
+  testSpies.lastKeepCurrentModels = {
+    original: props.keepCurrentOriginalModel,
+    modified: props.keepCurrentModifiedModel,
+  };
+  const onMountRef = ReactMod.useRef(props.onMount);
+  onMountRef.current = props.onMount;
+
+  ReactMod.useEffect(() => {
+    const disposeCallbacks: Array<() => void> = [];
+    let originalDisposed = false;
+    let modifiedDisposed = false;
+    const models = {
+      original: {
+        isDisposed: () => originalDisposed,
+        dispose: () => {
+          originalDisposed = true;
+          testSpies.diffLifecycleEvents.push("model:original:dispose");
+        },
+      },
+      modified: {
+        isDisposed: () => modifiedDisposed,
+        dispose: () => {
+          modifiedDisposed = true;
+          testSpies.diffLifecycleEvents.push("model:modified:dispose");
+        },
+      },
+    };
+    const instance = {
+      getLineChanges: () => [{ originalStartLineNumber: 1 }],
+      getModel: () => models,
+      onDidUpdateDiff: () => ({ dispose: () => {} }),
+      onDidDispose: (cb: () => void) => {
+        disposeCallbacks.push(cb);
+        return { dispose: () => {} };
+      },
+      goToDiff: (dir: string) => {
+        testSpies.goToDiffCalls.push(dir);
+      },
+    };
+    onMountRef.current?.(instance);
+    return () => {
+      testSpies.diffDisposed += 1;
+      testSpies.diffLifecycleEvents.push("diffEditor:dispose");
+      for (const cb of disposeCallbacks) cb();
+    };
+  }, []);
+
+  return (
+    <div data-testid="mock-monaco-diff">
+      <span>{props.original}</span>
+      <span>{props.modified}</span>
+    </div>
+  );
+}
+
+function MenuHarness(props: {
+  FileTreeContextMenu: typeof import("../src/web/FileTreeContextMenu.tsx").FileTreeContextMenu;
+  EntryActionDialog: typeof import("../src/web/FileTreeContextMenu.tsx").EntryActionDialog;
+  onAction: (label: string) => void;
+  shouldFailCreate: () => boolean;
+}) {
+  const { FileTreeContextMenu, EntryActionDialog, onAction, shouldFailCreate } = props;
+  const [action, setAction] =
+    ReactMod.useState<import("../src/web/FileTreeContextMenu.tsx").EntryActionDialogState>(null);
+  return (
+    <div>
+      <FileTreeContextMenu
+        entry={{ name: "file.ts", path: "src/file.ts", type: "file", size: 10 }}
+        onStartAction={(a) => {
+          onAction(a.kind);
+          setAction(a);
+        }}
+        onDownload={(e) => onAction(`download:${e.path}`)}
+      >
+        <button type="button">TargetRow</button>
+      </FileTreeContextMenu>
+      <EntryActionDialog
+        action={action}
+        onClose={() => setAction(null)}
+        onCreateEntry={async (p, t) => {
+          if (shouldFailCreate()) throw new Error("Boom create");
+          onAction(`create:${t}:${p}`);
+        }}
+        onMoveEntry={async (f, t) => {
+          onAction(`move:${f}:${t}`);
+        }}
+        onDeleteEntry={async (p) => {
+          onAction(`delete:${p}`);
+        }}
+      />
+    </div>
+  );
+}
+
+beforeAll(async () => {
+  ReactMod = await import("react");
+  rtl = await import("@testing-library/react/pure");
+  userEventMod = await import("@testing-library/user-event");
+  webCore = await import("@agentx/web-core");
+});
+
+describe("@agentx/plugin-workspace-files UI (TDD)", () => {
+  const originalFetch = globalThis.fetch;
+
+  afterEach(() => {
+    globalThis.fetch = originalFetch;
+    webCore.useSlotStore.getState().clear();
+    webCore.useLayoutStore.getState().reset();
+    testSpies.editorDisposed = 0;
+    testSpies.diffDisposed = 0;
+    testSpies.revealedPos = null;
+    testSpies.lastDiffOriginal = "";
+    testSpies.lastDiffModified = "";
+    testSpies.goToDiffCalls = [];
+  });
+
+  test("renders tree, opens tabs, edits & saves via Monaco double, switches search/git diff, handles workspace:openPath, overlays, and disposes on unmount", async () => {
+    const monacoCtx = await import("../src/web/monacoContext.tsx");
+    const wsMod = await import("../src/web/index.ts");
+
+    const filesMap = new Map<string, string>([
+      ["src/app.ts", "export const v = 1;\n"],
+      ["README.md", "# Readme\n"],
+      ["bin.dat", ""],
+    ]);
+    const savedCalls: Array<{ path: string; content: string }> = [];
+    const createdCalls: Array<{ path: string; type: string }> = [];
+    const searchQueries: string[] = [];
+
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const urlStr =
+        typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const method = (
+        init?.method ?? (input instanceof Request ? input.method : "GET")
+      ).toUpperCase();
+      const url = new URL(urlStr, "http://localhost");
+      const p = url.pathname;
+
+      if (p.endsWith("/projects/prj_1/workspace")) {
+        return Response.json({
+          workspace: { id: "ws_1", orgId: "org_1", name: "Repo", path: "/repo" },
+        });
+      }
+      if (p.endsWith("/workspaces/ws_1/tree")) {
+        return Response.json({
+          workspaceId: "ws_1",
+          path: "",
+          truncated: false,
+          entries: [
+            { name: "README.md", path: "README.md", type: "file", size: 9, modifiedAt: 1 },
+            { name: "bin.dat", path: "bin.dat", type: "file", size: 4, modifiedAt: 1 },
+            {
+              name: "src",
+              path: "src",
+              type: "directory",
+              size: 0,
+              modifiedAt: 1,
+              hasChildren: true,
+            },
+            { name: "src/app.ts", path: "src/app.ts", type: "file", size: 20, modifiedAt: 1 },
+          ],
+        });
+      }
+      if (p.endsWith("/workspaces/ws_1/files") && method === "GET") {
+        const filePath = url.searchParams.get("path") ?? "";
+        const isBin = filePath === "bin.dat";
+        const content = filesMap.get(filePath) ?? "";
+        return Response.json({
+          workspaceId: "ws_1",
+          path: filePath,
+          name: filePath.split("/").pop() ?? filePath,
+          size: isBin ? 4 : content.length,
+          modifiedAt: 1,
+          contentType: isBin ? "application/octet-stream" : "text/plain",
+          isBinary: isBin,
+          editable: !isBin,
+          encoding: isBin ? "binary" : "utf-8",
+          hasBom: false,
+          lineEnding: "lf",
+          content,
+        });
+      }
+      if (p.endsWith("/workspaces/ws_1/files") && method === "PUT") {
+        const rawBody = init?.body ?? (input instanceof Request ? await input.text() : "");
+        const body = JSON.parse(String(rawBody)) as { path: string; content: string };
+        filesMap.set(body.path, body.content);
+        savedCalls.push(body);
+        return Response.json({
+          workspaceId: "ws_1",
+          path: body.path,
+          name: body.path.split("/").pop() ?? body.path,
+          size: body.content.length,
+          modifiedAt: 2,
+          contentType: "text/plain",
+          isBinary: false,
+          editable: true,
+          encoding: "utf-8",
+          hasBom: false,
+          lineEnding: "lf",
+          content: body.content,
+        });
+      }
+      if (p.endsWith("/workspaces/ws_1/entries") && method === "POST") {
+        const rawBody = init?.body ?? (input instanceof Request ? await input.text() : "");
+        const body = JSON.parse(String(rawBody)) as { path: string; type: string };
+        createdCalls.push(body);
+        return Response.json(
+          { name: body.path, path: body.path, type: body.type, size: 0, modifiedAt: 1 },
+          { status: 201 },
+        );
+      }
+      if (p.endsWith("/workspaces/ws_1/search")) {
+        searchQueries.push(url.searchParams.toString());
+        return Response.json({
+          workspaceId: "ws_1",
+          query: url.searchParams.get("q") ?? "",
+          mode: "content",
+          truncated: false,
+          results: [
+            {
+              path: "src/app.ts",
+              name: "app.ts",
+              line: 1,
+              column: 8,
+              preview: "export const v = 1;",
+            },
+          ],
+        });
+      }
+      if (p.endsWith("/workspaces/ws_1/git/status")) {
+        return Response.json({
+          workspaceId: "ws_1",
+          isGitRepo: true,
+          branch: "main",
+          ahead: 0,
+          behind: 0,
+          staged: [],
+          unstaged: [{ path: "src/app.ts", status: "M" }],
+          untracked: [],
+          branches: ["main", "feat/ui"],
+        });
+      }
+      if (p.endsWith("/workspaces/ws_1/git/history")) {
+        return Response.json({
+          workspaceId: "ws_1",
+          isGitRepo: true,
+          offset: 0,
+          hasMore: false,
+          commits: [
+            {
+              hash: "abc1234",
+              shortHash: "abc1234",
+              author: "Alice",
+              date: "2026-01-01",
+              subject: "init",
+            },
+          ],
+        });
+      }
+      if (p.endsWith("/workspaces/ws_1/git/diff")) {
+        return Response.json({
+          workspaceId: "ws_1",
+          isGitRepo: true,
+          path: "src/app.ts",
+          status: "modified",
+          scope: "working_tree",
+          staged: false,
+          commit: "",
+          original: "export const v = 1;\n",
+          modified: "export const v = 2;\n",
+          diff: "+export const v = 2;\n",
+          isBinary: false,
+          truncated: false,
+        });
+      }
+      return new Response("not found", { status: 404 });
+    }) as typeof fetch;
+
+    // 1. Register slots
+    const disposePlugin = wsMod.registerWorkspaceFilesWebPlugin({
+      registerSlot: (slotId, entry) => webCore.useSlotStore.getState().register(slotId, entry),
+    });
+    expect(
+      webCore.useSlotStore
+        .getState()
+        .getSlot("nav.projectViews")
+        .some((s) => s.id === "workspace-files"),
+    ).toBe(true);
+    expect(
+      webCore.useSlotStore
+        .getState()
+        .getSlot("shell.overlays")
+        .some((s) => s.id === "workspace-files"),
+    ).toBe(true);
+    expect(
+      webCore.useSlotStore.getState().getSlot("conversation.headerActions").length,
+    ).toBeGreaterThan(0);
+    expect(webCore.useSlotStore.getState().getSlot("shell.commandPalette").length).toBeGreaterThan(
+      0,
+    );
+
+    // 2. Header action toggles overlay
+    const HeaderAction = webCore.useSlotStore
+      .getState()
+      .getSlot("conversation.headerActions")[0]?.component;
+    expect(HeaderAction).toBeDefined();
+    if (HeaderAction) {
+      const headerView = rtl.render(<HeaderAction />);
+      rtl.fireEvent.click(headerView.getByRole("button", { name: "Toggle Workspace Files" }));
+      expect(webCore.useLayoutStore.getState().activeOverlayId).toBe("workspace-files");
+      headerView.unmount();
+    }
+
+    // 3. Render WorkspaceFilesView with Monaco test provider
+    const view = rtl.render(
+      <monacoCtx.MonacoTestProvider Editor={FakeMonacoEditor} DiffEditor={FakeMonacoDiffEditor}>
+        <wsMod.WorkspaceFilesView token="tok_1" orgId="org_1" projectId="prj_1" />
+      </monacoCtx.MonacoTestProvider>,
+    );
+
+    await rtl.waitFor(() => {
+      expect(view.getByTestId("workspace-files-view")).toBeDefined();
+      expect(view.getByTestId("ws-entry-src/app.ts")).toBeDefined();
+    });
+
+    // Open file in tab, edit in Monaco, save
+    rtl.fireEvent.click(view.getByTestId("ws-entry-src/app.ts"));
+    const monacoInput = (await rtl.waitFor(() =>
+      view.getByTestId("mock-monaco-editor"),
+    )) as HTMLTextAreaElement;
+    expect(view.getByTestId("ws-selected-file-path").textContent).toContain("src/app.ts");
+    expect(monacoInput.getAttribute("data-language")).toBe("typescript");
+
+    rtl.fireEvent.change(monacoInput, { target: { value: "export const v = 99;\n" } });
+    expect(view.getByLabelText("Unsaved changes")).toBeDefined();
+    rtl.fireEvent.click(view.getByRole("button", { name: "Save" }));
+    await rtl.waitFor(() => {
+      expect(savedCalls.length).toBe(1);
+    });
+    expect(savedCalls[0]?.content).toBe("export const v = 99;\n");
+
+    // Open binary file -> readonly badge
+    rtl.fireEvent.click(view.getByTestId("ws-entry-bin.dat"));
+    await rtl.waitFor(() => {
+      expect(view.getByTestId("ws-file-readonly")).toBeDefined();
+    });
+
+    // Create new file via tree context menu dialog
+    rtl.fireEvent.contextMenu(view.getByTestId("ws-entry-src/app.ts"));
+    const newFileItem = await rtl.waitFor(() => view.getByText("New File"));
+    rtl.fireEvent.click(newFileItem);
+    const pathInput = await rtl.waitFor(() => view.getByLabelText("Entry path"));
+    rtl.fireEvent.change(pathInput, { target: { value: "src/created.ts" } });
+    rtl.fireEvent.click(view.getByRole("button", { name: "Confirm" }));
+    await rtl.waitFor(() => {
+      expect(createdCalls.length).toBe(1);
+    });
+    expect(createdCalls[0]?.path).toBe("src/created.ts");
+
+    // Inline search with wholeWord
+    const searchInput = view.getByLabelText("Search workspace");
+    rtl.fireEvent.change(searchInput, { target: { value: "const" } });
+    rtl.fireEvent.click(view.getByRole("button", { name: "Match whole word" }));
+    rtl.fireEvent.keyDown(searchInput, { key: "Enter" });
+    await rtl.waitFor(() => {
+      expect(searchQueries.some((q) => q.includes("wholeWord=true"))).toBe(true);
+    });
+
+    // Switch to Changes tab and inspect DiffEditor
+    rtl.fireEvent.click(view.getByRole("button", { name: "Changes" }));
+    const diffBtn = await rtl.waitFor(() => view.getByTestId("git-change-src/app.ts"));
+    rtl.fireEvent.click(diffBtn);
+    await rtl.waitFor(() => {
+      expect(view.getByTestId("mock-monaco-diff")).toBeDefined();
+      expect(
+        (view.getByRole("button", { name: "Next change" }) as HTMLButtonElement).disabled,
+      ).toBe(false);
+    });
+    expect(testSpies.lastDiffOriginal).toContain("v = 1");
+    expect(testSpies.lastDiffModified).toContain("v = 2");
+
+    rtl.fireEvent.click(view.getByRole("button", { name: "Next change" }));
+    expect(testSpies.goToDiffCalls).toEqual(["next"]);
+
+    // workspace:openPath reveals line/col
+    webCore.emitWebAction("workspace:openPath", {
+      workspaceId: "ws_1",
+      path: "src/app.ts",
+      line: 12,
+      column: 4,
+    });
+    await rtl.waitFor(() => {
+      expect(testSpies.revealedPos).toEqual({ lineNumber: 12, column: 4 });
+    });
+
+    // Unmount disposes Monaco instances
+    view.unmount();
+    expect(testSpies.editorDisposed).toBeGreaterThanOrEqual(1);
+    expect(testSpies.diffDisposed).toBeGreaterThanOrEqual(1);
+
+    await disposePlugin();
+    expect(webCore.useSlotStore.getState().getSlot("nav.projectViews")).toEqual([]);
+  });
+
+  test("covers FilesOverlayHost, QuickOpen, image preview, tabs close, directory nav, search toggles, git scopes, and monaco helpers", async () => {
+    const monacoCtx = await import("../src/web/monacoContext.tsx");
+    const monacoSetup = await import("../src/web/monacoSetup.ts");
+    const wsMod = await import("../src/web/index.ts");
+    const { WorkspaceQuickOpenPaletteItem } = await import("../src/web/FilesOverlayHost.tsx");
+
+    expect(monacoSetup.monacoLanguageForPath("Dockerfile")).toBe("dockerfile");
+    expect(monacoSetup.monacoLanguageForPath("app.tsx")).toBe("typescript");
+    expect(monacoSetup.monacoLanguageForPath("README")).toBe("plaintext");
+    expect(monacoSetup.isImageFilePath("logo.png")).toBe(true);
+    expect(monacoSetup.isImageFilePath("app.ts")).toBe(false);
+
+    const movedCalls: Array<{ fromPath: string; toPath: string }> = [];
+    const deletedCalls: string[] = [];
+    const revokedUrls: string[] = [];
+    const origCreateObjUrl = URL.createObjectURL;
+    const origRevokeObjUrl = URL.revokeObjectURL;
+    URL.createObjectURL = () => "blob:mock-img";
+    URL.revokeObjectURL = (u: string) => {
+      revokedUrls.push(u);
+    };
+
+    try {
+      globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const urlStr =
+          typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        const method = (
+          init?.method ?? (input instanceof Request ? input.method : "GET")
+        ).toUpperCase();
+        const url = new URL(urlStr, "http://localhost");
+        const p = url.pathname;
+
+        if (p.endsWith("/projects/prj_1/workspace")) {
+          return Response.json({
+            workspace: { id: "ws_1", orgId: "org_1", name: "Repo", path: "/repo" },
+          });
+        }
+        if (p.endsWith("/workspaces/ws_1/tree")) {
+          const dir = url.searchParams.get("path") ?? "";
+          if (dir === "src" || dir === "src-link") {
+            return Response.json({
+              workspaceId: "ws_1",
+              path: dir,
+              truncated: false,
+              entries: [
+                { name: "app.ts", path: `${dir}/app.ts`, type: "file", size: 10, modifiedAt: 1 },
+              ],
+            });
+          }
+          return Response.json({
+            workspaceId: "ws_1",
+            path: "",
+            truncated: false,
+            entries: [
+              {
+                name: "src",
+                path: "src",
+                type: "directory",
+                size: 0,
+                modifiedAt: 1,
+                hasChildren: true,
+              },
+              {
+                name: "src-link",
+                path: "src-link",
+                type: "symlink",
+                targetType: "directory",
+                size: 0,
+                modifiedAt: 1,
+                hasChildren: true,
+              },
+              {
+                name: "CLAUDE.md",
+                path: "CLAUDE.md",
+                type: "symlink",
+                targetType: "file",
+                size: 10,
+                modifiedAt: 1,
+              },
+              {
+                name: "escape.txt",
+                path: "escape.txt",
+                type: "symlink",
+                size: 10,
+                modifiedAt: 1,
+              },
+              { name: "logo.png", path: "logo.png", type: "file", size: 4, modifiedAt: 1 },
+              { name: "mixed.txt", path: "mixed.txt", type: "file", size: 4, modifiedAt: 1 },
+            ],
+          });
+        }
+        if (p.endsWith("/workspaces/ws_1/files/content")) {
+          return new Response(new Uint8Array([1, 2, 3]), {
+            status: 200,
+            headers: { "content-type": "image/png" },
+          });
+        }
+        if (p.endsWith("/workspaces/ws_1/files") && method === "GET") {
+          const fp = url.searchParams.get("path") ?? "";
+          if (fp === "escape.txt") {
+            return Response.json(
+              { error: "Path resolves outside workspace root" },
+              { status: 403 },
+            );
+          }
+          return Response.json({
+            workspaceId: "ws_1",
+            path: fp,
+            name: fp,
+            size: 10,
+            modifiedAt: 1,
+            contentType: "text/plain",
+            isBinary: false,
+            editable: fp !== "mixed.txt",
+            encoding: "utf-8",
+            hasBom: false,
+            lineEnding: fp === "mixed.txt" ? "mixed" : "lf",
+            content: "a\r\nb\nc",
+          });
+        }
+        if (p.endsWith("/workspaces/ws_1/entries") && method === "PATCH") {
+          const raw = init?.body ?? (input instanceof Request ? await input.text() : "");
+          movedCalls.push(JSON.parse(String(raw)) as { fromPath: string; toPath: string });
+          return Response.json({ fromPath: "a", toPath: "b" });
+        }
+        if (p.endsWith("/workspaces/ws_1/entries") && method === "DELETE") {
+          deletedCalls.push(url.searchParams.get("path") ?? "");
+          return Response.json({ path: "a", deleted: true });
+        }
+        if (p.endsWith("/workspaces/ws_1/search")) {
+          return Response.json({
+            workspaceId: "ws_1",
+            query: url.searchParams.get("q") ?? "",
+            mode: "files",
+            truncated: false,
+            results: [{ path: "src/app.ts", name: "app.ts" }],
+          });
+        }
+        if (p.endsWith("/workspaces/ws_1/git/status")) {
+          return Response.json({
+            workspaceId: "ws_1",
+            isGitRepo: true,
+            branch: "main",
+            ahead: 1,
+            behind: 0,
+            staged: [{ path: "src/app.ts", status: "M" }],
+            unstaged: [],
+            untracked: ["new.txt"],
+            branches: ["main", "feat/ui"],
+            changes: [{ path: "src/app.ts", status: "M" }],
+          });
+        }
+        if (p.endsWith("/workspaces/ws_1/git/history")) {
+          return Response.json({
+            workspaceId: "ws_1",
+            isGitRepo: true,
+            offset: Number(url.searchParams.get("offset") ?? 0),
+            hasMore: true,
+            commits: [
+              { hash: "c1", shortHash: "c1", author: "A", date: "2026-01-01", subject: "c1" },
+            ],
+          });
+        }
+        if (p.endsWith("/workspaces/ws_1/git/diff")) {
+          return Response.json({
+            workspaceId: "ws_1",
+            isGitRepo: true,
+            path: url.searchParams.get("path") ?? "",
+            status: "modified",
+            scope: (url.searchParams.get("scope") ?? "working_tree") as "working_tree",
+            staged: false,
+            commit: "",
+            original: "old\n",
+            modified: "new\n",
+            diff: "+new\n",
+            isBinary: false,
+            truncated: false,
+          });
+        }
+        return new Response("not found", { status: 404 });
+      }) as typeof fetch;
+
+      // Empty state without projectId
+      const emptyView = rtl.render(<wsMod.WorkspaceFilesView token="tok_1" projectId={null} />);
+      expect(emptyView.getByText(/Select a project/)).toBeDefined();
+      emptyView.unmount();
+
+      // QuickOpen palette item
+      let paletteClosed = false;
+      const paletteView = rtl.render(
+        <WorkspaceQuickOpenPaletteItem
+          query="app"
+          token="tok_1"
+          projectId="prj_1"
+          onClose={() => {
+            paletteClosed = true;
+          }}
+        />,
+      );
+      const quickItem = await rtl.waitFor(() => paletteView.getByText("src/app.ts"));
+      rtl.fireEvent.click(quickItem);
+      expect(paletteClosed).toBe(true);
+      paletteView.unmount();
+
+      // Overlay host + Escape + tree navigation + image + mixed EOL + tabs close + git branch/commit
+      let overlayClosed = false;
+      const overlayView = rtl.render(
+        <monacoCtx.MonacoTestProvider Editor={FakeMonacoEditor} DiffEditor={FakeMonacoDiffEditor}>
+          <wsMod.FilesOverlayHost
+            token="tok_1"
+            orgId="org_1"
+            projectId="prj_1"
+            onClose={() => {
+              overlayClosed = true;
+            }}
+          />
+        </monacoCtx.MonacoTestProvider>,
+      );
+
+      await rtl.waitFor(() => {
+        expect(overlayView.getByTestId("files-overlay-host")).toBeDefined();
+        expect(overlayView.getByTestId("ws-entry-src")).toBeDefined();
+      });
+
+      // Expand nested src directory and symlinked directory, click file symlink & escaping symlink
+      rtl.fireEvent.click(overlayView.getByTestId("ws-entry-src"));
+      await rtl.waitFor(() => expect(overlayView.getByTestId("ws-entry-src/app.ts")).toBeDefined());
+      rtl.fireEvent.click(overlayView.getByTestId("ws-entry-src"));
+
+      rtl.fireEvent.click(overlayView.getByTestId("ws-entry-src-link"));
+      await rtl.waitFor(() =>
+        expect(overlayView.getByTestId("ws-entry-src-link/app.ts")).toBeDefined(),
+      );
+      rtl.fireEvent.click(overlayView.getByTestId("ws-entry-src-link"));
+
+      rtl.fireEvent.click(overlayView.getByTestId("ws-entry-CLAUDE.md"));
+      await rtl.waitFor(() =>
+        expect(overlayView.getByTestId("ws-selected-file-path").textContent).toBe("CLAUDE.md"),
+      );
+      rtl.fireEvent.click(overlayView.getByTestId("ws-entry-escape.txt"));
+      await rtl.waitFor(() =>
+        expect(overlayView.getByTestId("ws-file-load-error").textContent).toContain(
+          "Path resolves outside workspace root",
+        ),
+      );
+      // Close the error preview tab before continuing tab tests
+      rtl.fireEvent.mouseDown(overlayView.getByTestId("ws-file-tab-escape.txt"), { button: 1 });
+      expect(overlayView.getByTestId("ws-entry-logo.png")).toBeDefined();
+
+      // Collapsible file tree & collapsible file path bar
+      rtl.fireEvent.click(overlayView.getByRole("button", { name: "Hide project file tree" }));
+      await rtl.waitFor(() =>
+        expect(overlayView.getByRole("button", { name: "Show project file tree" })).toBeDefined(),
+      );
+      rtl.fireEvent.click(overlayView.getByRole("button", { name: "Show project file tree" }));
+      await rtl.waitFor(() => expect(overlayView.getByTestId("ws-entry-logo.png")).toBeDefined());
+
+      rtl.fireEvent.click(overlayView.getByRole("button", { name: "Hide file path bar" }));
+      await rtl.waitFor(() =>
+        expect(overlayView.getByRole("button", { name: "Show file path bar" })).toBeDefined(),
+      );
+      rtl.fireEvent.click(overlayView.getByRole("button", { name: "Show file path bar" }));
+
+      // Open image preview (double-click to pin tab) & mixed EOL & close/switch/context-menu tabs
+      rtl.fireEvent.doubleClick(overlayView.getByTestId("ws-entry-logo.png"));
+      await rtl.waitFor(() => expect(overlayView.getByAltText("logo.png")).toBeDefined());
+      rtl.fireEvent.click(overlayView.getByTestId("ws-entry-mixed.txt"));
+      await rtl.waitFor(() => expect(overlayView.getByTestId("ws-file-readonly")).toBeDefined());
+
+      // Switch back to logo.png tab, click Download button, test keyboard tab select
+      const logoTab = overlayView.getByTestId("ws-file-tab-logo.png");
+      rtl.fireEvent.keyDown(logoTab, { key: "Enter" });
+      await rtl.waitFor(() => expect(overlayView.getByAltText("logo.png")).toBeDefined());
+      rtl.fireEvent.click(overlayView.getByRole("button", { name: "Download file" }));
+
+      // Context menu on tab: Close Others & Close All
+      rtl.fireEvent.contextMenu(logoTab);
+      const closeOthers = await rtl.waitFor(() => overlayView.getByText("Close Others"));
+      rtl.fireEvent.click(closeOthers);
+      await rtl.waitFor(() =>
+        expect(overlayView.queryByTestId("ws-file-tab-mixed.txt") === null).toBe(true),
+      );
+
+      // Middle click closes tab
+      rtl.fireEvent.mouseDown(overlayView.getByTestId("ws-file-tab-logo.png"), { button: 1 });
+      await rtl.waitFor(() =>
+        expect(overlayView.queryByTestId("ws-file-tab-logo.png") === null).toBe(true),
+      );
+      expect(revokedUrls).toContain("blob:mock-img");
+
+      // Tree context menu: Rename & Delete
+      rtl.fireEvent.contextMenu(overlayView.getByTestId("ws-entry-mixed.txt"));
+      const renameItem = await rtl.waitFor(() => overlayView.getByText("Rename / Move"));
+      rtl.fireEvent.click(renameItem);
+      const renameInput = await rtl.waitFor(() => overlayView.getByLabelText("Entry path"));
+      rtl.fireEvent.change(renameInput, { target: { value: "mixed-renamed.txt" } });
+      rtl.fireEvent.click(overlayView.getByRole("button", { name: "Confirm" }));
+      await rtl.waitFor(() => expect(movedCalls.length).toBe(1));
+
+      rtl.fireEvent.contextMenu(overlayView.getByTestId("ws-entry-mixed.txt"));
+      const deleteItem = await rtl.waitFor(() => overlayView.getByText("Delete"));
+      rtl.fireEvent.click(deleteItem);
+      const confirmDelete = await rtl.waitFor(() =>
+        overlayView.getByRole("button", { name: "Delete" }),
+      );
+      rtl.fireEvent.click(confirmDelete);
+      await rtl.waitFor(() => expect(deletedCalls.length).toBe(1));
+
+      // Inline search toggles & mode
+      rtl.fireEvent.click(overlayView.getByRole("button", { name: "Match case" }));
+      rtl.fireEvent.click(overlayView.getByRole("button", { name: "Use regular expression" }));
+      rtl.fireEvent.click(overlayView.getByRole("button", { name: "Show hidden files" }));
+      rtl.fireEvent.click(overlayView.getByRole("button", { name: "Search filenames" }));
+      rtl.fireEvent.change(overlayView.getByLabelText("Search workspace"), {
+        target: { value: "app" },
+      });
+      rtl.fireEvent.click(overlayView.getByRole("button", { name: "Run search" }));
+      const searchHit = await rtl.waitFor(() => overlayView.getByText("src/app.ts"));
+      rtl.fireEvent.click(searchHit);
+      rtl.fireEvent.click(overlayView.getByRole("button", { name: "Clear search" }));
+
+      // Git branch & commit scopes + raw patch toggle + workspace:openDiff
+      webCore.emitWebAction("workspace:openDiff", {
+        workspaceId: "ws_1",
+        path: "src/app.ts",
+        scope: "branch",
+      });
+      await rtl.waitFor(() => expect(overlayView.getByLabelText("Base branch")).toBeDefined());
+      rtl.fireEvent.change(overlayView.getByLabelText("Git diff scope"), {
+        target: { value: "commit" },
+      });
+      const commitBtn = await rtl.waitFor(() => overlayView.getByTestId("git-commit-c1"));
+      rtl.fireEvent.click(commitBtn);
+      rtl.fireEvent.click(overlayView.getByRole("button", { name: "More" }));
+      rtl.fireEvent.click(overlayView.getByTestId("git-change-src/app.ts"));
+      await rtl.waitFor(() =>
+        expect(
+          (overlayView.getByRole("button", { name: "Previous change" }) as HTMLButtonElement)
+            .disabled,
+        ).toBe(false),
+      );
+      rtl.fireEvent.click(overlayView.getByRole("button", { name: "Previous change" }));
+      rtl.fireEvent.click(overlayView.getByRole("button", { name: "Raw patch" }));
+      await rtl.waitFor(() => expect(overlayView.getByText("+new")).toBeDefined());
+
+      // Escape closes overlay
+      rtl.fireEvent.keyDown(window, { key: "Escape" });
+      expect(overlayClosed).toBe(true);
+      overlayView.unmount();
+    } finally {
+      URL.createObjectURL = origCreateObjUrl;
+      URL.revokeObjectURL = origRevokeObjUrl;
+    }
+  });
+
+  test("WorkspaceDiffView keeps diff models across widget dispose and suppresses Monaco Canceled rejections", async () => {
+    const [
+      { MonacoTestProvider },
+      { WorkspaceDiffView },
+      { isMonacoCancellationError, installMonacoCancellationGuard },
+    ] = await Promise.all([
+      import("../src/web/monacoContext.tsx"),
+      import("../src/web/WorkspaceDiffView.tsx"),
+      import("../src/web/monacoSetup.ts"),
+    ]);
+
+    testSpies.diffLifecycleEvents = [];
+    testSpies.lastKeepCurrentModels = { original: undefined, modified: undefined };
+
+    const view = rtl.render(
+      <MonacoTestProvider Editor={FakeMonacoEditor} DiffEditor={FakeMonacoDiffEditor}>
+        <WorkspaceDiffView
+          diff={{
+            path: "src/app.ts",
+            status: "M",
+            scope: "working_tree",
+            original: "const x = 1;\n",
+            modified: "const x = 2;\n",
+            diff: "@@ -1 +1 @@\n-const x = 1;\n+const x = 2;\n",
+            isBinary: false,
+          }}
+        />
+      </MonacoTestProvider>,
+    );
+
+    await rtl.waitFor(() => expect(view.getByTestId("mock-monaco-diff")).toBeDefined());
+    expect(testSpies.lastKeepCurrentModels).toEqual({
+      original: true,
+      modified: true,
+    });
+
+    view.unmount();
+    // Flush the microtask queued inside onDidDispose so model disposal runs after DiffEditor dispose.
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(testSpies.diffLifecycleEvents).toEqual([
+      "diffEditor:dispose",
+      "model:original:dispose",
+      "model:modified:dispose",
+    ]);
+
+    // Verify Monaco cancellation rejection & error detection and guard behavior
+    const monacoCanceled = new Error("Canceled");
+    monacoCanceled.name = "Canceled";
+    expect(isMonacoCancellationError(monacoCanceled)).toBe(true);
+    expect(isMonacoCancellationError("Canceled")).toBe(true);
+    expect(isMonacoCancellationError("Uncaught Canceled")).toBe(true);
+    expect(isMonacoCancellationError({ type: "cancelation", msg: "Canceled" })).toBe(true);
+    expect(isMonacoCancellationError(new Error("Boom"))).toBe(false);
+    expect(isMonacoCancellationError(null)).toBe(false);
+
+    const stopGuard = installMonacoCancellationGuard(0);
+    const cancelEvt = new Event("unhandledrejection", {
+      cancelable: true,
+    }) as PromiseRejectionEvent;
+    Object.defineProperty(cancelEvt, "reason", { value: monacoCanceled });
+    window.dispatchEvent(cancelEvt);
+    expect(cancelEvt.defaultPrevented).toBe(true);
+
+    const cancelErrEvt = new Event("error", { cancelable: true }) as ErrorEvent;
+    Object.defineProperty(cancelErrEvt, "error", { value: "Canceled" });
+    window.dispatchEvent(cancelErrEvt);
+    expect(cancelErrEvt.defaultPrevented).toBe(true);
+
+    const cancelMsgErrEvt = new Event("error", { cancelable: true }) as ErrorEvent;
+    Object.defineProperty(cancelMsgErrEvt, "message", { value: "Uncaught Canceled" });
+    window.dispatchEvent(cancelMsgErrEvt);
+    expect(cancelMsgErrEvt.defaultPrevented).toBe(true);
+
+    const normalEvt = new Event("unhandledrejection", {
+      cancelable: true,
+    }) as PromiseRejectionEvent;
+    Object.defineProperty(normalEvt, "reason", { value: new Error("Real error") });
+    window.dispatchEvent(normalEvt);
+    expect(normalEvt.defaultPrevented).toBe(false);
+
+    stopGuard();
+  });
+
+  test("covers FileTabsBar actions, FileTreeContextMenu, FilesOverlayHost Escape filtering, hoisted options, and TextModel disposal", async () => {
+    const [
+      { FileTabsBar },
+      { EntryActionDialog, FileTreeContextMenu },
+      { FilesOverlayHost },
+      { WorkspaceEditorPanel },
+      { MonacoTestProvider },
+      {
+        buildWorkspaceFileModelUri,
+        disposeWorkspaceFileModel,
+        disposeWorkspaceModels,
+        setMonacoApi,
+      },
+    ] = await Promise.all([
+      import("../src/web/FileTabsBar.tsx"),
+      import("../src/web/FileTreeContextMenu.tsx"),
+      import("../src/web/FilesOverlayHost.tsx"),
+      import("../src/web/WorkspaceEditorPanel.tsx"),
+      import("../src/web/monacoContext.tsx"),
+      import("../src/web/monacoSetup.ts"),
+    ]);
+
+    testSpies.editorOptionsRefs = [];
+    testSpies.lastSaveCommand = null;
+    testSpies.disposedModelUris = [];
+    fakeModelRegistry.clear();
+
+    // 1. FileTabsBar: keyboard select, middle-click close, ContextMenu items, Copy Path
+    let copiedPath = "";
+    const tabEvents: string[] = [];
+    const tabsView = rtl.render(
+      <FileTabsBar
+        tabs={[
+          {
+            path: "src/a.ts",
+            name: "a.ts",
+            file: null,
+            draftContent: "",
+            dirty: true,
+            loading: false,
+            error: null,
+          },
+          {
+            path: "src/b.ts",
+            name: "b.ts",
+            file: null,
+            draftContent: "",
+            dirty: false,
+            loading: false,
+            error: null,
+          },
+        ]}
+        activePath="src/a.ts"
+        onSelectTab={(p) => tabEvents.push(`select:${p}`)}
+        onCloseTab={(p) => tabEvents.push(`close:${p}`)}
+        onCloseOtherTabs={(p) => tabEvents.push(`closeOthers:${p}`)}
+        onCloseAllTabs={() => tabEvents.push("closeAll")}
+      />,
+    );
+
+    const tabB = tabsView.getByTestId("ws-file-tab-src/b.ts");
+    rtl.fireEvent.click(tabB);
+    rtl.fireEvent.keyDown(tabB, { key: "Enter" });
+    rtl.fireEvent.keyDown(tabB, { key: " " });
+    rtl.fireEvent.mouseDown(tabB, { button: 1 });
+    rtl.fireEvent.click(tabsView.getByRole("button", { name: "Close a.ts" }));
+    const user = userEventMod.default.setup();
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: {
+        writeText: async (txt: string) => {
+          copiedPath = txt;
+        },
+      },
+    });
+    await user.pointer({ target: tabB, keys: "[MouseRight]" });
+    await rtl.waitFor(() => expect(rtl.screen.getByText("Close")).toBeDefined());
+    await user.click(rtl.screen.getByText("Close"));
+    await user.pointer({ target: tabB, keys: "[MouseRight]" });
+    await rtl.waitFor(() => expect(rtl.screen.getByText("Close Others")).toBeDefined());
+    await user.click(rtl.screen.getByText("Close Others"));
+    await user.pointer({ target: tabB, keys: "[MouseRight]" });
+    await rtl.waitFor(() => expect(rtl.screen.getByText("Close All")).toBeDefined());
+    await user.click(rtl.screen.getByText("Close All"));
+    await user.pointer({ target: tabB, keys: "[MouseRight]" });
+    await rtl.waitFor(() => expect(rtl.screen.getByText("Copy Path")).toBeDefined());
+    await user.click(rtl.screen.getByText("Copy Path"));
+
+    expect(tabEvents).toContain("select:src/b.ts");
+    expect(tabEvents).toContain("close:src/b.ts");
+    expect(tabEvents).toContain("closeOthers:src/b.ts");
+    expect(tabEvents).toContain("closeAll");
+    expect(copiedPath).toBe("src/b.ts");
+    tabsView.unmount();
+
+    // 2. FileTreeContextMenu & EntryActionDialog error handling
+    const ctxActions: string[] = [];
+    let dialogErrMode = true;
+    const menuView = rtl.render(
+      <MenuHarness
+        FileTreeContextMenu={FileTreeContextMenu}
+        EntryActionDialog={EntryActionDialog}
+        onAction={(label) => ctxActions.push(label)}
+        shouldFailCreate={() => dialogErrMode}
+      />,
+    );
+    const targetRow = menuView.getByRole("button", { name: "TargetRow" });
+    await user.pointer({ target: targetRow, keys: "[MouseRight]" });
+    await rtl.waitFor(() => expect(rtl.screen.getByText("New File")).toBeDefined());
+    await user.click(rtl.screen.getByText("New File"));
+    await rtl.waitFor(() =>
+      expect(rtl.screen.getByRole("button", { name: "Confirm" })).toBeDefined(),
+    );
+    await user.click(rtl.screen.getByRole("button", { name: "Confirm" }));
+    await rtl.waitFor(() => expect(rtl.screen.getByText("Boom create")).toBeDefined());
+    dialogErrMode = false;
+    await user.click(rtl.screen.getByRole("button", { name: "Cancel" }));
+
+    await user.pointer({ target: targetRow, keys: "[MouseRight]" });
+    await rtl.waitFor(() => expect(rtl.screen.getByText("New Folder")).toBeDefined());
+    await user.click(rtl.screen.getByText("New Folder"));
+    await rtl.waitFor(() =>
+      expect(rtl.screen.getByRole("button", { name: "Confirm" })).toBeDefined(),
+    );
+    await user.click(rtl.screen.getByRole("button", { name: "Cancel" }));
+
+    await user.pointer({ target: targetRow, keys: "[MouseRight]" });
+    await rtl.waitFor(() => expect(rtl.screen.getByText("Rename / Move")).toBeDefined());
+    await user.click(rtl.screen.getByText("Rename / Move"));
+    await rtl.waitFor(() =>
+      expect(rtl.screen.getByRole("button", { name: "Confirm" })).toBeDefined(),
+    );
+    await user.click(rtl.screen.getByRole("button", { name: "Confirm" }));
+
+    await user.pointer({ target: targetRow, keys: "[MouseRight]" });
+    await rtl.waitFor(() => expect(rtl.screen.getByText("Download")).toBeDefined());
+    await user.click(rtl.screen.getByText("Download"));
+
+    await user.pointer({ target: targetRow, keys: "[MouseRight]" });
+    await rtl.waitFor(() => expect(rtl.screen.getByText("Delete")).toBeDefined());
+    await user.click(rtl.screen.getByText("Delete"));
+    await rtl.waitFor(() =>
+      expect(rtl.screen.getByRole("button", { name: "Delete" })).toBeDefined(),
+    );
+    await user.click(rtl.screen.getByRole("button", { name: "Delete" }));
+
+    expect(ctxActions).toContain("create");
+    expect(ctxActions).toContain("move:src/file.ts:src/file.ts");
+    expect(ctxActions).toContain("download:src/file.ts");
+    expect(ctxActions).toContain("delete:src/file.ts");
+    menuView.unmount();
+
+    // 3. WorkspaceEditorPanel hoisted options, Ctrl+S, Download, revealPosition, Markdown/PDF, and model disposal
+    const { workspaceEditorCopyText } = await import("../src/web/fileTypes.ts");
+    expect(
+      workspaceEditorCopyText(
+        {
+          getModel: () => ({
+            getLineContent: () => "const a = 1;",
+            getValueInRange: () => "const a = 1;\nconst b = 2;",
+          }),
+          getSelections: () => [
+            { startLineNumber: 2, endLineNumber: 3, endColumn: 10, isEmpty: () => false },
+          ],
+        } as never,
+        true,
+        "src/one.ts",
+      ),
+    ).toBe("src/one.ts:2-3\n2: const a = 1;\n3: const b = 2;");
+
+    let saved = 0;
+    let downloaded = "";
+    const noopBlob = async () => new Blob(["ok"]);
+    const editorView = rtl.render(
+      <MonacoTestProvider Editor={FakeMonacoEditor} DiffEditor={FakeMonacoDiffEditor}>
+        <WorkspaceEditorPanel
+          workspaceId="ws_opt"
+          activePath="src/one.ts"
+          viewMode="edit"
+          selectedFile={{
+            workspaceId: "ws_opt",
+            path: "src/one.ts",
+            name: "one.ts",
+            contentType: "text/plain",
+            encoding: "utf-8",
+            content: "const a = 1;",
+            size: 12,
+            modifiedAt: 1,
+            isBinary: false,
+            editable: true,
+            hasBom: false,
+            lineEnding: "lf",
+          }}
+          loadingFilePath={null}
+          draftContent="const a = 1;"
+          dirty={false}
+          revealLine={2}
+          revealColumn={3}
+          revealSeq={1}
+          onOpenPath={() => {}}
+          onViewModeChange={() => {}}
+          onRefreshTree={() => {}}
+          onDraftChange={() => {}}
+          onSave={() => {
+            saved += 1;
+          }}
+          onDownload={(p) => {
+            downloaded = p;
+          }}
+          onDeleteFile={async () => {}}
+          fetchFileBlob={noopBlob}
+        />
+      </MonacoTestProvider>,
+    );
+    await rtl.waitFor(() => expect(editorView.getByTestId("mock-monaco-editor")).toBeDefined());
+    testSpies.lastSaveCommand?.();
+    rtl.fireEvent.click(editorView.getByRole("button", { name: "Download file" }));
+    expect(saved).toBe(1);
+    expect(downloaded).toBe("src/one.ts");
+    expect(testSpies.revealedPos).toEqual({ lineNumber: 2, column: 3 });
+
+    editorView.rerender(
+      <MonacoTestProvider Editor={FakeMonacoEditor} DiffEditor={FakeMonacoDiffEditor}>
+        <WorkspaceEditorPanel
+          workspaceId="ws_opt"
+          activePath="src/one.ts"
+          viewMode="edit"
+          selectedFile={{
+            workspaceId: "ws_opt",
+            path: "src/one.ts",
+            name: "one.ts",
+            contentType: "text/plain",
+            encoding: "utf-8",
+            content: "const a = 2;",
+            size: 12,
+            modifiedAt: 1,
+            isBinary: false,
+            editable: true,
+            hasBom: false,
+            lineEnding: "lf",
+          }}
+          loadingFilePath={null}
+          draftContent="const a = 2;"
+          dirty={true}
+          revealLine={4}
+          revealColumn={5}
+          revealSeq={2}
+          onOpenPath={() => {}}
+          onViewModeChange={() => {}}
+          onRefreshTree={() => {}}
+          onDraftChange={() => {}}
+          onSave={() => {
+            saved += 1;
+          }}
+          onDownload={(p) => {
+            downloaded = p;
+          }}
+          onDeleteFile={async () => {}}
+          fetchFileBlob={noopBlob}
+        />
+      </MonacoTestProvider>,
+    );
+    expect(testSpies.editorOptionsRefs[0]).toBe(testSpies.editorOptionsRefs[1]);
+    expect(testSpies.revealedPos).toEqual({ lineNumber: 4, column: 5 });
+
+    // Markdown Split & Preview view modes
+    editorView.rerender(
+      <MonacoTestProvider Editor={FakeMonacoEditor} DiffEditor={FakeMonacoDiffEditor}>
+        <WorkspaceEditorPanel
+          workspaceId="ws_opt"
+          activePath="README.md"
+          viewMode="split"
+          selectedFile={{
+            workspaceId: "ws_opt",
+            path: "README.md",
+            name: "README.md",
+            contentType: "text/markdown",
+            encoding: "utf-8",
+            content: "# Hello Markdown",
+            size: 16,
+            modifiedAt: 1,
+            isBinary: false,
+            editable: true,
+            hasBom: false,
+            lineEnding: "lf",
+          }}
+          loadingFilePath={null}
+          draftContent="# Hello Markdown"
+          dirty={false}
+          onOpenPath={() => {}}
+          onViewModeChange={() => {}}
+          onRefreshTree={() => {}}
+          onDraftChange={() => {}}
+          onSave={() => {}}
+          onDownload={() => {}}
+          onDeleteFile={async () => {}}
+          fetchFileBlob={noopBlob}
+        />
+      </MonacoTestProvider>,
+    );
+    await rtl.waitFor(() => {
+      expect(editorView.getByTestId("workspace-file-markdown-preview")).toBeDefined();
+      expect(editorView.getByRole("button", { name: "Preview Markdown" })).toBeDefined();
+    });
+
+    // Dispose single model & workspace models
+    ensureFakeModel(buildWorkspaceFileModelUri("ws_opt", "src/two.ts"));
+    disposeWorkspaceFileModel("ws_opt", "src/one.ts");
+    disposeWorkspaceModels("ws_opt");
+    expect(testSpies.disposedModelUris).toEqual([
+      "agentx://workspace/ws_opt/src/one.ts",
+      "agentx://workspace/ws_opt/README.md",
+      "agentx://workspace/ws_opt/src/two.ts",
+    ]);
+    setMonacoApi(null);
+    editorView.unmount();
+
+    // Image fetch error branch & PDF preview in WorkspaceEditorPanel
+    const imgErrView = rtl.render(
+      <MonacoTestProvider Editor={FakeMonacoEditor} DiffEditor={FakeMonacoDiffEditor}>
+        <WorkspaceEditorPanel
+          workspaceId="ws_opt"
+          activePath="assets/missing.png"
+          viewMode="edit"
+          selectedFile={{
+            workspaceId: "ws_opt",
+            path: "assets/missing.png",
+            name: "missing.png",
+            contentType: "image/png",
+            encoding: "binary",
+            content: "",
+            size: 0,
+            modifiedAt: 1,
+            isBinary: true,
+            editable: false,
+            hasBom: false,
+            lineEnding: "lf",
+          }}
+          loadingFilePath={null}
+          draftContent=""
+          dirty={false}
+          onOpenPath={() => {}}
+          onViewModeChange={() => {}}
+          onRefreshTree={() => {}}
+          onDraftChange={() => {}}
+          onSave={() => {}}
+          onDownload={() => {}}
+          onDeleteFile={async () => {}}
+          fetchFileBlob={async () => {
+            throw new Error("HTTP 404");
+          }}
+        />
+      </MonacoTestProvider>,
+    );
+    await rtl.waitFor(() => expect(imgErrView.getByText("HTTP 404")).toBeDefined());
+    imgErrView.unmount();
+
+    const origObjUrl = URL.createObjectURL;
+    const origRevUrl = URL.revokeObjectURL;
+    URL.createObjectURL = () => "blob:mock-pdf";
+    URL.revokeObjectURL = () => {};
+    try {
+      const pdfView = rtl.render(
+        <MonacoTestProvider Editor={FakeMonacoEditor} DiffEditor={FakeMonacoDiffEditor}>
+          <WorkspaceEditorPanel
+            workspaceId="ws_opt"
+            activePath="docs/spec.pdf"
+            viewMode="edit"
+            selectedFile={{
+              workspaceId: "ws_opt",
+              path: "docs/spec.pdf",
+              name: "spec.pdf",
+              contentType: "application/pdf",
+              encoding: "binary",
+              content: "",
+              size: 120,
+              modifiedAt: 1,
+              isBinary: true,
+              editable: false,
+              hasBom: false,
+              lineEnding: "lf",
+            }}
+            loadingFilePath={null}
+            draftContent=""
+            dirty={false}
+            onOpenPath={() => {}}
+            onViewModeChange={() => {}}
+            onRefreshTree={() => {}}
+            onDraftChange={() => {}}
+            onSave={() => {}}
+            onDownload={() => {}}
+            onDeleteFile={async () => {}}
+            fetchFileBlob={async () => new Blob(["%PDF-1.4"], { type: "application/pdf" })}
+          />
+        </MonacoTestProvider>,
+      );
+      await rtl.waitFor(() =>
+        expect(pdfView.getByTestId("workspace-file-pdf-frame")).toBeDefined(),
+      );
+      pdfView.unmount();
+    } finally {
+      URL.createObjectURL = origObjUrl;
+      URL.revokeObjectURL = origRevUrl;
+    }
+
+    // 4. FilesOverlayHost Escape ignores .monaco-editor, [role="dialog"], [role="menu"], and defaultPrevented
+    let overlayCloses = 0;
+    const escapeOverlay = rtl.render(
+      <FilesOverlayHost token="tok" projectId={null} onClose={() => (overlayCloses += 1)} />,
+    );
+    const monacoDiv = document.createElement("div");
+    monacoDiv.className = "monaco-editor";
+    const monacoInput = document.createElement("input");
+    monacoDiv.appendChild(monacoInput);
+    document.body.appendChild(monacoDiv);
+
+    const dialogDiv = document.createElement("div");
+    dialogDiv.setAttribute("role", "dialog");
+    const dialogBtn = document.createElement("button");
+    dialogDiv.appendChild(dialogBtn);
+    document.body.appendChild(dialogDiv);
+
+    rtl.fireEvent.keyDown(monacoInput, { key: "Escape" });
+    rtl.fireEvent.keyDown(dialogBtn, { key: "Escape" });
+    expect(overlayCloses).toBe(0);
+
+    const preventedEvt = new KeyboardEvent("keydown", { key: "Escape", cancelable: true });
+    preventedEvt.preventDefault();
+    window.dispatchEvent(preventedEvt);
+    expect(overlayCloses).toBe(0);
+
+    rtl.fireEvent.keyDown(window, { key: "Escape" });
+    expect(overlayCloses).toBe(1);
+
+    monacoDiv.remove();
+    dialogDiv.remove();
+    escapeOverlay.unmount();
+  });
+});

@@ -11,7 +11,12 @@
   "dependencies": {
     "@agentx/plugin-sdk": "workspace:*",
     "@agentx/protocol": "workspace:*",
+    "@agentx/web-core": "workspace:*",
+    "@monaco-editor/react": "^4.7.0",
     "hono": "^4.7.0",
+    "lucide-react": "^1.91.0",
+    "monaco-editor": "^0.55.1",
+    "react-resizable-panels": "^2.1.9",
     "zod": "^3.24.2"
   },
   "peerDependencies": {

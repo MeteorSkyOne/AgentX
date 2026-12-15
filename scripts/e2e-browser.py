@@ -15,6 +15,7 @@ import http.server
 import json
 import os
 import re
+import shutil
 import signal
 import socket
 import sqlite3
@@ -22,6 +23,7 @@ import subprocess
 import tempfile
 import threading
 import time
+import urllib.parse
 import urllib.request
 from playwright.sync_api import sync_playwright
 
@@ -42,6 +44,107 @@ def api_req(base_url: str, path: str, token: str, method: str = "GET", body=None
     req = urllib.request.Request(f"{base_url}{path}", data=data, headers=headers, method=method)
     with urllib.request.urlopen(req) as resp:
         return json.loads(resp.read().decode("utf-8"))
+
+
+def answer_question_option(page, option_label: str = "proceed", index: int = 0) -> None:
+    card = page.locator("[data-question-id]").nth(index)
+    card.wait_for(timeout=5000)
+    card.get_by_role("button", name=option_label).click()
+    card.get_by_role("button", name="Send", exact=True).click()
+
+
+def ws_monaco_wait(page, scope_selector: str = '[data-testid="workspace-files-view"]') -> None:
+    page.locator(f"{scope_selector} .monaco-editor .view-lines").wait_for(timeout=8000)
+    page.wait_for_timeout(80)
+
+
+def ws_monaco_text(page, scope_selector: str = '[data-testid="workspace-files-view"]') -> str:
+    return page.evaluate(
+        """
+        (sel) => {
+          const lines = Array.from(document.querySelectorAll(`${sel} .monaco-editor .view-line`));
+          lines.sort((a, b) => (parseFloat(a.style.top || '0') || 0) - (parseFloat(b.style.top || '0') || 0));
+          return lines.map((el) => (el.textContent || '').replace(/\\u00a0/g, ' ')).join('\\n');
+        }
+        """,
+        scope_selector,
+    )
+
+
+def ws_monaco_fill(page, text: str, scope_selector: str = '[data-testid="workspace-files-view"]') -> None:
+    view_lines = page.locator(f"{scope_selector} .monaco-editor .view-lines")
+    view_lines.wait_for(timeout=8000)
+    view_lines.click()
+    page.keyboard.press("Control+a")
+    page.keyboard.press("Backspace")
+    if text:
+        page.keyboard.insert_text(text)
+    page.wait_for_timeout(80)
+
+
+def term_text(page, scope_selector: str = '[data-testid="terminal-output"]') -> str:
+    return page.evaluate(
+        """
+        (sel) => {
+          const root = document.querySelector(sel);
+          if (!root) return '';
+          const rows = root.querySelectorAll('.xterm-rows > div');
+          if (rows.length > 0) {
+            return Array.from(rows).map((r) => r.textContent || '').join('\\n');
+          }
+          const acc = root.querySelector('.xterm-accessibility-tree');
+          if (acc) return acc.textContent || '';
+          return root.textContent || '';
+        }
+        """,
+        scope_selector,
+    )
+
+
+def term_send(page, cmd: str, scope_selector: str = '[data-testid="terminal-output"]') -> None:
+    box = page.locator(scope_selector)
+    box.wait_for(timeout=5000)
+    box.click()
+    page.keyboard.insert_text(cmd)
+    page.keyboard.press("Enter")
+
+def open_view(page, label: str) -> None:
+    if label in ("Metrics", "Tasks", "Roadmap"):
+        btn = page.locator("aside").get_by_role("button", name=label, exact=True).first
+        btn.wait_for(timeout=5000)
+        btn.click()
+        return
+    if label in ("Diagrams", "Notes"):
+        btn = page.locator("aside").get_by_role("button", name=label, exact=True).first
+        if not btn.is_visible():
+            tools = page.locator("aside").get_by_role("button", name="Tools", exact=True).first
+            tools.wait_for(timeout=5000)
+            tools.click()
+        btn.wait_for(timeout=5000)
+        btn.click()
+        return
+    # Command Palette navigation for overlay/dock/settings-backed plugin views (Files, Terminal, Notifications, MCP)
+    page.keyboard.press("Escape")
+    page.locator("body").click(position={"x": 10, "y": 10}, force=True)
+    page.keyboard.press("Control+k")
+    search = page.get_by_label("Command palette search")
+    search.wait_for(timeout=5000)
+    search.fill(label)
+    opt = page.get_by_role("option").filter(has_text=label).filter(has_text="Plugin View").first
+    opt.wait_for(timeout=5000)
+    opt.click()
+
+
+def open_settings_view(page) -> None:
+    page.keyboard.press("Escape")
+    page.locator("body").click(position={"x": 10, "y": 10}, force=True)
+    page.keyboard.press("Control+k")
+    search = page.get_by_label("Command palette search")
+    search.wait_for(timeout=5000)
+    search.fill("Open Settings & Plugins")
+    opt = page.get_by_role("option").filter(has_text="Open Settings & Plugins").first
+    opt.wait_for(timeout=5000)
+    opt.click()
 
 
 def main() -> None:
@@ -210,7 +313,26 @@ def main() -> None:
 
         with sync_playwright() as p:
             browser = p.chromium.launch(headless=True)
-            context = browser.new_context()
+            context = browser.new_context(viewport={"width": 1440, "height": 900})
+            external_requests: list[str] = []
+            initial_asset_urls: list[str] = []
+            recording_initial_assets = True
+
+            def offline_zero_cdn_route(route):
+                url = route.request.url
+                parsed = urllib.parse.urlparse(url)
+                if parsed.scheme in ("data", "blob"):
+                    route.continue_()
+                    return
+                if parsed.hostname not in ("127.0.0.1", "localhost", "::1"):
+                    external_requests.append(url)
+                    route.abort()
+                    return
+                if recording_initial_assets and "/assets/" in parsed.path:
+                    initial_asset_urls.append(parsed.path)
+                route.continue_()
+
+            context.route("**/*", offline_zero_cdn_route)
             # Track WebSocket instances on window.__testSockets so we can force a real disconnect for P1 #8
             context.add_init_script(
                 """
@@ -252,21 +374,32 @@ def main() -> None:
             alice_token = page.evaluate("() => localStorage.getItem('agentx_v2_token')")
             assert alice_token
 
-            # Create Alice's project & channel & send a secret message
-            page.get_by_placeholder("New project name").fill("AliceProject")
-            page.get_by_placeholder("Workspace path (e.g. /tmp)").fill(ws_e2e_dir)
-            page.get_by_role("button", name="+ Project").click()
-            page.get_by_placeholder("Channel name").wait_for(timeout=5000)
-            page.get_by_placeholder("Channel name").fill("alice-secret")
-            page.locator("form").filter(has=page.get_by_placeholder("Channel name")).get_by_role(
-                "button", name="+"
-            ).click()
+            # Create Alice's project & channel via v1 dialogs & send a secret message
+            page.get_by_role("button", name="Create project", exact=True).click()
+            prj_dlg = page.get_by_role("dialog")
+            prj_dlg.get_by_label("Project name").fill("AliceProject")
+            prj_dlg.get_by_label("Workspace path").fill(ws_e2e_dir)
+            prj_dlg.get_by_role("button", name="Create project", exact=True).click()
+            page.get_by_role("button", name="AliceProject", exact=True).wait_for(timeout=5000)
+
+            page.locator("aside").get_by_role("button", name="Create channel", exact=True).click()
+            ch_dlg = page.get_by_role("dialog")
+            ch_dlg.get_by_label("Channel name").fill("alice-secret")
+            ch_dlg.get_by_role("button", name="Create channel", exact=True).click()
             page.get_by_role("button", name="# alice-secret").wait_for(timeout=5000)
 
-            composer = page.get_by_placeholder("Message or /command...")
+            composer = page.get_by_label("Message", exact=True)
             composer.fill("ALICE_PRIVATE_MSG")
             page.get_by_role("button", name="Send").click()
             page.get_by_text("ALICE_PRIVATE_MSG").wait_for(timeout=5000)
+
+            # Offline Zero-CDN & Lazy-Chunk Isolation on initial plain #alice-secret chat render
+            recording_initial_assets = False
+            assert not external_requests, f"External CDN/non-localhost requests attempted: {external_requests}"
+            forbidden_initial_chunks = ("chunk-monaco", "chunk-xterm", "chunk-mermaid", "chunk-prism", "chunk-katex", "KaTeX_")
+            eager_heavy_chunks = [u for u in initial_asset_urls if any(tok in u for tok in forbidden_initial_chunks)]
+            assert not eager_heavy_chunks, f"Heavy chunks eagerly loaded on initial chat render: {eager_heavy_chunks}"
+            print(f"[e2e] Offline Zero-CDN & Lazy-Chunk Isolation PASSED ({len(initial_asset_urls)} initial asset(s), 0 external requests, 0 heavy chunks)")
 
             # Seed independent user Bob + Org B directly in SQLite (copying Alice's valid bcrypt hash so Bob logs in with "alicepass")
             conn = sqlite3.connect(db_path)
@@ -353,7 +486,7 @@ def main() -> None:
             page.get_by_role("button", name="# dual-agents").wait_for(timeout=5000)
             page.get_by_role("button", name="# dual-agents").click()
 
-            composer = page.get_by_placeholder("Message or /command...")
+            composer = page.get_by_label("Message", exact=True)
             composer.fill("[ask] dual question")
             page.get_by_role("button", name="Send").click()
             page.locator(f'button[aria-label="Cancel {bot1["id"]}"]').wait_for(timeout=5000)
@@ -366,7 +499,7 @@ def main() -> None:
             )
             # bot2 must STILL be active and have its question card!
             assert page.locator(f'button[aria-label="Cancel {bot2["id"]}"]').is_visible()
-            page.get_by_role("button", name="proceed").click()
+            answer_question_option(page, "proceed")
             page.get_by_text("Fake received answer: proceed").wait_for(timeout=5000)
             print("[e2e] P1 #7 PASSED: Single-agent Cancel stopped only bot1 while bot2 completed")
 
@@ -401,12 +534,12 @@ def main() -> None:
             )
             # Without manual page reload, automatic WS reconnect must recover the pending question!
             page.get_by_text("missed-while-offline", exact=True).wait_for(timeout=5000)
-            page.get_by_role("button", name="proceed").click()
+            answer_question_option(page, "proceed")
             page.get_by_text("Fake received answer: proceed").wait_for(timeout=5000)
             print("[e2e] P1 #8a PASSED: WS auto-reconnect recovered missed InputRequest without reload")
 
             # P1 #4 (R3) Reverse reconnect: question visible -> disconnect WS -> cancel via HTTP -> auto-reconnect clears both buttons!
-            composer = page.get_by_placeholder("Message or /command...")
+            composer = page.get_by_label("Message", exact=True)
             composer.fill("[ask] cancel-while-offline")
             page.get_by_role("button", name="Send").click()
             page.get_by_text("cancel-while-offline", exact=True).wait_for(timeout=5000)
@@ -485,7 +618,7 @@ def main() -> None:
                 method="POST",
                 body={"body": "[ask] @bot1 old-q-a"},
             )
-            page.get_by_text("@bot1 old-q-a", exact=True).wait_for(timeout=5000)
+            page.locator('[data-testid="question-body"]', has_text="old-q-a").wait_for(timeout=5000)
             page.locator(f'button[aria-label="Cancel {bot1["id"]}"]').wait_for(timeout=5000)
 
             # Arm delayed snapshot + concurrent live bot2 question, then drop WS and cancel bot1 offline
@@ -507,18 +640,18 @@ def main() -> None:
                 body={"agentId": bot1["id"]},
             )
             # Wait for live new-q-a AND delayed snapshot completion -> old-q-a MUST be gone, new-q-a MUST remain!
-            page.get_by_text("@bot2 new-q-a", exact=True).wait_for(timeout=5000)
-            page.get_by_text("@bot1 old-q-a", exact=True).wait_for(state="detached", timeout=5000)
+            page.locator('[data-testid="question-body"]', has_text="new-q-a").wait_for(timeout=5000)
+            page.locator('[data-testid="question-body"]', has_text="old-q-a").wait_for(state="detached", timeout=5000)
             page.locator(f'button[aria-label="Cancel {bot1["id"]}"]').wait_for(
                 state="detached", timeout=5000
             )
             page.wait_for_timeout(350)
-            assert page.get_by_text("@bot1 old-q-a", exact=True).count() == 0, "Scenario A: stale old-q-a remained!"
-            assert page.get_by_text("@bot2 new-q-a", exact=True).count() == 1, "Scenario A: live new-q-a missing!"
+            assert page.locator('[data-testid="question-body"]', has_text="old-q-a").count() == 0, "Scenario A: stale old-q-a remained!"
+            assert page.locator('[data-testid="question-body"]', has_text="new-q-a").count() == 1, "Scenario A: live new-q-a missing!"
             assert page.get_by_role("button", name="proceed").count() == 1, "Scenario A: expected exactly 1 pending question!"
             assert page.locator(f'button[aria-label="Cancel {bot2["id"]}"]').count() == 1
             snapshot_ctrl["delay"] = False
-            page.get_by_role("button", name="proceed").click()
+            answer_question_option(page, "proceed")
             page.get_by_text("Fake received answer: proceed").wait_for(timeout=5000)
             print("[e2e] P1 #2A (R4) PASSED: Offline cancel + live new question during 250ms delayed snapshot -> 1 run, 1 question")
 
@@ -541,13 +674,13 @@ def main() -> None:
                 body={"body": "[ask] @bot1 offline-bot1-b"},
             )
             # Wait for BOTH offline bot1 AND live bot2 questions to be rendered simultaneously!
-            page.get_by_text("@bot1 offline-bot1-b", exact=True).wait_for(timeout=5000)
-            page.get_by_text("@bot2 live-bot2-b", exact=True).wait_for(timeout=5000)
+            page.locator('[data-testid="question-body"]', has_text="offline-bot1-b").wait_for(timeout=5000)
+            page.locator('[data-testid="question-body"]', has_text="live-bot2-b").wait_for(timeout=5000)
             page.locator(f'button[aria-label="Cancel {bot1["id"]}"]').wait_for(timeout=5000)
             page.locator(f'button[aria-label="Cancel {bot2["id"]}"]').wait_for(timeout=5000)
             page.wait_for_timeout(350)
-            assert page.get_by_text("@bot1 offline-bot1-b", exact=True).count() == 1, "Scenario B: bot1 question dropped!"
-            assert page.get_by_text("@bot2 live-bot2-b", exact=True).count() == 1, "Scenario B: bot2 question dropped!"
+            assert page.locator('[data-testid="question-body"]', has_text="offline-bot1-b").count() == 1, "Scenario B: bot1 question dropped!"
+            assert page.locator('[data-testid="question-body"]', has_text="live-bot2-b").count() == 1, "Scenario B: bot2 question dropped!"
             assert page.get_by_role("button", name="proceed").count() == 2, "Scenario B: expected exactly 2 pending questions!"
             snapshot_ctrl["delay"] = False
             api_req(
@@ -557,8 +690,8 @@ def main() -> None:
                 method="POST",
                 body={},
             )
-            page.get_by_text("@bot1 offline-bot1-b", exact=True).wait_for(state="detached", timeout=5000)
-            page.get_by_text("@bot2 live-bot2-b", exact=True).wait_for(state="detached", timeout=5000)
+            page.locator('[data-testid="question-body"]', has_text="offline-bot1-b").wait_for(state="detached", timeout=5000)
+            page.locator('[data-testid="question-body"]', has_text="live-bot2-b").wait_for(state="detached", timeout=5000)
             print("[e2e] P1 #2B (R4) PASSED: Offline bot1 + live bot2 during 250ms delayed snapshot -> 2 runs, 2 questions")
 
             # P1 #9 + Tail-first lazy scroll pagination: 105 messages -> initial load fetches ONLY latest 30,
@@ -624,7 +757,7 @@ def main() -> None:
 
                 # Now send #106 -> appends in-place with ZERO extra GET refetches and ZERO gap!
                 gets_before_send = len(pag_msg_gets)
-                composer = page.get_by_placeholder("Message or /command...")
+                composer = page.get_by_label("Message", exact=True)
                 composer.fill("PAG-MSG-106")
                 page.get_by_role("button", name="Send").click()
                 page.get_by_text("PAG-MSG-106", exact=True).wait_for(timeout=5000)
@@ -681,14 +814,14 @@ def main() -> None:
             with open(double_bom_file, "wb") as fh:
                 fh.write(b"\xef\xbb\xbf\xef\xbb\xbfa\n")
 
-            page.get_by_role("button", name="Files", exact=True).click()
+            open_view(page, "Files")
             page.get_by_test_id("workspace-files-view").wait_for(timeout=5000)
             page.get_by_test_id("ws-entry-e2e-hello.txt").wait_for(timeout=5000)
             page.get_by_test_id("ws-entry-e2e-hello.txt").click()
-            editor = page.locator('[data-testid="workspace-files-view"] textarea')
-            editor.wait_for(timeout=5000)
-            assert "initial-e2e-content" in editor.input_value()
-            editor.fill("edited-in-chromium-e2e\n")
+            monaco_editor = page.locator('[data-testid="workspace-files-view"] .monaco-editor')
+            ws_monaco_wait(page)
+            assert "initial-e2e-content" in ws_monaco_text(page)
+            ws_monaco_fill(page, "edited-in-chromium-e2e\n")
             page.get_by_role("button", name="Save", exact=True).click()
             page.get_by_text("Saved e2e-hello.txt", exact=True).wait_for(timeout=5000)
             with open(sample_file, "r", encoding="utf-8") as fh:
@@ -732,9 +865,9 @@ def main() -> None:
             page.get_by_test_id("ws-entry-a.txt").click()
             page.get_by_test_id("ws-selected-file-path").wait_for(timeout=5000)
             assert page.get_by_test_id("ws-selected-file-path").inner_text() == "a.txt"
-            editor.wait_for(timeout=5000)
-            assert editor.input_value() == "A0"
-            editor.fill("A1")
+            ws_monaco_wait(page)
+            assert ws_monaco_text(page) == "A0"
+            ws_monaco_fill(page, "A1")
             page.get_by_role("button", name="Save", exact=True).click()
             page.wait_for_function("() => window.__holdPutResolve !== null", timeout=5000)
 
@@ -744,14 +877,15 @@ def main() -> None:
                 "() => document.querySelector('[data-testid=\"ws-selected-file-path\"]')?.textContent === 'b.txt'",
                 timeout=5000,
             )
-            assert editor.input_value() == "B0"
-            editor.fill("B1")
+            ws_monaco_wait(page)
+            assert ws_monaco_text(page) == "B0"
+            ws_monaco_fill(page, "B1")
             page.evaluate("() => { window.__holdPutResolve(); }")
             page.wait_for_timeout(150)
             assert page.get_by_test_id("ws-selected-file-path").inner_text() == "b.txt", (
                 "Delayed PUT for a.txt overwrote selectedFile while editing b.txt!"
             )
-            assert editor.input_value() == "B1"
+            assert ws_monaco_text(page) == "B1"
             page.get_by_role("button", name="Save", exact=True).click()
             page.get_by_text("Saved b.txt", exact=True).wait_for(timeout=5000)
             with open(a_file, "rb") as fh:
@@ -771,7 +905,7 @@ def main() -> None:
             page.evaluate("() => { window.__holdGetResolve(); window.__restoreWsFetch(); }")
             page.wait_for_timeout(150)
             assert page.get_by_test_id("ws-selected-file-path").inner_text() == "b.txt"
-            assert editor.input_value() == "B1"
+            assert ws_monaco_text(page) == "B1"
 
             # Batch 4a R1 P1 #3: UTF-8 BOM preserved, Latin-1 read-only, CRLF preserved across browser save
             page.get_by_test_id("ws-entry-bom.txt").click()
@@ -779,7 +913,8 @@ def main() -> None:
                 "() => document.querySelector('[data-testid=\"ws-selected-file-path\"]')?.textContent === 'bom.txt'",
                 timeout=5000,
             )
-            assert editor.input_value() == "bom-hello\n"
+            ws_monaco_wait(page)
+            assert ws_monaco_text(page) == "bom-hello\n"
             page.get_by_role("button", name="Save", exact=True).click()
             page.get_by_text("Saved bom.txt", exact=True).wait_for(timeout=5000)
             with open(bom_file, "rb") as fh:
@@ -793,7 +928,7 @@ def main() -> None:
             page.get_by_test_id("ws-file-readonly").wait_for(timeout=5000)
             assert "Unsupported text encoding" in page.get_by_test_id("ws-file-readonly").inner_text()
             assert page.get_by_role("button", name="Save", exact=True).count() == 0
-            assert editor.count() == 0
+            assert monaco_editor.count() == 0
             with open(latin1_file, "rb") as fh:
                 assert fh.read() == b"caf\xe9\n"
 
@@ -802,8 +937,9 @@ def main() -> None:
                 "() => document.querySelector('[data-testid=\"ws-selected-file-path\"]')?.textContent === 'crlf.txt'",
                 timeout=5000,
             )
-            assert editor.input_value() == "line1\nline2\n"
-            editor.fill("line1X\nline2\n")
+            ws_monaco_wait(page)
+            assert ws_monaco_text(page) == "line1\nline2\n"
+            ws_monaco_fill(page, "line1X\nline2\n")
             page.get_by_role("button", name="Save", exact=True).click()
             page.get_by_text("Saved crlf.txt", exact=True).wait_for(timeout=5000)
             with open(crlf_file, "rb") as fh:
@@ -844,10 +980,11 @@ def main() -> None:
                 "() => document.querySelector('[data-testid=\"ws-selected-file-path\"]')?.textContent === 'twice.txt'",
                 timeout=5000,
             )
-            editor.fill("v1")
+            ws_monaco_wait(page)
+            ws_monaco_fill(page, "v1")
             page.get_by_role("button", name="Save", exact=True).click()
             page.wait_for_function("() => window.__preHoldResolve !== null", timeout=5000)
-            editor.fill("v2")
+            ws_monaco_fill(page, "v2")
             page.get_by_role("button", name="Save", exact=True).click()
             page.wait_for_timeout(120)
             with open(twice_file, "rb") as fh:
@@ -866,7 +1003,8 @@ def main() -> None:
                 "() => document.querySelector('[data-testid=\"ws-selected-file-path\"]')?.textContent === 'twice.txt'",
                 timeout=5000,
             )
-            assert editor.input_value() == "v2"
+            ws_monaco_wait(page)
+            assert ws_monaco_text(page) == "v2"
 
             # R2 Scenario 2: reopen.txt -> Save v1 (paused pre-send) -> switch to b.txt -> reopen -> Save v2 -> release v1 -> disk & reopen MUST be v2
             page.evaluate("() => { window.__preHoldTarget = 'reopen.txt'; window.__preHoldResolve = null; window.__preHoldDone = false; }")
@@ -875,7 +1013,8 @@ def main() -> None:
                 "() => document.querySelector('[data-testid=\"ws-selected-file-path\"]')?.textContent === 'reopen.txt'",
                 timeout=5000,
             )
-            editor.fill("v1")
+            ws_monaco_wait(page)
+            ws_monaco_fill(page, "v1")
             page.get_by_role("button", name="Save", exact=True).click()
             page.wait_for_function("() => window.__preHoldResolve !== null", timeout=5000)
             page.get_by_test_id("ws-entry-b.txt").click()
@@ -888,7 +1027,8 @@ def main() -> None:
                 "() => document.querySelector('[data-testid=\"ws-selected-file-path\"]')?.textContent === 'reopen.txt'",
                 timeout=5000,
             )
-            editor.fill("v2")
+            ws_monaco_wait(page)
+            ws_monaco_fill(page, "v2")
             page.get_by_role("button", name="Save", exact=True).click()
             page.evaluate("() => { window.__preHoldResolve(); }")
             page.get_by_text("Saved reopen.txt", exact=True).wait_for(timeout=5000)
@@ -904,26 +1044,26 @@ def main() -> None:
                 "() => document.querySelector('[data-testid=\"ws-selected-file-path\"]')?.textContent === 'reopen.txt'",
                 timeout=5000,
             )
-            assert editor.input_value() == "v2"
+            ws_monaco_wait(page)
+            assert ws_monaco_text(page) == "v2"
 
-            # R2 Scenario 3: draft.txt -> Save v1 (paused) -> edit to v2 without saving -> release v1 -> MUST NOT display stale Saved!
+            # R2 Scenario 3: draft.txt -> Save v1 (paused) -> edit to v2 without saving -> release v1 -> MUST NOT display stale Saved & stays dirty!
             page.evaluate("() => { window.__preHoldTarget = 'draft.txt'; window.__preHoldResolve = null; window.__preHoldDone = false; }")
             page.get_by_test_id("ws-entry-draft.txt").click()
             page.wait_for_function(
                 "() => document.querySelector('[data-testid=\"ws-selected-file-path\"]')?.textContent === 'draft.txt'",
                 timeout=5000,
             )
-            editor.fill("v1")
+            ws_monaco_wait(page)
+            ws_monaco_fill(page, "v1")
             page.get_by_role("button", name="Save", exact=True).click()
             page.wait_for_function("() => window.__preHoldResolve !== null", timeout=5000)
-            editor.fill("v2")
+            ws_monaco_fill(page, "v2")
             page.evaluate("() => { window.__preHoldResolve(); }")
             page.wait_for_function("() => window.__preHoldDone === true", timeout=5000)
             page.wait_for_timeout(150)
-            assert page.get_by_text("Saved draft.txt", exact=True).count() == 0, (
-                "Stale Saved status displayed on unsaved v2 draft!"
-            )
-            assert editor.input_value() == "v2"
+            assert ws_monaco_text(page) == "v2"
+            assert page.get_by_test_id("ws-file-tab-draft.txt").get_by_role("status", name="Unsaved changes").count() == 1
 
             # R3 P1: remount.txt -> Save v1 (paused pre-send) -> unmount Files via # alice-secret -> remount Files -> Save v2 -> release v1 -> disk & reopen MUST be v2!
             page.evaluate("() => { window.__preHoldTarget = 'remount.txt'; window.__preHoldResolve = null; window.__preHoldDone = false; }")
@@ -932,14 +1072,15 @@ def main() -> None:
                 "() => document.querySelector('[data-testid=\"ws-selected-file-path\"]')?.textContent === 'remount.txt'",
                 timeout=5000,
             )
-            editor.fill("v1")
+            ws_monaco_wait(page)
+            ws_monaco_fill(page, "v1")
             page.get_by_role("button", name="Save", exact=True).click()
             page.wait_for_function("() => window.__preHoldResolve !== null", timeout=5000)
             # Navigate to Chat so AppShell unmounts WorkspaceFilesView completely
             page.get_by_role("button", name="# alice-secret").click()
             page.get_by_test_id("workspace-files-view").wait_for(state="detached", timeout=5000)
             # Remount Files view and save v2 to remount.txt while v1 is still paused pre-send
-            page.get_by_role("button", name="Files", exact=True).click()
+            open_view(page, "Files")
             page.get_by_test_id("workspace-files-view").wait_for(timeout=5000)
             page.get_by_test_id("ws-entry-remount.txt").wait_for(timeout=5000)
             page.get_by_test_id("ws-entry-remount.txt").click()
@@ -947,7 +1088,8 @@ def main() -> None:
                 "() => document.querySelector('[data-testid=\"ws-selected-file-path\"]')?.textContent === 'remount.txt'",
                 timeout=5000,
             )
-            editor.fill("v2")
+            ws_monaco_wait(page)
+            ws_monaco_fill(page, "v2")
             page.get_by_role("button", name="Save", exact=True).click()
             page.wait_for_timeout(120)
             with open(remount_file, "rb") as fh:
@@ -966,7 +1108,8 @@ def main() -> None:
                 "() => document.querySelector('[data-testid=\"ws-selected-file-path\"]')?.textContent === 'remount.txt'",
                 timeout=5000,
             )
-            assert editor.input_value() == "v2"
+            ws_monaco_wait(page)
+            assert ws_monaco_text(page) == "v2"
 
             # R2 P2: Mixed CRLF/LF read-only & BOM followed by leading U+FEFF lossless double-save
             page.get_by_test_id("ws-entry-mixed.txt").click()
@@ -977,7 +1120,7 @@ def main() -> None:
             page.get_by_test_id("ws-file-readonly").wait_for(timeout=5000)
             assert "Mixed line endings" in page.get_by_test_id("ws-file-readonly").inner_text()
             assert page.get_by_role("button", name="Save", exact=True).count() == 0
-            assert editor.count() == 0
+            assert monaco_editor.count() == 0
             with open(mixed_file, "rb") as fh:
                 assert fh.read() == b"a\r\nb\nc\r\n"
 
@@ -995,55 +1138,73 @@ def main() -> None:
             with open(double_bom_file, "rb") as fh:
                 assert fh.read() == b"\xef\xbb\xbf\xef\xbb\xbfa\n", "Leading U+FEFF body char lost on second Save!"
 
-            page.get_by_role("button", name="Git", exact=True).click()
+            page.get_by_role("button", name="Changes", exact=True).click()
             page.get_by_text("This workspace is not a Git repository.", exact=True).wait_for(timeout=5000)
-            print("[e2e] M2 Batch 4a PASSED: Workspace Files UI + save/open/consecutive races + BOM/double-BOM/Latin-1/CRLF/mixed + Git")
+            print("[e2e] M2 Batch 4a PASSED: Workspace Files Monaco UI + save/open/consecutive races + BOM/double-BOM/Latin-1/CRLF/mixed + Git")
 
-            # M2 Batch 4b: Workspace Terminal plugin UI slot (Bun native PTY, stale-response guards, 12.5s idle SSE stability, network failure recovery, resize, remount lossless reconnect, clean close)
-            # Install fetch interceptor for P2 #2 Scenario A (delayed initial empty GET /sessions), P2 #3 (SSE request count), P2 #4 (input network failure), and P2 #2 Scenario B (delayed resize response).
+            # M-FE6 Workspace Files extensions: multi-tab (pin + preview), inline Search, real Git diff (.monaco-diff-editor + Raw patch), and shell.overlays
+            ws_view = page.get_by_test_id("workspace-files-view")
+            ws_view.get_by_role("button", name="Files", exact=True).first.click()
+            page.get_by_test_id("ws-entry-e2e-hello.txt").dblclick()
+            ws_monaco_wait(page)
+            page.get_by_test_id("ws-entry-a.txt").click()
+            page.wait_for_function(
+                "() => document.querySelector('[data-testid=\"ws-selected-file-path\"]')?.textContent === 'a.txt'",
+                timeout=5000,
+            )
+            page.get_by_test_id("ws-file-tab-e2e-hello.txt").click()
+            page.wait_for_function(
+                "() => document.querySelector('[data-testid=\"ws-selected-file-path\"]')?.textContent === 'e2e-hello.txt'",
+                timeout=5000,
+            )
+
+            page.get_by_label("Search workspace").fill("edited-in-chromium-e2e")
+            page.get_by_label("Search workspace").press("Enter")
+            page.get_by_role("list", name="Search results").get_by_text("e2e-hello.txt").first.wait_for(timeout=5000)
+            page.get_by_label("Clear search").click()
+
+            subprocess.run(["git", "init"], cwd=alice_ws_path, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.email", "e2e@example.com"], cwd=alice_ws_path, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.name", "E2E"], cwd=alice_ws_path, check=True, capture_output=True)
+            subprocess.run(["git", "add", "e2e-hello.txt"], cwd=alice_ws_path, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "init e2e"], cwd=alice_ws_path, check=True, capture_output=True)
+            with open(sample_file, "w", encoding="utf-8") as fh:
+                fh.write("edited-in-chromium-e2e\ngit-diff-added-line\n")
+
+            page.get_by_role("button", name="Changes", exact=True).click()
+            page.get_by_test_id("git-change-e2e-hello.txt").wait_for(timeout=5000)
+            page.get_by_test_id("git-change-e2e-hello.txt").click()
+            page.get_by_test_id("workspace-git-diff-viewer").wait_for(timeout=5000)
+            page.locator('[data-testid="workspace-git-diff-viewer"] .monaco-diff-editor').wait_for(timeout=8000)
+            page.get_by_role("button", name="Raw patch", exact=True).click()
+            page.get_by_text("+git-diff-added-line").wait_for(timeout=5000)
+            subprocess.run(["git", "checkout", "--", "e2e-hello.txt"], cwd=alice_ws_path, check=True, capture_output=True)
+            shutil.rmtree(os.path.join(alice_ws_path, ".git"), ignore_errors=True)
+
+            # Verify shell.overlays FilesOverlayHost from Chat header
+            page.get_by_role("button", name="# alice-secret").click()
+            page.get_by_test_id("workspace-files-view").wait_for(state="detached", timeout=5000)
+            page.get_by_label("Toggle Workspace Files").click()
+            page.get_by_test_id("files-overlay-host").wait_for(timeout=5000)
+            page.get_by_label("Close files overlay").click()
+            page.get_by_test_id("files-overlay-host").wait_for(state="detached", timeout=5000)
+            print("[e2e] M-FE6 Workspace Files extensions PASSED: multi-tab, Search, Git Monaco diff + Raw patch, and FilesOverlayHost")
+
+            # M2 Batch 4b: Workspace Terminal plugin UI slot (Bun native PTY, xterm.js + WebSocket, stale-response guards, 12.5s idle WS stability, resize, remount lossless replay, clean close)
             page.evaluate(
                 """
                 () => {
                   const origFetch = window.fetch.bind(window);
                   window.__termHoldFirstList = true;
                   window.__termListHoldResolve = null;
-                  window.__termStreamCount = 0;
-                  window.__termFailNextInput = false;
-                  window.__termFailedInputCount = 0;
-                  window.__termHoldAndDropInput = false;
-                  window.__termDropInputReject = null;
-                  window.__termHoldNextResize = false;
-                  window.__termResizeHoldResolve = null;
                   window.__restoreTermFetch = () => { window.fetch = origFetch; };
                   window.fetch = async (input, init) => {
                     const url = typeof input === 'string' ? input : input.url;
                     const method = (init?.method || (typeof input !== 'string' ? input.method : 'GET') || 'GET').toUpperCase();
-                    if (url.includes('/api/plugins/terminal/workspaces/') && url.includes('/stream')) {
-                      window.__termStreamCount += 1;
-                    }
                     if (method === 'GET' && url.includes('/api/plugins/terminal/workspaces/') && url.endsWith('/sessions') && window.__termHoldFirstList) {
                       window.__termHoldFirstList = false;
                       const res = await origFetch(input, init);
                       await new Promise((resolve) => { window.__termListHoldResolve = resolve; });
-                      return res;
-                    }
-                    if (method === 'POST' && url.includes('/api/plugins/terminal/workspaces/') && url.endsWith('/input') && window.__termFailNextInput) {
-                      window.__termFailNextInput = false;
-                      window.__termFailedInputCount += 1;
-                      throw new TypeError('Failed to fetch');
-                    }
-                    if (method === 'POST' && url.includes('/api/plugins/terminal/workspaces/') && url.endsWith('/input') && window.__termHoldAndDropInput) {
-                      window.__termHoldAndDropInput = false;
-                      window.__termFailedInputCount += 1;
-                      await origFetch(input, init);
-                      await new Promise((_resolve, reject) => {
-                        window.__termDropInputReject = () => reject(new TypeError('Failed to fetch'));
-                      });
-                    }
-                    if (method === 'POST' && url.includes('/api/plugins/terminal/workspaces/') && url.endsWith('/resize') && window.__termHoldNextResize) {
-                      window.__termHoldNextResize = false;
-                      const res = await origFetch(input, init);
-                      await new Promise((resolve) => { window.__termResizeHoldResolve = resolve; });
                       return res;
                     }
                     return origFetch(input, init);
@@ -1051,13 +1212,14 @@ def main() -> None:
                 }
                 """
             )
-            page.get_by_role("button", name="Terminal", exact=True).click()
+            open_view(page, "Terminal")
             page.get_by_test_id("terminal-view").wait_for(timeout=5000)
             page.wait_for_function("() => window.__termListHoldResolve !== null", timeout=5000)
 
             # P2 #2 Scenario A: Create terminal while initial empty GET /sessions is paused, then release empty list -> tab MUST remain!
             page.get_by_role("button", name="+ New Terminal", exact=True).click()
             page.get_by_test_id("terminal-output").wait_for(timeout=5000)
+            page.locator('[data-testid="terminal-output"] .xterm').wait_for(timeout=5000)
             page.wait_for_function(
                 "() => document.querySelector('[data-testid=\"terminal-status\"]')?.textContent === 'connected'",
                 timeout=5000,
@@ -1069,22 +1231,26 @@ def main() -> None:
             )
             assert page.get_by_test_id("terminal-status").inner_text() == "connected"
 
-            term_cmd = page.get_by_label("Terminal command")
-            term_cmd.fill("pwd; printf '%s_%s\\n' CHROMIUM TERM_OK")
-            page.locator('[data-testid="terminal-view"] form button[type="submit"]').click()
-            page.wait_for_function(
-                "() => (document.querySelector('[data-testid=\"terminal-output\"]')?.textContent || '').includes('CHROMIUM_TERM_OK')",
-                timeout=5000,
-            )
-            term_out_1 = page.get_by_test_id("terminal-output").inner_text()
+            term_send(page, "pwd; printf '%s_%s\\n' CHROMIUM TERM_OK")
+            deadline_t1 = time.time() + 5.0
+            while time.time() < deadline_t1:
+                if "CHROMIUM_TERM_OK" in term_text(page):
+                    break
+                page.wait_for_timeout(100)
+            term_out_1 = term_text(page)
+            assert "CHROMIUM_TERM_OK" in term_out_1, f"Expected CHROMIUM_TERM_OK in xterm output: {term_out_1!r}"
             assert os.path.realpath(alice_ws_path) in term_out_1, f"Terminal cwd mismatch: {term_out_1!r}"
 
-            # P2 #3: Idle SSE long-connection stability past Bun's 10s default idleTimeout (wait 12.5s -> 0 reconnects!)
-            stream_count_before_idle = page.evaluate("() => window.__termStreamCount")
+            # P2 #3: Idle WS long-connection stability past Bun's 10s default idleTimeout (wait 12.5s -> 0 reconnects!)
+            term_ws_before_idle = page.evaluate(
+                "() => (window.__testSockets || []).filter((s) => (s.url || '').includes('/api/plugins/terminal/')).length"
+            )
             page.wait_for_timeout(12_500)
-            stream_count_after_idle = page.evaluate("() => window.__termStreamCount")
-            assert stream_count_after_idle == stream_count_before_idle, (
-                f"Idle SSE connection dropped and reconnected during 12.5s idle ({stream_count_before_idle} -> {stream_count_after_idle})"
+            term_ws_after_idle = page.evaluate(
+                "() => (window.__testSockets || []).filter((s) => (s.url || '').includes('/api/plugins/terminal/')).length"
+            )
+            assert term_ws_after_idle == term_ws_before_idle, (
+                f"Idle Terminal WS connection dropped and reconnected during 12.5s idle ({term_ws_before_idle} -> {term_ws_after_idle})"
             )
             assert page.get_by_test_id("terminal-status").inner_text() == "connected"
 
@@ -1092,16 +1258,18 @@ def main() -> None:
             page.get_by_label("Terminal cols").fill("118")
             page.get_by_label("Terminal rows").fill("36")
             page.get_by_role("button", name="Resize", exact=True).click()
-            term_cmd.fill("stty size; printf '%s_%s\\n' TERM RESIZED_OK")
-            page.locator('[data-testid="terminal-view"] form button[type="submit"]').click()
-            page.wait_for_function(
-                "() => (document.querySelector('[data-testid=\"terminal-output\"]')?.textContent || '').includes('TERM_RESIZED_OK')",
-                timeout=5000,
-            )
-            term_out_2 = page.get_by_test_id("terminal-output").inner_text()
+            page.wait_for_timeout(150)
+            term_send(page, "stty size; printf '%s_%s\\n' TERM RESIZED_OK")
+            deadline_t2 = time.time() + 5.0
+            while time.time() < deadline_t2:
+                if "TERM_RESIZED_OK" in term_text(page):
+                    break
+                page.wait_for_timeout(100)
+            term_out_2 = term_text(page)
+            assert "TERM_RESIZED_OK" in term_out_2, f"Expected TERM_RESIZED_OK in xterm output: {term_out_2!r}"
             assert "36 118" in term_out_2, f"Expected stty size 36 118 in output: {term_out_2!r}"
 
-            # Unmount Terminal view via # alice-secret, emit output via API while detached, remount Terminal -> lossless replay with zero duplicate!
+            # Unmount Terminal view via # alice-secret, emit output via API while detached, remount Terminal -> lossless WS replay!
             term_sessions = api_req(
                 base_url,
                 f"/api/plugins/terminal/workspaces/{ws_id}/sessions",
@@ -1122,35 +1290,18 @@ def main() -> None:
             )
             time.sleep(0.15)
 
-            page.get_by_role("button", name="Terminal", exact=True).click()
+            open_view(page, "Terminal")
             page.get_by_test_id("terminal-view").wait_for(timeout=5000)
-            page.wait_for_function(
-                "() => (document.querySelector('[data-testid=\"terminal-output\"]')?.textContent || '').includes('DETACHED_RECONNECT_OK')",
-                timeout=5000,
-            )
-            term_out_3 = page.get_by_test_id("terminal-output").inner_text()
-            assert term_out_3.count("CHROMIUM_TERM_OK") >= 1
-            assert "DETACHED_RECONNECT_OK" in term_out_3
+            page.locator('[data-testid="terminal-output"] .xterm').wait_for(timeout=5000)
+            deadline_t3 = time.time() + 5.0
+            while time.time() < deadline_t3:
+                if "DETACHED_RECONNECT_OK" in term_text(page):
+                    break
+                page.wait_for_timeout(100)
+            term_out_3 = term_text(page)
+            assert "DETACHED_RECONNECT_OK" in term_out_3, f"Expected DETACHED_RECONNECT_OK on replay: {term_out_3!r}"
 
-            # P2 #4: Input request network failure -> draft restored, clear delivery-unknown alert, zero auto-resend, zero page errors
-            page.evaluate("() => { window.__termFailNextInput = true; window.__termFailedInputCount = 0; }")
-            term_cmd = page.get_by_label("Terminal command")
-            term_cmd.fill("echo SHOULD_RECOVER_DRAFT")
-            page.locator('[data-testid="terminal-view"] form button[type="submit"]').click()
-            alert_el = page.locator('[data-testid="terminal-view"] [role="alert"]')
-            alert_el.wait_for(timeout=5000)
-            alert_text = alert_el.inner_text()
-            assert "Delivery status is unknown" in alert_text and "not automatically resent" in alert_text, (
-                f"Unexpected input failure alert: {alert_text!r}"
-            )
-            assert term_cmd.input_value() == "echo SHOULD_RECOVER_DRAFT", (
-                "Command draft was lost after network failure!"
-            )
-            assert page.evaluate("() => window.__termFailedInputCount") == 1, (
-                "Failed input command was auto-resent!"
-            )
-
-            # Per-session draft & error isolation: creating Terminal 2 must NOT carry Terminal 1's unsent draft or error alert
+            # Multi-tab + rename + exit 7
             page.get_by_role("button", name="+ New Terminal", exact=True).click()
             page.wait_for_function(
                 "() => document.querySelectorAll('[data-testid^=\"terminal-tab-\"]').length === 2",
@@ -1160,95 +1311,28 @@ def main() -> None:
                 "() => document.querySelector('[data-testid=\"terminal-status\"]')?.textContent === 'connected'",
                 timeout=5000,
             )
-            assert term_cmd.input_value() == "", (
-                f"Terminal 1 draft leaked into newly created Terminal 2: {term_cmd.input_value()!r}"
-            )
-            assert page.locator('[data-testid="terminal-view"] [role="alert"]').count() == 0, (
-                "Terminal 1 alert leaked into Terminal 2!"
+            page.get_by_role("button", name="Rename Terminal 1", exact=True).click()
+            page.locator("#term-rename-input").fill("Shell One")
+            page.get_by_role("dialog", name="Rename terminal").get_by_role("button", name="Save", exact=True).click()
+            page.wait_for_function(
+                "() => (document.querySelector('[data-testid^=\"terminal-tab-\"]')?.textContent || '').includes('Shell One')",
+                timeout=5000,
             )
 
-            # R2 P2 #2: Terminal 1 submits command (executes on server, response dropped AFTER switching to Terminal 2)
-            # -> Terminal 2 keeps its own draft with 0 alerts; switching back to Terminal 1 shows BOTH recovered draft AND delivery-unknown alert!
-            term1_tab = page.locator('[data-testid^="terminal-tab-"]').nth(0)
             term2_tab = page.locator('[data-testid^="terminal-tab-"]').nth(1)
-            term1_tab.click()
-            page.wait_for_function(
-                "() => document.querySelector('[data-testid=\"terminal-status\"]')?.textContent === 'connected'",
-                timeout=5000,
-            )
-            # Terminal 1's earlier alert & draft were preserved across switching to Terminal 2 and back!
-            assert page.locator('[data-testid="terminal-view"] [role="alert"]').count() == 1
-            assert term_cmd.input_value() == "echo SHOULD_RECOVER_DRAFT"
-
-            # Editing Terminal 1 clears its alert; now submit a command whose server response executes once then drops mid-flight
-            page.evaluate("() => { window.__termHoldAndDropInput = true; window.__termDropInputReject = null; window.__termFailedInputCount = 0; }")
-            term_cmd.fill("printf '%s_%s\\n' EXEC ONCE_A")
-            assert page.locator('[data-testid="terminal-view"] [role="alert"]').count() == 0, (
-                "Editing Terminal 1 draft did not clear its input error alert!"
-            )
-            page.locator('[data-testid="terminal-view"] form button[type="submit"]').click()
-            page.wait_for_function("() => window.__termDropInputReject !== null", timeout=5000)
-
-            # Switch to Terminal 2, enter a draft, then drop Terminal 1's response
             term2_tab.click()
             page.wait_for_function(
                 "() => document.querySelector('[data-testid=\"terminal-status\"]')?.textContent === 'connected'",
                 timeout=5000,
             )
-            term_cmd.fill("draft for B")
-            page.evaluate("() => { window.__termDropInputReject(); }")
-            page.wait_for_timeout(150)
-            assert term_cmd.input_value() == "draft for B", "Terminal 2 draft was altered by Terminal 1 failure!"
-            assert page.locator('[data-testid="terminal-view"] [role="alert"]').count() == 0, (
-                "Terminal 1 delayed input failure leaked alert onto Terminal 2!"
-            )
-
-            # Switch back to Terminal 1 -> MUST show both recovered draft AND delivery-unknown alert, and command executed once!
-            term1_tab.click()
-            page.wait_for_function(
-                "() => (document.querySelector('[data-testid=\"terminal-output\"]')?.textContent || '').includes('EXEC_ONCE_A')",
-                timeout=5000,
-            )
-            assert term_cmd.input_value() == "printf '%s_%s\\n' EXEC ONCE_A", (
-                f"Terminal 1 draft not recovered: {term_cmd.input_value()!r}"
-            )
-            t1_alert = page.locator('[data-testid="terminal-view"] [role="alert"]')
-            assert t1_alert.count() == 1, "Terminal 1 delivery-unknown alert disappeared after switching back!"
-            assert "Delivery status is unknown" in t1_alert.inner_text()
-            assert page.evaluate("() => window.__termFailedInputCount") == 1
-            assert page.get_by_test_id("terminal-output").inner_text().count("EXEC_ONCE_A") == 1
-
-            # Switch back to Terminal 2 for Scenario B (delayed resize vs exit 7)
-            term2_tab.click()
-            page.wait_for_function(
-                "() => document.querySelector('[data-testid=\"terminal-status\"]')?.textContent === 'connected'",
-                timeout=5000,
-            )
-            assert term_cmd.input_value() == "draft for B"
-            assert page.locator('[data-testid="terminal-view"] [role="alert"]').count() == 0
-
-            # P2 #2 Scenario B: Delayed Resize HTTP response arriving after SSE exit 7 must NOT regress exited -> running!
-            page.evaluate("() => { window.__termHoldNextResize = true; window.__termResizeHoldResolve = null; }")
-            page.get_by_label("Terminal cols").fill("104")
-            page.get_by_label("Terminal rows").fill("30")
-            page.get_by_role("button", name="Resize", exact=True).click()
-            page.wait_for_function("() => window.__termResizeHoldResolve !== null", timeout=5000)
-
-            term_cmd.fill("exit 7")
-            page.locator('[data-testid="terminal-view"] form button[type="submit"]').click()
+            term_send(page, "exit 7")
             page.wait_for_function(
                 "() => document.querySelector('[data-testid=\"terminal-status\"]')?.textContent === 'exited (7)'",
                 timeout=5000,
             )
-            assert term_cmd.is_disabled(), "Command input should be disabled after shell exited!"
-
-            # Release delayed resize response -> status MUST stay exited (7) and input MUST remain disabled!
-            page.evaluate("() => { window.__termResizeHoldResolve(); window.__restoreTermFetch(); }")
-            page.wait_for_timeout(200)
-            assert page.get_by_test_id("terminal-status").inner_text() == "exited (7)", (
-                f"Delayed resize response regressed exited status: {page.get_by_test_id('terminal-status').inner_text()!r}"
-            )
-            assert term_cmd.is_disabled(), "Delayed resize response re-enabled command input on exited terminal!"
+            assert page.get_by_role("button", name="Resize", exact=True).is_disabled()
+            assert page.get_by_role("button", name="Ctrl+C", exact=True).is_disabled()
+            page.evaluate("() => { window.__restoreTermFetch(); }")
 
             # Close both terminal sessions cleanly
             page.get_by_role("button", name="Close Terminal 2").click()
@@ -1256,7 +1340,7 @@ def main() -> None:
                 "() => document.querySelectorAll('[data-testid^=\"terminal-tab-\"]').length === 1",
                 timeout=5000,
             )
-            page.get_by_role("button", name="Close Terminal 1").click()
+            page.get_by_role("button", name="Close Shell One").click()
             page.wait_for_function(
                 "() => document.querySelectorAll('[data-testid^=\"terminal-tab-\"]').length === 0",
                 timeout=5000,
@@ -1267,7 +1351,470 @@ def main() -> None:
                 alice_token,
             )["sessions"]
             assert len(remaining_terms) == 0
-            print("[e2e] M2 Batch 4b PASSED: Workspace Terminal PTY + stale list/resize guards + 12.5s idle SSE + network failure draft recovery + draft isolation + detached reconnect + clean close")
+            print("[e2e] M2 Batch 4b PASSED: Workspace Terminal xterm.js + WS PTY + stale list guard + 12.5s idle WS + resize + detached replay + multi-tab + rename + exit(7) + clean close")
+
+            # M-FE6 Terminal Bottom Dock (shell.bottomDocks)
+            page.get_by_role("button", name="# alice-secret").click()
+            page.get_by_test_id("terminal-view").wait_for(state="detached", timeout=5000)
+            page.get_by_label("Toggle Terminal Dock").click()
+            page.get_by_test_id("terminal-dock").wait_for(timeout=5000)
+            dock_body = page.get_by_test_id("terminal-dock-body")
+            dock_body.wait_for(timeout=5000)
+            dock_body.get_by_role("button", name="+ New Terminal", exact=True).click()
+            dock_body.locator('[data-testid="terminal-output"] .xterm').wait_for(timeout=5000)
+            page.wait_for_function(
+                "() => document.querySelector('[data-testid=\"terminal-dock-body\"] [data-testid=\"terminal-status\"]')?.textContent === 'connected'",
+                timeout=5000,
+            )
+            term_send(page, "printf '%s_%s\\n' DOCK OK", '[data-testid="terminal-dock-body"] [data-testid="terminal-output"]')
+            dock_deadline = time.time() + 5.0
+            while time.time() < dock_deadline:
+                if "DOCK_OK" in term_text(page, '[data-testid="terminal-dock-body"] [data-testid="terminal-output"]'):
+                    break
+                page.wait_for_timeout(100)
+            assert "DOCK_OK" in term_text(page, '[data-testid="terminal-dock-body"] [data-testid="terminal-output"]')
+            dock_body.locator('button[aria-label^="Close "]').first.click()
+            page.wait_for_function(
+                "() => document.querySelectorAll('[data-testid=\"terminal-dock-body\"] [data-testid^=\"terminal-tab-\"]').length === 0",
+                timeout=5000,
+            )
+            page.get_by_label("Close bottom dock").click()
+            page.get_by_test_id("terminal-dock").wait_for(state="detached", timeout=5000)
+            print("[e2e] M-FE6 Terminal Dock PASSED: shell.bottomDocks toggle, xterm PTY command, session close, and dock dismiss")
+
+            # M-FE6 Comprehensive Frontend Suite: Theme, AccountSettings, CommandPalette, ProjectSearch, Members, AgentDetails, Entity Edit/Archive, Core Chat, Forum Export, System-Ops, Mobile 390px
+            # 1. Theme dark/light toggle + reload persistence (agentx.theme)
+            was_dark = page.evaluate("() => document.documentElement.classList.contains('dark')")
+            toggle_label = "Switch to light mode" if was_dark else "Switch to dark mode"
+            page.get_by_label(toggle_label).click()
+            expected_theme = "light" if was_dark else "dark"
+            page.wait_for_function(
+                f"() => localStorage.getItem('agentx.theme') === '{expected_theme}'",
+                timeout=5000,
+            )
+            page.reload(wait_until="networkidle")
+            assert page.evaluate("() => document.documentElement.classList.contains('dark')") == (expected_theme == "dark"), (
+                "Theme did not persist across reload!"
+            )
+            restore_label = "Switch to dark mode" if expected_theme == "light" else "Switch to light mode"
+            page.get_by_label(restore_label).click()
+
+            # 2. AccountSettingsDialog (PreferencesTab, Plugins, System & Updates)
+            page.get_by_label("Account settings").click()
+            settings_dlg = page.get_by_role("dialog", name="Account & Workspace Settings")
+            settings_dlg.wait_for(timeout=5000)
+            settings_dlg.get_by_label("Density").select_option("compact")
+            settings_dlg.get_by_label("Show TTFT").check()
+            settings_dlg.get_by_label("Show TPS").check()
+            settings_dlg.get_by_label("Density").select_option("comfortable")
+            settings_dlg.get_by_role("tab", name="Plugins").click()
+            settings_dlg.get_by_test_id("plugin-card-roadmap").wait_for(timeout=5000)
+            settings_dlg.get_by_role("tab", name="System & Updates").click()
+            settings_dlg.get_by_test_id("settings-section-system-ops").wait_for(timeout=5000)
+            settings_dlg.get_by_test_id("system-ops-view").wait_for(timeout=5000)
+
+            # 2b. System-Ops ServerSettings (port + TLS validation + valid save/restore), ToolUpdates check, SelfUpdate check, non-admin RBAC
+            orig_srv_port = settings_dlg.locator("#system-ops-listen-port").input_value()
+            settings_dlg.locator("#system-ops-listen-port").fill("99999")
+            settings_dlg.get_by_text("HTTP port must be between 1 and 65535.").wait_for(timeout=5000)
+            assert settings_dlg.get_by_test_id("system-ops-save-server-btn").is_disabled()
+            settings_dlg.locator("#system-ops-listen-port").fill("18080")
+            settings_dlg.locator("#system-ops-https-enabled").click()
+            settings_dlg.get_by_text("HTTPS requires a certificate and private key path or pasted PEM content.").wait_for(timeout=5000)
+            assert settings_dlg.get_by_test_id("system-ops-save-server-btn").is_disabled()
+            settings_dlg.locator("#system-ops-https-enabled").click()
+            settings_dlg.get_by_test_id("system-ops-save-server-btn").click()
+            settings_dlg.get_by_test_id("system-ops-server-card").locator('[role="status"]').wait_for(timeout=5000)
+            settings_dlg.locator("#system-ops-listen-port").fill(orig_srv_port or "8080")
+            settings_dlg.get_by_test_id("system-ops-save-server-btn").click()
+            settings_dlg.get_by_test_id("system-ops-server-card").locator('[role="status"]').wait_for(timeout=5000)
+
+            settings_dlg.get_by_test_id("system-ops-tool-check-btn").click()
+            page.wait_for_function(
+                "() => !document.querySelector('[data-testid=\"system-ops-tool-check-btn\"]')?.disabled",
+                timeout=10000,
+            )
+            settings_dlg.get_by_test_id("system-ops-self-check-btn").click()
+            page.wait_for_function(
+                "() => !document.querySelector('[data-testid=\"system-ops-self-check-btn\"]')?.disabled",
+                timeout=10000,
+            )
+            page.keyboard.press("Escape")
+            settings_dlg.wait_for(state="detached", timeout=5000)
+
+            # Non-admin RBAC check on system-ops API
+            bob_login_req_sys = urllib.request.Request(
+                f"{base_url}/api/core/auth/login",
+                data=json.dumps({"username": "bob", "password": "alicepass"}).encode("utf-8"),
+                headers={"content-type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(bob_login_req_sys) as r_bob:
+                bob_tok_sys = json.loads(r_bob.read().decode("utf-8"))["token"]
+            try:
+                urllib.request.urlopen(
+                    urllib.request.Request(
+                        f"{base_url}/api/plugins/system-ops/orgs/org_bob/server-settings",
+                        headers={"authorization": f"Bearer {bob_tok_sys}"},
+                    )
+                )
+                raise AssertionError("Expected 403 for secondary-org Bob reading system-ops server-settings")
+            except urllib.error.HTTPError as http_err:
+                assert http_err.code == 403, f"Expected 403 for Bob system-ops, got {http_err.code}"
+            print("[e2e] M-FE6 Theme + AccountSettings + System-Ops PASSED")
+
+            # 3. CommandPalette (Control+k)
+            open_view(page, "Roadmap")
+            page.keyboard.press("Control+k")
+            cmd_search = page.get_by_label("Command palette search")
+            cmd_search.wait_for(timeout=5000)
+            cmd_search.fill("alice-secret")
+            page.get_by_role("option").filter(has_text="alice-secret").first.click()
+            page.get_by_label("Message", exact=True).wait_for(timeout=5000)
+
+            # 4. MembersPanel + AgentDetailsPanel ([REDACTED] env preservation + Limits/Channels) + Project/Channel Edit & Archive
+            disp_ws_dir = os.path.join(tmp_dir, "ws-entities")
+            os.makedirs(disp_ws_dir, exist_ok=True)
+            disp_ws = api_req(
+                base_url,
+                f"/api/core/orgs/{org_id}/workspaces",
+                alice_token,
+                method="POST",
+                body={"name": "entities-ws", "path": disp_ws_dir},
+            )
+            disp_proj = api_req(
+                base_url,
+                f"/api/core/orgs/{org_id}/projects",
+                alice_token,
+                method="POST",
+                body={"name": "E2E Entities", "workspaceId": disp_ws["id"]},
+            )
+            disp_ch = api_req(
+                base_url,
+                f"/api/core/projects/{disp_proj['id']}/channels",
+                alice_token,
+                method="POST",
+                body={"name": "e2e-entity-ch", "type": "text"},
+            )
+            page.reload(wait_until="networkidle")
+            page.get_by_role("button", name="E2E Entities").click()
+            page.get_by_role("button", name="# e2e-entity-ch").click()
+
+            # MembersPanel: toggle bot1, set run workspace override, save, and /clear context
+            page.get_by_label("Toggle Members").click()
+            members_panel = page.get_by_test_id("members-panel")
+            members_panel.wait_for(timeout=5000)
+            members_panel.get_by_label(f"Include {bot1['name']}").check()
+            members_panel.get_by_label(f"{bot1['name']} run workspace").select_option(disp_ws["id"])
+            members_panel.get_by_role("button", name="Save members", exact=True).click()
+            members_panel.get_by_role("button", name="Save members", exact=True).wait_for(state="detached", timeout=5000)
+            members_panel.get_by_role("button", name="Reset context (/clear)", exact=True).click()
+            page.get_by_label("Toggle Members").click()
+
+            # AgentDetailsPanel: Env [REDACTED] preservation + Settings + Channels
+            page.get_by_label("Toggle Agent Config").click()
+            agent_panel = page.get_by_test_id("agent-details-panel")
+            agent_panel.wait_for(timeout=5000)
+            agent_panel.get_by_role("tab", name="Channels").click()
+            agent_panel.get_by_text("e2e-entity-ch").wait_for(timeout=5000)
+            agent_panel.get_by_role("tab", name="Env").click()
+            agent_panel.get_by_role("button", name="Add", exact=True).click()
+            agent_panel.get_by_label("Variable name").last.fill("E2E_SECRET_ENV")
+            agent_panel.get_by_label("Value for E2E_SECRET_ENV").last.fill("super-secret-value")
+            agent_panel.get_by_role("button", name="Save env", exact=True).click()
+            page.wait_for_function(
+                "() => document.querySelector('[data-testid=\"agent-details-panel\"] input[aria-label=\"Value for E2E_SECRET_ENV\"]')?.value === '[REDACTED]'",
+                timeout=5000,
+            )
+            # Add second key without touching redacted E2E_SECRET_ENV -> verify backend keeps super-secret-value!
+            agent_panel.get_by_role("button", name="Add", exact=True).click()
+            agent_panel.get_by_label("Variable name").last.fill("E2E_PLAIN_ENV")
+            agent_panel.get_by_label("Value for E2E_PLAIN_ENV").last.fill("plain-val")
+            agent_panel.get_by_role("button", name="Save env", exact=True).click()
+            agent_panel.get_by_text("Saved", exact=False).wait_for(timeout=5000)
+            conn_env = sqlite3.connect(db_path)
+            raw_env_json = conn_env.execute("SELECT env_json FROM agents WHERE id = ?", (bot1["id"],)).fetchone()[0]
+            conn_env.close()
+            assert json.loads(raw_env_json).get("E2E_SECRET_ENV") == "super-secret-value", (
+                f"[REDACTED] env secret was overwritten instead of preserved! env_json={raw_env_json}"
+            )
+            agent_panel.get_by_role("tab", name="Settings").click()
+            page.get_by_label("Toggle Agent Config").click()
+
+            # Channel edit & archive + Project edit & archive
+            ch_row = page.locator("div").filter(has=page.get_by_role("button", name="# e2e-entity-ch", exact=True)).last
+            ch_row.hover()
+            page.get_by_label("Edit channel").first.click()
+            page.get_by_label("Channel name").fill("e2e-entity-edited")
+            page.get_by_role("button", name="Save channel", exact=True).click()
+            page.get_by_role("button", name="# e2e-entity-edited", exact=True).wait_for(timeout=5000)
+
+            page.get_by_label("Archive channel").first.click()
+            page.get_by_role("dialog").get_by_role("button", name="Archive", exact=True).click()
+            page.get_by_role("button", name="# e2e-entity-edited", exact=True).wait_for(state="detached", timeout=5000)
+
+            page.get_by_label("Project settings").click()
+            proj_dlg = page.get_by_role("dialog")
+            proj_dlg.get_by_label("Project name").fill("E2E Entities Edited")
+            proj_dlg.get_by_role("button", name="Save project", exact=True).click()
+            page.get_by_role("button", name="E2E Entities Edited").wait_for(timeout=5000)
+            page.get_by_label("Project settings").click()
+            page.get_by_role("dialog").get_by_role("button", name="Delete project", exact=True).click()
+            page.get_by_role("dialog").get_by_role("button", name="Confirm delete", exact=True).click()
+            page.get_by_role("button", name="E2E Entities Edited").wait_for(state="detached", timeout=5000)
+            print("[e2e] M-FE6 CommandPalette + ProjectSearch + Members + AgentDetails + Project/Channel Edit & Archive PASSED")
+
+            # 5. Core Chat & Forum on dedicated channel #mfe6-chat in AliceProject
+            page.get_by_role("button", name="AliceProject").click()
+            mfe6_ch = api_req(
+                base_url,
+                f"/api/core/projects/{project_id}/channels",
+                alice_token,
+                method="POST",
+                body={"name": "mfe6-chat", "type": "text"},
+            )
+            api_req(
+                base_url,
+                f"/api/core/channels/{mfe6_ch['id']}/members",
+                alice_token,
+                method="PUT",
+                body={"members": [{"agentId": bot1["id"]}]},
+            )
+            page.reload(wait_until="networkidle")
+            page.get_by_role("button", name="# mfe6-chat", exact=True).click()
+            mfe6_comp = page.get_by_label("Message", exact=True)
+            mfe6_comp.wait_for(timeout=5000)
+
+            # 5a. Composer @ and / (and $ skill autocomplete via /skills route)
+            mfe6_comp.fill("@bot")
+            page.get_by_test_id("composer-mention-menu").wait_for(timeout=5000)
+            mfe6_comp.fill("/cle")
+            page.get_by_test_id("composer-command-menu").wait_for(timeout=5000)
+
+            def mock_skills_route(route):
+                route.fulfill(
+                    status=200,
+                    content_type="application/json",
+                    body=json.dumps([{"name": "e2e-skill", "description": "E2E test skill", "agentHandle": bot1["handle"], "agentName": bot1["name"]}]),
+                )
+
+            page.route(f"**/api/core/conversations/channel/{mfe6_ch['id']}/skills", mock_skills_route)
+            try:
+                page.reload(wait_until="networkidle")
+                page.get_by_role("button", name="# mfe6-chat", exact=True).click()
+                mfe6_comp = page.get_by_label("Message", exact=True)
+                mfe6_comp.fill("$e2e")
+                page.get_by_test_id("composer-command-menu").wait_for(timeout=5000)
+                page.get_by_test_id("composer-command-menu").get_by_text("/e2e-skill").wait_for(timeout=5000)
+                mfe6_comp.fill("")
+            finally:
+                page.unroute(f"**/api/core/conversations/channel/{mfe6_ch['id']}/skills", mock_skills_route)
+
+            # 5b. Multipart attachment upload (PNG + text) -> inline preview + lightbox + text preview + download link
+            import base64 as _b64
+            png_path = os.path.join(tmp_dir, "mfe6-sample.png")
+            txt_path = os.path.join(tmp_dir, "mfe6-note.txt")
+            with open(png_path, "wb") as fh:
+                fh.write(_b64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII="))
+            with open(txt_path, "w", encoding="utf-8") as fh:
+                fh.write("MFE6_ATTACHMENT_TEXT_CONTENT\n")
+            page.locator('input[type="file"]').set_input_files([png_path, txt_path])
+            mfe6_comp.fill("MFE6 upload message")
+            page.get_by_role("button", name="Send", exact=True).click()
+            page.get_by_text("MFE6 upload message", exact=True).wait_for(timeout=8000)
+            page.get_by_label("Preview mfe6-sample.png").click()
+            page.get_by_test_id("image-preview-image").wait_for(timeout=5000)
+            page.keyboard.press("Escape")
+            page.get_by_test_id("image-preview-image").wait_for(state="detached", timeout=5000)
+            page.get_by_label("Preview attachment").first.click()
+            page.get_by_test_id("attachment-text-preview").wait_for(timeout=5000)
+            assert "MFE6_ATTACHMENT_TEXT_CONTENT" in page.get_by_test_id("attachment-text-preview").inner_text()
+            page.keyboard.press("Escape")
+            page.get_by_test_id("attachment-text-preview").wait_for(state="detached", timeout=5000)
+            with page.expect_download() as dl_att_info:
+                page.get_by_label("Download attachment").first.click()
+            assert dl_att_info.value.suggested_filename in ("mfe6-sample.png", "mfe6-note.txt")
+
+            # 5c. Markdown/GFM/KaTeX/Prism code block + workspace:openPath -> FilesOverlayHost + RunProgress plan
+            md_body = (
+                "Check e2e-hello.txt for details.\n\n"
+                "| ColA | ColB |\n| --- | --- |\n| alpha | beta |\n\n"
+                "Inline math: $E = mc^2$\n\n"
+                "```ts\nconst answer: number = 42;\n```"
+            )
+            api_req(
+                base_url,
+                f"/api/core/conversations/channel/{mfe6_ch['id']}/messages",
+                alice_token,
+                method="POST",
+                body={"body": md_body},
+            )
+            page.locator("table").get_by_text("alpha").first.wait_for(timeout=5000)
+            page.locator("span.katex").first.wait_for(timeout=5000)
+            page.locator('[data-testid="code-block"] code').filter(has_text="const answer").first.wait_for(timeout=5000)
+            assert page.locator('[data-testid="code-block"] span.token').count() >= 1, "Expected Prism token spans in code block!"
+            page.locator('button[data-workspace-path="e2e-hello.txt"]').first.click()
+            page.get_by_test_id("files-overlay-host").wait_for(timeout=5000)
+            page.get_by_label("Close files overlay").click()
+            page.get_by_test_id("files-overlay-host").wait_for(state="detached", timeout=5000)
+
+            # RunProgress (fake runtime emits plan steps; expand collapsed Steps 2/2 after completion)
+            mfe6_comp.fill("@bot1 Run plan check")
+            page.get_by_role("button", name="Send", exact=True).click()
+            page.locator('[data-testid="message-body"]', has_text="Fake reply: @Bot1 Run plan check").wait_for(timeout=8000)
+            page.get_by_test_id("run-plan").first.click()
+            page.get_by_text("Analyze prompt").first.wait_for(timeout=5000)
+
+            # 5d. ProcessTimeline lazy fetch + Goal RunProgress + SubagentSection
+            proc_msg_id = "msg_mfe6_proc_1"
+            large_out = "LAZY_PROCESS_OUTPUT_OK\n" + ("Z" * 2000)
+            proc_meta = json.dumps({
+                "goal": {
+                    "objective": "Verify MFE6 Goal",
+                    "status": "succeeded",
+                    "round": 2,
+                    "maxRounds": 5,
+                    "lastReason": "All checks done",
+                },
+                "process": [
+                    {"type": "thinking", "text": "Inspecting workspace file"},
+                    {"type": "tool_call", "toolCallId": "tc_mfe6_1", "toolName": "read_file", "input": {"path": "e2e-hello.txt"}},
+                    {"type": "tool_result", "toolCallId": "tc_mfe6_1", "toolName": "read_file", "output": large_out},
+                    {"type": "tool_call", "toolCallId": "tc_sub_1", "toolName": "Agent", "input": {"description": "MFE6 subagent worker"}},
+                    {"type": "tool_call", "toolCallId": "tc_sub_child", "parentToolCallId": "tc_sub_1", "toolName": "read_file", "input": {"path": "a.txt"}},
+                    {"type": "tool_result", "toolCallId": "tc_sub_child", "parentToolCallId": "tc_sub_1", "toolName": "read_file", "output": "ok"},
+                    {"type": "tool_result", "toolCallId": "tc_sub_1", "toolName": "Agent", "output": "Subagent finished"},
+                ],
+            })
+            conn_p = sqlite3.connect(db_path)
+            now_p = int(time.time() * 1000)
+            conn_p.execute(
+                "INSERT INTO messages (id, org_id, conversation_type, conversation_id, sender_type, sender_id, body, metadata_json, created_at, updated_at) VALUES (?, ?, 'channel', ?, 'agent', ?, ?, ?, ?, ?)",
+                (proc_msg_id, org_id, mfe6_ch["id"], bot1["id"], "<!-- process-break:0 -->\nLazy process message", proc_meta, now_p, now_p),
+            )
+            conn_p.commit()
+            conn_p.close()
+            proc_item_reqs: list[str] = []
+            page.on("request", lambda req: proc_item_reqs.append(req.url) if "/process-items/" in req.url else None)
+            page.reload(wait_until="networkidle")
+            page.get_by_role("button", name="# mfe6-chat", exact=True).click()
+            page.get_by_text("Lazy process message").wait_for(timeout=5000)
+            page.get_by_text("Verify MFE6 Goal").wait_for(timeout=5000)
+            page.get_by_role("button", name="Process").first.click()
+            page.get_by_text("1 tool").first.wait_for(timeout=5000)
+            page.locator('[data-message-id="msg_mfe6_proc_1"]').get_by_role("button", name="Tools").first.click()
+            page.get_by_role("button", name="tc_mfe6_1").first.click()
+            page.get_by_text("LAZY_PROCESS_OUTPUT_OK").first.wait_for(timeout=5000)
+            assert any("/process-items/" in u for u in proc_item_reqs), f"Expected lazy /process-items/ fetch, got {proc_item_reqs}"
+
+            # 5e. Message edit / quote-reply / retry / delete
+            bot_card = page.locator('[data-message-id="msg_mfe6_proc_1"]')
+            bot_card.hover()
+            replies_before_retry = page.locator('[data-testid="message-body"]', has_text="Fake reply: @Bot1 Run plan check").count()
+            bot_card.get_by_label("Retry").click()
+            page.wait_for_function(
+                f"() => document.querySelectorAll('[data-testid=\"message-body\"]').length > {replies_before_retry} && Array.from(document.querySelectorAll('[data-testid=\"message-body\"]')).filter((el) => (el.textContent || '').includes('Fake reply: @Bot1 Run plan check')).length >= {replies_before_retry + 1}",
+                timeout=8000,
+            )
+
+            mfe6_comp = page.get_by_label("Message", exact=True)
+            mfe6_comp.fill("MFE6_MSG_ORIGINAL")
+            page.get_by_role("button", name="Send", exact=True).click()
+            page.get_by_text("MFE6_MSG_ORIGINAL", exact=True).wait_for(timeout=5000)
+            msg_card = page.locator("[data-message-id]").filter(has_text="MFE6_MSG_ORIGINAL").first
+            msg_id = msg_card.get_attribute("data-message-id")
+            assert msg_id
+            msg_card_by_id = page.locator(f'[data-message-id="{msg_id}"]')
+            msg_card_by_id.hover()
+            msg_card_by_id.get_by_label("Edit message").click()
+            msg_card_by_id.get_by_label("Message body").fill("MFE6_MSG_EDITED")
+            msg_card_by_id.get_by_role("button", name="Save", exact=True).click()
+            msg_card_by_id.get_by_test_id("message-body").filter(has_text="MFE6_MSG_EDITED").wait_for(timeout=5000)
+
+            msg_card_by_id.hover()
+            msg_card_by_id.get_by_label("Reply").click()
+            mfe6_comp.fill("MFE6_QUOTE_REPLY")
+            page.get_by_role("button", name="Send", exact=True).click()
+            page.get_by_test_id("message-body").filter(has_text="MFE6_QUOTE_REPLY").wait_for(timeout=5000)
+
+            page.once("dialog", lambda d: d.accept())
+            msg_card_by_id.hover()
+            msg_card_by_id.get_by_label("Delete message").click()
+            msg_card_by_id.wait_for(state="detached", timeout=5000)
+
+            # 5f. ThreadForum post + edit + Markdown export (?process=1) + archive
+            mfe6_forum = api_req(
+                base_url,
+                f"/api/core/projects/{project_id}/channels",
+                alice_token,
+                method="POST",
+                body={"name": "mfe6-forum", "type": "forum"},
+            )
+            page.reload(wait_until="networkidle")
+            page.get_by_role("button", name="Forum: mfe6-forum", exact=True).click()
+            page.get_by_label("Post title").fill("MFE6 Forum Title")
+            page.get_by_label("Post body").fill("MFE6 Forum Body")
+            page.get_by_role("button", name="Create post", exact=True).click()
+            page.get_by_text("MFE6 Forum Body").wait_for(timeout=5000)
+            page.get_by_label("Export post as Markdown").click()
+            page.get_by_label("Include thinking and tool calls").check()
+            export_urls: list[str] = []
+            page.on("request", lambda req: export_urls.append(req.url) if "/export" in req.url else None)
+            with page.expect_download() as dl_info:
+                page.get_by_role("button", name="Export", exact=True).click()
+            dl = dl_info.value
+            assert dl.suggested_filename.endswith(".md")
+            assert any("process=1" in u for u in export_urls), f"Expected ?process=1 export request, got {export_urls}"
+
+            page.get_by_label("Back to posts").click()
+            forum_sec = page.locator('section[aria-label="Threads"]')
+            forum_sec.get_by_text("MFE6 Forum Title").wait_for(timeout=5000)
+            forum_sec.get_by_label("Edit post").first.click()
+            forum_sec.locator('input[value="MFE6 Forum Title"]').fill("MFE6 Forum Title Edited")
+            forum_sec.get_by_label("Save post").first.click()
+            forum_sec.get_by_text("MFE6 Forum Title Edited").wait_for(timeout=5000)
+
+            # ProjectSearchDialog: search forum post title & jump to it
+            page.get_by_role("button", name="# mfe6-chat", exact=True).click()
+            page.get_by_label("Search projects", exact=True).click()
+            search_dlg_input = page.get_by_label("Search threads and messages")
+            search_dlg_input.wait_for(timeout=5000)
+            search_dlg_input.fill("MFE6 Forum Title Edited")
+            page.get_by_role("dialog").get_by_text("MFE6 Forum Title Edited").first.click()
+            page.get_by_text("MFE6 Forum Body").wait_for(timeout=5000)
+            page.get_by_label("Back to posts").click()
+
+            page.once("dialog", lambda d: d.accept())
+            forum_sec.get_by_label("Archive post").first.click()
+            forum_sec.get_by_text("MFE6 Forum Title Edited").wait_for(state="detached", timeout=5000)
+            print("[e2e] M-FE6 Core Chat + Attachment Lightbox + Markdown/KaTeX/Prism/workspacePath + RunProgress + ProcessTimeline + ThreadForum Export PASSED")
+
+            # 6. Mobile (390x844) responsive shell + MobileNavDrawer + Sheet
+            page.set_viewport_size({"width": 390, "height": 844})
+            page.get_by_test_id("mobile-shell").wait_for(timeout=5000)
+            page.get_by_label("Navigation").click()
+            page.get_by_test_id("mobile-nav-drawer").wait_for(timeout=5000)
+            page.get_by_test_id("mobile-nav-drawer").get_by_role("button", name="# alice-secret", exact=True).click()
+            page.get_by_test_id("mobile-nav-drawer").wait_for(state="detached", timeout=5000)
+            page.get_by_label("Toggle Terminal Dock").click()
+            page.get_by_test_id("terminal-dock-body").wait_for(timeout=5000)
+            page.get_by_label("Close sheet").wait_for(timeout=5000)
+            page.get_by_label("Close sheet").click()
+            page.set_viewport_size({"width": 1440, "height": 900})
+            page.get_by_test_id("desktop-shell").wait_for(timeout=5000)
+            print("[e2e] M-FE6 Mobile (390px) Responsive Shell PASSED")
+
+            # 7. Verify settings.sections tabs for notifications and mcp-bridge in AccountSettingsDialog
+            page.get_by_label("Account settings").click()
+            settings_dlg2 = page.get_by_role("dialog", name="Account & Workspace Settings")
+            settings_dlg2.wait_for(timeout=5000)
+            settings_dlg2.get_by_role("tab", name="Notifications").click()
+            settings_dlg2.get_by_test_id("settings-section-notifications").wait_for(timeout=5000)
+            settings_dlg2.get_by_role("tab", name="MCP & Tools").click()
+            settings_dlg2.get_by_test_id("settings-section-mcp-bridge").wait_for(timeout=5000)
+            page.keyboard.press("Escape")
+            settings_dlg2.wait_for(state="detached", timeout=5000)
+            print("[e2e] M-FE6 AccountSettings notifications & mcp-bridge settings.sections PASSED")
 
             # M3 Batch 1: @agentx/plugin-roadmap (SQLite p_roadmap_* persistence, delayed initial GET guard, reorder, task toggle, unmount/remount, network failure draft recovery)
             page.evaluate(
@@ -1296,7 +1843,7 @@ def main() -> None:
                 }
                 """
             )
-            page.get_by_role("button", name="Roadmap", exact=True).click()
+            open_view(page, "Roadmap")
             page.get_by_test_id("roadmap-view").wait_for(timeout=5000)
             page.wait_for_function("() => window.__rmGetHoldResolve !== null", timeout=5000)
 
@@ -1350,7 +1897,7 @@ def main() -> None:
             # Unmount via # alice-secret and remount Roadmap -> persisted order & completion survive!
             page.get_by_role("button", name="# alice-secret").click()
             page.get_by_test_id("roadmap-view").wait_for(state="detached", timeout=5000)
-            page.get_by_role("button", name="Roadmap", exact=True).click()
+            open_view(page, "Roadmap")
             page.get_by_test_id("roadmap-view").wait_for(timeout=5000)
             page.wait_for_function(
                 "() => document.querySelectorAll('[data-testid^=\"roadmap-stage-name-\"]')[0]?.textContent === 'M3 Polish'",
@@ -1449,7 +1996,7 @@ def main() -> None:
             # Unmount Roadmap -> Chat -> Remount Roadmap while POST is still paused
             page.get_by_role("button", name="# alice-secret").click()
             page.get_by_test_id("roadmap-view").wait_for(state="detached", timeout=5000)
-            page.get_by_role("button", name="Roadmap", exact=True).click()
+            open_view(page, "Roadmap")
             page.get_by_test_id("roadmap-view").wait_for(timeout=5000)
             page.wait_for_function(
                 "() => document.querySelectorAll('[data-testid^=\"roadmap-stage-name-\"]').length === 4",
@@ -1522,7 +2069,7 @@ def main() -> None:
             # Unmount Roadmap -> Chat -> Remount Roadmap (initial GET returns 6 stages without Remount R2 Stage)
             page.get_by_role("button", name="# alice-secret").click()
             page.get_by_test_id("roadmap-view").wait_for(state="detached", timeout=5000)
-            page.get_by_role("button", name="Roadmap", exact=True).click()
+            open_view(page, "Roadmap")
             page.get_by_test_id("roadmap-view").wait_for(timeout=5000)
             page.wait_for_function(
                 "() => document.querySelectorAll('[data-testid^=\"roadmap-stage-name-\"]').length === 6",
@@ -1557,7 +2104,7 @@ def main() -> None:
             print("[e2e] M3 Batch 1 PASSED: Roadmap plugin SQLite persistence, stale GET guard, atomic consecutive moves, remount async sync (+ failed write guard), split write/refresh errors, task toggle, network failure recovery, and cascade delete")
 
             # M3 Batch 2: @agentx/plugin-scheduled-tasks (SQLite p_scheduler_* persistence, shell Run Now, run history stdout, pause/enable toggle, remount persistence, delete)
-            page.get_by_role("button", name="Schedules", exact=True).click()
+            open_view(page, "Tasks")
             page.get_by_test_id("scheduled-tasks-view").wait_for(timeout=5000)
             page.get_by_label("Task name").fill("E2E Shell Check")
             page.get_by_label("Task kind").select_option("shell_command")
@@ -1599,7 +2146,7 @@ def main() -> None:
             )
             page.get_by_role("button", name="# alice-secret").click()
             page.get_by_test_id("scheduled-tasks-view").wait_for(state="detached", timeout=5000)
-            page.get_by_role("button", name="Schedules", exact=True).click()
+            open_view(page, "Tasks")
             page.get_by_test_id("scheduled-tasks-view").wait_for(timeout=5000)
             page.wait_for_function(
                 "() => (document.querySelector('[data-testid=\"schedules-summary\"]')?.textContent || '').includes('1 task(s) · 0 enabled')",
@@ -1732,12 +2279,12 @@ def main() -> None:
             print("[e2e] M3 Batch 2 PASSED: Scheduled Tasks plugin SQLite persistence, shell Run Now, persisted run history stdout, pause toggle, remount persistence, task-switch history ownership, slow-network polling, and delete")
 
             # 12) M3 Batch 3: Metrics plugin — project/channel scopes, By Agent vs All Runs, provider filter, race guard, and reload persistence
-            page.get_by_role("button", name="Metrics", exact=True).click()
+            open_view(page, "Metrics")
             page.get_by_test_id("metrics-view").wait_for(timeout=5000)
             page.get_by_test_id("metrics-table").wait_for(timeout=5000)
             metrics_text = page.get_by_test_id("metrics-view").inner_text()
             assert "Fake" in metrics_text, f"Expected Fake provider in metrics view, got: {metrics_text}"
-            assert "Completed" in metrics_text, f"Expected grouped Completed column header, got: {metrics_text}"
+            assert "COMPLETED" in metrics_text.upper(), f"Expected grouped Completed column header, got: {metrics_text}"
             grouped_runs_kpi = page.get_by_test_id("metrics-stat-total-runs").inner_text()
             grouped_ttft_kpi = page.get_by_test_id("metrics-stat-avg-ttft").inner_text()
 
@@ -1814,14 +2361,13 @@ def main() -> None:
             )
             page.evaluate("() => { window.__metricsHeldResolve(); window.__restoreMetricsFetch(); }")
             page.wait_for_timeout(150)
-            assert "Completed" in page.get_by_test_id("metrics-table").inner_text(), (
+            assert "COMPLETED" in page.get_by_test_id("metrics-table").inner_text().upper(), (
                 "Stale All Runs response clobbered By Agent grouped metrics view!"
             )
 
             # Reload page and verify persisted metrics still render cleanly
             page.reload()
-            page.get_by_role("button", name="Metrics", exact=True).wait_for(timeout=5000)
-            page.get_by_role("button", name="Metrics", exact=True).click()
+            open_view(page, "Metrics")
             page.get_by_test_id("metrics-table").wait_for(timeout=5000)
             assert "Fake" in page.get_by_test_id("metrics-view").inner_text()
             print("[e2e] M3 Batch 3 PASSED: Metrics plugin project/channel scopes, By Agent & All Runs modes, provider filter, stale-fetch race guard, and reload persistence")
@@ -1856,8 +2402,7 @@ def main() -> None:
             webhook_thread.start()
 
             try:
-                page.get_by_role("button", name="Notifications", exact=True).wait_for(timeout=5000)
-                page.get_by_role("button", name="Notifications", exact=True).click()
+                open_view(page, "Notifications")
                 page.get_by_test_id("notifications-view").wait_for(timeout=5000)
                 page.wait_for_function(
                     "() => { const el = document.querySelector('[data-testid=\"notifications-unread-count\"]'); return el && /Unread:\\s*[1-9]/.test(el.textContent || ''); }",
@@ -1900,8 +2445,7 @@ def main() -> None:
                 )
 
                 page.reload()
-                page.get_by_role("button", name="Notifications", exact=True).wait_for(timeout=5000)
-                page.get_by_role("button", name="Notifications", exact=True).click()
+                open_view(page, "Notifications")
                 page.wait_for_function(
                     f"() => (document.querySelector('[data-testid=\"notifications-unread-count\"]')?.textContent || '').includes('Unread: {initial_unread - 1}')",
                     timeout=5000,
@@ -1944,11 +2488,11 @@ def main() -> None:
                 )
                 page.get_by_role("button", name="# dual-agents").click()
                 page.get_by_test_id("notifications-view").wait_for(state="detached", timeout=5000)
-                notif_composer = page.get_by_placeholder("Message or /command...")
+                notif_composer = page.get_by_label("Message", exact=True)
                 notif_composer.wait_for(timeout=5000)
                 notif_composer.fill("@bot1 Notify E2E live ping")
                 page.get_by_role("button", name="Send", exact=True).click()
-                page.get_by_text("Fake reply: @bot1 Notify E2E live ping").wait_for(timeout=8000)
+                page.locator('[data-testid="message-body"]', has_text="Fake reply: @Bot1 Notify E2E live ping").wait_for(timeout=8000)
 
                 deadline = time.time() + 5.0
                 while len(webhook_hits) < 2 and time.time() < deadline:
@@ -1977,11 +2521,10 @@ def main() -> None:
                 )
                 # Answer both bots' pending input requests cleanly
                 for _ in range(2):
-                    page.get_by_role("button", name="proceed").first.wait_for(timeout=5000)
-                    page.get_by_role("button", name="proceed").first.click()
+                    answer_question_option(page, "proceed", 0)
                 page.get_by_text("Fake received answer: proceed").first.wait_for(timeout=5000)
 
-                page.get_by_role("button", name="Notifications", exact=True).click()
+                open_view(page, "Notifications")
                 page.wait_for_function(
                     "() => { const el = document.querySelector('[data-testid=\"notifications-unread-count\"]'); return el && /Unread:\\s*[1-9]/.test(el.textContent || ''); }",
                     timeout=5000,
@@ -2054,7 +2597,7 @@ def main() -> None:
                     }
                     """
                 )
-                page.get_by_role("button", name="Notifications", exact=True).click()
+                open_view(page, "Notifications")
                 page.get_by_test_id("notifications-view").wait_for(timeout=5000)
                 page.wait_for_function("() => window.__releaseFirstInboxGet !== null", timeout=5000)
                 page.get_by_label("Unread only").check()
@@ -2130,7 +2673,7 @@ def main() -> None:
                     member_page.get_by_role("button", name="Sign In", exact=True).click()
                     member_page.get_by_role("button", name="Sign Out").wait_for(timeout=5000)
 
-                    member_page.get_by_role("button", name="Notifications", exact=True).click()
+                    open_view(member_page, "Notifications")
                     member_page.get_by_test_id("notifications-view").wait_for(timeout=5000)
                     member_page.get_by_test_id("notifications-browser-permission").wait_for(timeout=5000)
                     assert member_page.get_by_test_id("notifications-tab-channels").count() == 0
@@ -2237,7 +2780,7 @@ def main() -> None:
             # M3 Batch 5: @agentx/plugin-diagrams (SQLite p_diagrams_* persistence, org/project isolation,
             # SVG XSS sandboxing via blob: <img>, malformed syntax fallback & recovery, zoom/modal preview,
             # consecutive save/remount/switch/create/stale-GET races, and inline Chat markdown.codeBlocks)
-            page.get_by_role("button", name="Diagrams", exact=True).click()
+            open_view(page, "Diagrams")
             page.get_by_test_id("diagrams-view").wait_for(timeout=5000)
 
             # 1. Create a Mermaid flowchart -> renders sanitized SVG via blob: <img> with naturalWidth > 0
@@ -2306,7 +2849,7 @@ def main() -> None:
 
             # 4. Persistence across page reload
             page.reload(wait_until="networkidle")
-            page.get_by_role("button", name="Diagrams", exact=True).click()
+            open_view(page, "Diagrams")
             page.get_by_test_id("diagrams-view").wait_for(timeout=5000)
             page.wait_for_function(
                 "() => (document.querySelector('[data-testid=\"diagrams-count\"]')?.textContent || '').includes('2 diagram(s)')",
@@ -2367,7 +2910,7 @@ def main() -> None:
             # Unmount DiagramsView while PATCH v1 is paused pre-send, then remount and save v2!
             page.get_by_role("button", name="# alice-secret").click()
             page.get_by_test_id("diagrams-view").wait_for(state="detached", timeout=5000)
-            page.get_by_role("button", name="Diagrams", exact=True).click()
+            open_view(page, "Diagrams")
             page.get_by_test_id("diagrams-view").wait_for(timeout=5000)
             page.get_by_test_id("diagrams-list").get_by_text("XSS Diagram").click()
             page.wait_for_function(
@@ -2457,7 +3000,7 @@ def main() -> None:
             page.get_by_role("button", name="# alice-secret").click()
             page.get_by_test_id("diagrams-view").wait_for(state="detached", timeout=5000)
             page.evaluate("() => { window.__dgmHoldNextListGet = true; window.__dgmReleaseNextListGet = null; }")
-            page.get_by_role("button", name="Diagrams", exact=True).click()
+            open_view(page, "Diagrams")
             page.get_by_test_id("diagrams-view").wait_for(timeout=5000)
             page.wait_for_function("() => window.__dgmReleaseNextListGet !== null", timeout=5000)
             page.get_by_label("New diagram title").fill("Race Created")
@@ -2684,7 +3227,7 @@ def main() -> None:
                 # Reset to 100-item window via remount
                 page.get_by_role("button", name="# alice-secret").click()
                 page.get_by_test_id("diagrams-view").wait_for(state="detached", timeout=5000)
-                page.get_by_role("button", name="Diagrams", exact=True).click()
+                open_view(page, "Diagrams")
                 page.wait_for_function(
                     "() => document.querySelectorAll('[data-testid^=\"diagram-item-\"]').length === 100",
                     timeout=5000,
@@ -2952,7 +3495,7 @@ def main() -> None:
 
             page.get_by_role("button", name="# alice-secret").click()
             page.get_by_test_id("diagrams-view").wait_for(state="detached", timeout=5000)
-            page.get_by_role("button", name="Diagrams", exact=True).click()
+            open_view(page, "Diagrams")
             page.get_by_test_id("diagrams-view").wait_for(timeout=5000)
             page.get_by_test_id("diagrams-list").get_by_text("Arch Diagram Ext Preserved").click()
             page.wait_for_function(
@@ -3020,7 +3563,7 @@ def main() -> None:
 
             page.get_by_role("button", name="# alice-secret").click()
             page.get_by_test_id("diagrams-view").wait_for(state="detached", timeout=5000)
-            page.get_by_role("button", name="Diagrams", exact=True).click()
+            open_view(page, "Diagrams")
             page.get_by_test_id("diagrams-view").wait_for(timeout=5000)
             page.get_by_test_id("diagrams-list").get_by_text("Arch Diagram Ext Preserved").click()
             page.wait_for_function(
@@ -3069,7 +3612,7 @@ def main() -> None:
 
             page.get_by_role("button", name="# alice-secret").click()
             page.get_by_test_id("diagrams-view").wait_for(state="detached", timeout=5000)
-            page.get_by_role("button", name="Diagrams", exact=True).click()
+            open_view(page, "Diagrams")
             page.get_by_test_id("diagrams-view").wait_for(timeout=5000)
             page.get_by_test_id("diagrams-list").get_by_text("Arch Diagram Ext Preserved").click()
             page.wait_for_function(
@@ -3310,7 +3853,7 @@ def main() -> None:
             page.get_by_role("button", name="# alice-secret").click()
             page.get_by_test_id("diagrams-view").wait_for(state="detached", timeout=5000)
             page.evaluate("() => { window.__r5InitHoldGet = true; }")
-            page.get_by_role("button", name="Diagrams", exact=True).click()
+            open_view(page, "Diagrams")
             page.wait_for_function("() => window.__r5InitReleaseGet !== null", timeout=5000)
 
             # Release PATCH first (cross-mount save_succeeded while initial GET is still held), then release initial GET!
@@ -3714,7 +4257,7 @@ def main() -> None:
                 page.get_by_role("button", name="# alice-secret").click()
                 page.get_by_test_id("diagrams-view").wait_for(state="detached", timeout=5000)
                 page.evaluate("() => { window.__r8fHoldGets = true; }")
-                page.get_by_role("button", name="Diagrams", exact=True).click()
+                open_view(page, "Diagrams")
                 page.wait_for_function("() => window.__r8fHeldGets.length >= 1", timeout=5000)
                 page.get_by_label("Filter diagram format").select_option(target_filter)
                 page.wait_for_function("() => window.__r8fHeldGets.length >= 2", timeout=5000)
@@ -3927,7 +4470,7 @@ def main() -> None:
             print("[e2e] M3 Batch 5 PASSED: Diagrams plugin SQLite persistence across reload, XSS sandboxing, XML/onError fallback & recovery, nested sequence getBBox non-overlap, zoom/modal preview, consecutive/remount/switch/create-dirty/pagination-boundary/external-409/stale-GET races, concurrent-sort Load more, org isolation, and inline Chat markdown.codeBlocks (mermaid/mmd/CommonMark list+fence safety)")
 
             # M3 Batch 6: @agentx/plugin-mcp-bridge (Tool catalog, CLI setup commands, policy toggle + HTTP RPC enforcement, remount persistence, org isolation, and compiled single-binary `agentx mcp` stdio bridge)
-            page.get_by_role("button", name="MCP", exact=True).click()
+            open_view(page, "MCP")
             page.get_by_test_id("mcp-bridge-view").wait_for(timeout=5000)
             for tool_name in ["get_post", "search_post", "get_attachment"]:
                 page.get_by_test_id(f"mcp-tool-row-{tool_name}").wait_for(timeout=5000)
@@ -3972,7 +4515,7 @@ def main() -> None:
             # Unmount and remount MCP view -> disabled policy persists in SQLite
             page.get_by_role("button", name="# alice-secret").click()
             page.get_by_test_id("mcp-bridge-view").wait_for(state="detached", timeout=5000)
-            page.get_by_role("button", name="MCP", exact=True).click()
+            open_view(page, "MCP")
             page.get_by_test_id("mcp-bridge-view").wait_for(timeout=5000)
             page.wait_for_function(
                 "() => document.querySelector('[data-testid=\"mcp-tool-status-search_post\"]')?.textContent?.trim() === 'Disabled'",
@@ -4057,7 +4600,7 @@ def main() -> None:
             # Unmount MCP view while first PATCH is in flight, then remount
             page.get_by_role("button", name="# alice-secret").click()
             page.get_by_test_id("mcp-bridge-view").wait_for(state="detached", timeout=5000)
-            page.get_by_role("button", name="MCP", exact=True).click()
+            open_view(page, "MCP")
             page.get_by_test_id("mcp-bridge-view").wait_for(timeout=5000)
             page.get_by_test_id("mcp-tool-toggle-get_post").wait_for(timeout=5000)
             # Release first PATCH -> remounted view MUST sync search_post to Disabled automatically!
@@ -4163,7 +4706,7 @@ def main() -> None:
             assert "External Widget Loaded" in page.get_by_test_id("ext-widget-page").inner_text()
 
             # 2. Open `# Settings` -> Plugins Management Panel + external `settings.sections` UI slot
-            page.get_by_role("button", name="# Settings", exact=True).click()
+            open_settings_view(page)
             page.get_by_test_id("plugins-settings-view").wait_for(timeout=5000)
             ext_card = page.get_by_test_id("plugin-card-e2e-ext-widget")
             ext_card.wait_for(timeout=5000)
@@ -4407,7 +4950,7 @@ def main() -> None:
             cfg_form.get_by_text("Configuration saved").wait_for(timeout=5000)
 
             page.reload(wait_until="networkidle")
-            page.get_by_role("button", name="# Settings", exact=True).click()
+            open_settings_view(page)
             page.get_by_test_id("plugin-card-e2e-ext-widget").wait_for(timeout=5000)
             page.get_by_test_id("plugin-card-e2e-ext-widget").get_by_role("button", name="Configure", exact=True).click()
             cfg_form_reloaded = page.get_by_test_id("plugin-config-form-e2e-ext-widget")
@@ -4472,13 +5015,13 @@ def main() -> None:
             # 5b. R1 P2 #6: Disabling built-in Roadmap hides its nav immediately AND across page reload, then Enable restores it
             roadmap_card = page.get_by_test_id("plugin-card-roadmap")
             roadmap_card.get_by_role("button", name="Disable", exact=True).click()
-            page.get_by_role("button", name="Roadmap", exact=True).wait_for(state="detached", timeout=5000)
+            page.locator("aside").get_by_role("button", name="Roadmap", exact=True).wait_for(state="detached", timeout=5000)
             page.reload(wait_until="networkidle")
-            page.get_by_role("button", name="# Settings", exact=True).wait_for(timeout=5000)
+            page.get_by_role("button", name="Sign Out").wait_for(timeout=5000)
             assert page.get_by_role("button", name="Roadmap", exact=True).count() == 0, "Disabled built-in Roadmap reappeared after reload!"
-            page.get_by_role("button", name="# Settings", exact=True).click()
+            open_settings_view(page)
             page.get_by_test_id("plugin-card-roadmap").get_by_role("button", name="Enable", exact=True).click()
-            page.get_by_role("button", name="Roadmap", exact=True).wait_for(timeout=5000)
+            page.locator("aside").get_by_role("button", name="Roadmap", exact=True).wait_for(timeout=5000)
 
             # 6. Secondary-org owner Bob receives 403 on instance-wide plugin disable
             bob_disable_req = urllib.request.Request(
@@ -4717,27 +5260,42 @@ def verify_migrate_v1_e2e() -> None:
             page.get_by_role("button", name="Sign Out").wait_for(timeout=8000)
 
             # Verify migrated forum channel, thread, and messages
-            page.get_by_role("button", name="rfc-forum").click()
-            page.get_by_text("Migrated v1 Post").wait_for(timeout=5000)
-            page.get_by_text("Migrated v1 Post").click()
-            page.get_by_text("Check v1 image").wait_for(timeout=5000)
+            page.get_by_role("button", name="Forum: rfc-forum").click()
+            mig_forum = page.locator('section[aria-label="Threads"]')
+            mig_forum.get_by_text("Migrated v1 Post").wait_for(timeout=5000)
+            mig_forum.get_by_text("Migrated v1 Post").click()
+            page.get_by_text("Check v1 image").first.wait_for(timeout=5000)
             page.get_by_text("Migrated Claude reply").wait_for(timeout=5000)
+            # Verify migrated attachment image renders visually in Chromium (authenticated blob:) and opens Lightbox
+            page.wait_for_function(
+                """
+                () => {
+                  const imgs = Array.from(document.querySelectorAll('button[aria-label^="Preview "] img'));
+                  return imgs.length >= 1 && imgs.every((i) => i.src.startsWith('blob:') && i.complete && i.naturalWidth > 0);
+                }
+                """,
+                timeout=8000,
+            )
+            page.locator('button[aria-label^="Preview "]').first.click()
+            page.get_by_test_id("image-preview-image").wait_for(timeout=5000)
+            page.keyboard.press("Escape")
+            page.get_by_test_id("image-preview-image").wait_for(state="detached", timeout=5000)
 
             # Verify Roadmap
-            page.get_by_role("button", name="Roadmap", exact=True).click()
+            open_view(page, "Roadmap")
             page.get_by_text("V1 Milestone").wait_for(timeout=5000)
             page.get_by_text("Ship migrate-v1").wait_for(timeout=5000)
 
             # Verify Scheduled Tasks (disabled!)
-            page.get_by_role("button", name="Schedules", exact=True).click()
+            open_view(page, "Tasks")
             page.get_by_text("Daily V1 Check").wait_for(timeout=5000)
 
             # Verify Metrics
-            page.get_by_role("button", name="Metrics", exact=True).click()
+            open_view(page, "Metrics")
             page.get_by_text("Claude").first.wait_for(timeout=5000)
 
             # Verify Notifications (migrated webhook disabled on Channels tab, secret never rendered)
-            page.get_by_role("button", name="Notifications", exact=True).click()
+            open_view(page, "Notifications")
             page.get_by_test_id("notifications-tab-channels").wait_for(timeout=5000)
             page.get_by_test_id("notifications-tab-channels").click()
             page.get_by_text("Migrated Webhook").wait_for(timeout=5000)

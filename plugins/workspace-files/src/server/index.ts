@@ -14,7 +14,12 @@ export const workspaceFilesPlugin = definePlugin({
     inject: { required: ["httpRouterRegistry", "chat", "auth"], optional: [] },
     permissions: ["http:routes", "chat:read", "workspace:read", "workspace:write"],
     contributes: {
-      uiSlots: ["nav.projectViews"],
+      uiSlots: [
+        "nav.projectViews",
+        "shell.overlays",
+        "conversation.headerActions",
+        "shell.commandPalette",
+      ],
     },
   },
   async setup(ctx) {

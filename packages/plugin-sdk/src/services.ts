@@ -102,8 +102,20 @@ export interface PluginStorageContract {
 
 export interface AuthServiceContract {
   isOrgMember(userId: string, orgId: string): boolean;
+  isOrgAdmin?(userId: string, orgId: string): boolean;
+  isInstanceAdmin?(userId: string): boolean;
   listOrganizationsForUser(userId: string): Organization[];
   getUser?(userId: string): User | null;
+}
+
+export interface SystemRuntimeServiceContract {
+  readonly version: string;
+  readonly buildVersion: string;
+  readonly dataDir: string;
+  readonly attachmentsDir: string;
+  readonly runtimeCommands: Record<string, string>;
+  readonly maxConcurrentRuns: number;
+  requestRestart(): Promise<boolean>;
 }
 
 export interface StoredAttachmentContract extends Attachment {
@@ -219,5 +231,6 @@ declare module "@agentx/core" {
     mcp: McpRegistryContract;
     storage: PluginStorageContract;
     httpRouterRegistry: PluginRouterRegistry;
+    systemRuntime: SystemRuntimeServiceContract;
   }
 }

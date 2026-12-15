@@ -89,7 +89,36 @@ describe("plugins/example-notes (North Star #1 TDD)", () => {
     });
     expect(expanded.body).toContain("RFC Checklist");
 
-    // 4. Stop plugin unwinds route, command, and hook cleanly
+    // 4. Delete note via HTTP RPC and verify validation error & org auth boundaries
+    const badCreateRes = await host.request("/api/plugins/example-notes/notes", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ title: "" }),
+    });
+    expect(badCreateRes.status).toBe(400);
+
+    const delRes = await client.notes[":id"].$delete({ param: { id: created.id } });
+    expect(delRes.status).toBe(200);
+
+    const { createNotesRouter } = await import("../src/server/routes.ts");
+    const authedApp = createNotesRouter(makeMemoryStorage(), {
+      isOrgMember: (_u, orgId) => orgId === "org_allowed",
+      isOrgAdmin: () => false,
+      isInstanceAdmin: () => false,
+      listOrganizationsForUser: () => [
+        { id: "org_allowed", name: "Allowed", createdAt: 1, updatedAt: 1 },
+      ],
+    });
+    const okAuthRes = await authedApp.request("/notes", undefined, {
+      hostVars: { user: { id: "u_1" } },
+    });
+    expect(okAuthRes.status).toBe(200);
+    const denyAuthRes = await authedApp.request("/notes?orgId=org_other", undefined, {
+      hostVars: { user: { id: "u_1" } },
+    });
+    expect(denyAuthRes.status).toBe(403);
+
+    // 5. Stop plugin unwinds route, command, and hook cleanly
     await host.engine.stopPlugin("@agentx/plugin-example-notes");
     expect((await host.request("/api/plugins/example-notes/notes")).status).toBe(404);
     expect(commands.has("note")).toBe(false);

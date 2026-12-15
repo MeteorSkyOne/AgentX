@@ -2,10 +2,26 @@
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
+    <link rel="icon" type="image/x-icon" href="/favicon.ico" />
+    <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+    <link rel="icon" type="image/png" href="/icon.png" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>AgentX v2</title>
+    <script>
+      (() => {
+        try {
+          const stored = localStorage.getItem("agentx.theme");
+          const theme = stored === "light" || stored === "dark" ? stored : "dark";
+          document.documentElement.classList.toggle("dark", theme === "dark");
+          document.documentElement.style.colorScheme = theme;
+        } catch {
+          document.documentElement.classList.add("dark");
+          document.documentElement.style.colorScheme = "dark";
+        }
+      })();
+    </script>
+    <title>AgentX</title>
   </head>
-  <body style="margin: 0">
+  <body class="font-sans antialiased bg-background text-foreground overflow-hidden">
     <div id="root"></div>
     <script type="module" src="/main.tsx"></script>
   </body>

@@ -3,6 +3,7 @@ import {
   lstatSync,
   mkdirSync,
   readdirSync,
+  realpathSync,
   renameSync,
   rmdirSync,
   rmSync,
@@ -87,12 +88,33 @@ export function listWorkspaceTree(
     try {
       const lst = lstatSync(childFull);
       if (lst.isSymbolicLink()) {
+        let targetType: "file" | "directory" | undefined;
+        let size = lst.size;
+        let hasChildren: boolean | undefined;
+        try {
+          const realTarget = realpathSync(childFull);
+          if (isInsideRealRoot(rootReal, realTarget)) {
+            const targetStat = statSync(realTarget);
+            if (targetStat.isDirectory()) {
+              targetType = "directory";
+              size = 0;
+              hasChildren = hasVisibleChildren(realTarget, includeHidden);
+            } else if (targetStat.isFile()) {
+              targetType = "file";
+              size = targetStat.size;
+            }
+          }
+        } catch {
+          // Broken or inaccessible symlink: keep targetType undefined without leaking details.
+        }
         entries.push({
           name,
           path: childRel,
           type: "symlink",
-          size: lst.size,
+          ...(targetType ? { targetType } : {}),
+          size,
           modifiedAt: Math.round(lst.mtimeMs),
+          ...(hasChildren !== undefined ? { hasChildren } : {}),
         });
       } else if (lst.isDirectory()) {
         entries.push({
@@ -118,8 +140,8 @@ export function listWorkspaceTree(
   }
 
   entries.sort((a, b) => {
-    const aIsDir = a.type === "directory" ? 0 : 1;
-    const bIsDir = b.type === "directory" ? 0 : 1;
+    const aIsDir = a.type === "directory" || a.targetType === "directory" ? 0 : 1;
+    const bIsDir = b.type === "directory" || b.targetType === "directory" ? 0 : 1;
     if (aIsDir !== bIsDir) return aIsDir - bIsDir;
     return a.name.localeCompare(b.name, undefined, { sensitivity: "base" });
   });
@@ -130,6 +152,22 @@ export function listWorkspaceTree(
     path: target.relPath,
     entries: truncated ? entries.slice(0, MAX_TREE_ENTRIES) : entries,
     truncated,
+  };
+}
+
+export function readWorkspaceFileContent(
+  rootReal: string,
+  rawRelPath: string,
+): { bytes: Uint8Array; contentType: string; size: number; name: string; isBinary: boolean } {
+  const target = resolveExistingWorkspacePath(rootReal, rawRelPath, { allowRoot: false });
+  const file = readRegularFileSafely(target.realPath);
+  const contentType = inferContentType(target.relPath, file.isBinary);
+  return {
+    bytes: file.bytes,
+    contentType,
+    size: file.size,
+    name: basename(target.relPath),
+    isBinary: file.isBinary,
   };
 }
 

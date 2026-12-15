@@ -1,6 +1,8 @@
 import {
   type Agent,
+  type AgentFlags,
   AgentFlagsSchema,
+  type AgentMcpConfig,
   AgentMcpConfigSchema,
   type Attachment,
   type ConversationType,
@@ -10,9 +12,10 @@ import {
   type SenderType,
   type SystemPromptMode,
 } from "@agentx/protocol";
-import { and, desc, eq, inArray, lt, or, sql } from "drizzle-orm";
+import { and, desc, eq, lt, or, sql } from "drizzle-orm";
 import type { KernelDatabase } from "../db/database.ts";
-import { agentSessions, agents, attachments, conversationMembers, messages } from "../db/schema.ts";
+import { agents, conversationMembers, messages } from "../db/schema.ts";
+import { listAttachmentsByMessageIds } from "./chat-extras.ts";
 
 export function createAgentRecord(
   kdb: KernelDatabase,
@@ -28,14 +31,16 @@ export function createAgentRecord(
     effort?: string;
     configWorkspaceId: string;
     defaultWorkspaceId?: string | null;
+    flags?: Partial<AgentFlags>;
+    mcpConfig?: Partial<AgentMcpConfig>;
     env?: Record<string, string>;
   },
 ): Agent {
   const now = Date.now();
   const id = newId(IdPrefix.agent);
   const handle = input.handle.trim().toLowerCase();
-  const flags = AgentFlagsSchema.parse({});
-  const mcpConfig = AgentMcpConfigSchema.parse({});
+  const flags = AgentFlagsSchema.parse(input.flags ?? {});
+  const mcpConfig = AgentMcpConfigSchema.parse(input.mcpConfig ?? {});
   const env = input.env ?? {};
 
   kdb.db
@@ -290,33 +295,16 @@ export function listMessageRecords(
   if (rows.length === 0) return [];
 
   const msgIds = rows.map((r) => r.id);
-  const attRows = kdb.db
-    .select()
-    .from(attachments)
-    .where(inArray(attachments.messageId, msgIds))
-    .all();
-
-  const attByMessage = new Map<string, Attachment[]>();
-  for (const a of attRows) {
-    const list = attByMessage.get(a.messageId) ?? [];
-    list.push({
-      id: a.id,
-      messageId: a.messageId,
-      filename: a.filename,
-      contentType: a.contentType,
-      kind: (a.kind === "image" || a.kind === "text" ? a.kind : "file") as Attachment["kind"],
-      sizeBytes: a.sizeBytes,
-      createdAt: a.createdAt,
-    });
-    attByMessage.set(a.messageId, list);
-  }
+  const attByMessage = listAttachmentsByMessageIds(kdb, msgIds);
 
   return rows.map((r) => mapMessageRow(r, attByMessage.get(r.id) ?? []));
 }
 
 export function getMessageRecord(kdb: KernelDatabase, id: string): Message | null {
   const row = kdb.db.select().from(messages).where(eq(messages.id, id)).get();
-  return row ? mapMessageRow(row) : null;
+  if (!row) return null;
+  const msgAtts = listAttachmentsByMessageIds(kdb, [id]).get(id) ?? [];
+  return mapMessageRow(row, msgAtts);
 }
 
 export function updateMessageRecord(
@@ -336,12 +324,16 @@ export function updateMessageRecord(
     .where(eq(messages.id, id))
     .run();
 
-  return mapMessageRow({
-    ...existing,
-    body: nextBody,
-    metadataJson: JSON.stringify(nextMeta),
-    updatedAt: now,
-  });
+  const msgAtts = listAttachmentsByMessageIds(kdb, [id]).get(id) ?? [];
+  return mapMessageRow(
+    {
+      ...existing,
+      body: nextBody,
+      metadataJson: JSON.stringify(nextMeta),
+      updatedAt: now,
+    },
+    msgAtts,
+  );
 }
 
 export function mapMessageRow(
@@ -364,75 +356,6 @@ export function mapMessageRow(
     createdAt: r.createdAt,
     updatedAt: r.updatedAt,
   };
-}
-
-export interface AgentSessionRecord {
-  agentId: string;
-  conversationType: ConversationType;
-  conversationId: string;
-  providerSessionId: string;
-  status: string;
-  updatedAt: number;
-}
-
-export function getAgentSessionRecord(
-  kdb: KernelDatabase,
-  agentId: string,
-  conversationType: ConversationType,
-  conversationId: string,
-): AgentSessionRecord | null {
-  const row = kdb.db
-    .select()
-    .from(agentSessions)
-    .where(
-      and(
-        eq(agentSessions.agentId, agentId),
-        eq(agentSessions.conversationType, conversationType),
-        eq(agentSessions.conversationId, conversationId),
-      ),
-    )
-    .get();
-  if (!row) return null;
-  return {
-    agentId: row.agentId,
-    conversationType: row.conversationType as ConversationType,
-    conversationId: row.conversationId,
-    providerSessionId: row.providerSessionId,
-    status: row.status,
-    updatedAt: row.updatedAt,
-  };
-}
-
-export function upsertAgentSessionRecord(
-  kdb: KernelDatabase,
-  input: {
-    agentId: string;
-    conversationType: ConversationType;
-    conversationId: string;
-    providerSessionId: string;
-    status: string;
-  },
-): void {
-  const now = Date.now();
-  kdb.db
-    .insert(agentSessions)
-    .values({
-      agentId: input.agentId,
-      conversationType: input.conversationType,
-      conversationId: input.conversationId,
-      providerSessionId: input.providerSessionId,
-      status: input.status,
-      updatedAt: now,
-    })
-    .onConflictDoUpdate({
-      target: [agentSessions.agentId, agentSessions.conversationType, agentSessions.conversationId],
-      set: {
-        providerSessionId: input.providerSessionId,
-        status: input.status,
-        updatedAt: now,
-      },
-    })
-    .run();
 }
 
 export function parseJson<T>(raw: string, fallback: T): T {

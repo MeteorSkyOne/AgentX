@@ -1,4 +1,6 @@
+import { Badge, Button, Card, Input } from "@agentx/web-core/ui";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { Plus, StickyNote, Trash2 } from "lucide-react";
 import { useState } from "react";
 import { createNotesClient } from "./client.ts";
 
@@ -51,53 +53,81 @@ export function NotesView({ token, orgId }: NotesViewProps) {
     },
   });
 
+  const notes = notesQuery.data?.notes ?? [];
+  const activeError =
+    notesQuery.error?.message ?? createNote.error?.message ?? deleteNote.error?.message ?? null;
+
   return (
-    <div style={{ padding: 24, maxWidth: 720 }}>
-      <h2 style={{ margin: "0 0 12px" }}>Plugin Slot: Example Notes</h2>
-      <form
-        onSubmit={(e) => {
-          e.preventDefault();
-          if (title.trim()) createNote.mutate();
-        }}
-        style={{ display: "flex", gap: 8, marginBottom: 16 }}
-      >
-        <input
-          placeholder="Note title"
-          value={title}
-          onChange={(e) => setTitle(e.target.value)}
-          style={{ flex: 1, padding: 8 }}
-        />
-        <input
-          placeholder="Body"
-          value={body}
-          onChange={(e) => setBody(e.target.value)}
-          style={{ flex: 2, padding: 8 }}
-        />
-        <button type="submit" disabled={createNote.isPending}>
-          Add Note
-        </button>
-      </form>
-      <ul style={{ listStyle: "none", padding: 0, display: "grid", gap: 8 }}>
-        {(notesQuery.data?.notes ?? []).map((note) => (
-          <li
-            key={note.id}
-            style={{
-              border: "1px solid #ddd",
-              borderRadius: 6,
-              padding: 12,
-              display: "flex",
-              justifyContent: "space-between",
-              alignItems: "flex-start",
-              gap: 12,
-            }}
-          >
-            <div>
-              <strong>{note.title}</strong>
-              <div style={{ fontSize: 13, color: "#666", marginTop: 4 }}>{note.body}</div>
-            </div>
-            <button type="button" onClick={() => deleteNote.mutate(note.id)}>
-              Delete
-            </button>
+    <div
+      data-testid="example-notes-view"
+      className="mx-auto grid max-w-3xl gap-4 bg-background p-4 text-foreground md:p-6"
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-2">
+          <StickyNote className="h-5 w-5 text-primary" />
+          <h2 className="font-display text-lg font-bold">Plugin Slot: Example Notes</h2>
+        </div>
+        <Badge variant="secondary">{notes.length} notes</Badge>
+      </div>
+
+      <Card className="p-3.5">
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (title.trim()) createNote.mutate();
+          }}
+          className="flex flex-wrap gap-2 sm:flex-nowrap"
+        >
+          <Input
+            placeholder="Note title"
+            value={title}
+            onChange={(e) => setTitle(e.target.value)}
+            className="min-w-0 flex-1"
+          />
+          <Input
+            placeholder="Body"
+            value={body}
+            onChange={(e) => setBody(e.target.value)}
+            className="min-w-0 flex-[2]"
+          />
+          <Button type="submit" disabled={createNote.isPending}>
+            <Plus className="h-4 w-4" />
+            Add Note
+          </Button>
+        </form>
+      </Card>
+
+      {activeError ? (
+        <div
+          role="alert"
+          className="rounded-xl border-2 border-destructive/40 bg-destructive/10 px-3 py-2 text-xs font-semibold text-destructive"
+        >
+          {activeError}
+        </div>
+      ) : null}
+
+      <ul className="grid list-none gap-2.5 p-0">
+        {notes.map((note) => (
+          <li key={note.id}>
+            <Card className="flex-row items-start justify-between gap-3 p-3.5">
+              <div className="min-w-0">
+                <strong className="font-display text-sm font-bold text-foreground">
+                  {note.title}
+                </strong>
+                {note.body ? (
+                  <p className="mt-1 text-sm break-words text-muted-foreground">{note.body}</p>
+                ) : null}
+              </div>
+              <Button
+                type="button"
+                variant="destructive"
+                size="sm"
+                onClick={() => deleteNote.mutate(note.id)}
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+                Delete
+              </Button>
+            </Card>
           </li>
         ))}
       </ul>

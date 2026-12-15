@@ -1,6 +1,32 @@
 import type { Disposer } from "@agentx/core";
+import type { User } from "@agentx/protocol";
 import type { Context, MiddlewareHandler } from "hono";
 import { Hono } from "hono";
+
+export interface PluginWsConnection {
+  send(data: string | Uint8Array): void;
+  close(code?: number, reason?: string): void;
+}
+
+export interface PluginWsHandler {
+  onUpgrade?(
+    req: Request,
+    subpath: string,
+    user: User,
+  ): Response | undefined | Promise<Response | undefined>;
+  onOpen(ws: PluginWsConnection, subpath: string, user: User, reqUrl: URL): void | Promise<void>;
+  onMessage(
+    ws: PluginWsConnection,
+    message: string | ArrayBuffer | Uint8Array,
+  ): void | Promise<void>;
+  onClose?(ws: PluginWsConnection, code: number, reason: string): void | Promise<void>;
+}
+
+export interface MountedPluginWs {
+  pluginId: string;
+  prefix: string;
+  handler: PluginWsHandler;
+}
 
 export type PluginPublicRoutePredicate = boolean | ((subPath: string, method: string) => boolean);
 
@@ -29,10 +55,82 @@ export interface PluginRouterRegistryOptions {
  */
 export class PluginRouterRegistry {
   private readonly routes = new Map<string, MountedPluginRoute>();
+  private readonly wsRoutes = new Map<string, MountedPluginWs[]>();
+  private readonly wsDisposeListeners = new Set<
+    (pluginId: string, handler: PluginWsHandler) => void
+  >();
   private readonly isAcceptingWork?: (pluginId: string) => boolean;
 
   constructor(options: PluginRouterRegistryOptions = {}) {
     this.isAcceptingWork = options.isAcceptingWork;
+  }
+
+  onWebSocketUnregistered(
+    listener: (pluginId: string, handler: PluginWsHandler) => void,
+  ): () => void {
+    this.wsDisposeListeners.add(listener);
+    return () => {
+      this.wsDisposeListeners.delete(listener);
+    };
+  }
+
+  registerWebSocket(pluginId: string, prefix: string, handler: PluginWsHandler): Disposer {
+    const key = normalizePluginRouteKey(pluginId);
+    const normalizedPrefix = normalizeWsPrefix(prefix);
+    const list = this.wsRoutes.get(key) ?? [];
+    const entry: MountedPluginWs = { pluginId, prefix: normalizedPrefix, handler };
+    list.push(entry);
+    this.wsRoutes.set(key, list);
+
+    let active = true;
+    return () => {
+      if (!active) return;
+      active = false;
+      const cur = this.wsRoutes.get(key);
+      if (cur) {
+        const next = cur.filter((item) => item !== entry);
+        if (next.length === 0) this.wsRoutes.delete(key);
+        else this.wsRoutes.set(key, next);
+      }
+      for (const listener of this.wsDisposeListeners) {
+        try {
+          listener(pluginId, handler);
+        } catch {
+          // ignore listener errors
+        }
+      }
+    };
+  }
+
+  resolveWebSocket(
+    pathname: string,
+  ): { pluginKey: string; pluginId: string; subPath: string; handler: PluginWsHandler } | null {
+    const parsed = extractPluginKeyAndSubpath(pathname);
+    if (!parsed) return null;
+    const entries = this.wsRoutes.get(parsed.pluginKey);
+    if (!entries || entries.length === 0) return null;
+
+    let best: MountedPluginWs | null = null;
+    for (const entry of entries) {
+      const matches =
+        entry.prefix === "/" ||
+        parsed.subPath === entry.prefix ||
+        parsed.subPath.startsWith(`${entry.prefix}/`);
+      if (!matches) continue;
+      if (!best || entry.prefix.length > best.prefix.length) {
+        best = entry;
+      }
+    }
+    if (!best) return null;
+    if (this.isAcceptingWork && !this.isAcceptingWork(best.pluginId)) {
+      return null;
+    }
+    return {
+      pluginKey: parsed.pluginKey,
+      pluginId: best.pluginId,
+      subPath: parsed.subPath,
+      handler: best.handler,
+    };
   }
 
   register(pluginId: string, app: Hono, options: PluginRouteMountOptions = {}): Disposer {
@@ -150,6 +248,13 @@ async function forwardToSubApp(c: Context, subApp: Hono, subPath: string): Promi
  */
 export function normalizePluginRouteKey(pluginId: string): string {
   return pluginId.replace(/^@[^/]+\//, "").replace(/^plugin-/, "");
+}
+
+function normalizeWsPrefix(prefix: string): string {
+  const trimmed = prefix.trim();
+  if (!trimmed || trimmed === "/") return "/";
+  const withSlash = trimmed.startsWith("/") ? trimmed : `/${trimmed}`;
+  return withSlash.endsWith("/") ? withSlash.slice(0, -1) : withSlash;
 }
 
 export function createPluginRouter(): Hono {

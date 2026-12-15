@@ -137,3 +137,31 @@ export async function readNextStreamLine(
   const line = stream.lines.shift();
   return line !== undefined ? { kind: "line", line } : { kind: "eof" };
 }
+
+/**
+ * Drains stdout lines up to `timeoutMs` until a terminal event or EOF confirms
+ * the interrupted turn boundary. Returns false if the caller must recycle the process.
+ */
+export async function drainStreamUntilTerminal(params: {
+  stream: SharedLineStream;
+  isAlive: () => boolean;
+  timeoutMs: number;
+  parseLine: (line: string) => { sessionId?: string; terminal: boolean } | null;
+}): Promise<boolean> {
+  const { stream, isAlive, timeoutMs, parseLine } = params;
+  const deadline = Date.now() + timeoutMs;
+  if (stream.ended || !isAlive()) return true;
+
+  while (true) {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) return false;
+    const read = await readNextStreamLine(stream, undefined, remaining);
+    if (read.kind === "eof") return true;
+    if (read.kind === "timeout") return false;
+    if (read.kind === "line") {
+      const parsed = parseLine(read.line);
+      if (parsed?.sessionId) stream.sessionId = parsed.sessionId;
+      if (parsed?.terminal) return true;
+    }
+  }
+}

@@ -1,49 +1,66 @@
-import {
-  type Agent,
-  type AgentMcpConfig,
-  type Channel,
-  type ChannelType,
-  type ConversationType,
-  IdPrefix,
-  type Message,
-  newId,
-  type Project,
-  type SenderType,
-  type SystemPromptMode,
-  type Thread,
-  type Workspace,
+import type {
+  Agent,
+  AgentFlags,
+  AgentMcpConfig,
+  Attachment,
+  Channel,
+  ChannelType,
+  ContextUsage,
+  ConversationContext,
+  ConversationType,
+  Message,
+  Project,
+  ProjectSearchHit,
+  SenderType,
+  SystemPromptMode,
+  Thread,
+  UserPreferences,
+  Workspace,
 } from "@agentx/protocol";
-import { and, asc, eq, isNull } from "drizzle-orm";
+import { asc, eq } from "drizzle-orm";
 import type { KernelDatabase } from "../db/database.ts";
-import { agents, channels, messages, projects, threads, workspaces } from "../db/schema.ts";
+import { agents, channels, messages, projects } from "../db/schema.ts";
+import * as ca from "./chat-admin.ts";
 import {
   createChannelRecord,
+  createProjectRecord,
+  createThreadRecord,
+  createWorkspaceRecord,
+  getThreadRecord,
+  getWorkspaceRecord,
   listChannelRecords,
+  listThreadRecords,
+  listWorkspaceRecords,
   mapChannelRow,
   resolveConversationChannelRecord,
   updateChannelSettingsRecord,
 } from "./chat-channels.ts";
 import {
+  createAttachmentRecords,
   getAttachmentRecord,
+  getConversationContextRecord,
+  getUserPreferencesRecord,
+  listMessageAttachmentRecords,
   type StoredAttachmentRecord,
   updateAgentMcpConfigRecord,
+  upsertUserPreferencesRecord,
 } from "./chat-extras.ts";
 import {
-  type AgentSessionRecord,
   createAgentRecord,
   createMessageRecord,
-  getAgentSessionRecord,
   getMessageRecord,
   type ListMessagesOptions,
   listDirectConversationMembers,
   listMessageRecords,
   mapAgentRow,
-  parseJson,
   type ResolvedConversationMember,
   setConversationMemberRecords,
   updateMessageRecord,
-  upsertAgentSessionRecord,
 } from "./chat-records.ts";
+import { exportThreadMarkdownRecord, searchProjectRecords } from "./chat-search.ts";
+import * as cs from "./chat-sessions.ts";
+
+export type UpdateAgentInput = ca.UpdateAgentInput;
 
 export class ChatService {
   private readonly kdb: KernelDatabase;
@@ -59,93 +76,19 @@ export class ChatService {
     type?: string;
     createdBy: string;
   }): Workspace {
-    const now = Date.now();
-    const id = newId(IdPrefix.workspace);
-    const type = input.type ?? "local";
-    this.kdb.db
-      .insert(workspaces)
-      .values({
-        id,
-        orgId: input.orgId,
-        type,
-        name: input.name.trim(),
-        path: input.path.trim(),
-        configJson: "{}",
-        createdBy: input.createdBy,
-        createdAt: now,
-        updatedAt: now,
-      })
-      .run();
-    return {
-      id,
-      orgId: input.orgId,
-      type,
-      name: input.name.trim(),
-      path: input.path.trim(),
-      config: {},
-      createdBy: input.createdBy,
-      createdAt: now,
-      updatedAt: now,
-    };
+    return createWorkspaceRecord(this.kdb, input);
   }
 
   getWorkspace(id: string): Workspace | null {
-    const r = this.kdb.db.select().from(workspaces).where(eq(workspaces.id, id)).get();
-    if (!r) return null;
-    return {
-      id: r.id,
-      orgId: r.orgId,
-      type: r.type,
-      name: r.name,
-      path: r.path,
-      config: parseJson(r.configJson, {}),
-      createdBy: r.createdBy,
-      createdAt: r.createdAt,
-      updatedAt: r.updatedAt,
-    };
+    return getWorkspaceRecord(this.kdb, id);
   }
 
   listWorkspaces(orgId: string): Workspace[] {
-    return this.kdb.db
-      .select()
-      .from(workspaces)
-      .where(eq(workspaces.orgId, orgId))
-      .orderBy(asc(workspaces.createdAt))
-      .all()
-      .map((r) => ({
-        id: r.id,
-        orgId: r.orgId,
-        type: r.type,
-        name: r.name,
-        path: r.path,
-        config: parseJson(r.configJson, {}),
-        createdBy: r.createdBy,
-        createdAt: r.createdAt,
-        updatedAt: r.updatedAt,
-      }));
+    return listWorkspaceRecords(this.kdb, orgId);
   }
 
   getProject(projectId: string): Project | null {
     return this.kdb.db.select().from(projects).where(eq(projects.id, projectId)).get() ?? null;
-  }
-
-  getChannel(channelId: string): Channel | null {
-    const r = this.kdb.db.select().from(channels).where(eq(channels.id, channelId)).get();
-    return r ? mapChannelRow(r) : null;
-  }
-
-  updateChannelSettings(
-    channelId: string,
-    patch: { teamMaxBatches?: number; teamMaxRuns?: number },
-  ): Channel {
-    return updateChannelSettingsRecord(this.kdb, channelId, patch);
-  }
-
-  resolveConversationChannel(
-    conversationType: ConversationType,
-    conversationId: string,
-  ): Channel | null {
-    return resolveConversationChannelRecord(this.kdb, conversationType, conversationId);
   }
 
   createProject(input: {
@@ -154,29 +97,7 @@ export class ChatService {
     workspaceId: string;
     createdBy: string;
   }): Project {
-    const now = Date.now();
-    const id = newId(IdPrefix.project);
-    this.kdb.db
-      .insert(projects)
-      .values({
-        id,
-        orgId: input.orgId,
-        name: input.name.trim(),
-        workspaceId: input.workspaceId,
-        createdBy: input.createdBy,
-        createdAt: now,
-        updatedAt: now,
-      })
-      .run();
-    return {
-      id,
-      orgId: input.orgId,
-      name: input.name.trim(),
-      workspaceId: input.workspaceId,
-      createdBy: input.createdBy,
-      createdAt: now,
-      updatedAt: now,
-    };
+    return createProjectRecord(this.kdb, input);
   }
 
   listProjects(orgId: string): Project[] {
@@ -186,6 +107,19 @@ export class ChatService {
       .where(eq(projects.orgId, orgId))
       .orderBy(asc(projects.createdAt))
       .all();
+  }
+
+  updateProject(projectId: string, patch: { name?: string; workspaceId?: string }): Project {
+    return ca.updateProjectRecord(this.kdb, projectId, patch);
+  }
+
+  deleteProject(projectId: string): void {
+    ca.deleteProjectRecord(this.kdb, projectId);
+  }
+
+  getChannel(channelId: string): Channel | null {
+    const r = this.kdb.db.select().from(channels).where(eq(channels.id, channelId)).get();
+    return r ? mapChannelRow(r) : null;
   }
 
   createChannel(input: {
@@ -203,6 +137,31 @@ export class ChatService {
     return listChannelRecords(this.kdb, projectId);
   }
 
+  updateChannel(
+    channelId: string,
+    patch: { name?: string; settings?: { teamMaxBatches?: number; teamMaxRuns?: number } },
+  ): Channel {
+    return ca.updateChannelRecord(this.kdb, channelId, patch);
+  }
+
+  archiveChannel(channelId: string): void {
+    ca.archiveChannelRecord(this.kdb, channelId);
+  }
+
+  updateChannelSettings(
+    channelId: string,
+    patch: { teamMaxBatches?: number; teamMaxRuns?: number },
+  ): Channel {
+    return updateChannelSettingsRecord(this.kdb, channelId, patch);
+  }
+
+  resolveConversationChannel(
+    conversationType: ConversationType,
+    conversationId: string,
+  ): Channel | null {
+    return resolveConversationChannelRecord(this.kdb, conversationType, conversationId);
+  }
+
   createThread(input: {
     orgId: string;
     projectId: string;
@@ -210,68 +169,27 @@ export class ChatService {
     title: string;
     createdBy: string;
   }): Thread {
-    const now = Date.now();
-    const id = newId(IdPrefix.thread);
-    this.kdb.db
-      .insert(threads)
-      .values({
-        id,
-        orgId: input.orgId,
-        projectId: input.projectId,
-        channelId: input.channelId,
-        title: input.title.trim(),
-        createdBy: input.createdBy,
-        createdAt: now,
-        updatedAt: now,
-      })
-      .run();
-    return {
-      id,
-      orgId: input.orgId,
-      projectId: input.projectId,
-      channelId: input.channelId,
-      title: input.title.trim(),
-      createdBy: input.createdBy,
-      archivedAt: null,
-      createdAt: now,
-      updatedAt: now,
-    };
+    return createThreadRecord(this.kdb, input);
   }
 
   listThreads(channelId: string): Thread[] {
-    return this.kdb.db
-      .select()
-      .from(threads)
-      .where(and(eq(threads.channelId, channelId), isNull(threads.archivedAt)))
-      .orderBy(asc(threads.createdAt))
-      .all()
-      .map((r) => ({
-        id: r.id,
-        orgId: r.orgId,
-        projectId: r.projectId,
-        channelId: r.channelId,
-        title: r.title,
-        createdBy: r.createdBy,
-        archivedAt: r.archivedAt ?? null,
-        createdAt: r.createdAt,
-        updatedAt: r.updatedAt,
-      }));
+    return listThreadRecords(this.kdb, channelId);
   }
 
   getThread(threadId: string): Thread | null {
-    const r = this.kdb.db.select().from(threads).where(eq(threads.id, threadId)).get();
-    if (!r) return null;
-    return {
-      id: r.id,
-      orgId: r.orgId,
-      projectId: r.projectId,
-      channelId: r.channelId,
-      title: r.title,
-      createdBy: r.createdBy,
-      archivedAt: r.archivedAt ?? null,
-      createdAt: r.createdAt,
-      updatedAt: r.updatedAt,
-    };
+    return getThreadRecord(this.kdb, threadId);
+  }
+
+  updateThread(threadId: string, patch: { title?: string; archived?: boolean }): Thread {
+    return ca.updateThreadRecord(this.kdb, threadId, patch);
+  }
+
+  archiveThread(threadId: string): void {
+    ca.archiveThreadRecord(this.kdb, threadId);
+  }
+
+  deleteThread(threadId: string): void {
+    ca.deleteThreadRecord(this.kdb, threadId);
   }
 
   createAgent(input: {
@@ -286,6 +204,8 @@ export class ChatService {
     effort?: string;
     configWorkspaceId: string;
     defaultWorkspaceId?: string | null;
+    flags?: Partial<AgentFlags>;
+    mcpConfig?: Partial<AgentMcpConfig>;
     env?: Record<string, string>;
   }): Agent {
     return createAgentRecord(this.kdb, input);
@@ -304,6 +224,18 @@ export class ChatService {
   getAgent(agentId: string): Agent | null {
     const row = this.kdb.db.select().from(agents).where(eq(agents.id, agentId)).get();
     return row ? mapAgentRow(row) : null;
+  }
+
+  updateAgent(agentId: string, patch: UpdateAgentInput): Agent {
+    return ca.updateAgentRecord(this.kdb, agentId, patch);
+  }
+
+  deleteAgent(agentId: string): void {
+    ca.deleteAgentRecord(this.kdb, agentId);
+  }
+
+  listAgentChannels(agentId: string): Channel[] {
+    return ca.listAgentChannelRecords(this.kdb, agentId);
   }
 
   setConversationMembers(
@@ -404,6 +336,14 @@ export class ChatService {
     return Boolean(row);
   }
 
+  addMessageAttachments(items: StoredAttachmentRecord[]): Attachment[] {
+    return createAttachmentRecords(this.kdb, items);
+  }
+
+  listMessageAttachments(messageId: string): StoredAttachmentRecord[] {
+    return listMessageAttachmentRecords(this.kdb, messageId);
+  }
+
   getAttachment(id: string): StoredAttachmentRecord | null {
     return getAttachmentRecord(this.kdb, id);
   }
@@ -416,8 +356,8 @@ export class ChatService {
     agentId: string,
     conversationType: ConversationType,
     conversationId: string,
-  ): AgentSessionRecord | null {
-    return getAgentSessionRecord(this.kdb, agentId, conversationType, conversationId);
+  ): cs.AgentSessionRecord | null {
+    return cs.getAgentSessionRecord(this.kdb, agentId, conversationType, conversationId);
   }
 
   upsertAgentSession(input: {
@@ -427,6 +367,77 @@ export class ChatService {
     providerSessionId: string;
     status: string;
   }): void {
-    upsertAgentSessionRecord(this.kdb, input);
+    cs.upsertAgentSessionRecord(this.kdb, input);
+  }
+
+  resetAgentSessionContext(
+    agentId: string,
+    conversationType: ConversationType,
+    conversationId: string,
+    startedAt = Date.now(),
+  ): void {
+    cs.resetAgentSessionContextRecord(
+      this.kdb,
+      agentId,
+      conversationType,
+      conversationId,
+      startedAt,
+    );
+  }
+
+  setAgentSessionContextStartedAt(
+    agentId: string,
+    conversationType: ConversationType,
+    conversationId: string,
+    startedAt = Date.now(),
+  ): void {
+    cs.setAgentSessionContextStartedAtRecord(
+      this.kdb,
+      agentId,
+      conversationType,
+      conversationId,
+      startedAt,
+    );
+  }
+
+  setAgentSessionContextUsage(
+    agentId: string,
+    conversationType: ConversationType,
+    conversationId: string,
+    usage: ContextUsage | null,
+  ): void {
+    cs.setAgentSessionContextUsageRecord(
+      this.kdb,
+      agentId,
+      conversationType,
+      conversationId,
+      usage,
+    );
+  }
+
+  getUserPreferences(userId: string): UserPreferences {
+    return getUserPreferencesRecord(this.kdb, userId);
+  }
+
+  updateUserPreferences(userId: string, prefs: Partial<UserPreferences>): UserPreferences {
+    return upsertUserPreferencesRecord(this.kdb, userId, prefs);
+  }
+
+  getConversationContext(
+    conversationType: ConversationType,
+    conversationId: string,
+  ): ConversationContext {
+    return getConversationContextRecord(this.kdb, conversationType, conversationId);
+  }
+
+  searchProject(projectId: string, query: string, limit = 30): ProjectSearchHit[] {
+    return searchProjectRecords(this.kdb, projectId, query, limit);
+  }
+
+  exportThreadMarkdown(
+    threadId: string,
+    options?: { includeProcess?: boolean },
+  ): { filename: string; markdown: string } | null {
+    return exportThreadMarkdownRecord(this.kdb, threadId, options);
   }
 }

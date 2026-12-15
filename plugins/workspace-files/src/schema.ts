@@ -9,6 +9,7 @@ export const WorkspaceTreeEntrySchema = z.object({
   name: z.string(),
   path: z.string(),
   type: WorkspaceEntryTypeSchema,
+  targetType: z.enum(["file", "directory"]).optional(),
   size: z.number().int().nonnegative(),
   modifiedAt: z.number().int().nonnegative(),
   hasChildren: z.boolean().optional(),
@@ -91,6 +92,16 @@ export const GitChangedFileSchema = z.object({
 });
 export type GitChangedFile = z.infer<typeof GitChangedFileSchema>;
 
+export const WorkspaceGitScopeSchema = z.enum(["working_tree", "branch", "commit"]);
+export type WorkspaceGitScope = z.infer<typeof WorkspaceGitScopeSchema>;
+
+export const WorkspaceGitChangeSchema = z.object({
+  path: z.string(),
+  oldPath: z.string().optional(),
+  status: z.string(),
+});
+export type WorkspaceGitChange = z.infer<typeof WorkspaceGitChangeSchema>;
+
 export const WorkspaceGitStatusResponseSchema = z.object({
   workspaceId: z.string(),
   isGitRepo: z.boolean(),
@@ -100,16 +111,37 @@ export const WorkspaceGitStatusResponseSchema = z.object({
   staged: z.array(GitChangedFileSchema),
   unstaged: z.array(GitChangedFileSchema),
   untracked: z.array(z.string()),
+  branches: z.array(z.string()).optional(),
+  scope: WorkspaceGitScopeSchema.optional(),
+  base: z.string().optional(),
+  target: z.string().optional(),
+  compare: z.string().optional(),
+  commit: z.string().optional(),
+  changes: z.array(WorkspaceGitChangeSchema).optional(),
 });
 export type WorkspaceGitStatusResponse = z.infer<typeof WorkspaceGitStatusResponseSchema>;
 
-export const WorkspaceGitDiffResponseSchema = z.object({
+export const GitDiffPayloadSchema = z.object({
+  path: z.string(),
+  oldPath: z.string().optional(),
+  status: z.string(),
+  scope: WorkspaceGitScopeSchema,
+  original: z.string(),
+  modified: z.string(),
+  diff: z.string(),
+  isBinary: z.boolean(),
+});
+export type GitDiffPayload = z.infer<typeof GitDiffPayloadSchema>;
+
+export const WorkspaceGitDiffResponseSchema = GitDiffPayloadSchema.extend({
   workspaceId: z.string(),
   isGitRepo: z.boolean(),
-  path: z.string(),
   staged: z.boolean(),
   commit: z.string(),
-  diff: z.string(),
+  base: z.string().optional(),
+  target: z.string().optional(),
+  compare: z.string().optional(),
+  branch: z.string().optional(),
   truncated: z.boolean(),
 });
 export type WorkspaceGitDiffResponse = z.infer<typeof WorkspaceGitDiffResponseSchema>;
@@ -127,5 +159,8 @@ export const WorkspaceGitHistoryResponseSchema = z.object({
   workspaceId: z.string(),
   isGitRepo: z.boolean(),
   commits: z.array(GitCommitEntrySchema),
+  offset: z.number().int().nonnegative(),
+  hasMore: z.boolean(),
+  branch: z.string().optional(),
 });
 export type WorkspaceGitHistoryResponse = z.infer<typeof WorkspaceGitHistoryResponseSchema>;

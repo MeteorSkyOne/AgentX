@@ -1,5 +1,6 @@
 import type { ConversationType, Message, TeamMetadata } from "@agentx/protocol";
 import type { ResolvedConversationMember } from "./chat-records.ts";
+import { OrchestratorActionError } from "./orchestrator-actions.ts";
 
 export const DEFAULT_TEAM_MAX_BATCHES = 3;
 export const DEFAULT_TEAM_MAX_RUNS = 8;
@@ -123,13 +124,19 @@ export function resolveDiscussTargets(
   prompt: string,
 ): ResolvedConversationMember[] {
   if (!prompt.trim()) {
-    throw new Error("Invalid /discuss command: requires a prompt");
+    throw new OrchestratorActionError(400, "Invalid /discuss command: requires a prompt");
   }
   if (members.length === 0) {
-    throw new Error("Invalid /discuss command: no enabled agents in this conversation");
+    throw new OrchestratorActionError(
+      400,
+      "Invalid /discuss command: no enabled agents in this conversation",
+    );
   }
   if (targetHandles.length === 0) {
-    throw new Error("Invalid /discuss command: requires at least two @agent targets");
+    throw new OrchestratorActionError(
+      400,
+      "Invalid /discuss command: requires at least two @agent targets",
+    );
   }
   const byHandle = new Map<string, ResolvedConversationMember>();
   for (const member of members) {
@@ -143,14 +150,20 @@ export function resolveDiscussTargets(
     const handle = raw.toLowerCase();
     const member = byHandle.get(handle);
     if (!member) {
-      throw new Error(`Invalid /discuss target: agent "@${handle}" is not in this conversation`);
+      throw new OrchestratorActionError(
+        400,
+        `Invalid /discuss target: agent "@${handle}" is not in this conversation`,
+      );
     }
     if (seen.has(member.agent.id)) continue;
     seen.add(member.agent.id);
     targets.push(member);
   }
   if (targets.length < 2) {
-    throw new Error("Invalid /discuss command: requires at least two unique @agent targets");
+    throw new OrchestratorActionError(
+      400,
+      "Invalid /discuss command: requires at least two unique @agent targets",
+    );
   }
   return targets;
 }

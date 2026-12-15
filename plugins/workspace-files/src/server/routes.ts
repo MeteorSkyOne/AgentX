@@ -13,6 +13,7 @@ import {
   listWorkspaceTree,
   moveWorkspaceEntry,
   readWorkspaceFile,
+  readWorkspaceFileContent,
   searchWorkspace,
   writeWorkspaceFile,
 } from "./files.ts";
@@ -23,20 +24,14 @@ import {
   getWorkspaceGitHistory,
   getWorkspaceGitStatus,
 } from "./git.ts";
-
-function qStr(v: string | string[] | undefined): string | undefined {
-  return Array.isArray(v) ? v[0] : v;
-}
-
-function parseBool(v: string | undefined): boolean {
-  return v === "1" || v === "true";
-}
-
-function parsePositiveInt(v: string | undefined, fallback: number): number {
-  if (!v) return fallback;
-  const n = Number.parseInt(v, 10);
-  return Number.isFinite(n) && n > 0 ? n : fallback;
-}
+import {
+  buildContentResponseHeaders,
+  parseBool,
+  parseGitScope,
+  parseNonNegativeInt,
+  parsePositiveInt,
+  qStr,
+} from "./routes-helpers.ts";
 
 export function createWorkspaceFilesRouter(
   chat: ChatServiceContract,
@@ -46,9 +41,7 @@ export function createWorkspaceFilesRouter(
   const getUser = (env: unknown): User => {
     const envObj = env as { hostVars?: { user?: User } } | undefined;
     const user = envObj?.hostVars?.user;
-    if (!user) {
-      throw new HTTPException(401, { message: "unauthorized" });
-    }
+    if (!user) throw new HTTPException(401, { message: "unauthorized" });
     return user;
   };
 
@@ -64,12 +57,10 @@ export function createWorkspaceFilesRouter(
     if (!auth.isOrgMember(user.id, workspace.orgId)) {
       throw new WorkspaceFilesError(403, "forbidden", "Forbidden");
     }
-    const rootReal = resolveWorkspaceRoot(workspace.path);
-    return { workspace, rootReal };
+    return { workspace, rootReal: resolveWorkspaceRoot(workspace.path) };
   };
 
   const app = new Hono();
-
   app.onError((err, c) => {
     if (err instanceof WorkspaceFilesError) {
       return c.json(
@@ -77,9 +68,7 @@ export function createWorkspaceFilesRouter(
         err.status as 400 | 401 | 403 | 404 | 409 | 413 | 500 | 503 | 504,
       );
     }
-    if (err instanceof HTTPException) {
-      return c.json({ error: err.message }, err.status);
-    }
+    if (err instanceof HTTPException) return c.json({ error: err.message }, err.status);
     return c.json({ error: "internal_error", message: String(err) }, 500);
   });
 
@@ -87,9 +76,7 @@ export function createWorkspaceFilesRouter(
     .get("/projects/:projectId/workspace", (c) => {
       const user = getUser(c.env);
       const project = chat.getProject(c.req.param("projectId"));
-      if (!project) {
-        throw new WorkspaceFilesError(404, "project_not_found", "Project not found");
-      }
+      if (!project) throw new WorkspaceFilesError(404, "project_not_found", "Project not found");
       if (!auth.isOrgMember(user.id, project.orgId)) {
         throw new WorkspaceFilesError(403, "forbidden", "Forbidden");
       }
@@ -108,9 +95,9 @@ export function createWorkspaceFilesRouter(
     })
     .get(
       "/workspaces/:workspaceId/tree",
-      validator("query", (value): { path?: string; includeHidden?: string } => ({
-        path: qStr(value.path),
-        includeHidden: qStr(value.includeHidden),
+      validator("query", (v): { path?: string; includeHidden?: string } => ({
+        path: qStr(v.path),
+        includeHidden: qStr(v.includeHidden),
       })),
       (c) => {
         const { workspace, rootReal } = resolveAuthorizedWorkspace(
@@ -125,16 +112,39 @@ export function createWorkspaceFilesRouter(
     )
     .get(
       "/workspaces/:workspaceId/files",
-      validator("query", (value): { path: string } => ({
-        path: qStr(value.path) ?? "",
-      })),
+      validator("query", (v): { path: string } => ({ path: qStr(v.path) ?? "" })),
       (c) => {
         const { workspace, rootReal } = resolveAuthorizedWorkspace(
           c.env,
           c.req.param("workspaceId"),
         );
+        return c.json(readWorkspaceFile(rootReal, workspace.id, c.req.valid("query").path));
+      },
+    )
+    .get(
+      "/workspaces/:workspaceId/files/content",
+      validator("query", (v): { path: string; download?: string } => ({
+        path: qStr(v.path) ?? "",
+        download: qStr(v.download),
+      })),
+      (c) => {
+        const { rootReal } = resolveAuthorizedWorkspace(c.env, c.req.param("workspaceId"));
         const q = c.req.valid("query");
-        return c.json(readWorkspaceFile(rootReal, workspace.id, q.path));
+        const content = readWorkspaceFileContent(rootReal, q.path);
+        const body = new Uint8Array(
+          content.bytes.buffer as ArrayBuffer,
+          content.bytes.byteOffset,
+          content.bytes.byteLength,
+        );
+        return new Response(body, {
+          status: 200,
+          headers: buildContentResponseHeaders(
+            content.contentType,
+            content.size,
+            content.name,
+            parseBool(q.download),
+          ),
+        });
       },
     )
     .put(
@@ -171,8 +181,7 @@ export function createWorkspaceFilesRouter(
       }),
       (c) => {
         const { rootReal } = resolveAuthorizedWorkspace(c.env, c.req.param("workspaceId"));
-        const entry = createWorkspaceEntry(rootReal, c.req.valid("json"));
-        return c.json(entry, 201);
+        return c.json(createWorkspaceEntry(rootReal, c.req.valid("json")), 201);
       },
     )
     .patch(
@@ -192,9 +201,9 @@ export function createWorkspaceFilesRouter(
     )
     .delete(
       "/workspaces/:workspaceId/entries",
-      validator("query", (value): { path: string; recursive?: string } => ({
-        path: qStr(value.path) ?? "",
-        recursive: qStr(value.recursive),
+      validator("query", (v): { path: string; recursive?: string } => ({
+        path: qStr(v.path) ?? "",
+        recursive: qStr(v.recursive),
       })),
       (c) => {
         const { rootReal } = resolveAuthorizedWorkspace(c.env, c.req.param("workspaceId"));
@@ -207,21 +216,23 @@ export function createWorkspaceFilesRouter(
       validator(
         "query",
         (
-          value,
+          v,
         ): {
           q: string;
           mode?: string;
           includeHidden?: string;
           caseSensitive?: string;
+          wholeWord?: string;
           regex?: string;
           limit?: string;
         } => ({
-          q: qStr(value.q) ?? "",
-          mode: qStr(value.mode),
-          includeHidden: qStr(value.includeHidden),
-          caseSensitive: qStr(value.caseSensitive),
-          regex: qStr(value.regex),
-          limit: qStr(value.limit),
+          q: qStr(v.q) ?? "",
+          mode: qStr(v.mode),
+          includeHidden: qStr(v.includeHidden),
+          caseSensitive: qStr(v.caseSensitive),
+          wholeWord: qStr(v.wholeWord),
+          regex: qStr(v.regex),
+          limit: qStr(v.limit),
         }),
       ),
       async (c) => {
@@ -240,6 +251,7 @@ export function createWorkspaceFilesRouter(
               mode,
               includeHidden: parseBool(q.includeHidden),
               caseSensitive: parseBool(q.caseSensitive),
+              wholeWord: parseBool(q.wholeWord),
               regex: parseBool(q.regex),
               limit: parsePositiveInt(q.limit, 100),
             },
@@ -252,17 +264,39 @@ export function createWorkspaceFilesRouter(
     .get("/workspaces/:workspaceId/git/status", async (c) => {
       const { workspace, rootReal } = resolveAuthorizedWorkspace(c.env, c.req.param("workspaceId"));
       const result = await tracker.run((signal) =>
-        getWorkspaceGitStatus(rootReal, workspace.id, signal),
+        getWorkspaceGitStatus(rootReal, workspace.id, signal, {
+          scope: parseGitScope(c.req.query("scope")),
+          target: c.req.query("target"),
+          compare: c.req.query("compare"),
+          commit: c.req.query("commit"),
+        }),
       );
       return c.json(result);
     })
     .get(
       "/workspaces/:workspaceId/git/diff",
-      validator("query", (value): { path?: string; staged?: string; commit?: string } => ({
-        path: qStr(value.path),
-        staged: qStr(value.staged),
-        commit: qStr(value.commit),
-      })),
+      validator(
+        "query",
+        (
+          v,
+        ): {
+          path?: string;
+          staged?: string;
+          commit?: string;
+          scope?: string;
+          base?: string;
+          target?: string;
+          compare?: string;
+        } => ({
+          path: qStr(v.path),
+          staged: qStr(v.staged),
+          commit: qStr(v.commit),
+          scope: qStr(v.scope),
+          base: qStr(v.base),
+          target: qStr(v.target),
+          compare: qStr(v.compare),
+        }),
+      ),
       async (c) => {
         const { workspace, rootReal } = resolveAuthorizedWorkspace(
           c.env,
@@ -277,6 +311,10 @@ export function createWorkspaceFilesRouter(
               path: q.path,
               staged: parseBool(q.staged),
               commit: q.commit,
+              scope: parseGitScope(q.scope),
+              base: q.base,
+              target: q.target,
+              compare: q.compare,
             },
             signal,
           ),
@@ -286,9 +324,11 @@ export function createWorkspaceFilesRouter(
     )
     .get(
       "/workspaces/:workspaceId/git/history",
-      validator("query", (value): { path?: string; limit?: string } => ({
-        path: qStr(value.path),
-        limit: qStr(value.limit),
+      validator("query", (v): { path?: string; limit?: string; offset?: string; q?: string } => ({
+        path: qStr(v.path),
+        limit: qStr(v.limit),
+        offset: qStr(v.offset),
+        q: qStr(v.q),
       })),
       async (c) => {
         const { workspace, rootReal } = resolveAuthorizedWorkspace(
@@ -303,6 +343,8 @@ export function createWorkspaceFilesRouter(
             {
               path: q.path,
               limit: parsePositiveInt(q.limit, 30),
+              offset: parseNonNegativeInt(q.offset, 0),
+              query: q.q,
             },
             signal,
           ),

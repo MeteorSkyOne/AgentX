@@ -11,7 +11,6 @@ import {
   mergeTerminalSession,
   reconcileSessionList,
 } from "../src/web/state.ts";
-import { stripAnsiStreaming } from "../src/web/stream.ts";
 
 async function waitUntil(
   predicate: () => boolean | Promise<boolean>,
@@ -389,23 +388,5 @@ describe("@agentx/plugin-terminal R1 regressions (web state & ANSI)", () => {
     expect(merged.status).toBe("exited");
     expect(merged.exitCode).toBe(7);
     expect(merged.latestSeq).toBe(12);
-  });
-
-  test("Cross-frame ANSI stripping removes CSI and OSC sequences split across PTY frames", () => {
-    const p1 = stripAnsiStreaming("A\x1b[", "");
-    expect(p1.text).toBe("A");
-    expect(p1.carry).toBe("\x1b[");
-
-    const p2 = stripAnsiStreaming("31mRED\x1b[0m\x1b]0;title", p1.carry);
-    expect(p2.text).toBe("RED");
-    expect(p2.carry).toBe("\x1b]0;title");
-
-    const p3 = stripAnsiStreaming("\x07B\r", p2.carry);
-    expect(p3.text).toBe("B");
-    expect(p3.carry).toBe("");
-
-    const p4 = stripAnsiStreaming("\nC", p3.carry);
-    expect(p4.text).toBe("\nC");
-    expect(p4.carry).toBe("");
   });
 });

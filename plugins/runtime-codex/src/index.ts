@@ -4,6 +4,7 @@ import {
   ProcessPool,
   type StartSessionRequest,
 } from "@agentx/plugin-sdk";
+import { inspectCodexLimits, inspectCodexSkills } from "./inspect.ts";
 import { buildCodexArgs, type CodexRuntimeOptions, computeCodexSignature } from "./protocol.ts";
 import { getOrCreateCodexRpc } from "./rpc.ts";
 import { CodexPersistentSession } from "./session.ts";
@@ -71,12 +72,16 @@ export function createCodexRuntimePlugin(options: CodexRuntimeOptions = {}) {
             resumedThreadId,
             interruptTimeoutMs: options.interruptTimeoutMs ?? 1_500,
             steerTimeoutMs: options.steerTimeoutMs ?? 10_000,
+            goalContinuationGraceMs: options.goalContinuationGraceMs ?? 90_000,
             onRecycle: () => pool.remove(req.sessionKey),
           });
         },
         async shutdown() {
           await pool.shutdown();
         },
+        getLimits: ({ agent, signal }) => inspectCodexLimits(command, agent, signal),
+        listSkills: ({ agent, workspace, configWorkspace }) =>
+          inspectCodexSkills(agent, workspace, configWorkspace),
       };
 
       await ctx.effect(() => registry.register(provider));

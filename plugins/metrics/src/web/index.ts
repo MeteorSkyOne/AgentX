@@ -13,9 +13,13 @@ export {
   formatPercent,
   formatTimestamp,
   formatTPS,
+  type MetricsOverviewStats,
   providerLabel,
   scopeLabel,
 } from "./format.ts";
+export { MetricsAgentCards, type MetricsAgentCardsProps } from "./MetricsAgentCards.tsx";
+export { MetricsRunsTable, type MetricsRunsTableProps } from "./MetricsRunsTable.tsx";
+export { MetricsSummaryCards, type MetricsSummaryCardsProps } from "./MetricsSummaryCards.tsx";
 export { MetricsTable, type MetricsTableProps } from "./MetricsTable.tsx";
 export { MetricsView, type MetricsViewProps } from "./MetricsView.tsx";
 
@@ -24,6 +28,7 @@ export const metricsWebManifest = {
   slot: "nav.projectViews" as const,
   viewId: "metrics",
   label: "Metrics",
+  icon: "BarChart3",
   order: 35,
 };
 
@@ -34,6 +39,7 @@ export interface WebPluginHostRegistrar {
       id: string;
       pluginId: string;
       label: string;
+      icon?: string;
       order?: number;
       component: ComponentType<MetricsViewProps>;
     },
@@ -45,6 +51,7 @@ export function registerMetricsWebPlugin(host: WebPluginHostRegistrar): Disposer
     id: metricsWebManifest.viewId,
     pluginId: metricsWebManifest.pluginId,
     label: metricsWebManifest.label,
+    icon: metricsWebManifest.icon,
     order: metricsWebManifest.order,
     component: MetricsView,
   });

@@ -1,0 +1,317 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { definePlugin } from "@agentx/plugin-sdk";
+import type { AgentRuntimeProvider, RuntimeEvent } from "@agentx/protocol";
+import { type AgentXKernel, createKernel } from "../src/kernel.ts";
+
+const tempDirs: string[] = [];
+const kernels: AgentXKernel[] = [];
+
+function makeTempDir(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(async () => {
+  while (kernels.length > 0) {
+    const k = kernels.pop();
+    if (k) await k.shutdown();
+  }
+  while (tempDirs.length > 0) {
+    const d = tempDirs.pop();
+    if (d) rmSync(d, { recursive: true, force: true });
+  }
+});
+
+describe("Process Metadata Persistence, Redaction, Lazy Lookup & run.input_resolved WS Broadcast", () => {
+  test("persists thinking/process/TTFT/TPS metrics, redacts message lists, fetches process-items/:index, and broadcasts run.input_resolved", async () => {
+    const wsDir = makeTempDir("agentx-proc-ws-");
+    const kernel = createKernel({ dbPath: ":memory:", setupToken: "setup-proc" });
+    kernels.push(kernel);
+
+    let pendingResolve: ((answer: string) => void) | null = null;
+    const stubRuntime: AgentRuntimeProvider = {
+      kind: "stub",
+      displayName: "Stub",
+      async startSession() {
+        const queue: RuntimeEvent[] = [];
+        let waiter: (() => void) | null = null;
+        let done = false;
+        const push = (ev: RuntimeEvent) => {
+          queue.push(ev);
+          if (ev.type === "completed" || ev.type === "failed" || ev.type === "canceled")
+            done = true;
+          waiter?.();
+          waiter = null;
+        };
+        return {
+          async send(input) {
+            if (input.prompt.includes("ASK")) {
+              push({
+                type: "input_request",
+                request: { questionId: "rq_1", question: "Continue?", options: [{ label: "yes" }] },
+              });
+              const ans = await new Promise<string>((r) => {
+                pendingResolve = r;
+              });
+              push({ type: "delta", text: `Done: ${ans}` });
+              push({ type: "completed", text: `Done: ${ans}` });
+              return;
+            }
+            await Bun.sleep(15);
+            push({
+              type: "delta",
+              text: "",
+              thinking: "Step 1 thinking",
+              process: [
+                {
+                  type: "tool_call",
+                  toolName: "read_file",
+                  toolCallId: "call_1",
+                  status: "running",
+                  input: { path: "huge-secret-input.txt", hugeBlob: "x".repeat(200) },
+                },
+                {
+                  type: "tool_result",
+                  toolName: "read_file",
+                  toolCallId: "call_1",
+                  status: "completed",
+                  output: "full file contents here",
+                },
+              ],
+            });
+            await Bun.sleep(20);
+            push({ type: "delta", text: "Answer text" });
+            push({
+              type: "completed",
+              text: "Answer text",
+              usage: {
+                inputTokens: 120,
+                outputTokens: 60,
+                totalCostUsd: 0.012,
+                durationMs: 40,
+              },
+            });
+          },
+          async *events() {
+            while (!done || queue.length > 0) {
+              if (queue.length === 0) {
+                await new Promise<void>((r) => {
+                  waiter = r;
+                });
+              }
+              while (queue.length > 0) {
+                const ev = queue.shift();
+                if (ev) yield ev;
+              }
+            }
+          },
+          currentSessionId: () => "stub_proc_1",
+          isAlive: () => true,
+          async close() {
+            done = true;
+            waiter?.();
+          },
+          async respondToInputRequest(_qid, answer) {
+            await Bun.sleep(40);
+            pendingResolve?.(answer);
+          },
+        };
+      },
+    };
+
+    kernel.engine.register(
+      definePlugin({
+        manifest: {
+          id: "test-proc-runtime",
+          name: "Test Proc",
+          version: "1.0.0",
+          inject: { required: ["runtimes"], optional: [] },
+          permissions: ["runtime:register"],
+        },
+        async setup(ctx) {
+          await ctx.effect(() => ctx.service("runtimes").register(stubRuntime));
+        },
+      }),
+    );
+    await kernel.start();
+    const server = kernel.listen(0, "127.0.0.1");
+
+    const baseUrl = `http://127.0.0.1:${server.port}`;
+    const setupRes = await fetch(`${baseUrl}/api/core/auth/setup`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        setupToken: "setup-proc",
+        username: "admin",
+        displayName: "Admin",
+        password: "password123",
+      }),
+    });
+    const { token, org } = (await setupRes.json()) as { token: string; org: { id: string } };
+    const authHeaders = { Authorization: `Bearer ${token}` };
+    const jsonHeaders = { ...authHeaders, "Content-Type": "application/json" };
+
+    const wsObj = (await (
+      await fetch(`${baseUrl}/api/core/orgs/${org.id}/workspaces`, {
+        method: "POST",
+        headers: jsonHeaders,
+        body: JSON.stringify({ name: "WS", path: wsDir }),
+      })
+    ).json()) as { id: string };
+    const prj = (await (
+      await fetch(`${baseUrl}/api/core/orgs/${org.id}/projects`, {
+        method: "POST",
+        headers: jsonHeaders,
+        body: JSON.stringify({ name: "Prj", workspaceId: wsObj.id }),
+      })
+    ).json()) as { id: string };
+    const ch = (await (
+      await fetch(`${baseUrl}/api/core/projects/${prj.id}/channels`, {
+        method: "POST",
+        headers: jsonHeaders,
+        body: JSON.stringify({ name: "general", type: "text" }),
+      })
+    ).json()) as { id: string };
+    const agt = (await (
+      await fetch(`${baseUrl}/api/core/orgs/${org.id}/agents`, {
+        method: "POST",
+        headers: jsonHeaders,
+        body: JSON.stringify({
+          kind: "stub",
+          name: "Stub",
+          handle: "stub",
+          configWorkspaceId: wsObj.id,
+          defaultWorkspaceId: wsObj.id,
+        }),
+      })
+    ).json()) as { id: string };
+    await fetch(`${baseUrl}/api/core/channels/${ch.id}/members`, {
+      method: "PUT",
+      headers: jsonHeaders,
+      body: JSON.stringify({ members: [{ agentId: agt.id }] }),
+    });
+
+    // Connect WS to observe run.input_resolved
+    const receivedEvents: Array<{ type: string; payload: Record<string, unknown> }> = [];
+    const clientWs = new WebSocket(`ws://127.0.0.1:${server.port}/api/ws?token=${token}`);
+    await new Promise<void>((resolve, reject) => {
+      clientWs.addEventListener("open", () => resolve());
+      clientWs.addEventListener("error", () => reject(new Error("WS failed")));
+    });
+    clientWs.addEventListener("message", (ev) => {
+      receivedEvents.push(
+        JSON.parse(String(ev.data)) as { type: string; payload: Record<string, unknown> },
+      );
+    });
+
+    // 1. Trigger message that yields thinking, process, usage, and metrics
+    await fetch(`${baseUrl}/api/core/conversations/channel/${ch.id}/messages`, {
+      method: "POST",
+      headers: jsonHeaders,
+      body: JSON.stringify({ body: "analyze" }),
+    });
+    await kernel.orchestrator.waitForIdle(2_000);
+
+    const msgsRes = await fetch(`${baseUrl}/api/core/conversations/channel/${ch.id}/messages`, {
+      headers: authHeaders,
+    });
+    const msgs = (await msgsRes.json()) as Array<{
+      id: string;
+      senderType: string;
+      metadata: {
+        thinking?: string;
+        process?: Array<Record<string, unknown>>;
+        metrics?: {
+          ttftMs?: number;
+          tps?: number;
+          inputTokens?: number;
+          outputTokens?: number;
+          costUsd?: number;
+        };
+      };
+    }>;
+    const reply = msgs.find((m) => m.senderType === "agent");
+    if (!reply) throw new Error("missing agent reply");
+    expect(reply.metadata.thinking).toBe("Step 1 thinking");
+    expect(reply.metadata.metrics?.inputTokens).toBe(120);
+    expect(reply.metadata.metrics?.outputTokens).toBe(60);
+    expect(reply.metadata.metrics?.costUsd).toBe(0.012);
+    expect(typeof reply.metadata.metrics?.ttftMs).toBe("number");
+    expect(reply.metadata.metrics?.ttftMs ?? -1).toBeGreaterThanOrEqual(0);
+    expect(typeof reply.metadata.metrics?.tps).toBe("number");
+    expect(reply.metadata.metrics?.tps ?? 0).toBeGreaterThan(0);
+
+    // List endpoint redacts heavy blobs
+    expect(reply.metadata.process).toHaveLength(2);
+    expect(reply.metadata.process?.[0]?.hasDetails).toBe(true);
+    expect(reply.metadata.process?.[0]?.processIndex).toBe(0);
+    expect(reply.metadata.process?.[0]?.input).toBeUndefined();
+    expect(reply.metadata.process?.[1]?.output).toBeUndefined();
+
+    // Lazy process item lookup returns full item + paired tool_result
+    const itemRes = await fetch(`${baseUrl}/api/core/messages/${reply.id}/process-items/0`, {
+      headers: authHeaders,
+    });
+    expect(itemRes.status).toBe(200);
+    const detail = (await itemRes.json()) as {
+      item: { toolName: string; input: { path: string } };
+      result?: { output: string };
+    };
+    expect(detail.item.toolName).toBe("read_file");
+    expect(detail.item.input.path).toBe("huge-secret-input.txt");
+    expect(detail.result?.output).toBe("full file contents here");
+
+    // Out-of-bounds returns 404
+    const oobRes = await fetch(`${baseUrl}/api/core/messages/${reply.id}/process-items/99`, {
+      headers: authHeaders,
+    });
+    expect(oobRes.status).toBe(404);
+
+    // 2. Trigger ASK -> respondToInputRequest -> verify run.input_resolved broadcast
+    await fetch(`${baseUrl}/api/core/conversations/channel/${ch.id}/messages`, {
+      method: "POST",
+      headers: jsonHeaders,
+      body: JSON.stringify({ body: "ASK" }),
+    });
+    let questionId = "";
+    for (let i = 0; i < 40; i++) {
+      const pending = (await (
+        await fetch(`${baseUrl}/api/core/conversations/channel/${ch.id}/input-requests`, {
+          headers: authHeaders,
+        })
+      ).json()) as Array<{ questionId: string }>;
+      if (pending[0]) {
+        questionId = pending[0].questionId;
+        break;
+      }
+      await Bun.sleep(20);
+    }
+    expect(questionId).toBeTruthy();
+
+    const [inp1, inp2] = await Promise.all([
+      fetch(`${baseUrl}/api/core/conversations/channel/${ch.id}/input-response`, {
+        method: "POST",
+        headers: jsonHeaders,
+        body: JSON.stringify({ questionId, answer: "yes" }),
+      }),
+      fetch(`${baseUrl}/api/core/conversations/channel/${ch.id}/input-response`, {
+        method: "POST",
+        headers: jsonHeaders,
+        body: JSON.stringify({ questionId, answer: "yes" }),
+      }),
+    ]);
+    expect([inp1.status, inp2.status].sort()).toEqual([200, 409]);
+    await kernel.orchestrator.waitForIdle(2_000);
+    await Bun.sleep(30);
+
+    const resolvedEv = receivedEvents.find((e) => e.type === "run.input_resolved");
+    expect(resolvedEv).toBeDefined();
+    expect(resolvedEv?.payload.questionId).toBe(questionId);
+
+    clientWs.close();
+  });
+});

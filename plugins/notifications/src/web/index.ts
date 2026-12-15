@@ -1,14 +1,13 @@
 import type { Disposer } from "@agentx/plugin-sdk";
-import type { UiSlotId } from "@agentx/protocol";
-import type { ComponentType } from "react";
-import { NOTIFICATIONS_PLUGIN_ID } from "../schema.ts";
-import {
-  type BrowserNotificationEventEnvelope,
-  type BrowserNotificationRuntime,
-  createBrowserNotificationController,
-} from "./browser.ts";
-import { NotificationsView, type NotificationsViewProps } from "./NotificationsView.tsx";
+import { useSlotStore } from "@agentx/web-core";
+import type { BrowserNotificationRuntime } from "./browser.ts";
+import { NotificationsView } from "./NotificationsView.tsx";
+import { createNotificationsWebRegistrar, type WebPluginHostRegistrar } from "./register.ts";
 
+export {
+  BrowserNotificationsCard,
+  type BrowserNotificationsCardProps,
+} from "./BrowserNotificationsCard.tsx";
 export {
   type BrowserNotificationController,
   type BrowserNotificationEventEnvelope,
@@ -30,55 +29,22 @@ export {
   type NotificationsClient,
 } from "./client.ts";
 export { InboxPanel, type InboxPanelProps } from "./InboxPanel.tsx";
+export { NotificationInbox, type NotificationInboxProps } from "./NotificationInbox.tsx";
 export { NotificationsView, type NotificationsViewProps } from "./NotificationsView.tsx";
+export { notificationsWebManifest, type WebPluginHostRegistrar } from "./register.ts";
+export {
+  WebhookChannelsSection,
+  type WebhookChannelsSectionProps,
+} from "./WebhookChannelsSection.tsx";
 
-export const notificationsWebManifest = {
-  pluginId: NOTIFICATIONS_PLUGIN_ID,
-  slot: "nav.projectViews" as const,
-  viewId: "notifications",
-  label: "Notifications",
-  order: 40,
-};
-
-export interface WebPluginHostRegistrar {
-  registerSlot(
-    slotId: UiSlotId,
-    entry: {
-      id: string;
-      pluginId: string;
-      label: string;
-      order?: number;
-      component: ComponentType<NotificationsViewProps>;
-    },
-  ): Disposer;
-  onEvent?(listener: (event: BrowserNotificationEventEnvelope) => void): Disposer;
-  onSessionReset?(listener: () => void): Disposer;
-}
+const registerWithUi = createNotificationsWebRegistrar(NotificationsView, {
+  getBadge: (key) => useSlotStore.getState().badges[key],
+  setBadge: (key, value) => useSlotStore.getState().setBadge(key, value),
+});
 
 export function registerNotificationsWebPlugin(
   host: WebPluginHostRegistrar,
   runtime?: BrowserNotificationRuntime,
 ): Disposer {
-  const disposeSlot = host.registerSlot(notificationsWebManifest.slot, {
-    id: notificationsWebManifest.viewId,
-    pluginId: notificationsWebManifest.pluginId,
-    label: notificationsWebManifest.label,
-    order: notificationsWebManifest.order,
-    component: NotificationsView,
-  });
-
-  const controller = createBrowserNotificationController(runtime);
-  const disposeEvent = host.onEvent?.((event) => {
-    controller.handleEvent(event);
-  });
-  const disposeReset = host.onSessionReset?.(() => {
-    controller.reset();
-  });
-
-  return () => {
-    void disposeReset?.();
-    void disposeEvent?.();
-    controller.reset();
-    void disposeSlot();
-  };
+  return registerWithUi(host, runtime);
 }

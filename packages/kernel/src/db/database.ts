@@ -212,6 +212,30 @@ CREATE TABLE IF NOT EXISTS plugin_sql_namespaces (
   table_prefix TEXT NOT NULL UNIQUE,
   created_at INTEGER NOT NULL
 );
+
+CREATE INDEX IF NOT EXISTS attachments_message_idx
+  ON attachments(message_id);
+
+CREATE INDEX IF NOT EXISTS messages_reply_to_idx
+  ON messages(reply_to_id);
+
+CREATE INDEX IF NOT EXISTS org_members_user_idx
+  ON org_members(user_id);
+
+CREATE INDEX IF NOT EXISTS threads_project_arch_upd_idx
+  ON threads(project_id, archived_at, updated_at);
+
+CREATE INDEX IF NOT EXISTS threads_channel_idx
+  ON threads(channel_id);
+
+CREATE INDEX IF NOT EXISTS channels_project_idx
+  ON channels(project_id);
+
+CREATE INDEX IF NOT EXISTS agents_org_idx
+  ON agents(org_id);
+
+CREATE INDEX IF NOT EXISTS projects_org_idx
+  ON projects(org_id);
 `;
 
 export function openKernelDatabase(filePath: string): KernelDatabase {
@@ -219,6 +243,7 @@ export function openKernelDatabase(filePath: string): KernelDatabase {
   sqlite.exec("PRAGMA foreign_keys = ON;");
   if (filePath !== ":memory:") {
     sqlite.exec("PRAGMA journal_mode = WAL;");
+    sqlite.exec("PRAGMA synchronous = NORMAL;");
     sqlite.exec("PRAGMA busy_timeout = 5000;");
   }
   sqlite.exec(CORE_DDL);

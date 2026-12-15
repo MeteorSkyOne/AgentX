@@ -1,6 +1,8 @@
+import { useLayoutStore } from "@agentx/web-core";
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { DiagramFormat } from "../schema.ts";
 import type { DiagramsClient } from "./client.ts";
+import { renderMermaidClient, shouldFallbackToClientMermaid } from "./mermaidClient.ts";
 
 export function useDiagramPreview(params: {
   client: DiagramsClient;
@@ -11,6 +13,7 @@ export function useDiagramPreview(params: {
   source: string;
 }) {
   const { client, token, projectId, selectedId, format, source } = params;
+  const theme = useLayoutStore((s) => s.theme);
   const [svg, setSvg] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -52,15 +55,33 @@ export function useDiagramPreview(params: {
       } catch (err) {
         if (controller.signal.aborted) return;
         if (ownerKeyRef.current !== expectedOwner || seqRef.current !== seq) return;
+        const serverMsg = err instanceof Error ? err.message : "Failed to render diagram";
+        if (targetFormat === "mermaid" && shouldFallbackToClientMermaid(err)) {
+          try {
+            const clientSvg = await renderMermaidClient(targetSource, theme);
+            if (
+              controller.signal.aborted ||
+              ownerKeyRef.current !== expectedOwner ||
+              seqRef.current !== seq
+            ) {
+              return;
+            }
+            setSvg(clientSvg);
+            setError(null);
+            return;
+          } catch {
+            if (ownerKeyRef.current !== expectedOwner || seqRef.current !== seq) return;
+          }
+        }
         setSvg(null);
-        setError(err instanceof Error ? err.message : "Failed to render diagram");
+        setError(serverMsg);
       } finally {
         if (ownerKeyRef.current === expectedOwner && seqRef.current === seq) {
           setLoading(false);
         }
       }
     },
-    [client, projectId, token],
+    [client, projectId, theme, token],
   );
 
   useEffect(() => {
