@@ -381,10 +381,35 @@ describe("M2 Batch 3c: Orchestrator Background Turns (TDD)", () => {
       observedEvents.length = 0;
       expect(rtBg.offer(validKey, true)).toBe(true);
       const bg1 = await rtBg.waitForBgTurn(1);
+      bg1.emit({ type: "delta", text: "discard this" });
+      bg1.emit({
+        type: "delta",
+        text: "partial result",
+        clearText: true,
+        thinking: "partial analysis",
+      });
       bg1.finish("failed", "background crashed");
       expect(await kernel.orchestrator.waitForIdle(2_000)).toBe(true);
       expect(rtBg.bgTurns).toHaveLength(2);
-      expect(observedEvents).toEqual(["run.started", "run.failed"]);
+      expect(observedEvents).toEqual([
+        "run.started",
+        "run.delta",
+        "run.delta",
+        "message.created",
+        "run.failed",
+      ]);
+      const failure = kernel.chat.listMessages("channel", ch.id).at(-1);
+      expect(failure).toMatchObject({
+        senderType: "agent",
+        senderId: agent.id,
+        body: "partial result",
+        replyToId: null,
+        metadata: {
+          backgroundTurn: true,
+          error: "background crashed",
+          thinking: "partial analysis",
+        },
+      });
 
       for (const u of unsubAll) u();
     } finally {

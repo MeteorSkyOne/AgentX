@@ -300,8 +300,9 @@ describe("Orchestrator v1 Parity Regressions (D-17..D-24, D-41b)", () => {
             if (failAgents.has(req.agentId)) {
               push({
                 type: "delta",
-                text: "",
+                text: "partial-answer",
                 thinking: "partial-thought",
+                goal: { objective: "Investigate", status: "active" },
                 process: [
                   {
                     type: "tool_call",
@@ -390,7 +391,8 @@ describe("Orchestrator v1 Parity Regressions (D-17..D-24, D-41b)", () => {
     );
     const betaOkMsg = msgsAfterT1.find((m) => m.senderType === "agent" && m.senderId === beta.id);
     expect(alphaFailMsg).toBeDefined();
-    expect(alphaFailMsg?.body).toBe("");
+    expect(alphaFailMsg?.body).toBe("partial-answer");
+    expect(alphaFailMsg?.metadata.goal).toEqual({ objective: "Investigate", status: "active" });
     expect(alphaFailMsg?.metadata).toMatchObject({
       error: `boom:${alpha.id}`,
       thinking: "partial-thought",

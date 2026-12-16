@@ -204,6 +204,12 @@ export async function executeSessionAttempt(params: {
 
   try {
     for await (const ev of session.events()) {
+      if (activeRun.terminalEmitted) break;
+      // Some runtimes report a late failure or completion when their transport is interrupted.
+      if (abortController.signal.aborted) {
+        await emitTerminalOnce("run.canceled");
+        break;
+      }
       if (ev.type === "steer_ready") {
         checkSteerReady();
         continue;
@@ -225,7 +231,6 @@ export async function executeSessionAttempt(params: {
           runTeam,
         });
       } else if (ev.type === "completed") {
-        if (activeRun.terminalEmitted) continue;
         if (isDbClosed()) {
           await emitTerminalOnce("run.canceled");
           continue;
@@ -304,7 +309,6 @@ export async function executeSessionAttempt(params: {
       } else if (ev.type === "canceled") {
         await emitTerminalOnce("run.canceled");
       } else if (ev.type === "failed") {
-        if (activeRun.terminalEmitted) continue;
         if (ev.staleSession && allowStaleRetry && !acc.sawAssistantOutput) {
           clearPersistedSession = true;
           retryFreshSession = true;
@@ -345,7 +349,9 @@ export async function executeSessionAttempt(params: {
 
     return retryFreshSession;
   } catch (err) {
-    if (!abortController.signal.aborted) {
+    if (abortController.signal.aborted) {
+      await emitTerminalOnce("run.canceled");
+    } else {
       abortController.abort(err instanceof Error ? err : new Error(String(err)));
     }
     await session.close().catch(() => {});

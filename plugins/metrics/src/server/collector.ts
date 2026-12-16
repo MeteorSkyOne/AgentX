@@ -226,7 +226,7 @@ export class MetricsCollector {
       agentName: tracker.agentName,
       provider: tracker.provider,
       agentModel: tracker.agentModel,
-      status: "completed",
+      status: readString(meta, "error") ? "failed" : "completed",
       startedAt: tracker.startedAt,
       firstTokenAt: tracker.timer.firstTokenAt,
       completedAt,

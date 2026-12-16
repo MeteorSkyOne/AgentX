@@ -12,6 +12,7 @@ import {
   isWorkspaceSessionMismatch,
   joinRuntimeContext,
 } from "./orchestrator-context.ts";
+import { persistFailedTurn } from "./orchestrator-failure.ts";
 import { type ActiveRun, resolveRunWorkspaces } from "./orchestrator-helpers.ts";
 
 export type { TurnExecutionOptions, TurnRunnerDeps };
@@ -48,32 +49,13 @@ export async function runAgentTurn(
     if (eventType === "run.failed") {
       const errorText =
         typeof extra.error === "string" && extra.error ? extra.error : "Agent run failed";
-      activeRun.terminalError = errorText;
-      let persisted = false;
-      if (!isDbClosed()) {
-        try {
-          const failedMeta: Record<string, unknown> = {
-            ...(options.replyMetadata ?? {}),
-            error: errorText,
-            runId,
-          };
-          if (activeRun.thinking.trim().length > 0) failedMeta.thinking = activeRun.thinking;
-          if (activeRun.process.length > 0) failedMeta.process = activeRun.process;
-          if (runTeam) failedMeta.team = runTeam;
-          const failedReply = chat.createMessage({
-            ...scope,
-            senderType: "agent",
-            senderId: agent.id,
-            body: "",
-            replyToId: message.id || null,
-            metadata: failedMeta,
-          });
-          persisted = true;
-          await engine.events.emit("message.created", { ...scope, message: failedReply });
-        } catch {
-          persisted = false;
-        }
-      }
+      const persisted = await persistFailedTurn(
+        deps,
+        activeRun,
+        errorText,
+        options.replyMetadata,
+        runTeam,
+      );
       await engine.events.emit("run.failed", {
         ...scope,
         runId,

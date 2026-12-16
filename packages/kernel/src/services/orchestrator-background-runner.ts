@@ -1,6 +1,7 @@
 import type { AgentGoal, AgentPlan, AgentSessionHandle, Message } from "@agentx/protocol";
 import type { ResolvedConversationMember } from "./chat-records.ts";
 import type { BackgroundOfferDeps } from "./orchestrator-background.ts";
+import { persistFailedTurn } from "./orchestrator-failure.ts";
 import {
   choosePersistedSessionId,
   createActiveRun,
@@ -91,6 +92,12 @@ export async function executeAdoptedBackgroundTurn(params: {
         : eventType === "run.canceled"
           ? "canceled"
           : "failed";
+    if (eventType === "run.failed") {
+      const error =
+        typeof extra.error === "string" && extra.error ? extra.error : "Background run failed";
+      const persisted = await persistFailedTurn(deps, activeRun, error, { backgroundTurn: true });
+      extra = { ...extra, error, persisted };
+    }
     await engine.events.emit(eventType, { ...scope, runId, agentId: agent.id, ...extra });
     return true;
   };
@@ -166,6 +173,12 @@ export async function executeAdoptedBackgroundTurn(params: {
     };
 
     for await (const ev of session.events()) {
+      if (activeRun.terminalEmitted) break;
+      // Some runtimes report a late failure or completion when their transport is interrupted.
+      if (abortController.signal.aborted) {
+        await emitTerminalOnce("run.canceled");
+        break;
+      }
       if (ev.type === "steer_ready") {
         checkSteerReady();
         continue;
@@ -186,7 +199,6 @@ export async function executeAdoptedBackgroundTurn(params: {
           ev,
         });
       } else if (ev.type === "completed") {
-        if (activeRun.terminalEmitted) continue;
         if (isDbClosed()) {
           await emitTerminalOnce("run.canceled");
           continue;

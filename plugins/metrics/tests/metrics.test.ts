@@ -313,6 +313,36 @@ describe("@agentx/plugin-metrics (North Star #1 TDD)", () => {
         agentId: "agt_claude",
       });
       clock = 106_000;
+      const scope = {
+        orgId: "org_1",
+        conversationType: "thread" as const,
+        conversationId: "thr_1",
+      };
+      await host.engine.events.emit("message.created", {
+        ...scope,
+        message: {
+          ...scope,
+          id: "msg_rep_2",
+          senderType: "agent",
+          senderId: "agt_claude",
+          kind: "text",
+          body: "partial",
+          content: {},
+          metadata: { runId: "run_2", error: "boom" },
+          attachments: [],
+          replyToId: "msg_usr_2",
+          createdAt: clock,
+          updatedAt: clock,
+        },
+      });
+      // A reload can happen before the terminal event. The reply already indicates failure.
+      const snapshot = await aliceClient.projects[":projectId"].$get({
+        param: { projectId: "prj_1" },
+        query: {},
+      });
+      expect((await snapshot.json()).metrics.find((m) => m.runId === "run_2")?.status).toBe(
+        "failed",
+      );
       await host.engine.events.emit("run.failed", {
         orgId: "org_1",
         conversationType: "thread",
@@ -320,7 +350,7 @@ describe("@agentx/plugin-metrics (North Star #1 TDD)", () => {
         runId: "run_2",
         agentId: "agt_claude",
         error: "boom",
-        persisted: false,
+        persisted: true,
       });
 
       // Run 3: Completed Codex run on forum thread
