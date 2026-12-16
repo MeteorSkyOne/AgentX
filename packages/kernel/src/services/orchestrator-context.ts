@@ -47,6 +47,7 @@ export function buildRuntimeContextForMessage(params: {
   message: Message;
   contextStartedAt?: number | null;
   recentMessages?: Message[];
+  isQueued?: (id: string) => boolean;
 }): string {
   const { chat, message, contextStartedAt, recentMessages } = params;
   const messages =
@@ -54,7 +55,7 @@ export function buildRuntimeContextForMessage(params: {
 
   const lines: string[] = [];
   for (const m of messages) {
-    if (m.id === message.id) continue;
+    if (m.id === message.id || params.isQueued?.(m.id)) continue;
     if (m.senderType === "system") continue;
     if (contextStartedAt != null && m.createdAt < contextStartedAt) continue;
     lines.push(

@@ -311,6 +311,7 @@ export async function runTrackedAgentExecution(params: {
   isDbClosed: () => boolean;
   isShuttingDown: () => boolean;
   onSteerReady: (key: string, runId: string) => void;
+  isQueued: (id: string) => boolean;
   onDispatchMention?: (
     reply: Message,
     member: ResolvedConversationMember,
@@ -358,6 +359,7 @@ export async function runTrackedAgentExecution(params: {
         isShuttingDown: params.isShuttingDown,
         onSteerReady: params.onSteerReady,
         onDispatchMention: params.onDispatchMention,
+        isQueued: params.isQueued,
       },
       key,
       message,

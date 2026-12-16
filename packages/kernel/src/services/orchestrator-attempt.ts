@@ -37,6 +37,7 @@ export interface TurnRunnerDeps {
   isDbClosed: () => boolean;
   isShuttingDown: () => boolean;
   onSteerReady?: (key: string, runId: string) => void;
+  isQueued: (id: string) => boolean;
   onDispatchMention?: (
     reply: Message,
     member: ResolvedConversationMember,

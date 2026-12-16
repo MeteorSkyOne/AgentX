@@ -164,6 +164,7 @@ export async function runAgentTurn(
           message,
           contextStartedAt: savedSession?.contextStartedAt ?? null,
           recentMessages,
+          isQueued: deps.isQueued,
         });
         runtimeContext = joinRuntimeContext(historyContext, options.runtimeContext);
       }
@@ -217,7 +218,7 @@ export async function runAgentTurn(
       if (abortController.signal.aborted) break;
       if (isSingleAgentResumedSession && !isDbClosed()) {
         runtimeContext = joinRuntimeContext(
-          buildRuntimeContextForMessage({ chat, message }),
+          buildRuntimeContextForMessage({ chat, message, isQueued: deps.isQueued }),
           options.runtimeContext,
         );
       }

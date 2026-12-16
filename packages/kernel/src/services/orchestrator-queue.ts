@@ -373,6 +373,28 @@ export class PromptQueueManager {
     return removed.length;
   }
 
+  isQueuedFor(key: string, messageId: string): boolean {
+    for (const item of this.byMessageId.get(messageId) ?? []) {
+      if (item.key === key) return true;
+    }
+    return false;
+  }
+
+  syncMessage(
+    id: string,
+    updated: Message | undefined,
+    canSteer: (item: QueuedPrompt) => boolean,
+  ): void {
+    for (const item of this.byMessageId.get(id) ?? []) {
+      if (!updated) {
+        this.cancelById(item.queueId, "Message deleted");
+      } else {
+        item.message = updated;
+        this.emitAdded(item, canSteer(item));
+      }
+    }
+  }
+
   hasMessageReference(messageId: string): boolean {
     const set = this.byMessageId.get(messageId);
     return Boolean(set && set.size > 0);

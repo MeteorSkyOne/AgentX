@@ -198,6 +198,12 @@ export class OrchestratorService {
     );
   }
 
+  syncQueuedMessage(id: string, updated?: Message): void {
+    this.queue.syncMessage(id, updated, (item) =>
+      isQueuedPromptSteerable(item, this.activeRuns.get(item.key), this.shuttingDown),
+    );
+  }
+
   private coreDeps() {
     return {
       engine: this.engine,
@@ -219,7 +225,7 @@ export class OrchestratorService {
       shutdownSignal: this.shutdownAbort.signal,
       steerTimeoutMs: this.steerTimeoutMs,
       steerGraceAfterRunEndMs: this.steerGraceAfterRunEndMs,
-      onSettleKey: (key) => this.settleQueueAfterSteer(key),
+      onSettleKey: (key) => settleQueueAfterRunSteer(this.slotParams(), key),
       conversationType: type,
       conversationId: id,
       queueId,
@@ -361,14 +367,6 @@ export class OrchestratorService {
     releaseOrchestratorRunSlot(this.slotParams(), key);
   }
 
-  private settleRunSlotAfterFailure(key: string): void {
-    settleRunSlotAfterRunFailure(this.slotParams(), key);
-  }
-
-  private settleQueueAfterSteer(key: string): void {
-    settleQueueAfterRunSteer(this.slotParams(), key);
-  }
-
   private dispatchNextQueued(key: string): void {
     dispatchNextQueuedItem({
       key,
@@ -417,7 +415,7 @@ export class OrchestratorService {
       recordDeliveredMessage: (msgId) => this.queue.recordDeliveredMessage(msgId),
       executeAgentRun: (k, msg, mem, opts, sig) => this.execTracked(k, msg, mem, opts, sig),
       onReleaseSlot: (k) => this.releaseRunSlot(k),
-      onSettleFailure: (k) => this.settleRunSlotAfterFailure(k),
+      onSettleFailure: (k) => settleRunSlotAfterRunFailure(this.slotParams(), k),
     });
   }
 
@@ -432,6 +430,7 @@ export class OrchestratorService {
       ...this.coreDeps(),
       attachmentStorage: this.attachmentStorage,
       onSteerReady: (sk, id) => this.notifySteerReady(sk, id),
+      isQueued: (id) => this.queue.isQueuedFor(key, id),
       onDispatchMention: (reply, targetMember, replyMetadata) => {
         const enq = this.enqueueExternal(reply, targetMember, { options: { replyMetadata } });
         if (enq.deliveredDirectly) this.queue.recordDeliveredMessage(reply.id);

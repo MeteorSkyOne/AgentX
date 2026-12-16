@@ -99,7 +99,7 @@ export function createKernel(options: CreateKernelOptions): AgentXKernel {
     setupToken: options.setupToken,
     passwordHashCost: options.passwordHashCost,
   });
-  const chat = new ChatService(db);
+  const chat = new ChatService(db, attachmentStorage);
   const runtimes = new RuntimeRegistry();
   const commands = new CommandRegistry();
   const mcp = new McpRegistry();

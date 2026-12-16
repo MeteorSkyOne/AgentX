@@ -262,6 +262,13 @@ describe("Kernel Attachment Storage, Multipart Upload, XSS Streaming & Runtime R
 
     // Deleting message cleans files on disk
     const localPaths = (firstAtts ?? []).map((a) => a.localPath);
+    // If the row cannot be deleted, its attachment must still be readable.
+    kernel.db.sqlite.run(
+      "CREATE TRIGGER prevent_delete BEFORE DELETE ON messages BEGIN SELECT RAISE(ABORT, 'blocked'); END",
+    );
+    expect(() => kernel.chat.deleteMessage(created.id)).toThrow("blocked");
+    for (const p of localPaths) expect(existsSync(p)).toBe(true);
+    kernel.db.sqlite.run("DROP TRIGGER prevent_delete");
     const delRes = await kernel.httpApp.request(`/api/core/messages/${created.id}`, {
       method: "DELETE",
       headers: authHeaders,

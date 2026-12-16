@@ -561,18 +561,46 @@ describe("Orchestrator v1 Parity Regressions (D-17..D-24, D-41b)", () => {
     expect(queued).toHaveLength(1);
     const firstQueueId = queued[0]?.queueId ?? "";
     expect(firstQueueId).toBeTruthy();
+    const edit = await env.kernel.httpApp.request(`/api/core/messages/${queued[0]?.messageId}`, {
+      method: "PATCH",
+      headers: env.jsonHeaders,
+      body: JSON.stringify({ body: "edited steering" }),
+    });
+    expect(edit.status).toBe(200);
+    expect(env.kernel.orchestrator.listQueuedPrompts("channel", env.channel.id)[0]?.body).toBe(
+      "edited steering",
+    );
     await env.kernel.orchestrator.steerQueuedPrompt("channel", env.channel.id, firstQueueId);
+    expect(steeredPrompts.at(-1)).toContain("edited steering");
     expect(steeredPrompts.at(-1)).toContain(
       "The current user message is replying to this referenced message.",
     );
     expect(steeredPrompts.at(-1)).toContain(`Referenced message ID: ${t1User.id}`);
 
+    const deleted = await env.kernel.orchestrator.dispatchMessage({
+      ...scope,
+      senderId: env.user.id,
+      body: "@alpha do not execute",
+    });
+    const remove = await env.kernel.httpApp.request(`/api/core/messages/${deleted.message.id}`, {
+      method: "DELETE",
+      headers: env.jsonHeaders,
+    });
+    expect(remove.status).toBe(204);
+    expect(env.kernel.orchestrator.listQueuedPrompts("channel", env.channel.id)).toHaveLength(0);
+    expect(await deleted.completion).toMatchObject([{ status: "canceled" }]);
+    await env.postMsg("@alpha next-in-line");
+    await env.postMsg("@alpha later-prompt");
     const msgCountBeforeCancel = env.kernel.chat.listMessages("channel", env.channel.id).length;
     await env.kernel.orchestrator.cancelRun("channel", env.channel.id, alpha.id);
     await env.kernel.orchestrator.waitForIdle(2_000);
     expect(env.kernel.chat.listMessages("channel", env.channel.id)).toHaveLength(
-      msgCountBeforeCancel,
+      msgCountBeforeCancel + 2,
     );
+    const next = captured.find((call) => call.input.prompt === "@alpha next-in-line");
+    expect(next?.input.context).toContain("edited steering");
+    expect(next?.input.context).not.toContain("later-prompt");
+    expect(captured.at(-1)?.input.prompt).toBe("@alpha later-prompt");
   });
 
   test("D-22: agent-to-agent @mention chaining excludes sender, skips commands/teams, and enforces mentionDepth <= 5", async () => {

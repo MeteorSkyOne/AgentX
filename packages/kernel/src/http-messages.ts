@@ -179,6 +179,7 @@ export function createMessageRoutes(deps: HttpMessagesDeps) {
         throw new HttpError(400, "Message body cannot be empty");
       }
       const updated = chat.updateMessage(msg.id, { body: trimmed });
+      orchestrator.syncQueuedMessage(msg.id, updated);
       await engine.events.emit("message.updated", {
         orgId: updated.orgId,
         conversationType: updated.conversationType,
@@ -196,11 +197,8 @@ export function createMessageRoutes(deps: HttpMessagesDeps) {
       if (!isAuthor && !auth.isOrgAdmin(userId, msg.orgId)) {
         throw new HttpError(403, "forbidden");
       }
-      const msgAttachments = chat.listMessageAttachments(msg.id);
-      for (const att of msgAttachments) {
-        attachmentStorage.deleteFile(att.storagePath);
-      }
       chat.deleteMessage(msg.id);
+      orchestrator.syncQueuedMessage(msg.id);
       await engine.events.emit("message.deleted", {
         orgId: msg.orgId,
         conversationType: msg.conversationType,

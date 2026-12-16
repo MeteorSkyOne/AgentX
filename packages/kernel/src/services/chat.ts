@@ -16,6 +16,7 @@ import type {
 import { and, asc, eq, isNull } from "drizzle-orm";
 import type { KernelDatabase } from "../db/database.ts";
 import { agents, channels, messages, projects } from "../db/schema.ts";
+import type { AttachmentStorageService } from "./attachment-storage.ts";
 import * as ca from "./chat-admin.ts";
 import * as cc from "./chat-channels.ts";
 import * as ce from "./chat-extras.ts";
@@ -26,11 +27,10 @@ import * as cs from "./chat-sessions.ts";
 export type UpdateAgentInput = ca.UpdateAgentInput;
 
 export class ChatService {
-  private readonly kdb: KernelDatabase;
-
-  constructor(kdb: KernelDatabase) {
-    this.kdb = kdb;
-  }
+  constructor(
+    private readonly kdb: KernelDatabase,
+    private readonly attachmentStorage?: AttachmentStorageService,
+  ) {}
 
   createWorkspace(input: Parameters<typeof cc.createWorkspaceRecord>[1]): Workspace {
     return cc.createWorkspaceRecord(this.kdb, input);
@@ -245,7 +245,10 @@ export class ChatService {
   }
 
   deleteMessage(id: string): void {
+    const files = this.attachmentStorage ? this.listMessageAttachments(id) : [];
     this.kdb.db.delete(messages).where(eq(messages.id, id)).run();
+    // Wait for the cascading database delete before unlinking files, including queue removals.
+    for (const file of files) this.attachmentStorage?.deleteFile(file.storagePath);
   }
 
   hasRepliesToMessage(messageId: string): boolean {
