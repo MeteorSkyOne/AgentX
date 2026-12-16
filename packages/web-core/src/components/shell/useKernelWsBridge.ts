@@ -91,6 +91,11 @@ export function useKernelWsBridge(token: string | null): {
             const payload = env.payload as { message?: Message } | null;
             if (payload?.message?.id) {
               const incoming = payload.message;
+              if (env.type === "message.updated") {
+                useChatStore
+                  .getState()
+                  .syncReplyTo(scopedMsgKey.slice(1).join(":"), incoming.id, incoming);
+              }
               queryClient.setQueryData<InfiniteData<MessagePage>>(scopedMsgKey, (old) =>
                 upsertMessageInPages(
                   old,
@@ -142,6 +147,7 @@ export function useKernelWsBridge(token: string | null): {
             const payload = env.payload as { messageId?: string } | null;
             if (payload?.messageId) {
               const deletedId = payload.messageId;
+              useChatStore.getState().syncReplyTo(scopedMsgKey.slice(1).join(":"), deletedId, null);
               queryClient.setQueryData<InfiniteData<MessagePage>>(scopedMsgKey, (old) =>
                 removeMessageFromPages(old, deletedId),
               );

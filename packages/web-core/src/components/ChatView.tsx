@@ -222,24 +222,26 @@ export function ChatView({
   const handleUpdateMessage = useCallback(
     async (messageId: string, body: string): Promise<Message> => {
       const updated = await api.updateMessage(messageId, body);
+      useChatStore.getState().syncReplyTo(convKey, messageId, updated);
       queryClient.setQueryData<InfiniteData<MessagePage>>(
         ["messages", userId, convType, convId],
         (old) => upsertMessageInPages(old, updated, "update"),
       );
       return updated;
     },
-    [api, convId, convType, queryClient, userId],
+    [api, convId, convKey, convType, queryClient, userId],
   );
 
   const handleDeleteMessage = useCallback(
     async (msg: Message): Promise<void> => {
       await api.deleteMessage(msg.id);
+      useChatStore.getState().syncReplyTo(convKey, msg.id, null);
       queryClient.setQueryData<InfiniteData<MessagePage>>(
         ["messages", userId, convType, convId],
         (old) => removeMessageFromPages(old, msg.id),
       );
     },
-    [api, convId, convType, queryClient, userId],
+    [api, convId, convKey, convType, queryClient, userId],
   );
 
   const handleRetryMessage = useCallback(

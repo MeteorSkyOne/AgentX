@@ -437,6 +437,23 @@ describe("AppShell, RootApp & useReloadOnServerVersionChange (M-FE3 TDD)", () =>
       if (ev.type === "typing") typingSeen.push(ev.payload);
     });
 
+    const { useChatStore } = await import("../src/stores/chatStore.ts");
+    const replyKey = "usr_1:channel:ch_forum";
+    const original = {
+      id: "m1",
+      orgId: "org_1",
+      conversationType: "channel",
+      conversationId: "ch_forum",
+      senderType: "user",
+      senderId: "usr_1",
+      kind: "text",
+      body: "hello",
+      metadata: {},
+      replyToId: null,
+      attachments: [],
+      createdAt: 1,
+      updatedAt: 1,
+    } satisfies import("@agentx/protocol").Message;
     // Exercise WS message handling
     rtl.act(() => {
       ws.triggerMessage("{bad-json");
@@ -451,23 +468,18 @@ describe("AppShell, RootApp & useReloadOnServerVersionChange (M-FE3 TDD)", () =>
         conversationType: "channel",
         conversationId: "ch_forum",
         payload: {
-          message: {
-            id: "m1",
-            orgId: "org_1",
-            conversationType: "channel",
-            conversationId: "ch_forum",
-            senderType: "user",
-            senderId: "usr_1",
-            kind: "text",
-            body: "hello",
-            metadata: {},
-            replyToId: null,
-            attachments: [],
-            createdAt: 1,
-            updatedAt: 1,
-          },
+          message: original,
         },
       });
+      useChatStore.getState().setReplyTo(replyKey, original);
+      useChatStore.getState().setDraft(replyKey, "unsent reply");
+      ws.triggerMessage({
+        type: "message.updated",
+        conversationType: "channel",
+        conversationId: "ch_forum",
+        payload: { message: { ...original, body: "edited" } },
+      });
+      expect(useChatStore.getState().replyToByConv[replyKey]?.body).toBe("edited");
       ws.triggerMessage({
         type: "message.updated",
         conversationType: "channel",
@@ -480,6 +492,8 @@ describe("AppShell, RootApp & useReloadOnServerVersionChange (M-FE3 TDD)", () =>
         conversationId: "ch_forum",
         payload: { messageId: "m1" },
       });
+      expect(useChatStore.getState().replyToByConv[replyKey]).toBeNull();
+      expect(useChatStore.getState().draftByConv[replyKey]).toBe("unsent reply");
       ws.triggerMessage({
         type: "message.deleted",
         conversationType: "channel",

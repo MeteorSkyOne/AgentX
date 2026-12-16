@@ -16,6 +16,7 @@ export interface ChatUiState {
   unreadCountByChannel: Record<string, number>;
   setReplyTo(convKey: string, message: Message | null): void;
   clearReplyTo(convKey: string): void;
+  syncReplyTo(convKey: string, id: string, updated: Message | null): void;
   setDraft(convKey: string, draft: string): void;
   setDraftAttachments(convKey: string, attachments: DraftAttachmentRecord[]): void;
   setUnreadDivider(convKey: string, messageId: string | null): void;
@@ -40,6 +41,10 @@ export const useChatStore = create<ChatUiState>((set, get) => ({
     set((state) => ({
       replyToByConv: { ...state.replyToByConv, [convKey]: null },
     })),
+  syncReplyTo: (convKey, id, updated) => {
+    const state = get();
+    if (state.replyToByConv[convKey]?.id === id) state.setReplyTo(convKey, updated);
+  },
   setDraft: (convKey, draft) =>
     set((state) => ({
       draftByConv: { ...state.draftByConv, [convKey]: draft },
