@@ -19,6 +19,10 @@ import { openKernelDatabase } from "../src/db/database.ts";
 import { migrateV1Core, migrateV1DatabaseFile } from "../src/migrate-v1.ts";
 import { AuthService } from "../src/services/auth.ts";
 import { ChatService } from "../src/services/chat.ts";
+import {
+  lookupMessageProcessItem,
+  redactMessageProcessDetails,
+} from "../src/services/orchestrator-metadata.ts";
 
 function createV1FixtureDb(filePath: string): void {
   const db = new Database(filePath, { create: true });
@@ -77,6 +81,86 @@ function createV1FixtureDb(filePath: string): void {
 }
 
 describe("migrateV1Core (RFC-002 TDD)", () => {
+  test("preserves v1 team grouping, goal budget, nested process timing and lazy details", () => {
+    const path = join(tmpdir(), `agentx-meta-${crypto.randomUUID()}.db`);
+    createV1FixtureDb(path);
+    const source = new Database(path);
+    const raw = {
+      team: {
+        session_id: "s1",
+        root_message_id: "m1",
+        leader_agent_id: "a1",
+        source_message_id: "m2",
+        turn: 1,
+        phase: "member",
+      },
+      goal: { tokens_used: 0, token_budget: 20, time_used_seconds: 30, last_reason: "keep going" },
+      process: [
+        {
+          type: "tool_call",
+          tool_name: "Read",
+          tool_call_id: "call",
+          parent_tool_call_id: "parent",
+          created_at: "2026-01-01T00:01:01.123456789Z",
+          input: { tool_name: "untouched" },
+        },
+      ],
+      metrics: { run_id: "r1", duration_ms: 9, durationMs: 10, ttft_ms: null, total_tokens: 12 },
+      context_usage: { total_tokens: 10, context_window_tokens: 50 },
+    };
+    source.run("UPDATE messages SET metadata_json = ? WHERE id = 'msg_2'", [JSON.stringify(raw)]);
+    source.close();
+    const target = openKernelDatabase(":memory:");
+    try {
+      migrateV1Core(path, target);
+      const chat = new ChatService(target);
+      for (const oldImport of [false, true]) {
+        if (oldImport)
+          target.sqlite.run("UPDATE messages SET metadata_json = ? WHERE id = 'msg_2'", [
+            JSON.stringify(raw),
+          ]);
+        const msg = chat.getMessage("msg_2");
+        expect(msg?.metadata).toMatchObject({
+          runId: "r1",
+          metrics: { durationMs: 10, totalTokens: 12, ttft_ms: null },
+          contextUsage: { totalTokens: 10, contextWindowTokens: 50 },
+          team: {
+            sessionId: "s1",
+            rootMessageId: "m1",
+            leaderAgentId: "a1",
+            sourceMessageId: "m2",
+          },
+          goal: { tokensUsed: 0, tokenBudget: 20, timeUsedSeconds: 30, lastReason: "keep going" },
+          process: [
+            {
+              toolName: "Read",
+              toolCallId: "call",
+              parentToolCallId: "parent",
+              createdAt: Date.parse("2026-01-01T00:01:01.123Z"),
+              tool_name: "Read",
+            },
+          ],
+        });
+        if (!msg) throw new Error("Missing imported message");
+        expect(lookupMessageProcessItem(msg, 0)?.item.input).toEqual({ tool_name: "untouched" });
+        expect(redactMessageProcessDetails(msg).metadata.process).toEqual([
+          {
+            type: "tool_call",
+            toolName: "Read",
+            toolCallId: "call",
+            parentToolCallId: "parent",
+            processIndex: 0,
+            hasDetails: true,
+            createdAt: Date.parse("2026-01-01T00:01:01.123Z"),
+          },
+        ]);
+      }
+    } finally {
+      target.close();
+      unlinkSync(path);
+    }
+  });
+
   test("dry-run writes nothing, full import maps bot_users -> agent.id, normalizes runtime kinds, and skips sessions", () => {
     const v1Path = join(tmpdir(), `agentx-v1-fixture-${Date.now()}.db`);
     createV1FixtureDb(v1Path);

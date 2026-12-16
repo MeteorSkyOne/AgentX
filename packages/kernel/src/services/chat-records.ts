@@ -16,6 +16,7 @@ import {
 import { and, desc, eq, inArray, isNull, lt, or, sql } from "drizzle-orm";
 import type { KernelDatabase } from "../db/database.ts";
 import { agents, conversationMembers, messages, users } from "../db/schema.ts";
+import { normalizeV1MessageMetadata } from "../migrate-v1-metadata.ts";
 import { listAttachmentsByMessageIds } from "./chat-extras.ts";
 
 export function formatAgentOriginalHandle(handle: string, agentId: string): string {
@@ -406,6 +407,9 @@ export function mapMessageRow(
   r: typeof messages.$inferSelect,
   msgAttachments: Attachment[] = [],
 ): Message {
+  const metadata = parseJson<Record<string, unknown>>(r.metadataJson, {}) ?? {};
+  // Older v2 imports still have v1 keys in the stored message.
+  if (r.senderType === "agent" && !metadata.runId) normalizeV1MessageMetadata(metadata);
   return {
     id: r.id,
     orgId: r.orgId,
@@ -416,7 +420,7 @@ export function mapMessageRow(
     kind: r.kind,
     body: r.body,
     content: r.contentJson ? parseJson(r.contentJson, undefined) : undefined,
-    metadata: parseJson(r.metadataJson, {}),
+    metadata,
     replyToId: r.replyToId ?? null,
     attachments: msgAttachments,
     createdAt: r.createdAt,
