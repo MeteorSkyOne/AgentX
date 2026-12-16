@@ -44,7 +44,7 @@ python3 -B scripts/e2e/test_runner.py
 | 取消、断线恢复、并发快照、历史翻页 | dual_cancel、reconnect、reconnect_race、pagination | |
 | 队列、插入当前轮、失败重试、后台任务、协作与交互授权 | queue_edit、queue_stop、steering、failure_retry、background、team、pi_selection、agy_permissions | |
 | 论坛、搜索、导出、归档 | forum、forum_members | 移动 thread |
-| 工作区文件、下载、移动、删除、编码、搜索、Git | | 桌面 files，移动 editor、git_changes |
+| 工作区文件、下载、移动、删除、编码、搜索、Git | workspace | 桌面 files，移动 editor、git_changes |
 | 终端中断、多标签、退出、回放 | terminal_tabs | 桌面 terminal，移动 dock |
 | 计划、任务、指标、笔记 | roadmap、scheduler、prompt_schedule、agent_schedule、metrics、notes | |
 | 图表、分页、冲突、保存、重试、筛选、渲染 | diagrams、diagram_pages、diagram_conflict、diagram_saves、diagram_retry、diagram_filters、diagram_render | |

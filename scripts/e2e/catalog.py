@@ -65,6 +65,7 @@ CASES = [
     Case("plugin_lifecycle", "mobile", weight=2),
     Case("onboarding", "mobile", "empty", webkit=True),
     Case("prompt_schedule"),
+    Case("workspace", weight=3),
     Case("git_changes", "mobile"),
     Case("terminal_tabs"),
     Case("notes", webkit=True),

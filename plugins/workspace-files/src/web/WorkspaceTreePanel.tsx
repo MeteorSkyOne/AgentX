@@ -253,6 +253,10 @@ export function WorkspaceTreePanel({
               "h-full min-h-0 overflow-hidden rounded-md border border-border bg-background/50",
               dragOverDir === "" && "bg-accent/30",
             )}
+            // Radix opens its long-press menu before a native contextmenu event may fire.
+            onPointerDown={(event) => {
+              if (event.pointerType !== "mouse") handleTreeContextMenu(event);
+            }}
             onContextMenu={handleTreeContextMenu}
             onDragOver={(e) => handleDragOverDir(e, "")}
             onDragLeave={(e) => {
