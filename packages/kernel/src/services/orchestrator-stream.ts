@@ -8,6 +8,7 @@ import {
   type RuntimeEvent,
   type TeamMetadata,
 } from "@agentx/protocol";
+import type { GroupAddress } from "./orchestrator-context.ts";
 import type { ActiveRun, PendingQuestion } from "./orchestrator-helpers.ts";
 
 export interface RunEventScope {
@@ -125,6 +126,7 @@ export async function handleDeltaEvent(params: {
   activeRun: ActiveRun;
   acc: StreamAccumulator;
   ev: Extract<RuntimeEvent, { type: "delta" }>;
+  address?: GroupAddress;
   runTeam?: TeamMetadata;
 }): Promise<void> {
   const { engine, scope, activeRun, acc, ev, runTeam } = params;
@@ -141,7 +143,12 @@ export async function handleDeltaEvent(params: {
   acc.text += ev.text;
   if (ev.thinking) acc.thinking += ev.thinking;
   if (ev.process) acc.process.push(...ev.process);
-  activeRun.text = acc.text;
+  // Keep raw deltas for timing and completion. Once visible content starts,
+  // subsequent chunks pass straight through until the provider resets the text.
+  if (ev.clearText) activeRun.text = "";
+  const text =
+    params.address && !activeRun.text ? params.address.visibleReply(acc.text, true) : ev.text;
+  activeRun.text += text;
   activeRun.thinking = acc.thinking;
   activeRun.process = acc.process;
 
@@ -149,7 +156,7 @@ export async function handleDeltaEvent(params: {
     ...scope,
     runId,
     agentId,
-    text: ev.text,
+    text,
     thinking: ev.thinking,
     process: ev.process,
     clearText: ev.clearText,

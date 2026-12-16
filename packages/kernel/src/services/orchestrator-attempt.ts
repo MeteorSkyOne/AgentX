@@ -9,6 +9,7 @@ import type {
 import type { AttachmentStorageService } from "./attachment-storage.ts";
 import type { ChatService } from "./chat.ts";
 import type { ResolvedConversationMember } from "./chat-records.ts";
+import type { GroupAddress } from "./orchestrator-context.ts";
 import {
   type ActiveRun,
   choosePersistedSessionId,
@@ -75,6 +76,7 @@ export async function executeSessionAttempt(params: {
   workspacePath: string;
   instructionWorkspacePath?: string;
   prompt: string;
+  address?: GroupAddress;
   runtimeContext?: string;
   permissionMode?: string;
   onCompleted?: () => void | Promise<void>;
@@ -222,7 +224,15 @@ export async function executeSessionAttempt(params: {
       }
       if (ev.type === "delta") {
         checkSteerReady();
-        await handleDeltaEvent({ engine, scope, activeRun, acc, ev, runTeam });
+        await handleDeltaEvent({
+          engine,
+          scope,
+          activeRun,
+          acc,
+          ev,
+          runTeam,
+          address: params.address,
+        });
       } else if (ev.type === "input_request") {
         checkSteerReady();
         acc.sawAssistantOutput = true;
@@ -241,7 +251,8 @@ export async function executeSessionAttempt(params: {
           await emitTerminalOnce("run.canceled");
           continue;
         }
-        const finalBody = ev.text ?? acc.text;
+        const rawBody = ev.text ?? acc.text;
+        const finalBody = params.address?.visibleReply(rawBody) ?? rawBody;
         const finalTeam = resolveCompletionTeam ? resolveCompletionTeam(finalBody) : runTeam;
         const completedAt = Date.now();
         const observedGenerationMs = acc.generationTimer?.finish(completedAt);

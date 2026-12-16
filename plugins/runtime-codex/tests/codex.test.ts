@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { unlinkSync } from "node:fs";
+import { mkdtempSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createTestHost } from "@agentx/plugin-sdk/testing";
@@ -34,6 +34,35 @@ function makeBaseReq(overrides: Partial<StartSessionRequest> = {}): StartSession
 }
 
 describe("plugins/runtime-codex (M2 TDD)", () => {
+  test("Codex reloads separate agent instructions each turn, including in replace mode", () => {
+    const dir = mkdtempSync(join(tmpdir(), "codex-agent-config-"));
+    const req = makeBaseReq({ instructionWorkspacePath: dir });
+    const check = (expected: string | null) => {
+      const turn = buildCodexTurnParams(req, "thr", "", { prompt: "hello", attachments: [] });
+      expect(turn).toMatchObject({
+        collaborationMode: { settings: { developer_instructions: expected } },
+        input: [{ type: "text", text: "hello" }],
+      });
+    };
+    try {
+      check("Be concise.");
+      writeFileSync(join(dir, "AGENTS.md"), "  Name: luna\n");
+      check("Be concise.\n\nName: luna");
+      writeFileSync(join(dir, "AGENTS.override.md"), "  ");
+      check("Be concise.\n\nName: luna");
+      writeFileSync(join(dir, "AGENTS.override.md"), "Name: override");
+      check("Be concise.\n\nName: override");
+      req.systemPromptMode = "replace";
+      check("Name: override");
+      req.systemPrompt = "";
+      check("Name: override");
+      req.workspacePath = `${dir}/.`;
+      check(null);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   test("protocol helpers build args, turn params, process items, plan/goal/usage, and narrow stale-thread detection", () => {
     const appendArgs = buildCodexArgs(makeBaseReq({ systemPromptMode: "append" }), {
       extraArgs: ["--foo", "bar"],

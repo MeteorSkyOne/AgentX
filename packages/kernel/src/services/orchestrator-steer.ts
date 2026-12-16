@@ -1,7 +1,7 @@
 import type { PluginEngine } from "@agentx/core";
 import { type ConversationType, type Message, RuntimeSteerUncertainError } from "@agentx/protocol";
 import type { ChatService } from "./chat.ts";
-import { buildPromptWithReplyReference } from "./orchestrator-context.ts";
+import { buildPromptWithReplyReference, groupAddress } from "./orchestrator-context.ts";
 import type { ActiveRun } from "./orchestrator-helpers.ts";
 import { runKey } from "./orchestrator-helpers.ts";
 import {
@@ -172,13 +172,17 @@ export async function performSteerQueuedPrompt(params: {
       hardTimer.unref?.();
     }
 
-    const effectivePrompt = item.message.replyToId
-      ? buildPromptWithReplyReference(chat, item.message, promptCtx.prompt)
-      : promptCtx.prompt;
+    const address = groupAddress(chat, item.message, item.member.agent.handle);
+    const task =
+      address && promptCtx.prompt === item.message.body ? address.prompt : promptCtx.prompt;
+    const effectivePrompt = buildPromptWithReplyReference(chat, item.message, task);
 
     steerDispatched = true;
     await awaitSteerBounded(
-      session.steer({ prompt: effectivePrompt, attachments: [] }, steerAbort.signal),
+      session.steer(
+        { prompt: effectivePrompt, context: address?.context, attachments: [] },
+        steerAbort.signal,
+      ),
       steerAbort.signal,
       settleGraceMs,
     );

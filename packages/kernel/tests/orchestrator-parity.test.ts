@@ -13,6 +13,10 @@ import type {
   RuntimeInput,
 } from "@agentx/protocol";
 import { type AgentXKernel, createKernel } from "../src/kernel.ts";
+import {
+  buildPromptWithReplyReference,
+  groupAddress,
+} from "../src/services/orchestrator-context.ts";
 import type { CommandRegistry, RuntimeRegistry } from "../src/services/registries.ts";
 
 interface CapturedCall {
@@ -51,7 +55,7 @@ async function setupEnv(
   >,
 ) {
   const wsDir = makeTempWs();
-  const kernel = createKernel({ dbPath: ":memory:", setupToken: "tok-parity" });
+  const kernel = createKernel({ dbPath: ":memory:", dataDir: wsDir, setupToken: "tok-parity" });
   kernels.push(kernel);
 
   kernel.engine.register(
@@ -601,6 +605,186 @@ describe("Orchestrator v1 Parity Regressions (D-17..D-24, D-41b)", () => {
     expect(next?.input.context).toContain("edited steering");
     expect(next?.input.context).not.toContain("later-prompt");
     expect(captured.at(-1)?.input.prompt).toBe("@alpha later-prompt");
+  });
+
+  test("group chat separates recipients from the task and suppresses split echoes before dispatch", async () => {
+    const captured: CapturedCall[] = [];
+    const runtime: AgentRuntimeProvider = {
+      kind: "echo_addresses",
+      displayName: "Echo",
+      async startSession(req) {
+        return {
+          async send(input) {
+            captured.push({ agentId: req.agentId, input });
+          },
+          async *events(): AsyncGenerator<RuntimeEvent> {
+            if (req.agentId === luna.id) {
+              yield { type: "delta", text: "draft" };
+              yield { type: "delta", clearText: true, text: "@" };
+              for (const text of ["lu", "na @", "dsf_", "pi 今晚", "吃火锅"]) {
+                yield { type: "delta", text };
+              }
+              yield { type: "completed" };
+            } else {
+              yield { type: "completed", text: "@LUNA、@dsf_pi：烧烤" };
+            }
+          },
+          currentSessionId: () => req.agentId,
+          isAlive: () => true,
+          async close() {},
+          async respondToInputRequest() {},
+        };
+      },
+    };
+    const { kernel, org, ws, channel, authHeaders } = await setupEnv([
+      ({ runtimes }) => {
+        runtimes.register(runtime);
+      },
+    ]);
+    const add = (handle: string) =>
+      kernel.chat.createAgent({
+        orgId: org.id,
+        kind: runtime.kind,
+        name: handle,
+        handle,
+        configWorkspaceId: ws.id,
+      });
+    const luna = add("luna");
+    const pi = add("dsf_pi");
+    kernel.chat.setConversationMembers("channel", channel.id, [
+      { agentId: luna.id },
+      { agentId: pi.id },
+    ]);
+    const deltas: string[] = [];
+    kernel.engine.events.subscribe("run.delta", "echo", (ev) => {
+      deltas.push((ev as { text: string }).text);
+    });
+    const body = "@luna @dsf_pi 讨论下今晚吃什么";
+    const form = new FormData();
+    form.set("body", body);
+    form.append("files", new File(["火锅、烧烤"], "menu.txt", { type: "text/plain" }));
+    const response = await kernel.httpApp.request(
+      `/api/core/conversations/channel/${channel.id}/messages`,
+      { method: "POST", headers: authHeaders, body: form },
+    );
+    expect(response.status).toBe(201);
+    await kernel.orchestrator.waitForIdle(3000);
+    expect(captured).toHaveLength(2);
+    for (const agent of [luna, pi]) {
+      const input = captured.find((c) => c.agentId === agent.id)?.input;
+      expect(input?.prompt).toBe("讨论下今晚吃什么");
+      expect(input?.attachments[0]?.filename).toBe("menu.txt");
+      expect(input?.context).toContain(`You are @${agent.handle}.`);
+    }
+    expect(deltas.filter(Boolean)).toEqual(["draft", "今晚", "吃火锅"]);
+    const messages = kernel.chat.listMessages("channel", channel.id);
+    expect(messages).toHaveLength(3);
+    const user = messages.find((m) => m.senderType === "user");
+    if (!user) throw new Error("missing original message");
+    expect(user.body).toBe(body);
+    expect(messages.find((m) => m.senderId === luna.id)?.body).toBe("今晚吃火锅");
+    expect(messages.find((m) => m.senderId === pi.id)?.body).toBe("烧烤");
+
+    const address = groupAddress(kernel.chat, user, "luna");
+    if (!address) throw new Error("expected group address");
+    const missing = buildPromptWithReplyReference(
+      kernel.chat,
+      { ...user, replyToId: "msg_deleted" },
+      address.prompt,
+    );
+    expect(missing).toContain("deleted or is unavailable");
+    expect(missing.endsWith("User message:\n讨论下今晚吃什么")).toBe(true);
+    expect(address.visibleReply("@dsf_pi @Luna, 火锅")).toBe("火锅");
+    expect(address.visibleReply("@luna 火锅")).toBe("火锅");
+    for (const text of [
+      "@dsf_pi 你呢",
+      "请问 @luna",
+      "> @luna @dsf_pi 引用",
+      "@luna2 你好",
+      "@luna @unknown 问题",
+      "@luna.example",
+      "@luna @dsf_pi",
+      "`@luna`",
+    ]) {
+      expect(address.visibleReply(text)).toBe(text);
+    }
+    for (const text of [
+      "@luna 单聊",
+      "@luna @unknown 问题",
+      "@luna @dsf_pi /goal test",
+      "@luna @dsf_pi",
+    ]) {
+      expect(groupAddress(kernel.chat, { ...user, body: text }, "luna")).toBeUndefined();
+    }
+  });
+
+  test("multi-recipient transport failures persist only visible text, even if cleanup also fails", async () => {
+    const preparing = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    const runtime: AgentRuntimeProvider = {
+      kind: "broken_chat",
+      displayName: "Broken chat",
+      async startSession(req) {
+        if (req.agentId === slow.id) {
+          preparing.resolve();
+          await resume.promise;
+        }
+        return {
+          async send() {
+            if (req.agentId === offline.id) throw new Error("send failed");
+          },
+          async *events(): AsyncGenerator<RuntimeEvent> {
+            if (req.agentId === offline.id) return;
+            yield { type: "delta", text: "@slow @offline @partial 一半" };
+            throw new Error("stream failed");
+          },
+          currentSessionId: () => req.agentId,
+          isAlive: () => false,
+          async close() {
+            throw new Error("close failed");
+          },
+          async respondToInputRequest() {},
+        };
+      },
+    };
+    const { kernel, org, ws, channel, postMsg } = await setupEnv([
+      ({ runtimes }) => {
+        runtimes.register(runtime);
+      },
+    ]);
+    const add = (handle: string) =>
+      kernel.chat.createAgent({
+        orgId: org.id,
+        kind: runtime.kind,
+        name: handle,
+        handle,
+        configWorkspaceId: ws.id,
+      });
+    const slow = add("slow");
+    const offline = add("offline");
+    const partial = add("partial");
+    kernel.chat.setConversationMembers(
+      "channel",
+      channel.id,
+      [slow, offline, partial].map((agent) => ({ agentId: agent.id })),
+    );
+    await postMsg("@slow @offline @partial test");
+    await preparing.promise;
+    await kernel.orchestrator.cancelRun("channel", channel.id, slow.id);
+    resume.resolve();
+    await kernel.orchestrator.waitForIdle(3000);
+    const replies = kernel.chat
+      .listMessages("channel", channel.id)
+      .filter((m) => m.senderType === "agent");
+    expect(replies).toHaveLength(2);
+    expect(replies.find((m) => m.senderId === offline.id)).toMatchObject({
+      body: "",
+      metadata: { error: "send failed" },
+    });
+    expect(replies.find((m) => m.senderId === partial.id)).toMatchObject({
+      body: "一半",
+      metadata: { error: "stream failed" },
+    });
   });
 
   test("D-22: agent-to-agent @mention chaining excludes sender, skips commands/teams, and enforces mentionDepth <= 5", async () => {

@@ -117,3 +117,65 @@ export function buildPromptWithReplyReference(
     prompt,
   ].join("\n");
 }
+
+// Only a contiguous address list at the start is routing information. A handle
+// in prose, a quote, a code block or a URL is part of the conversation.
+function leadingAddresses(text: string) {
+  const start = text.trimStart();
+  const handles: string[] = [];
+  let offset = 0;
+  for (const match of start.matchAll(/@([\w-]+)(?:[\s,，、:：]+|$)/gy)) {
+    if (match[1]) handles.push(match[1].toLowerCase());
+    offset += match[0].length;
+  }
+  return { handles, rest: start.slice(offset) };
+}
+
+export interface GroupAddress {
+  prompt: string;
+  context: string;
+  visibleReply: (text: string, streaming?: boolean) => string;
+}
+
+export function groupAddress(
+  chat: ChatService,
+  message: Message,
+  self: string,
+): GroupAddress | undefined {
+  if (
+    message.senderType !== "user" ||
+    message.metadata?.team ||
+    !message.body.trimStart().startsWith("@")
+  )
+    return;
+  const { handles, rest } = leadingAddresses(message.body);
+  const recipients = new Set(handles);
+  const own = self.toLowerCase();
+  if (recipients.size < 2 || !recipients.has(own) || !rest || rest.startsWith("/")) return;
+  const members = chat.resolveConversationMembers(message.conversationType, message.conversationId);
+  const known = new Set(members.map((m) => m.agent.handle.toLowerCase()));
+  if (handles.some((h) => !known.has(h))) return;
+
+  const peers = [...recipients].filter((h) => h !== own).map((h) => `@${h}`);
+  return {
+    prompt: rest,
+    context: [
+      `AgentX group chat. You are @${self}. Other recipients: ${peers.join(", ")}.`,
+      "They receive the same message independently and are not subagents.",
+      "Reply as yourself without repeating the address list or mentioning yourself. Only @mention a peer for an intentional follow-up.",
+    ].join(" "),
+    visibleReply(text, streaming = false) {
+      const { handles, rest } = leadingAddresses(text);
+      // Wait for the first content token before showing a split address prefix.
+      if (streaming && (!rest || rest === "@")) return "";
+      if (!rest || !handles.includes(own)) return text;
+      const echoed = new Set(handles);
+      if (
+        echoed.size === 1 ||
+        (echoed.size === recipients.size && handles.every((h) => recipients.has(h)))
+      )
+        return rest;
+      return text;
+    },
+  };
+}

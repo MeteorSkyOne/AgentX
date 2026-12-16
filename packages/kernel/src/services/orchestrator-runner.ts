@@ -9,6 +9,7 @@ import {
 import {
   buildPromptWithReplyReference,
   buildRuntimeContextForMessage,
+  groupAddress,
   isWorkspaceSessionMismatch,
   joinRuntimeContext,
 } from "./orchestrator-context.ts";
@@ -170,9 +171,17 @@ export async function runAgentTurn(
       }
     }
 
-    const effectivePrompt = message.replyToId
-      ? buildPromptWithReplyReference(chat, message, promptCtx.prompt)
-      : promptCtx.prompt;
+    const address =
+      runTeam ||
+      options.isTeam ||
+      options.isCommand ||
+      options.resolveCompletionTeam ||
+      options.promptOverride !== undefined
+        ? undefined
+        : groupAddress(chat, message, agent.handle);
+    // Keep the original user message and any plugin rewrite intact.
+    const task = address && promptCtx.prompt === message.body ? address.prompt : promptCtx.prompt;
+    const effectivePrompt = buildPromptWithReplyReference(chat, message, task);
 
     for (let attempt = 0; attempt < 2; attempt++) {
       if (abortController.signal.aborted) break;
@@ -187,7 +196,8 @@ export async function runAgentTurn(
         workspacePath,
         instructionWorkspacePath,
         prompt: effectivePrompt,
-        runtimeContext,
+        runtimeContext: joinRuntimeContext(runtimeContext, address?.context),
+        address,
         permissionMode: options.permissionMode,
         onCompleted: options.onCompleted,
         systemPrompt: promptCtx.systemPrompt,

@@ -31,6 +31,16 @@ for line in sys.stdin:
         if handoff:
             partial = "@bot2 check the plan"
         event = {"threadId": thread, "turnId": turn["id"], "itemId": "assistant"}
+        params = req["params"]
+        prompt = params["input"][0]["text"]
+        dinner = prompt.endswith("讨论下今晚吃什么")
+        if dinner:
+            instructions = params["collaborationMode"]["settings"]["developer_instructions"] or ""
+            assert "Name: luna" in instructions
+            assert "You are @luna." in prompt and "Other recipients: @dsf_pi." in prompt
+            assert prompt.endswith("Current user message:\n讨论下今晚吃什么")
+            send(method="item/agentMessage/delta", params={**event, "delta": "@lu"})
+            partial = "na @dsf_pi 今晚吃火锅"
         send(method="item/agentMessage/delta", params={**event, "delta": partial})
         if partial == "partial answer":
             send(
@@ -40,10 +50,13 @@ for line in sys.stdin:
                     "turn": {**turn, "status": "failed", "error": {"message": "deliberate provider error"}},
                 },
             )
-        elif handoff or seq > 1:
+        elif dinner or handoff or (seq > 1 and not prompt.endswith("hold group turn")):
             send(method="turn/completed", params={"threadId": thread, "turn": {**turn, "status": "completed"}})
     elif method == "turn/steer":
         text = "".join(part.get("text", "") for part in req["params"]["input"])
+        if text.endswith("改吃烧烤"):
+            assert "You are @luna." in text and text.endswith("Current user message:\n改吃烧烤")
+            text = "改吃烧烤"
         send(id=rid, result={"accepted": True, "turnId": turn["id"]})
         send(method="item/agentMessage/delta", params={**event, "delta": " received " + text})
         send(method="turn/completed", params={"threadId": thread, "turn": {**turn, "status": "completed"}})

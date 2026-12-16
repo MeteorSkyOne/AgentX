@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
-import { writeFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import {
   type ProcessItem,
   type RuntimeInput,
@@ -104,6 +104,22 @@ export function buildCodexThreadResumeParams(
   return params;
 }
 
+// Codex discovers the run directory itself. The agent may have a separate
+// configuration directory, including its identity and persistent instructions.
+function agentInstructions(req: StartSessionRequest): string {
+  const dir = req.instructionWorkspacePath?.trim();
+  if (!dir || resolve(dir) === resolve(req.workspacePath)) return "";
+  for (const name of ["AGENTS.override.md", "AGENTS.md"]) {
+    try {
+      const text = readFileSync(join(dir, name), "utf8").trim();
+      if (text) return text;
+    } catch {
+      // Missing or unreadable overrides fall back to the next file, as in v1.
+    }
+  }
+  return "";
+}
+
 export function buildCodexTurnParams(
   req: StartSessionRequest,
   threadId: string,
@@ -122,13 +138,9 @@ export function buildCodexTurnParams(
         ? { type: "dangerFullAccess" }
         : { type: "workspaceWrite" };
 
-  let developerInstructions: string | null = null;
-  if (req.systemPromptMode !== "replace" && req.systemPrompt.trim()) {
-    developerInstructions = req.systemPrompt.trim();
-  } else if (req.systemPromptMode === "replace" && !resolveCodexInstructionsFile(req)) {
-    const fallback = req.systemPrompt.trim();
-    if (fallback) developerInstructions = fallback;
-  }
+  const appended = resolveCodexInstructionsFile(req) ? "" : req.systemPrompt.trim();
+  const developerInstructions =
+    [appended, agentInstructions(req)].filter(Boolean).join("\n\n") || null;
 
   const turnParams: Record<string, unknown> = {
     threadId,
