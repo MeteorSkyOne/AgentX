@@ -1,0 +1,73 @@
+from typing import NamedTuple
+
+
+class Case(NamedTuple):
+    module: str
+    device: str = "both"
+    setup: str = "standard"
+    webkit: bool = False
+    weight: int = 1
+
+
+CASES = [
+    Case("signin", "desktop", "empty"),
+    Case("dual_cancel", webkit=True),
+    Case("reconnect"),
+    Case("reconnect_race"),
+    Case("pagination"),
+    Case("files", "desktop", weight=3),
+    Case("terminal", "desktop", weight=4),
+    Case("settings", weight=2),
+    Case("management", weight=2),
+    Case("chat", weight=3),
+    Case("forum"),
+    Case("responsive", "desktop"),
+    Case("preferences"),
+    Case("roadmap", weight=2),
+    Case("scheduler"),
+    Case("metrics"),
+    Case("notifications", weight=3),
+    Case("diagrams", weight=2),
+    Case("diagram_pages", weight=2),
+    Case("diagram_conflict", weight=2),
+    Case("diagram_saves", weight=2),
+    Case("diagram_retry"),
+    Case("diagram_filters", weight=2),
+    Case("diagram_render", weight=2),
+    Case("mcp", weight=2),
+    Case("extensions", "desktop", weight=3),
+    Case("migration", setup="migrated", weight=2),
+    Case("messaging", "mobile", "dense"),
+    Case("drawer", "mobile", "dense"),
+    Case("thread", "mobile", "dense"),
+    Case("sheets", "mobile", "dense", webkit=True),
+    Case("editor", "mobile", "dense", weight=2),
+    Case("dock", "mobile", "dense"),
+    Case("layouts", "mobile", "dense", weight=2),
+    Case("narrow", "mobile", "dense", webkit=True),
+    Case("resize", "mobile", "dense"),
+    Case("timeline", "mobile", "dense"),
+    Case("input_methods", webkit=True),
+    Case("drafts", webkit=True),
+    Case("delivery"),
+    Case("quotes", webkit=True),
+    Case("queue_edit", webkit=True),
+    Case("queue_stop", webkit=True),
+    Case("mentions", webkit=True),
+    Case("agent_schedule", webkit=True),
+    Case("steering", webkit=True),
+    Case("failure_retry", webkit=True),
+    Case("background", webkit=True),
+    Case("agents", webkit=True),
+    Case("forum_members", webkit=True),
+    Case("team", webkit=True),
+    Case("switch_account"),
+    Case("plugin_lifecycle", "mobile", weight=2),
+    Case("onboarding", "mobile", "empty", webkit=True),
+    Case("prompt_schedule"),
+    Case("git_changes", "mobile"),
+    Case("terminal_tabs"),
+    Case("notes", webkit=True),
+    Case("pi_selection"),
+    Case("agy_permissions"),
+]

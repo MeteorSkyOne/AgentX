@@ -14,8 +14,10 @@
     "guardrails": "bun run scripts/check-guardrails.ts",
     "build:web": "bun run --cwd packages/cli build:web",
     "build:bin": "bun run scripts/build-bin.ts",
-    "e2e:browser": "python3 scripts/e2e-browser.py",
-    "e2e:mobile": "python3 scripts/e2e-mobile.py",
+    "e2e": "python3 -B scripts/e2e/runner.py",
+    "e2e:browser": "python3 -B scripts/e2e-browser.py",
+    "e2e:mobile": "python3 -B scripts/e2e-mobile.py",
+    "e2e:webkit": "python3 -B scripts/e2e-mobile.py --browser webkit",
     "check": "bun run typecheck && bun run lint && bun run guardrails && bun run test"
   },
   "devDependencies": {

@@ -1,0 +1,125 @@
+import json
+import os
+import sqlite3
+
+from actions import close_panel
+from ui import api_req, navigate, open_mobile_nav, open_view
+
+
+def run(s):
+    alice_token = s.alice_token
+    base_url = s.base_url
+    bot1 = s.bot1
+    db_path = s.db_path
+    org_id = s.org_id
+    page = s.page
+    tmp_dir = s.tmp_dir
+    if not s.mobile:
+        # 3. CommandPalette (Control+k)
+        open_view(page, "Roadmap")
+        page.keyboard.press("Control+k")
+        cmd_search = page.get_by_label("Command palette search")
+        cmd_search.wait_for(timeout=5000)
+        cmd_search.fill("alice-secret")
+        page.get_by_role("option").filter(has_text="alice-secret").first.click()
+        page.get_by_label("Message", exact=True).wait_for(timeout=5000)
+
+    # 4. MembersPanel + AgentDetailsPanel ([REDACTED] env preservation + Limits/Channels) + Project/Channel Edit & Archive
+    disp_ws_dir = os.path.join(tmp_dir, "ws-entities")
+    os.makedirs(disp_ws_dir, exist_ok=True)
+    disp_ws = api_req(
+        base_url,
+        f"/api/core/orgs/{org_id}/workspaces",
+        alice_token,
+        method="POST",
+        body={"name": "entities-ws", "path": disp_ws_dir},
+    )
+    disp_proj = api_req(
+        base_url,
+        f"/api/core/orgs/{org_id}/projects",
+        alice_token,
+        method="POST",
+        body={"name": "E2E Entities", "workspaceId": disp_ws["id"]},
+    )
+    api_req(
+        base_url,
+        f"/api/core/projects/{disp_proj['id']}/channels",
+        alice_token,
+        method="POST",
+        body={"name": "e2e-entity-ch", "type": "text"},
+    )
+    page.reload(wait_until="networkidle")
+    navigate(page, "E2E Entities")
+    navigate(page, "# e2e-entity-ch")
+
+    # MembersPanel: toggle bot1, set run workspace override, save, and /clear context
+    page.get_by_label("Toggle Members").click()
+    members_panel = page.get_by_test_id("members-panel")
+    members_panel.wait_for(timeout=5000)
+    members_panel.get_by_label(f"Include {bot1['name']}").check()
+    members_panel.get_by_label(f"{bot1['name']} run workspace").select_option(disp_ws["id"])
+    members_panel.get_by_role("button", name="Save members", exact=True).click()
+    members_panel.get_by_role("button", name="Save members", exact=True).wait_for(state="detached", timeout=5000)
+    members_panel.get_by_role("button", name="Reset context (/clear)", exact=True).click()
+    close_panel(s, "Toggle Members")
+
+    # AgentDetailsPanel: Env [REDACTED] preservation + Settings + Channels
+    page.get_by_label("Toggle Agent Config").click()
+    agent_panel = page.get_by_test_id("agent-details-panel")
+    agent_panel.wait_for(timeout=5000)
+    agent_panel.get_by_role("tab", name="Channels").click()
+    agent_panel.get_by_text("e2e-entity-ch").wait_for(timeout=5000)
+    agent_panel.get_by_role("tab", name="Env").click()
+    agent_panel.get_by_role("button", name="Add", exact=True).click()
+    agent_panel.get_by_label("Variable name").last.fill("E2E_SECRET_ENV")
+    agent_panel.get_by_label("Value for E2E_SECRET_ENV").last.fill("super-secret-value")
+    agent_panel.get_by_role("button", name="Save env", exact=True).click()
+    page.wait_for_function(
+        "() => document.querySelector('[data-testid=\"agent-details-panel\"] input[aria-label=\"Value for E2E_SECRET_ENV\"]')?.value === '[REDACTED]'",
+        timeout=5000,
+    )
+    # Add second key without touching redacted E2E_SECRET_ENV -> verify backend keeps super-secret-value!
+    agent_panel.get_by_role("button", name="Add", exact=True).click()
+    agent_panel.get_by_label("Variable name").last.fill("E2E_PLAIN_ENV")
+    agent_panel.get_by_label("Value for E2E_PLAIN_ENV").last.fill("plain-val")
+    agent_panel.get_by_role("button", name="Save env", exact=True).click()
+    agent_panel.get_by_text("Saved", exact=False).wait_for(timeout=5000)
+    conn_env = sqlite3.connect(db_path)
+    raw_env_json = conn_env.execute("SELECT env_json FROM agents WHERE id = ?", (bot1["id"],)).fetchone()[0]
+    conn_env.close()
+    assert json.loads(raw_env_json).get("E2E_SECRET_ENV") == "super-secret-value", (
+        f"[REDACTED] env secret was overwritten instead of preserved! env_json={raw_env_json}"
+    )
+    agent_panel.get_by_role("tab", name="Settings").click()
+    close_panel(s, "Toggle Agent Config")
+
+    # Channel edit & archive + Project edit & archive
+    ch_row = page.locator("div").filter(has=page.get_by_role("button", name="# e2e-entity-ch", exact=True)).last
+    if s.mobile:
+        open_mobile_nav(page)
+    else:
+        ch_row.hover()
+    page.get_by_label("Edit channel").first.click()
+    page.get_by_label("Channel name").fill("e2e-entity-edited")
+    page.get_by_role("button", name="Save channel", exact=True).click()
+    page.get_by_role("button", name="# e2e-entity-edited", exact=True).wait_for(timeout=5000)
+
+    page.get_by_label("Archive channel").first.click()
+    page.get_by_role("dialog").get_by_role("button", name="Archive", exact=True).click()
+    page.get_by_role("button", name="# e2e-entity-edited", exact=True).wait_for(state="detached", timeout=5000)
+
+    page.get_by_label("Project settings").first.click()
+    proj_dlg = page.get_by_role("dialog")
+    proj_dlg.get_by_label("Project name").fill("E2E Entities Edited")
+    proj_dlg.get_by_role("button", name="Save project", exact=True).click()
+    if s.mobile:
+        page.get_by_role("dialog", name="Project settings").wait_for(state="detached")
+        open_mobile_nav(page)
+    page.get_by_role("button", name="E2E Entities Edited").wait_for(timeout=5000)
+    page.get_by_label("Project settings").first.click()
+    page.get_by_role("dialog").get_by_role("button", name="Delete project", exact=True).click()
+    page.get_by_role("dialog").get_by_role("button", name="Confirm delete", exact=True).click()
+    if s.mobile:
+        page.get_by_role("dialog", name="Project settings").wait_for(state="detached")
+        open_mobile_nav(page)
+    page.get_by_role("button", name="E2E Entities Edited").wait_for(state="detached", timeout=5000)

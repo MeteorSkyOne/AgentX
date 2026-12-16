@@ -1,0 +1,53 @@
+from ui import api_req, navigate
+
+
+def run(s):
+    alice_token = s.alice_token
+    base_url = s.base_url
+    page = s.page
+    project_id = s.project_id
+    # 5f. ThreadForum post + edit + Markdown export (?process=1) + archive
+    api_req(
+        base_url,
+        f"/api/core/projects/{project_id}/channels",
+        alice_token,
+        method="POST",
+        body={"name": "mfe6-forum", "type": "forum"},
+    )
+    page.reload(wait_until="networkidle")
+    navigate(page, "Forum: mfe6-forum")
+    page.get_by_label("Post title").fill("MFE6 Forum Title")
+    page.get_by_label("Post body").fill("MFE6 Forum Body")
+    page.get_by_role("button", name="Create post", exact=True).click()
+    page.get_by_text("MFE6 Forum Body").wait_for(timeout=5000)
+    page.get_by_label("Export post as Markdown").click()
+    page.get_by_label("Include thinking and tool calls").check()
+    export_urls: list[str] = []
+    page.on("request", lambda req: export_urls.append(req.url) if "/export" in req.url else None)
+    with page.expect_download() as dl_info:
+        page.get_by_role("button", name="Export", exact=True).click()
+    dl = dl_info.value
+    assert dl.suggested_filename.endswith(".md")
+    assert any("process=1" in u for u in export_urls), f"Expected ?process=1 export request, got {export_urls}"
+
+    page.get_by_label("Back to posts").click()
+    forum_sec = page.locator('section[aria-label="Threads"]')
+    forum_sec.get_by_text("MFE6 Forum Title").wait_for(timeout=5000)
+    forum_sec.get_by_label("Edit post").first.click()
+    forum_sec.locator('input[value="MFE6 Forum Title"]').fill("MFE6 Forum Title Edited")
+    forum_sec.get_by_label("Save post").first.click()
+    forum_sec.get_by_text("MFE6 Forum Title Edited").wait_for(timeout=5000)
+
+    # ProjectSearchDialog: search forum post title & jump to it
+    navigate(page, "# alice-secret")
+    navigate(page, "Search projects")
+    search_dlg_input = page.get_by_label("Search threads and messages")
+    search_dlg_input.wait_for(timeout=5000)
+    search_dlg_input.fill("MFE6 Forum Title Edited")
+    page.get_by_role("dialog").get_by_text("MFE6 Forum Title Edited").first.click()
+    page.get_by_text("MFE6 Forum Body").wait_for(timeout=5000)
+    page.get_by_label("Back to posts").click()
+
+    page.once("dialog", lambda d: d.accept())
+    forum_sec.get_by_label("Archive post").first.click()
+    forum_sec.get_by_text("MFE6 Forum Title Edited").wait_for(state="detached", timeout=5000)
