@@ -101,7 +101,7 @@ export function ConversationHeader({
 
   return (
     <>
-      <header className="flex h-12 shrink-0 items-center justify-between border-b-2 border-border bg-background px-4">
+      <header className="flex h-12 shrink-0 items-center gap-2 border-b-2 border-border bg-background px-4">
         <div className="flex min-w-0 items-center gap-2">
           {activeChannel?.type === "forum" && activeThread ? (
             <Button
@@ -131,7 +131,7 @@ export function ConversationHeader({
           </div>
         </div>
 
-        <div className="flex shrink-0 items-center gap-2">
+        <div className="ml-auto flex shrink-0 items-center gap-2">
           {activeThread ? (
             <>
               <PostShareActions thread={activeThread} buttonClassName="h-8 w-8" />
@@ -163,24 +163,6 @@ export function ConversationHeader({
               ) : null}
             </>
           ) : null}
-
-          <span
-            data-testid="ws-status-badge"
-            title={wsInfo.label}
-            className={cn(
-              "flex items-center gap-1 text-xs text-muted-foreground",
-              wsStatus === "disconnected" && "text-destructive",
-              (wsStatus === "connecting" || wsStatus === "reconnecting") && "text-amber-500",
-            )}
-          >
-            <Activity
-              className={cn(
-                "h-3.5 w-3.5",
-                (activeRunCount > 0 || wsStatus === "reconnecting") && "animate-pulse text-primary",
-              )}
-            />
-            <span>{activityLabel}</span>
-          </span>
 
           {primaryViews.map((view) => {
             const Icon = resolveSlotIcon(view.icon);
@@ -285,6 +267,24 @@ export function ConversationHeader({
             <Settings className="h-4 w-4" />
           </Button>
         </div>
+        <span
+          role="status"
+          data-testid="ws-status-badge"
+          title={wsInfo.label}
+          className={cn(
+            "flex shrink-0 items-center gap-1 border-l border-border pl-2 text-xs text-muted-foreground",
+            wsStatus === "disconnected" && "text-destructive",
+            (wsStatus === "connecting" || wsStatus === "reconnecting") && "text-amber-500",
+          )}
+        >
+          <Activity
+            className={cn(
+              "h-3.5 w-3.5",
+              (activeRunCount > 0 || wsStatus === "reconnecting") && "animate-pulse text-primary",
+            )}
+          />
+          <span>{activityLabel}</span>
+        </span>
       </header>
 
       {activeThread && onUpdateThread ? (

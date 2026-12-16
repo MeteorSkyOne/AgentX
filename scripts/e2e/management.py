@@ -2,6 +2,8 @@ import json
 import os
 import sqlite3
 
+from playwright.sync_api import expect
+
 from actions import close_panel
 from ui import api_req, navigate, open_mobile_nav, open_view
 
@@ -64,7 +66,19 @@ def run(s):
     close_panel(s, "Toggle Members")
 
     # AgentDetailsPanel: Env [REDACTED] preservation + Settings + Channels
-    page.get_by_label("Toggle Agent Config").click()
+    trigger = page.get_by_label("Toggle Agent Config")
+    if not s.mobile:
+        workspace = page.locator("main").first
+        width = workspace.bounding_box()["width"]
+        trigger.click()
+        dialog = page.get_by_role("dialog", name="Agent settings")
+        # covers[desktop]: packages/web-core/src/components/shell/DesktopShell.tsx
+        expect(dialog.get_by_test_id("agent-details-panel")).to_be_visible()
+        # covers[desktop]: packages/web-core/src/components/shell/DesktopShell.tsx
+        assert workspace.bounding_box()["width"] == width
+        page.keyboard.press("Escape")
+        expect(dialog).to_have_count(0)
+    trigger.click()
     agent_panel = page.get_by_test_id("agent-details-panel")
     agent_panel.wait_for(timeout=5000)
     agent_panel.get_by_role("tab", name="Channels").click()
@@ -91,7 +105,11 @@ def run(s):
         f"[REDACTED] env secret was overwritten instead of preserved! env_json={raw_env_json}"
     )
     agent_panel.get_by_role("tab", name="Settings").click()
-    close_panel(s, "Toggle Agent Config")
+    if s.mobile:
+        close_panel(s, "Toggle Agent Config")
+    else:
+        dialog.get_by_role("button", name="Close Agent settings").click()
+        expect(dialog).to_have_count(0)
 
     # Channel edit & archive + Project edit & archive
     ch_row = page.locator("div").filter(has=page.get_by_role("button", name="# e2e-entity-ch", exact=True)).last

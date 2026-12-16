@@ -247,6 +247,7 @@ describe("MessagePane & MessageItems", () => {
 
       // Simulate scroll away from bottom -> jump-to-latest button appears
       const scroller = getByTestId("chat-scroll-container");
+      expect(scroller.classList.contains("[scrollbar-width:thin]")).toBe(true);
       Object.defineProperty(scroller, "scrollHeight", { value: 2000, configurable: true });
       Object.defineProperty(scroller, "clientHeight", { value: 400, configurable: true });
       Object.defineProperty(scroller, "scrollTop", {

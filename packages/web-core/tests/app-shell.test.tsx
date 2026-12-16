@@ -628,10 +628,11 @@ describe("AppShell, RootApp & useReloadOnServerVersionChange (M-FE3 TDD)", () =>
       emitWebAction("rightPanel:open", { panelId: "agent", props: { agentId: "ag_1" } });
     });
     expect(useLayoutStore.getState().rightPanelId).toBe("agent");
+    expect(getByRole("dialog", { name: "Agent settings" })).toBeTruthy();
+    rtl.fireEvent.click(getByRole("button", { name: "Close Agent settings" }));
     rtl.fireEvent.click(getByRole("button", { name: "Create agent" }));
     await rtl.waitFor(() => expect(getByRole("dialog")).toBeTruthy());
     rtl.fireEvent.keyDown(getByRole("dialog"), { key: "Escape" });
-    rtl.fireEvent.click(getByRole("button", { name: "Close Agent settings" }));
 
     await rtl.waitFor(() => {
       expect(apiCalls.some((c) => c.includes("/agents"))).toBe(true);

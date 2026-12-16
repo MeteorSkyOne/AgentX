@@ -8,6 +8,7 @@ import { useNavStore } from "../../stores/navStore.ts";
 import { useSlotStore } from "../../stores/slotStore.ts";
 import { Button } from "../../ui/button.tsx";
 import { cn } from "../../ui/cn.ts";
+import { Dialog, DialogClose, DialogContent, DialogTitle } from "../../ui/dialog.tsx";
 import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from "../../ui/resizable.tsx";
 import { AgentDetailsPanel } from "../agents/AgentDetailsPanel.tsx";
 import { MembersPanel } from "../agents/MembersPanel.tsx";
@@ -92,10 +93,7 @@ export function DesktopShell({
   const RightPanelComp = activeRightPanel?.component;
   const BottomDockComp = activeBottomDock?.component;
   const OverlayComp = activeOverlay?.component;
-  const builtinRightPanelTitle =
-    rightPanelId === "members" ? "Members" : rightPanelId === "agent" ? "Agent settings" : null;
-  const rightPanelTitle = builtinRightPanelTitle ?? activeRightPanel?.label ?? null;
-  const hasRightPanel = Boolean(builtinRightPanelTitle || (activeRightPanel && RightPanelComp));
+  const rightPanelTitle = rightPanelId === "members" ? "Members" : activeRightPanel?.label;
   const closeRightPanel = () => setRightPanel(null);
   const closeBottomDock = () => setBottomDock(null);
   const closeOverlay = () => setActiveOverlay(null);
@@ -149,15 +147,7 @@ export function DesktopShell({
           <ResizablePanel
             id="center-workspace"
             order={2}
-            defaultSize={
-              rightPanelId === "agent"
-                ? 37
-                : rightPanelId === "members"
-                  ? 62
-                  : hasRightPanel
-                    ? 58
-                    : 82
-            }
+            defaultSize={rightPanelId === "members" ? 62 : rightPanelTitle ? 58 : 82}
             minSize={30}
             className="min-w-0"
           >
@@ -254,16 +244,16 @@ export function DesktopShell({
             </div>
           </ResizablePanel>
 
-          {hasRightPanel && rightPanelTitle ? (
+          {rightPanelTitle ? (
             <>
               <ResizableHandle withHandle />
 
               <ResizablePanel
                 id="right-panel"
                 order={3}
-                defaultSize={rightPanelId === "agent" ? 45 : rightPanelId === "members" ? 20 : 24}
-                minSize={rightPanelId === "agent" ? 32 : 15}
-                maxSize={rightPanelId === "agent" ? 60 : 35}
+                defaultSize={rightPanelId === "members" ? 20 : 24}
+                minSize={15}
+                maxSize={35}
                 className="min-w-0"
               >
                 <aside
@@ -293,16 +283,6 @@ export function DesktopShell({
                         activeThread={activeThread}
                         onClose={closeRightPanel}
                       />
-                    ) : rightPanelId === "agent" ? (
-                      <AgentDetailsPanel
-                        agents={agents}
-                        workspaces={workspaces}
-                        runtimes={runtimes}
-                        selectedAgentId={inspectedAgentId}
-                        onSelectAgentId={onSelectInspectedAgentId}
-                        onOpenCreateAgent={() => onOpenAgentModal?.("create")}
-                        onClose={closeRightPanel}
-                      />
                     ) : RightPanelComp ? (
                       <RightPanelComp
                         token={token}
@@ -320,6 +300,38 @@ export function DesktopShell({
             </>
           ) : null}
         </ResizablePanelGroup>
+
+        <Dialog open={rightPanelId === "agent"} onOpenChange={closeRightPanel}>
+          <DialogContent
+            showCloseButton={false}
+            aria-describedby={undefined}
+            className="flex h-[min(85dvh,52rem)] flex-col gap-0 overflow-hidden p-0 sm:max-w-3xl"
+          >
+            <div className="flex h-12 shrink-0 items-center justify-between border-b-2 border-border px-4">
+              <DialogTitle>Agent settings</DialogTitle>
+              <DialogClose asChild>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon"
+                  className="h-8 w-8"
+                  aria-label="Close Agent settings"
+                >
+                  <X className="h-4 w-4" />
+                </Button>
+              </DialogClose>
+            </div>
+            <AgentDetailsPanel
+              agents={agents}
+              workspaces={workspaces}
+              runtimes={runtimes}
+              selectedAgentId={inspectedAgentId}
+              onSelectAgentId={onSelectInspectedAgentId}
+              onOpenCreateAgent={() => onOpenAgentModal?.("create")}
+              onClose={closeRightPanel}
+            />
+          </DialogContent>
+        </Dialog>
 
         {activeOverlay && OverlayComp ? (
           <div

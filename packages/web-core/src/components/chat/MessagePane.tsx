@@ -164,7 +164,7 @@ export function MessagePane({
           data-testid="chat-scroll-container"
           aria-label="Messages"
           onScroll={handleScroll}
-          className="h-full min-h-0 min-w-0 overflow-y-auto"
+          className="h-full min-h-0 min-w-0 overflow-y-auto [scrollbar-width:thin] [scrollbar-color:color-mix(in_oklch,var(--muted-foreground)_25%,transparent)_transparent]"
         >
           <div className="min-w-0 max-w-full p-3 md:p-4">
             <div className="min-w-0 max-w-full space-y-4">

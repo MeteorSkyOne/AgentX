@@ -488,6 +488,7 @@ describe("Settings Dialogs, PreferencesTab & Upgraded PluginsSettingsView (M-FE4
       rtl.fireEvent.click(getByRole("button", { name: "Toggle Agent Config" }));
       expect(useLayoutStore.getState().rightPanelId).toBe("agent");
       expect(getByTestId("agent-details-panel")).toBeTruthy();
+      rtl.fireEvent.click(getByRole("button", { name: "Close Agent settings" }));
 
       rtl.fireEvent.click(getByRole("button", { name: "Account settings" }));
       expect(getByText("Account & Workspace Settings")).toBeTruthy();

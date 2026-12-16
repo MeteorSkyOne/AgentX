@@ -43,6 +43,12 @@ def run(s):
 
         # Verify container auto-scrolled to latest message at the bottom
         scroll_box = page.get_by_test_id("chat-scroll-container")
+        style = scroll_box.evaluate("""el => {
+            const css = getComputedStyle(el);
+            return {width: css.scrollbarWidth, colors: css.scrollbarColor};
+        }""")
+        # covers: packages/web-core/src/components/chat/MessagePane.tsx
+        assert style["width"] == "thin" and style["colors"].endswith("rgba(0, 0, 0, 0)"), style
         init_metrics = scroll_box.evaluate(
             "el => ({ top: el.scrollTop, height: el.scrollHeight, client: el.clientHeight })"
         )

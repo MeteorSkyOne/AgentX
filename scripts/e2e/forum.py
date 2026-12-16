@@ -24,6 +24,17 @@ def run(s):
     page.get_by_role("button", name="Create post", exact=True).click()
     page.get_by_text("MFE6 Forum Body").wait_for(timeout=5000)
     mobile = page.get_by_test_id("mobile-shell").count()
+    if not mobile:
+        status = page.get_by_test_id("ws-status-badge")
+        settings = page.get_by_role("button", name="Toggle Agent Config", exact=True)
+        expect(status).to_be_visible()
+        expect(settings).to_be_visible()
+        # covers[desktop]: packages/web-core/src/components/shell/ConversationHeader.tsx
+        assert settings.evaluate("(el) => el.getBoundingClientRect().right") < status.bounding_box()["x"]
+        gap = status.evaluate("""el => el.querySelector("svg").getBoundingClientRect().left
+            - el.getBoundingClientRect().left - el.clientLeft""")
+        # covers[desktop]: packages/web-core/src/components/shell/ConversationHeader.tsx
+        assert 0 < gap <= 8, f"Unexpected status padding: {gap}px"
     nav = open_mobile_nav(page) if mobile else page
     posts = nav.get_by_role("button", name=re.compile("^Posts$", re.I))
     post = nav.get_by_role("button", name="MFE6 Forum Title", exact=True)

@@ -327,7 +327,10 @@ describe("DesktopShell, MobileShell & shellUtils (M-FE3 TDD)", () => {
     );
 
     expect(getByTestId("desktop-shell")).toBeTruthy();
-    expect(getByTestId("ws-status-badge").textContent).toContain("ready");
+    const status = getByTestId("ws-status-badge");
+    expect(status.textContent).toContain("ready");
+    expect(status.closest("header")?.lastElementChild).toBe(status);
+    expect(status.previousElementSibling?.contains(getByText("HdrAction"))).toBe(true);
     expect(getByText("HdrAction")).toBeTruthy();
     expect(queryByRole("button", { name: "Toggle DupDock" })).toBeNull();
     rtl.fireEvent.click(getByRole("button", { name: "CenterCount:0" }));
@@ -363,13 +366,19 @@ describe("DesktopShell, MobileShell & shellUtils (M-FE3 TDD)", () => {
     expect(useLayoutStore.getState().rightPanelId).toBe("members");
     rtl.fireEvent.click(getByRole("button", { name: "Toggle Agent Config" }));
     expect(useLayoutStore.getState().rightPanelId).toBe("agent");
+    const settings = getByRole("dialog", { name: "Agent settings" });
+    expect(settings.contains(getByTestId("agent-details-panel"))).toBe(true);
+    rtl.fireEvent.keyDown(settings, { key: "Escape" });
+    expect(useLayoutStore.getState().rightPanelId).toBeNull();
     rtl.fireEvent.click(getByRole("button", { name: "Manage agents" }));
+    rtl.fireEvent.click(getByRole("button", { name: "Close Agent settings" }));
     expect(useLayoutStore.getState().rightPanelId).toBeNull();
     rtl.fireEvent.click(getByRole("button", { name: "Claude" }));
     expect(desktopInspected).toBe("ag_1");
+    expect(getByRole("dialog", { name: "Agent settings" })).toBeTruthy();
+    rtl.fireEvent.click(getByRole("button", { name: "Close Agent settings" }));
     rtl.fireEvent.click(getByRole("button", { name: "Create agent" }));
     expect(desktopModalArgs).toEqual(["create", undefined]);
-    rtl.fireEvent.click(getByRole("button", { name: "Close Agent settings" }));
 
     // Header thread actions
     rtl.fireEvent.click(getByRole("button", { name: "Edit post" }));
