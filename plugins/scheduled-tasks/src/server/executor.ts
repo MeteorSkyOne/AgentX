@@ -173,6 +173,7 @@ export async function executeAgentOrForumTask(params: {
 
     const metadata: Record<string, unknown> = {
       scheduled: true,
+      scheduledBy: task.createdBy,
       scheduledTaskId: task.id,
       scheduledTaskName: task.name,
       scheduledRunId: run.id,
@@ -188,7 +189,8 @@ export async function executeAgentOrForumTask(params: {
       orgId: task.orgId,
       conversationType,
       conversationId,
-      senderId: task.createdBy,
+      senderType: "system",
+      senderId: "scheduled",
       body: task.prompt,
       metadata,
       replyMetadata,

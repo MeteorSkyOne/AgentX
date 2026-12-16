@@ -138,7 +138,7 @@ export class NotificationsDispatcher {
     if (!message || typeof message.id !== "string" || !message.orgId) return;
 
     // Record suppressed triggers even while draining so replies arriving after reload stay silent.
-    if (message.senderType === "user") {
+    if (message.senderType === "user" || message.senderType === "system") {
       if (isNotificationSuppressed(message.metadata)) {
         this.trackSuppressedTrigger(message.orgId, message.id);
       }

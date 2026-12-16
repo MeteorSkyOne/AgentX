@@ -250,7 +250,8 @@ export class OrchestratorService {
   retryRun(type: ConversationType, id: string, messageId?: string, agentId?: string) {
     return retryConversationRun({
       ...this.coreDeps(),
-      startRun: (k, msg, mem, extra) => this.startRun(k, msg, mem, extra),
+      isSlotBusy: (k) => this.isSlotOccupied(k) || this.queue.hasItems(k),
+      startRun: (msg, mem, extra) => this.enqueueExternal(msg, mem, extra),
       conversationType: type,
       conversationId: id,
       messageId,

@@ -85,6 +85,7 @@ export async function executeSessionAttempt(params: {
   replyMetadata?: Record<string, unknown>;
   previousSessionId?: string;
   freshContext: boolean;
+  resetHistory: boolean;
   allowStaleRetry: boolean;
   emitTerminalOnce: TerminalEmitter;
 }): Promise<boolean> {
@@ -151,7 +152,11 @@ export async function executeSessionAttempt(params: {
     }
     activeRun.softCancelRequested = false;
   }
-  if (freshContext && !isDbClosed()) {
+  // Commit an explicit reset only after session acquisition. Stale-session recovery
+  // replaces a transport and must retain the existing conversation boundary.
+  if (params.resetHistory && !isDbClosed()) {
+    chat.resetAgentSessionContext(agent.id, message.conversationType, message.conversationId);
+  } else if (freshContext && !isDbClosed()) {
     chat.upsertAgentSession({
       agentId: agent.id,
       conversationType: message.conversationType,
@@ -302,7 +307,10 @@ export async function executeSessionAttempt(params: {
               .filter((m) => isAgentEnabled(m.agent) && m.agent.id !== agent.id);
             const mentioned = selectMentionedMembers(members, reply.body);
             for (const targetMember of mentioned) {
-              onDispatchMention(reply, targetMember, { mentionDepth: currentDepth + 1 });
+              onDispatchMention(reply, targetMember, {
+                ...replyMetadata,
+                mentionDepth: currentDepth + 1,
+              });
             }
           }
         }

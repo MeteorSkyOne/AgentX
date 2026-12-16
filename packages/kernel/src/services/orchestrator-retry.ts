@@ -12,8 +12,8 @@ export interface RetryRunParams {
   chat: ChatService;
   activeRuns: Map<string, ActiveRun>;
   isShuttingDown: () => boolean;
+  isSlotBusy: (key: string) => boolean;
   startRun: (
-    key: string,
     message: Message,
     member: ResolvedConversationMember,
     extra?: { options?: TurnExecutionOptions },
@@ -28,41 +28,22 @@ function hasActiveRun(
   activeRuns: Map<string, ActiveRun>,
   conversationType: ConversationType,
   conversationId: string,
-  agentId?: string,
 ): boolean {
   for (const run of activeRuns.values()) {
     if (run.conversationType !== conversationType || run.conversationId !== conversationId) {
       continue;
     }
-    if (!agentId || run.agentId === agentId) return true;
+    return true;
   }
   return false;
 }
 
-function resolveRetryPromptMessage(
-  chat: ChatService,
-  msgs: Message[],
-  upperIndex: number,
-  target: Message | undefined,
-  conversationType: ConversationType,
-  conversationId: string,
-): Message | null {
-  if (target?.replyToId) {
-    const ref = chat.getMessage(target.replyToId);
-    if (
-      ref &&
-      ref.conversationType === conversationType &&
-      ref.conversationId === conversationId &&
-      ref.senderType === "user"
-    ) {
-      return ref;
-    }
-  }
-  for (let i = upperIndex; i >= 0; i--) {
-    const m = msgs[i];
-    if (m && m.senderType === "user") return m;
-  }
-  return null;
+// v1 replies did not carry a trigger ID. Only those replies need a positional fallback.
+// A missing, automated or older trigger must never silently replay a different prompt.
+function belongsToTurn(reply: Message, prompt: Message): boolean {
+  return (
+    reply.metadata.backgroundTurn !== true && (!reply.replyToId || reply.replyToId === prompt.id)
+  );
 }
 
 export async function retryConversationRun(
@@ -88,7 +69,7 @@ export async function retryConversationRun(
     if (!rawMember || !isAgentEnabled(rawMember.agent)) {
       throw new OrchestratorActionError(409, "Target agent is unavailable in this conversation");
     }
-    if (hasActiveRun(activeRuns, conversationType, conversationId, agentId)) {
+    if (params.isSlotBusy(runKey(conversationType, conversationId, agentId))) {
       throw new OrchestratorActionError(409, "Conversation run already in progress");
     }
     if (latestUserIdx < 0) {
@@ -100,7 +81,9 @@ export async function retryConversationRun(
     }
     const toDelete = msgs
       .slice(latestUserIdx + 1)
-      .filter((m) => m.senderType === "agent" && m.senderId === agentId);
+      .filter(
+        (m) => m.senderType === "agent" && m.senderId === agentId && belongsToTurn(m, promptMsg),
+      );
     for (const old of toDelete) {
       chat.deleteMessage(old.id);
       await engine.events.emit("message.deleted", {
@@ -110,12 +93,7 @@ export async function retryConversationRun(
         messageId: old.id,
       });
     }
-    params.startRun(
-      runKey(conversationType, conversationId, rawMember.agent.id),
-      promptMsg,
-      rawMember,
-      { options: { isRetry: true } },
-    );
+    params.startRun(promptMsg, rawMember, { options: { isRetry: true } });
     return {
       retried: true,
       agentId: rawMember.agent.id,
@@ -124,7 +102,7 @@ export async function retryConversationRun(
   }
 
   let target: Message | undefined;
-  let targetIdx = msgs.length - 1;
+
   if (messageId) {
     const reqIdx = msgs.findIndex((m) => m.id === messageId);
     if (reqIdx < 0) {
@@ -141,7 +119,6 @@ export async function retryConversationRun(
       throw new OrchestratorActionError(409, "Can only retry trailing agent message");
     }
     target = requested;
-    targetIdx = reqIdx;
   } else {
     if (hasActiveRun(activeRuns, conversationType, conversationId)) {
       throw new OrchestratorActionError(409, "Conversation run already in progress");
@@ -153,20 +130,20 @@ export async function retryConversationRun(
     target = trailing;
   }
 
-  if (hasActiveRun(activeRuns, conversationType, conversationId, target.senderId)) {
+  if (params.isSlotBusy(runKey(conversationType, conversationId, target.senderId))) {
     throw new OrchestratorActionError(409, "Conversation run already in progress");
   }
 
-  const promptMsg = resolveRetryPromptMessage(
-    chat,
-    msgs,
-    targetIdx - 1,
-    target,
-    conversationType,
-    conversationId,
-  );
-  if (!promptMsg) {
-    throw new OrchestratorActionError(409, "No user prompt found to retry");
+  const promptMsg =
+    msgs[latestUserIdx] ?? (target.replyToId ? chat.getMessage(target.replyToId) : null);
+  if (
+    promptMsg?.senderType !== "user" ||
+    promptMsg.orgId !== target.orgId ||
+    promptMsg.conversationType !== conversationType ||
+    promptMsg.conversationId !== conversationId ||
+    !belongsToTurn(target, promptMsg)
+  ) {
+    throw new OrchestratorActionError(409, "No matching user prompt found to retry");
   }
 
   const member = chat
@@ -184,7 +161,7 @@ export async function retryConversationRun(
     messageId: target.id,
   });
 
-  params.startRun(runKey(conversationType, conversationId, member.agent.id), promptMsg, member, {
+  params.startRun(promptMsg, member, {
     options: { isRetry: true },
   });
   return { retried: true, agentId: member.agent.id, deletedMessageId: target.id };

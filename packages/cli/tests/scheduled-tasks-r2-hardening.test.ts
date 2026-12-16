@@ -1246,7 +1246,7 @@ describe("Scheduled Tasks R2 Hardening (TDD): persistent freshContext, allowStee
         const dMsgs = kernel.chat.listMessages("channel", chD.id, 50);
         // Only the user message was created; ZERO agent replies!
         expect(dMsgs.length).toBe(1);
-        expect(dMsgs[0]?.senderType).toBe("user");
+        expect(dMsgs[0]?.senderType).toBe("system");
         expect(kernel.chat.getAgentSession(alpha.id, "channel", chD.id)?.providerSessionId).toBe(
           "seed-session",
         );
@@ -1625,7 +1625,7 @@ describe("Scheduled Tasks R2 Hardening (TDD): persistent freshContext, allowStee
         const thread = threads[0];
         const msgs = kernel.chat.listMessages("thread", thread?.id ?? "", 50);
         expect(msgs.length).toBe(1);
-        expect(msgs[0]?.senderType).toBe("user");
+        expect(msgs[0]?.senderType).toBe("system");
         expect(msgs[0]?.metadata.scheduledRunId).toBe(run.id);
 
         const runsRes = await kernel.httpApp.request(

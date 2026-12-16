@@ -188,7 +188,7 @@ function createHarness(options: {
         orgId: input.orgId,
         conversationType: input.conversationType,
         conversationId: input.conversationId,
-        senderType: "user",
+        senderType: input.senderType ?? "user",
         senderId: input.senderId,
         kind: "text",
         body: input.body,

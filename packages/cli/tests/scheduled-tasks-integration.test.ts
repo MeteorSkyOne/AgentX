@@ -265,7 +265,12 @@ describe("M3 Batch 2: Kernel + @agentx/plugin-scheduled-tasks full-stack integra
 
         const textMsgs = kernel.chat.listMessages("channel", textChannelId, 20);
         expect(
-          textMsgs.some((m) => m.senderType === "user" && m.metadata?.scheduled === true),
+          textMsgs.some(
+            (m) =>
+              m.senderType === "system" &&
+              m.senderId === "scheduled" &&
+              m.metadata?.scheduled === true,
+          ),
         ).toBe(true);
         expect(
           textMsgs.some((m) => m.senderType === "agent" && m.body.includes("Scheduled hello")),

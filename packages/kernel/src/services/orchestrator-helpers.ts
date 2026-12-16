@@ -20,6 +20,8 @@ import { runAgentTurn, type TurnExecutionOptions } from "./orchestrator-runner.t
 import type { RuntimeRegistry } from "./registries.ts";
 
 export interface SendMessageInput {
+  /** Trusted dispatchers can attribute automated prompts to a system sender. */
+  senderType?: "user" | "system";
   orgId: string;
   conversationType: ConversationType;
   conversationId: string;

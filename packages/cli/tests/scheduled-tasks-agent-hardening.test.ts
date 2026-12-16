@@ -484,11 +484,16 @@ describe("Scheduled Tasks Batch 2 Hardening (TDD): Agent run lifecycle, target s
       const userMsg = textMsgs.find((m) => m.id === completedRun?.messageId);
       const agentReplies = textMsgs.filter((m) => m.senderType === "agent");
       // Prompt body MUST NOT have @alpha prepended
-      expect(userMsg?.body).toBe("Please summarize @beta updates");
+      expect(userMsg).toMatchObject({
+        senderType: "system",
+        senderId: "scheduled",
+        body: "Please summarize @beta updates",
+        metadata: { scheduledBy: setup.user.id },
+      });
       // ONLY alpha replied, NOT beta
       expect(agentReplies.map((m) => m.senderId)).toEqual([alpha.id]);
 
-      // P2 #1: suppressNotifications MUST be present on BOTH emitted events AND persisted rows for user message + agent reply
+      // P2 #1: suppressNotifications MUST be present on BOTH emitted events AND persisted rows for scheduled prompt + agent reply
       const emittedUser = emittedMessages.find((m) => m.id === userMsg?.id);
       const emittedReply = emittedMessages.find((m) => m.id === agentReplies[0]?.id);
       expect(emittedUser?.metadata.suppressNotifications).toBe(true);

@@ -99,7 +99,7 @@ export async function dispatchIncomingMessage(params: {
       orgId: input.orgId,
       conversationType: input.conversationType,
       conversationId: input.conversationId,
-      senderType: "user",
+      senderType: input.senderType === "system" ? "system" : "user",
       senderId: input.senderId,
       body: messageBody,
       replyToId: input.replyToId ?? null,
@@ -203,7 +203,9 @@ export async function dispatchIncomingMessage(params: {
     };
   };
 
-  const skipCommands = Boolean(input.skipCommands || input.targetAgentIds !== undefined);
+  const skipCommands = Boolean(
+    input.senderType === "system" || input.skipCommands || input.targetAgentIds !== undefined,
+  );
   if (!skipCommands) {
     const cmdHandle = await dispatchIncomingSlashCommand({
       engine,

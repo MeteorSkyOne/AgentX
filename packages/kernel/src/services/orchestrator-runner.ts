@@ -138,6 +138,7 @@ export async function runAgentTurn(
 
     const workspaceSwitched =
       Boolean(previousSessionId) && isWorkspaceSessionMismatch(previousSessionId, workspacePath);
+    if (workspaceSwitched) previousSessionId = undefined;
     const isFreshContext = Boolean(options.freshContext) || resetAfterBoundary || workspaceSwitched;
     let runtimeContext = options.runtimeContext;
     const isSingleAgentResumedSession =
@@ -196,7 +197,8 @@ export async function runAgentTurn(
         replyMetadata: options.replyMetadata,
         previousSessionId,
         freshContext: attempt > 0 || isFreshContext,
-        allowStaleRetry: attempt === 0 && Boolean(previousSessionId),
+        resetHistory: Boolean(options.freshContext) || workspaceSwitched,
+        allowStaleRetry: attempt === 0 && Boolean(previousSessionId) && !workspaceSwitched,
         emitTerminalOnce,
       });
 
@@ -213,6 +215,12 @@ export async function runAgentTurn(
       }
       previousSessionId = undefined;
       if (abortController.signal.aborted) break;
+      if (isSingleAgentResumedSession && !isDbClosed()) {
+        runtimeContext = joinRuntimeContext(
+          buildRuntimeContextForMessage({ chat, message }),
+          options.runtimeContext,
+        );
+      }
     }
 
     if (!activeRun.terminalEmitted) {

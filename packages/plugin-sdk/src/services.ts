@@ -195,6 +195,8 @@ export interface ChatServiceContract {
 }
 
 export interface OrchestratorSendMessageInputContract {
+  /** Trusted dispatchers can attribute automated prompts to a system sender. */
+  senderType?: "user" | "system";
   orgId: string;
   conversationType: ConversationType;
   conversationId: string;

@@ -253,6 +253,60 @@ describe("Orchestrator v1 Parity Regressions (D-17..D-24, D-41b)", () => {
     expect((await env.postMsg("/askdemo")).status).toBe(400);
   });
 
+  test("stale single-agent resume recovers history once and excludes system prompts", async () => {
+    const calls: RuntimeInput[] = [];
+    const env = await setupEnv([
+      ({ runtimes }) => {
+        runtimes.register({
+          kind: "resume",
+          displayName: "Resume",
+          async startSession(req) {
+            return {
+              async send(input) {
+                calls.push(input);
+              },
+              async *events() {
+                if (req.previousSessionId)
+                  yield { type: "failed" as const, staleSession: true, error: "expired" };
+                else yield { type: "completed" as const, text: "answer" };
+              },
+              currentSessionId: () => "session",
+              isAlive: () => true,
+              async close() {},
+              async respondToInputRequest() {},
+            };
+          },
+        });
+      },
+    ]);
+    const agent = env.kernel.chat.createAgent({
+      orgId: env.org.id,
+      kind: "resume",
+      name: "Assistant",
+      handle: "assistant",
+      configWorkspaceId: env.ws.id,
+    });
+    env.kernel.chat.setConversationMembers("channel", env.channel.id, [{ agentId: agent.id }]);
+    await env.postMsg("remember me");
+    await env.kernel.orchestrator.waitForIdle();
+    env.kernel.chat.createMessage({
+      orgId: env.org.id,
+      conversationType: "channel",
+      conversationId: env.channel.id,
+      senderType: "system",
+      senderId: "job",
+      body: "private system prompt",
+    });
+    await env.postMsg("follow up");
+    await env.kernel.orchestrator.waitForIdle();
+    expect(calls).toHaveLength(3);
+    expect(calls[1]?.context).toBeUndefined();
+    expect(calls[2]?.context).toContain("remember me");
+    expect(calls[2]?.context).toContain("answer");
+    expect(calls[2]?.context).not.toContain("private system prompt");
+    expect(calls[2]?.context).not.toContain("follow up");
+  });
+
   test("D-19, D-20, D-21: failed run persistence, agentId & failed-turn retry, runtimeContext with contextStartedAt/freshContext, and replyTo injection", async () => {
     const captured: CapturedCall[] = [];
     const failAgents = new Set<string>();
@@ -467,6 +521,35 @@ describe("Orchestrator v1 Parity Regressions (D-17..D-24, D-41b)", () => {
     expect(replyCall?.input.prompt).toContain("hello team");
     expect(replyCall?.input.prompt).toContain("User message:\n@alpha follow up");
 
+    const scope = {
+      orgId: env.org.id,
+      conversationType: "channel" as const,
+      conversationId: env.channel.id,
+    };
+    const job = await env.kernel.orchestrator.dispatchMessage({
+      ...scope,
+      senderType: "system",
+      senderId: "job",
+      body: "automated prompt",
+      freshContext: true,
+      targetAgentIds: [alpha.id],
+    });
+    await job.completion;
+    expect(captured.at(-1)?.input.context).toBeUndefined();
+    await env.postMsg("@alpha after job");
+    await env.kernel.orchestrator.waitForIdle(2_000);
+    const afterJob = captured.at(-1)?.input.context;
+    expect(afterJob).toContain("reply:");
+    expect(afterJob).not.toContain("after-new-1");
+    expect(afterJob).not.toContain("user: automated prompt");
+    const last = env.kernel.chat.listMessages("channel", env.channel.id).at(-1);
+    if (!last?.replyToId) throw new Error("missing trigger");
+    env.kernel.chat.deleteMessage(last.replyToId);
+    await expect(
+      env.kernel.orchestrator.retryRun("channel", env.channel.id, last.id),
+    ).rejects.toThrow("No matching");
+    expect(env.kernel.chat.getMessage(last.id)).not.toBeNull();
+
     // D-21: steer with replyToId + D-19: canceled run does NOT persist message
     const holdPromise = new Promise<void>((r) => {
       holdReady = r;
@@ -574,6 +657,25 @@ describe("Orchestrator v1 Parity Regressions (D-17..D-24, D-41b)", () => {
       .filter((m) => m.senderType === "agent");
     expect(agentMsgs).toHaveLength(6);
     expect(agentMsgs.map((m) => m.metadata.mentionDepth ?? 0)).toEqual([0, 1, 2, 3, 4, 5]);
+
+    const automated = await env.kernel.orchestrator.dispatchMessage({
+      orgId: env.org.id,
+      conversationType: "channel",
+      conversationId: env.channel.id,
+      senderType: "system",
+      senderId: "job",
+      body: "@alpha silent job",
+      replyMetadata: { suppressNotifications: true },
+    });
+    await automated.completion;
+    await env.kernel.orchestrator.waitForIdle(3_000);
+    const chain = env.kernel.chat.listMessages("channel", env.channel.id).slice(-6);
+    expect(chain).toHaveLength(6);
+    expect(chain.every((m) => m.metadata.suppressNotifications === true)).toBe(true);
+    await expect(
+      env.kernel.orchestrator.retryRun("channel", env.channel.id, chain[0]?.id),
+    ).rejects.toThrow("No matching");
+    expect(env.kernel.chat.getMessage(chain[0]?.id ?? "")).toBeDefined();
 
     // Command turns (e.g. /plan) do NOT chain @mentions even if reply mentions @beta
     hops = 0;
