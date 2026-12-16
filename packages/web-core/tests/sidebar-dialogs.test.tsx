@@ -396,6 +396,56 @@ describe("ChannelList, ProjectDialog, ChannelDialog, ThreadDialog & SidebarPanel
     expect(thrArchived).toBe("err");
   });
 
+  test("mobile Posts toggle leaves project navigation available without closing the drawer", async () => {
+    const { SidebarProjectTree } = await import("../src/components/shell/SidebarProjectTree.tsx");
+    const noop = () => {};
+    const events: string[] = [];
+    const { getByRole, queryByText } = rtl.render(
+      <SidebarProjectTree
+        mobileMode
+        projects={[sampleProject]}
+        activeProject={sampleProject}
+        projectId={sampleProject.id}
+        channels={sampleChannels}
+        activeChannel={sampleChannels[1]}
+        channelId={sampleThread.channelId}
+        threads={[sampleThread]}
+        threadId={sampleThread.id}
+        agents={[]}
+        boundAgentIds={new Set()}
+        activeViewId="chat"
+        projectViews={[
+          {
+            id: "notes",
+            pluginId: "notes",
+            label: "Notes",
+            group: "primary",
+            order: 20,
+            component: () => null,
+          },
+        ]}
+        badges={{}}
+        onSelectProject={(id) => events.push(id)}
+        onSelectChannel={noop}
+        onSelectThread={noop}
+        onSetActiveView={(id) => events.push(id)}
+        onOpenProjectCreate={noop}
+        onOpenProjectEdit={noop}
+        onOpenChannelCreate={noop}
+        onOpenThreadCreate={noop}
+        onUpdateChannel={async () => {}}
+        onArchiveChannel={async () => {}}
+        onAfterNavigate={() => events.push("close")}
+      />,
+    );
+    rtl.fireEvent.click(getByRole("button", { name: "Posts" }));
+    expect(queryByText(sampleThread.title)).toBeNull();
+    expect(events).toEqual([]);
+    rtl.fireEvent.click(getByRole("button", { name: "Notes" }));
+    rtl.fireEvent.click(getByRole("button", { name: sampleProject.name }));
+    expect(events).toEqual(["notes", "close", sampleProject.id, "close"]);
+  });
+
   test("SidebarPanels wires dialogs, channel switching, forum threads, agents, members, and triggers", async () => {
     const { SidebarPanels } = await import("../src/components/SidebarPanels.tsx");
     const { useAuthStore } = await import("../src/stores/authStore.ts");
@@ -591,24 +641,25 @@ describe("ChannelList, ProjectDialog, ChannelDialog, ThreadDialog & SidebarPanel
     let afterNavCalls = 0;
 
     const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-    const { getByText, getByRole, getByLabelText, getAllByRole, rerender } = rtl.render(
-      <QueryClientProvider client={qc}>
-        <SidebarPanels
-          onOpenAccountSettings={() => {
-            accountSettingsOpened = true;
-          }}
-          onOpenAgents={() => {
-            agentsOpened = true;
-          }}
-          onInspectAgent={(id) => {
-            inspectedId = id;
-          }}
-          onAfterNavigate={() => {
-            afterNavCalls += 1;
-          }}
-        />
-      </QueryClientProvider>,
-    );
+    const { getByText, queryByText, getByRole, getByLabelText, getAllByRole, rerender } =
+      rtl.render(
+        <QueryClientProvider client={qc}>
+          <SidebarPanels
+            onOpenAccountSettings={() => {
+              accountSettingsOpened = true;
+            }}
+            onOpenAgents={() => {
+              agentsOpened = true;
+            }}
+            onInspectAgent={(id) => {
+              inspectedId = id;
+            }}
+            onAfterNavigate={() => {
+              afterNavCalls += 1;
+            }}
+          />
+        </QueryClientProvider>,
+      );
 
     await rtl.waitFor(() => expect(getByRole("button", { name: "# general" })).toBeTruthy(), {
       timeout: 3000,
@@ -660,9 +711,17 @@ describe("ChannelList, ProjectDialog, ChannelDialog, ThreadDialog & SidebarPanel
     // Select forum channel -> shows forum posts + ThreadDialog create
     rtl.fireEvent.click(getByRole("button", { name: "Forum: rfcs" }));
     await rtl.waitFor(() => expect(getByText("Initial RFC")).toBeTruthy());
+    const posts = getByRole("button", { name: "Posts" });
+    expect(posts.getAttribute("aria-expanded")).toBe("true");
+    rtl.fireEvent.click(posts);
+    expect(posts.getAttribute("aria-expanded")).toBe("false");
+    expect(queryByText("Initial RFC")).toBeNull();
+    rtl.fireEvent.click(posts);
     rtl.fireEvent.click(getByText("Initial RFC"));
     expect(useNavStore.getState().threadId).toBe("thr_1");
 
+    rtl.fireEvent.click(posts);
+    expect(useNavStore.getState().threadId).toBe("thr_1");
     rtl.fireEvent.click(getByRole("button", { name: "New post" }));
     rtl.fireEvent.change(getByLabelText("Thread title"), { target: { value: "Modal Post" } });
     rtl.fireEvent.click(getByRole("button", { name: "Create post" }));

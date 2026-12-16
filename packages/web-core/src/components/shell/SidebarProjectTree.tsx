@@ -256,9 +256,12 @@ export function SidebarProjectTree(props: SidebarProjectTreeProps) {
           })}
 
           {activeChannel?.type === "forum" && activeThreads.length > 0 ? (
-            <section className="mt-3 space-y-0.5">
+            <Collapsible key={activeChannel.id} defaultOpen className="mt-3 space-y-0.5">
               <div className="flex items-center justify-between px-1 py-0.5">
-                <span className="text-xs font-semibold uppercase text-muted-foreground">Posts</span>
+                <CollapsibleTrigger className="group flex min-h-9 flex-1 items-center gap-1 text-xs font-semibold uppercase text-muted-foreground hover:text-foreground md:min-h-6">
+                  <ChevronRight className="h-3 w-3 group-aria-expanded:rotate-90" />
+                  Posts
+                </CollapsibleTrigger>
                 <Button
                   type="button"
                   variant="ghost"
@@ -271,26 +274,28 @@ export function SidebarProjectTree(props: SidebarProjectTreeProps) {
                   <Plus className="h-3.5 w-3.5" />
                 </Button>
               </div>
-              {activeThreads.map((thr) => (
-                <button
-                  key={thr.id}
-                  type="button"
-                  className={cn(
-                    "flex min-h-8 w-full items-center gap-2 rounded-md px-2 py-1 text-left text-sm transition-colors",
-                    activeViewId === "chat" && threadId === thr.id
-                      ? "bg-accent text-accent-foreground"
-                      : "text-muted-foreground hover:bg-accent/50 hover:text-foreground",
-                  )}
-                  onClick={() => {
-                    props.onSelectThread(thr.id);
-                    onAfterNavigate?.();
-                  }}
-                >
-                  <MessageSquare className="h-3.5 w-3.5 shrink-0" />
-                  <span className="min-w-0 flex-1 truncate">{thr.title}</span>
-                </button>
-              ))}
-            </section>
+              <CollapsibleContent className="space-y-0.5">
+                {activeThreads.map((thr) => (
+                  <button
+                    key={thr.id}
+                    type="button"
+                    className={cn(
+                      "flex min-h-8 w-full items-center gap-2 rounded-md px-2 py-1 text-left text-sm transition-colors",
+                      activeViewId === "chat" && threadId === thr.id
+                        ? "bg-accent text-accent-foreground"
+                        : "text-muted-foreground hover:bg-accent/50 hover:text-foreground",
+                    )}
+                    onClick={() => {
+                      props.onSelectThread(thr.id);
+                      onAfterNavigate?.();
+                    }}
+                  >
+                    <MessageSquare className="h-3.5 w-3.5 shrink-0" />
+                    <span className="min-w-0 flex-1 truncate">{thr.title}</span>
+                  </button>
+                ))}
+              </CollapsibleContent>
+            </Collapsible>
           ) : null}
 
           <AgentsSidebar

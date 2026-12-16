@@ -1,4 +1,7 @@
-from ui import api_req, navigate
+import re
+
+from playwright.sync_api import expect
+from ui import api_req, navigate, open_mobile_nav
 
 
 def run(s):
@@ -20,6 +23,21 @@ def run(s):
     page.get_by_label("Post body").fill("MFE6 Forum Body")
     page.get_by_role("button", name="Create post", exact=True).click()
     page.get_by_text("MFE6 Forum Body").wait_for(timeout=5000)
+    mobile = page.get_by_test_id("mobile-shell").count()
+    nav = open_mobile_nav(page) if mobile else page
+    posts = nav.get_by_role("button", name=re.compile("^Posts$", re.I))
+    post = nav.get_by_role("button", name="MFE6 Forum Title", exact=True)
+    expect(post).to_be_visible()
+    posts.click()
+    # covers: packages/web-core/src/components/shell/SidebarProjectTree.tsx
+    expect(post).to_be_hidden()
+    expect(nav.get_by_label("New post", exact=True)).to_be_visible()
+    posts.click()
+    # covers: packages/web-core/src/components/shell/SidebarProjectTree.tsx
+    expect(post).to_be_visible()
+    if mobile:
+        nav.get_by_label("Close navigation").tap()
+        nav.wait_for(state="detached")
     page.get_by_label("Export post as Markdown").click()
     page.get_by_label("Include thinking and tool calls").check()
     export_urls: list[str] = []
