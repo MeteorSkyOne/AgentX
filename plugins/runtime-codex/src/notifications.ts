@@ -203,7 +203,8 @@ export function applyCodexNotification(
       const turn = params.turn as Record<string, unknown> | undefined;
       const status = strField(turn, "status") || strField(params, "status");
       const finalText = state.completedPlanText || state.accumulatedText + joinPendingText(state);
-      const usage = parseTurnUsage(params) ?? state.lastUsage;
+      const parsedTurn = parseTurnUsage(params);
+      const usage = mergeCodexTurnUsage(parsedTurn, state.lastUsage);
       if (status === "interrupted") {
         events.push({ type: "canceled" });
       } else if (status === "failed") {
@@ -233,7 +234,7 @@ export function applyCodexNotification(
       const finalText = state.completedPlanText || state.accumulatedText + joinPendingText(state);
       events.push(
         finalText
-          ? { type: "completed", text: finalText }
+          ? { type: "completed", text: finalText, usage: state.lastUsage }
           : { type: "failed", error: "codex thread closed" },
       );
       return { events };
@@ -241,4 +242,27 @@ export function applyCodexNotification(
     default:
       return { events };
   }
+}
+
+function mergeCodexTurnUsage(
+  turnUsage: RuntimeUsage | undefined,
+  lastUsage: RuntimeUsage | undefined,
+): RuntimeUsage | undefined {
+  if (!turnUsage) return lastUsage;
+  if (!lastUsage) return turnUsage;
+  const mergedContext =
+    turnUsage.context && lastUsage.context
+      ? {
+          ...lastUsage.context,
+          ...turnUsage.context,
+          contextWindowTokens:
+            turnUsage.context.contextWindowTokens ?? lastUsage.context.contextWindowTokens,
+          usedPercent: turnUsage.context.usedPercent ?? lastUsage.context.usedPercent,
+        }
+      : (turnUsage.context ?? lastUsage.context);
+  return {
+    ...lastUsage,
+    ...turnUsage,
+    ...(mergedContext ? { context: mergedContext } : {}),
+  };
 }

@@ -499,4 +499,106 @@ describe("MessagePane & MessageItems", () => {
       HTMLElement.prototype.scrollIntoView = origScrollIntoView;
     }
   });
+
+  test("renders v1 snake_case metrics, usage.context fallback, and scrollable tool-call viewports", async () => {
+    const { MessagePane } = await import("../src/components/chat/MessagePane.tsx");
+    const { usePreferencesStore } = await import("../src/stores/preferencesStore.ts");
+    usePreferencesStore.getState().updatePreferences({ showTtft: true, showTps: true });
+
+    const longBody = Array.from({ length: 40 }, (_, i) => `tool output line ${i + 1}`).join("\n");
+    const { getByText, container } = rtl.render(
+      <MessagePane
+        conversationKey="u1:channel:ch_metrics"
+        messages={[
+          makeMsg({
+            id: "msg_v1_migrated",
+            senderType: "agent",
+            senderId: "ag_1",
+            body: "Migrated v1 reply",
+            metadata: {
+              metrics: {
+                ttft_ms: 40_000,
+                tps: 55.7,
+                duration_ms: 338_000,
+              },
+              context_usage: {
+                total_tokens: 186_000,
+                context_window_tokens: 1_000_000,
+                used_percent: 18,
+              },
+              process: [
+                {
+                  type: "tool_call",
+                  toolName: "Bash",
+                  toolCallId: "call_scroll_1",
+                  status: "completed",
+                  input: { command: "echo hi && seq 1 40" },
+                },
+                {
+                  type: "tool_result",
+                  toolName: "Bash",
+                  toolCallId: "call_scroll_1",
+                  status: "completed",
+                  output: longBody,
+                },
+              ],
+            },
+            createdAt: 1000,
+          }),
+          makeMsg({
+            id: "msg_v2_usage_fallback",
+            senderType: "agent",
+            senderId: "ag_1",
+            body: "V2 usage.context fallback reply",
+            metadata: {
+              metrics: {
+                started_at: "2026-12-16T00:00:00.000Z",
+                completed_at: "2026-12-16T00:01:05.000Z",
+                ttftMs: 1200,
+                tps: 42.3,
+              },
+              usage: {
+                context: {
+                  totalTokens: 50_000,
+                  contextWindowTokens: 200_000,
+                },
+              },
+            },
+            createdAt: 2000,
+          }),
+        ]}
+        isLoading={false}
+        isLoadingOlder={false}
+        hasOlderMessages={false}
+        streaming={[]}
+        pendingQuestions={[]}
+        agents={[makeAgent()]}
+        onLoadOlder={() => false}
+        getToken={() => "tok"}
+      />,
+    );
+
+    expect(getByText("Working 5m 38s")).toBeTruthy();
+    expect(getByText("TTFT 40s")).toBeTruthy();
+    expect(getByText("TPS 55.7")).toBeTruthy();
+    expect(getByText("Context 186k/1m (18%)")).toBeTruthy();
+
+    expect(getByText("Working 1m 5s")).toBeTruthy();
+    expect(getByText("TTFT 1.2s")).toBeTruthy();
+    expect(getByText("TPS 42.3")).toBeTruthy();
+    expect(getByText("Context 50k/200k (25%)")).toBeTruthy();
+
+    // Open ProcessBlock -> open Tools fragment -> open Bash tool call card -> verify scrollable viewports
+    rtl.fireEvent.click(getByText("Process"));
+    rtl.fireEvent.click(getByText("Tools"));
+    const bashButtons = Array.from(container.querySelectorAll("button")).filter((btn) =>
+      btn.textContent?.includes("Bash"),
+    );
+    const toolBtn = bashButtons[bashButtons.length - 1];
+    expect(toolBtn).toBeTruthy();
+    if (toolBtn) rtl.fireEvent.click(toolBtn);
+    const viewports = Array.from(container.querySelectorAll('[data-slot="scroll-area-viewport"]'));
+    expect(viewports.some((el) => el.className.includes("max-h-64"))).toBe(true);
+    expect(viewports.some((el) => el.className.includes("max-h-80"))).toBe(true);
+  });
 });

@@ -12,6 +12,7 @@ import {
   handleDeltaEvent,
   handleInputRequestEvent,
   type RunEventScope,
+  RunGenerationTimer,
   type StreamAccumulator,
 } from "./orchestrator-stream.ts";
 
@@ -155,13 +156,14 @@ export async function executeAdoptedBackgroundTurn(params: {
 
     await engine.events.emit("run.started", { ...scope, runId, agentId: agent.id });
 
+    const startedAt = Date.now();
     const acc: StreamAccumulator = {
       text: "",
       thinking: "",
       process: [],
       sawAssistantOutput: false,
+      generationTimer: new RunGenerationTimer(startedAt),
     };
-    const startedAt = Date.now();
 
     for await (const ev of session.events()) {
       if (ev.type === "steer_ready") {
@@ -174,6 +176,7 @@ export async function executeAdoptedBackgroundTurn(params: {
       } else if (ev.type === "input_request") {
         checkSteerReady();
         acc.sawAssistantOutput = true;
+        acc.generationTimer?.pauseForInput(Date.now());
         await handleInputRequestEvent({
           engine,
           pendingQuestions,
@@ -188,13 +191,16 @@ export async function executeAdoptedBackgroundTurn(params: {
           await emitTerminalOnce("run.canceled");
           continue;
         }
+        const completedAt = Date.now();
+        const observedGenerationMs = acc.generationTimer?.finish(completedAt);
         const metadata = buildReplyMessageMetadata({
           replyMetadata: { backgroundTurn: true },
           runId,
           usage: ev.usage,
           startedAt,
           firstTokenAt: acc.firstTokenAt,
-          completedAt: Date.now(),
+          observedGenerationMs,
+          completedAt,
           goal: (ev.goal ?? acc.lastGoal) as AgentGoal | undefined,
           plan: (ev.plan ?? acc.lastPlan) as AgentPlan | undefined,
           thinking: acc.thinking,

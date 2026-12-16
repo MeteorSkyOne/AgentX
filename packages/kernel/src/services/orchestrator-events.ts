@@ -21,6 +21,7 @@ export {
   handleDeltaEvent,
   handleInputRequestEvent,
   type RunEventScope,
+  RunGenerationTimer,
   type StreamAccumulator,
 } from "./orchestrator-stream.ts";
 

@@ -1,11 +1,4 @@
-import type {
-  Agent,
-  AgentGoal,
-  AgentPlan,
-  ContextUsage,
-  Message,
-  MessageMetrics,
-} from "@agentx/protocol";
+import type { Agent, AgentGoal, AgentPlan, Message } from "@agentx/protocol";
 import {
   CheckCircle2,
   CircleAlert,
@@ -26,7 +19,13 @@ import { AgentAvatar } from "../AgentAvatar.tsx";
 import { getSystemCommandName, isContextSeparatorMessage } from "./commandMetadata.ts";
 import { MessageAttachments } from "./MessageAttachments.tsx";
 import { messageBodyClassName } from "./markdownHelpers.ts";
-import { contextUsageLabel, messageMetricsParts, messageWorkingLabel } from "./messageMetrics.ts";
+import {
+  type ContextUsageLike,
+  contextUsageLabel,
+  type MessageMetricsLike,
+  messageMetricsParts,
+  messageWorkingLabel,
+} from "./messageMetrics.ts";
 import { type FetchProcessItemFn, InterleavedMessageBody } from "./ProcessTimeline.tsx";
 import { RunProgress } from "./RunProgress.tsx";
 import { type ExtendedProcessItem, processFromMetadata } from "./subagentGrouping.ts";
@@ -118,10 +117,11 @@ function ConversationMessageItem({
     typeof message.metadata?.error === "string" && message.metadata.error.trim() !== ""
       ? message.metadata.error
       : null;
-  const metrics = message.metadata?.metrics as MessageMetrics | undefined;
-  const contextUsage = (message.metadata?.contextUsage ?? message.metadata?.context_usage) as
-    | ContextUsage
-    | undefined;
+  const metrics = message.metadata?.metrics as MessageMetricsLike | undefined;
+  const usageField = message.metadata?.usage as { context?: ContextUsageLike } | undefined;
+  const contextUsage = (message.metadata?.contextUsage ??
+    message.metadata?.context_usage ??
+    usageField?.context) as ContextUsageLike | undefined;
   const goal = message.metadata?.goal as AgentGoal | undefined;
   const plan = message.metadata?.plan as AgentPlan | undefined;
   const metricsParts = isBot ? messageMetricsParts(metrics, preferences) : [];

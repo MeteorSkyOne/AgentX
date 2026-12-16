@@ -21,6 +21,7 @@ import {
   handleDeltaEvent,
   handleInputRequestEvent,
   type RunEventScope,
+  RunGenerationTimer,
   type StreamAccumulator,
 } from "./orchestrator-stream.ts";
 import type { RuntimeRegistry } from "./registries.ts";
@@ -169,15 +170,16 @@ export async function executeSessionAttempt(params: {
   };
   checkSteerReady();
 
+  const startedAt = Date.now();
   const acc: StreamAccumulator = {
     text: "",
     thinking: "",
     process: [],
     sawAssistantOutput: false,
+    generationTimer: new RunGenerationTimer(startedAt),
   };
   let clearPersistedSession = false;
   let retryFreshSession = false;
-  const startedAt = Date.now();
   const runtimeAttachments =
     attachmentStorage && message.attachments.length > 0
       ? attachmentStorage.resolveRuntimeAttachments(
@@ -212,6 +214,7 @@ export async function executeSessionAttempt(params: {
       } else if (ev.type === "input_request") {
         checkSteerReady();
         acc.sawAssistantOutput = true;
+        acc.generationTimer?.pauseForInput(Date.now());
         await handleInputRequestEvent({
           engine,
           pendingQuestions,
@@ -229,13 +232,16 @@ export async function executeSessionAttempt(params: {
         }
         const finalBody = ev.text ?? acc.text;
         const finalTeam = resolveCompletionTeam ? resolveCompletionTeam(finalBody) : runTeam;
+        const completedAt = Date.now();
+        const observedGenerationMs = acc.generationTimer?.finish(completedAt);
         const metadata = buildReplyMessageMetadata({
           replyMetadata,
           runId,
           usage: ev.usage,
           startedAt,
           firstTokenAt: acc.firstTokenAt,
-          completedAt: Date.now(),
+          observedGenerationMs,
+          completedAt,
           goal: (ev.goal ?? acc.lastGoal) as AgentGoal | undefined,
           plan: (ev.plan ?? acc.lastPlan) as AgentPlan | undefined,
           team: finalTeam,

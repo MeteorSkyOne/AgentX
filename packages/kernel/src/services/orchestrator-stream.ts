@@ -16,6 +16,98 @@ export interface RunEventScope {
   conversationId: string;
 }
 
+const MIN_STREAM_GENERATION_WINDOW_MS = 250;
+
+export class RunGenerationTimer {
+  private stepStartedAt: number | null;
+  private stepFirstOutputAt: number | null = null;
+  private stepFirstStreamAt: number | null = null;
+  private accumulatedMs = 0;
+  private readonly openTools = new Set<string>();
+  private anonTools = 0;
+  private waitingInput = false;
+  private finished = false;
+
+  constructor(startedAt: number) {
+    this.stepStartedAt = startedAt;
+  }
+
+  private isPaused(): boolean {
+    return this.waitingInput || this.openTools.size > 0 || this.anonTools > 0;
+  }
+
+  private closeStep(now: number): void {
+    if (this.stepStartedAt === null || this.stepFirstOutputAt === null) {
+      this.stepStartedAt = null;
+      this.stepFirstOutputAt = null;
+      this.stepFirstStreamAt = null;
+      return;
+    }
+    const streamSpan =
+      this.stepFirstStreamAt !== null ? Math.max(0, now - this.stepFirstStreamAt) : 0;
+    const stepSpan = Math.max(0, now - this.stepStartedAt);
+    this.accumulatedMs += streamSpan >= MIN_STREAM_GENERATION_WINDOW_MS ? streamSpan : stepSpan;
+    this.stepStartedAt = null;
+    this.stepFirstOutputAt = null;
+    this.stepFirstStreamAt = null;
+  }
+
+  observeDelta(ev: Extract<RuntimeEvent, { type: "delta" }>, now: number): void {
+    if (this.finished) return;
+    if (this.waitingInput && (ev.text || ev.thinking)) {
+      this.waitingInput = false;
+      if (!this.isPaused() && this.stepStartedAt === null) this.stepStartedAt = now;
+    }
+    if (ev.text || ev.thinking) {
+      if (this.stepStartedAt === null) this.stepStartedAt = now;
+      if (this.stepFirstOutputAt === null) this.stepFirstOutputAt = now;
+      if (this.stepFirstStreamAt === null) this.stepFirstStreamAt = now;
+    }
+    if (!ev.process?.length) return;
+    for (const item of ev.process) {
+      if (item.parentToolCallId) continue;
+      if (item.type === "thinking") {
+        if (this.stepStartedAt === null) this.stepStartedAt = now;
+        if (this.stepFirstOutputAt === null) this.stepFirstOutputAt = now;
+        if (this.stepFirstStreamAt === null) this.stepFirstStreamAt = now;
+      } else if (item.type === "tool_call") {
+        if (this.stepStartedAt === null) this.stepStartedAt = now;
+        if (this.stepFirstOutputAt === null) this.stepFirstOutputAt = now;
+        const st = (item.status ?? "").toLowerCase();
+        const terminal =
+          st === "completed" || st === "failed" || st === "error" || st === "stopped";
+        if (terminal) {
+          if (item.toolCallId) this.openTools.delete(item.toolCallId);
+          else if (this.anonTools > 0) this.anonTools -= 1;
+          if (!this.isPaused() && this.stepStartedAt === null) this.stepStartedAt = now;
+        } else {
+          this.closeStep(now);
+          if (item.toolCallId) this.openTools.add(item.toolCallId);
+          else this.anonTools += 1;
+        }
+      } else if (item.type === "tool_result") {
+        if (item.toolCallId) this.openTools.delete(item.toolCallId);
+        else if (this.anonTools > 0) this.anonTools -= 1;
+        if (!this.isPaused() && this.stepStartedAt === null) this.stepStartedAt = now;
+      }
+    }
+  }
+
+  pauseForInput(now: number): void {
+    if (this.finished) return;
+    this.closeStep(now);
+    this.waitingInput = true;
+  }
+
+  finish(now: number): number {
+    if (!this.finished) {
+      this.closeStep(now);
+      this.finished = true;
+    }
+    return this.accumulatedMs;
+  }
+}
+
 export interface StreamAccumulator {
   text: string;
   thinking: string;
@@ -24,6 +116,7 @@ export interface StreamAccumulator {
   lastPlan?: unknown;
   sawAssistantOutput: boolean;
   firstTokenAt?: number;
+  generationTimer?: RunGenerationTimer;
 }
 
 export async function handleDeltaEvent(params: {
@@ -36,12 +129,14 @@ export async function handleDeltaEvent(params: {
 }): Promise<void> {
   const { engine, scope, activeRun, acc, ev, runTeam } = params;
   const { runId, agentId } = activeRun;
+  const now = Date.now();
   if (ev.text || ev.thinking || ev.process?.length) {
     acc.sawAssistantOutput = true;
     if (acc.firstTokenAt === undefined) {
-      acc.firstTokenAt = Date.now();
+      acc.firstTokenAt = now;
     }
   }
+  acc.generationTimer?.observeDelta(ev, now);
   if (ev.clearText) acc.text = "";
   acc.text += ev.text;
   if (ev.thinking) acc.thinking += ev.thinking;

@@ -241,7 +241,21 @@ export function parseClaudeStreamLine(line: string): ParsedClaudeLine | null {
         },
       };
     }
-    const usageObj = asRecord(obj.usage);
+    const usageObj = asRecord(obj.usage) ?? extractClaudeModelUsageFallback(obj);
+    const inputTokens = asNumber(usageObj?.input_tokens ?? usageObj?.inputTokens);
+    const outputTokens = asNumber(usageObj?.output_tokens ?? usageObj?.outputTokens);
+    const rawTotalTokens = asNumber(usageObj?.total_tokens ?? usageObj?.totalTokens);
+    const totalTokens =
+      rawTotalTokens ??
+      (inputTokens !== undefined && outputTokens !== undefined
+        ? inputTokens + outputTokens
+        : undefined);
+    const model =
+      typeof obj.model === "string" && obj.model.trim()
+        ? obj.model.trim()
+        : typeof obj.model_id === "string" && obj.model_id.trim()
+          ? obj.model_id.trim()
+          : undefined;
     return {
       sessionId,
       rawPayload: obj,
@@ -250,17 +264,38 @@ export function parseClaudeStreamLine(line: string): ParsedClaudeLine | null {
         type: "completed",
         text: resultText,
         usage: {
-          inputTokens: asNumber(usageObj?.input_tokens),
-          outputTokens: asNumber(usageObj?.output_tokens),
-          cacheReadInputTokens: asNumber(usageObj?.cache_read_input_tokens),
-          cacheCreationInputTokens: asNumber(usageObj?.cache_creation_input_tokens),
-          totalCostUsd: asNumber(obj.total_cost_usd),
-          durationMs: asNumber(obj.duration_ms),
-          durationApiMs: asNumber(obj.duration_api_ms),
+          ...(model ? { model } : {}),
+          inputTokens,
+          outputTokens,
+          totalTokens,
+          cachedInputTokens: asNumber(usageObj?.cached_input_tokens ?? usageObj?.cachedInputTokens),
+          cacheReadInputTokens: asNumber(
+            usageObj?.cache_read_input_tokens ?? usageObj?.cacheReadInputTokens,
+          ),
+          cacheCreationInputTokens: asNumber(
+            usageObj?.cache_creation_input_tokens ?? usageObj?.cacheCreationInputTokens,
+          ),
+          totalCostUsd: asNumber(
+            obj.total_cost_usd ?? obj.totalCostUsd ?? obj.cost_usd ?? obj.costUsd,
+          ),
+          durationMs: asNumber(obj.duration_ms ?? obj.durationMs),
+          durationApiMs: asNumber(obj.duration_api_ms ?? obj.durationApiMs),
         },
       },
     };
   }
 
   return sessionId ? { sessionId, rawPayload: obj } : null;
+}
+
+function extractClaudeModelUsageFallback(
+  obj: Record<string, unknown>,
+): Record<string, unknown> | undefined {
+  const models = asRecord(obj.modelUsage) ?? asRecord(obj.model_usage);
+  if (!models) return undefined;
+  const keys = Object.keys(models);
+  if (keys.length === 1 && keys[0]) {
+    return asRecord(models[keys[0]]);
+  }
+  return undefined;
 }

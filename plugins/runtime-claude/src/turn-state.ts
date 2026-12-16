@@ -102,7 +102,9 @@ export class ClaudeTurnState {
     if (finishedGoal) {
       out.push({ type: "delta", text: "", goal: finishedGoal });
     }
-    const context = rawResult ? completeClaudeContextUsage(this.lastContext, rawResult) : undefined;
+    const context = rawResult
+      ? completeClaudeContextUsage(this.lastContext, rawResult)
+      : this.lastContext;
     const completed: CompletedEvent = context
       ? { ...ev, usage: { ...(ev.usage ?? {}), context } }
       : { ...ev };
@@ -116,6 +118,7 @@ export class ClaudeTurnState {
     const out: CompletedEvent = { type: "completed" };
     const text = this.reconcileCompletionText(undefined);
     if (text) out.text = text;
+    if (this.lastContext) out.usage = { context: this.lastContext };
     return out;
   }
 

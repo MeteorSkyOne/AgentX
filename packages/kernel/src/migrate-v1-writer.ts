@@ -74,6 +74,60 @@ function normalizeRuntimeKind(kind: string): string {
   return kind;
 }
 
+function asObject(value: unknown): Record<string, unknown> | null {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
+}
+
+function normalizeV1MessageMetadata(meta: Record<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = { ...meta };
+  const rawMetrics = asObject(out.metrics);
+  if (rawMetrics) {
+    const metrics: Record<string, unknown> = { ...rawMetrics };
+    if (metrics.ttftMs === undefined && typeof rawMetrics.ttft_ms === "number") {
+      metrics.ttftMs = rawMetrics.ttft_ms;
+    }
+    if (metrics.durationMs === undefined && typeof rawMetrics.duration_ms === "number") {
+      metrics.durationMs = rawMetrics.duration_ms;
+    }
+    if (metrics.inputTokens === undefined && typeof rawMetrics.input_tokens === "number") {
+      metrics.inputTokens = rawMetrics.input_tokens;
+    }
+    if (metrics.outputTokens === undefined && typeof rawMetrics.output_tokens === "number") {
+      metrics.outputTokens = rawMetrics.output_tokens;
+    }
+    if (metrics.costUsd === undefined && typeof rawMetrics.cost_usd === "number") {
+      metrics.costUsd = rawMetrics.cost_usd;
+    }
+    out.metrics = metrics;
+  }
+  const rawCtx = asObject(out.contextUsage) ?? asObject(out.context_usage);
+  if (rawCtx && out.contextUsage === undefined) {
+    const ctx: Record<string, unknown> = { ...rawCtx };
+    if (ctx.totalTokens === undefined && typeof rawCtx.total_tokens === "number") {
+      ctx.totalTokens = rawCtx.total_tokens;
+    }
+    if (ctx.contextWindowTokens === undefined && typeof rawCtx.context_window_tokens === "number") {
+      ctx.contextWindowTokens = rawCtx.context_window_tokens;
+    }
+    if (ctx.usedPercent === undefined && typeof rawCtx.used_percent === "number") {
+      ctx.usedPercent = rawCtx.used_percent;
+    }
+    if (ctx.inputTokens === undefined && typeof rawCtx.input_tokens === "number") {
+      ctx.inputTokens = rawCtx.input_tokens;
+    }
+    if (ctx.cachedInputTokens === undefined && typeof rawCtx.cached_input_tokens === "number") {
+      ctx.cachedInputTokens = rawCtx.cached_input_tokens;
+    }
+    if (ctx.outputTokens === undefined && typeof rawCtx.output_tokens === "number") {
+      ctx.outputTokens = rawCtx.output_tokens;
+    }
+    out.contextUsage = ctx;
+  }
+  return out;
+}
+
 function safeParseObject(raw: unknown): Record<string, unknown> {
   if (typeof raw !== "string" || !raw.trim()) return {};
   try {
@@ -281,7 +335,7 @@ export function prepareV1CoreData(
       const id = String(m.id);
       let senderType = String(m.sender_type ?? "system");
       let senderId = String(m.sender_id ?? "system");
-      const meta = safeParseObject(m.metadata_json);
+      const meta = normalizeV1MessageMetadata(safeParseObject(m.metadata_json));
       if (senderType === "bot") {
         const mappedAgentId = botToAgent.get(senderId);
         if (mappedAgentId) {

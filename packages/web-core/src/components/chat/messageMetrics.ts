@@ -1,13 +1,29 @@
 import type { ContextUsage, MessageMetrics, UserPreferences } from "@agentx/protocol";
 
+export type MessageMetricsLike = MessageMetrics & {
+  ttft_ms?: number;
+  duration_ms?: number;
+  startedAt?: number | string;
+  completedAt?: number | string;
+  started_at?: number | string;
+  completed_at?: number | string;
+};
+
+export type ContextUsageLike = ContextUsage & {
+  total_tokens?: number;
+  context_window_tokens?: number;
+  used_percent?: number;
+};
+
 export function messageMetricsParts(
-  metrics: MessageMetrics | undefined,
+  metrics: MessageMetricsLike | undefined,
   preferences: Pick<UserPreferences, "showTtft" | "showTps">,
 ): string[] {
   if (!metrics) return [];
   const parts: string[] = [];
-  if (preferences.showTtft && isFiniteNumber(metrics.ttftMs)) {
-    parts.push(`TTFT ${formatMilliseconds(metrics.ttftMs)}`);
+  const ttftMs = pickFiniteNumber(metrics.ttftMs, metrics.ttft_ms);
+  if (preferences.showTtft && ttftMs !== null) {
+    parts.push(`TTFT ${formatMilliseconds(ttftMs)}`);
   }
   if (preferences.showTps && isFiniteNumber(metrics.tps)) {
     parts.push(`TPS ${formatTPS(metrics.tps)}`);
@@ -15,14 +31,12 @@ export function messageMetricsParts(
   return parts;
 }
 
-export function contextUsageLabel(usage: ContextUsage | undefined): string | null {
+export function contextUsageLabel(usage: ContextUsageLike | undefined): string | null {
   if (!usage) return null;
-  const used = isFiniteNumber(usage.totalTokens) ? usage.totalTokens : null;
-  const windowTokens =
-    isFiniteNumber(usage.contextWindowTokens) && usage.contextWindowTokens > 0
-      ? usage.contextWindowTokens
-      : null;
-  let percent = isFiniteNumber(usage.usedPercent) ? usage.usedPercent : null;
+  const used = pickFiniteNumber(usage.totalTokens, usage.total_tokens);
+  const rawWindow = pickFiniteNumber(usage.contextWindowTokens, usage.context_window_tokens);
+  const windowTokens = rawWindow !== null && rawWindow > 0 ? rawWindow : null;
+  let percent = pickFiniteNumber(usage.usedPercent, usage.used_percent);
   if (percent === null && used !== null && windowTokens !== null) {
     percent = (used / windowTokens) * 100;
   }
@@ -50,11 +64,20 @@ function formatPercent(value: number): string {
   return `${Math.round(Math.max(0, value))}%`;
 }
 
-export function messageWorkingLabel(metrics: MessageMetrics | undefined): string | null {
-  if (!metrics || !isFiniteNumber(metrics.durationMs)) {
+export function messageWorkingLabel(metrics: MessageMetricsLike | undefined): string | null {
+  if (!metrics) {
     return null;
   }
-  return workingDurationLabel(metrics.durationMs);
+  const durationMs = pickFiniteNumber(metrics.durationMs, metrics.duration_ms);
+  if (durationMs !== null) {
+    return workingDurationLabel(durationMs);
+  }
+  const startedAt = metrics.startedAt ?? metrics.started_at;
+  const completedAt = metrics.completedAt ?? metrics.completed_at;
+  if (startedAt === undefined || completedAt === undefined) {
+    return null;
+  }
+  return workingDurationBetween(startedAt, completedAt);
 }
 
 export function workingDurationBetween(
@@ -115,6 +138,13 @@ export function formatTPS(value: number): string {
 
 function isFiniteNumber(value: unknown): value is number {
   return typeof value === "number" && Number.isFinite(value);
+}
+
+function pickFiniteNumber(...values: unknown[]): number | null {
+  for (const value of values) {
+    if (isFiniteNumber(value)) return value;
+  }
+  return null;
 }
 
 function formatTrimmedNumber(value: number): string {

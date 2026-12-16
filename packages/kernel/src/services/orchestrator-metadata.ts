@@ -47,6 +47,7 @@ export interface BuildReplyMetadataInput {
   usage?: RuntimeUsage;
   startedAt: number;
   firstTokenAt?: number;
+  observedGenerationMs?: number;
   completedAt: number;
   goal?: AgentGoal;
   plan?: AgentPlan;
@@ -55,29 +56,82 @@ export interface BuildReplyMetadataInput {
   process: ProcessItem[];
 }
 
+function computeTpsSeconds(
+  startedAt: number,
+  completedAt: number,
+  firstTokenAt: number | undefined,
+): number {
+  const totalSeconds = Math.max(0, (completedAt - startedAt) / 1000);
+  if (firstTokenAt === undefined) {
+    return totalSeconds;
+  }
+  const observedSeconds = Math.max(0, (completedAt - firstTokenAt) / 1000);
+  if (observedSeconds < 0.25 && totalSeconds > observedSeconds) {
+    return totalSeconds;
+  }
+  return observedSeconds;
+}
+
+function computeGenerationSeconds(params: {
+  startedAt: number;
+  completedAt: number;
+  firstTokenAt?: number;
+  observedGenerationMs?: number;
+  usage?: RuntimeUsage;
+}): number {
+  const { startedAt, completedAt, firstTokenAt, observedGenerationMs, usage } = params;
+  if (
+    usage?.generationDurationMs !== undefined &&
+    Number.isFinite(usage.generationDurationMs) &&
+    usage.generationDurationMs > 0
+  ) {
+    return usage.generationDurationMs / 1000;
+  }
+  if (
+    usage?.durationApiMs !== undefined &&
+    Number.isFinite(usage.durationApiMs) &&
+    usage.durationApiMs > 0
+  ) {
+    return usage.durationApiMs / 1000;
+  }
+  if (
+    observedGenerationMs !== undefined &&
+    Number.isFinite(observedGenerationMs) &&
+    observedGenerationMs > 0
+  ) {
+    return observedGenerationMs / 1000;
+  }
+  return computeTpsSeconds(startedAt, completedAt, firstTokenAt);
+}
+
 export function computeMessageMetrics(params: {
   startedAt: number;
   firstTokenAt?: number;
+  observedGenerationMs?: number;
   completedAt: number;
   usage?: RuntimeUsage;
 }): MessageMetrics | undefined {
-  const { startedAt, completedAt, usage } = params;
+  const { startedAt, completedAt, observedGenerationMs, usage } = params;
   const firstTokenAt = usage?.firstTokenAt ?? params.firstTokenAt;
   const ttftMs = firstTokenAt !== undefined ? Math.max(0, firstTokenAt - startedAt) : undefined;
-  const durationMs = usage?.durationMs ?? Math.max(0, completedAt - startedAt);
+  const wallDurationMs = Math.max(0, completedAt - startedAt);
+  const durationMs =
+    wallDurationMs > 0 || usage?.durationMs === undefined ? wallDurationMs : usage.durationMs;
   const inputTokens = usage?.inputTokens;
   const outputTokens = usage?.outputTokens;
   const costUsd = usage?.totalCostUsd;
 
   let tps: number | undefined;
   if (outputTokens !== undefined && outputTokens > 0) {
-    const genMs =
-      usage?.generationDurationMs && usage.generationDurationMs > 0
-        ? usage.generationDurationMs
-        : firstTokenAt !== undefined
-          ? Math.max(1, completedAt - firstTokenAt)
-          : Math.max(1, durationMs);
-    tps = Number((outputTokens / (genMs / 1000)).toFixed(2));
+    const genSeconds = computeGenerationSeconds({
+      startedAt,
+      completedAt,
+      firstTokenAt,
+      observedGenerationMs,
+      usage,
+    });
+    const effectiveSeconds = genSeconds > 0 ? genSeconds : Math.max(0.001, durationMs / 1000);
+    tps = Number((outputTokens / effectiveSeconds).toFixed(2));
   }
 
   const metrics: MessageMetrics = {};
@@ -95,6 +149,7 @@ export function buildReplyMessageMetadata(input: BuildReplyMetadataInput): Recor
   const metrics = computeMessageMetrics({
     startedAt: input.startedAt,
     firstTokenAt: input.firstTokenAt,
+    observedGenerationMs: input.observedGenerationMs,
     completedAt: input.completedAt,
     usage: input.usage,
   });

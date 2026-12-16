@@ -312,14 +312,17 @@ function ToolProcessRow({
         )}
         {preview.title && <div className="font-medium text-muted-foreground">{preview.title}</div>}
         {preview.command && (
-          <ScrollArea orientation="horizontal" className="rounded-md bg-sidebar/80">
+          <ScrollArea
+            orientation="horizontal"
+            className="w-full max-w-full rounded-md bg-sidebar/80"
+          >
             <pre className="min-w-max px-3 py-2 font-mono text-[12px] leading-relaxed text-foreground">
               {preview.command}
             </pre>
           </ScrollArea>
         )}
         {preview.body && (
-          <ScrollArea className="max-h-64 rounded-md bg-sidebar/80">
+          <ScrollArea className="max-h-64 rounded-md bg-sidebar/80" viewportClassName="max-h-64">
             <pre className="whitespace-pre-wrap px-3 py-2 font-mono text-[12px] leading-relaxed text-muted-foreground">
               {preview.body}
             </pre>
@@ -346,7 +349,11 @@ function ToolProcessRow({
               <Braces className="h-3 w-3" />
               <span>Details</span>
             </summary>
-            <ScrollArea orientation="both" className="mt-1 max-h-80 rounded-md bg-sidebar">
+            <ScrollArea
+              orientation="both"
+              className="mt-1 max-h-80 rounded-md bg-sidebar"
+              viewportClassName="max-h-80"
+            >
               <pre className="min-w-max p-3 text-[11px] leading-relaxed text-muted-foreground">
                 {formatJSON(raw)}
               </pre>

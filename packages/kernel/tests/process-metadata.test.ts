@@ -314,4 +314,59 @@ describe("Process Metadata Persistence, Redaction, Lazy Lookup & run.input_resol
 
     clientWs.close();
   });
+
+  test("computeMessageMetrics and RunGenerationTimer match v1 Working/TTFT/TPS semantics", async () => {
+    const { computeMessageMetrics } = await import("../src/services/orchestrator-metadata.ts");
+    const { RunGenerationTimer } = await import("../src/services/orchestrator-stream.ts");
+
+    // 1. Wall-clock durationMs always powers Working; durationApiMs takes precedence over raw wall-clock for TPS
+    const claudeMetrics = computeMessageMetrics({
+      startedAt: 10_000,
+      firstTokenAt: 50_000,
+      completedAt: 348_000,
+      usage: {
+        outputTokens: 1114,
+        durationMs: 120_000,
+        durationApiMs: 20_000,
+      },
+    });
+    expect(claudeMetrics?.durationMs).toBe(338_000);
+    expect(claudeMetrics?.ttftMs).toBe(40_000);
+    expect(claudeMetrics?.tps).toBe(55.7);
+
+    // 2. RunGenerationTimer excludes local tool execution pauses from observedGenerationMs
+    const timer = new RunGenerationTimer(1_000);
+    timer.observeDelta({ type: "delta", text: "step1" }, 1_200);
+    timer.observeDelta(
+      {
+        type: "delta",
+        text: "",
+        process: [{ type: "tool_call", toolName: "Bash", toolCallId: "tc_1", status: "running" }],
+      },
+      2_200,
+    );
+    // 30s local tool pause should NOT count as LLM generation time
+    timer.observeDelta(
+      {
+        type: "delta",
+        text: "",
+        process: [{ type: "tool_result", toolCallId: "tc_1", status: "completed" }],
+      },
+      32_200,
+    );
+    timer.observeDelta({ type: "delta", text: "step2" }, 32_500);
+    const observedGenMs = timer.finish(34_500);
+    // Step 1: 2200 - 1200 = 1000ms; Step 2: 34500 - 32500 = 2000ms => 3000ms total
+    expect(observedGenMs).toBe(3_000);
+
+    const toolTurnMetrics = computeMessageMetrics({
+      startedAt: 1_000,
+      firstTokenAt: 1_200,
+      observedGenerationMs: observedGenMs,
+      completedAt: 34_500,
+      usage: { outputTokens: 150 },
+    });
+    expect(toolTurnMetrics?.durationMs).toBe(33_500);
+    expect(toolTurnMetrics?.tps).toBe(50);
+  });
 });
