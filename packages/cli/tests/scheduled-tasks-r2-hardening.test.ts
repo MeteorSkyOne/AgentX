@@ -773,6 +773,11 @@ describe("Scheduled Tasks R2 Hardening (TDD): persistent freshContext, allowStee
         title: "Thread Member Test",
         createdBy: setup.user.id,
       });
+      // Both agents remain in the parent forum. Only the post roster changes while queued.
+      kernel.chat.setConversationMembers("channel", chForum.id, [
+        { agentId: alpha.id },
+        { agentId: beta.id },
+      ]);
       kernel.chat.setConversationMembers("thread", thr.id, [{ agentId: alpha.id }]);
       const thrTaskRes = await kernel.httpApp.request(
         `/api/plugins/scheduled-tasks/projects/${project.id}/tasks`,
@@ -790,6 +795,7 @@ describe("Scheduled Tasks R2 Hardening (TDD): persistent freshContext, allowStee
           }),
         },
       );
+      expect(thrTaskRes.ok).toBe(true);
       const thrTask = ((await thrTaskRes.json()) as { task: ScheduledTask }).task;
       await kernel.orchestrator.sendMessage({
         orgId: setup.org.id,
