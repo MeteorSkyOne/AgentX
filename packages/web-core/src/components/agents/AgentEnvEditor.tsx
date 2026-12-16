@@ -164,9 +164,7 @@ export function AgentEnvEditor({ env, onSave }: AgentEnvEditorProps) {
           <span className="text-xs font-bold tracking-wider text-muted-foreground uppercase">
             Environment Variables
           </span>
-          <p className="text-[11px] text-muted-foreground">
-            Existing secrets shown as [REDACTED] stay intact unless modified or removed.
-          </p>
+          <p className="text-[11px] text-muted-foreground">Changes apply to new agent processes.</p>
         </div>
         <Button type="button" size="sm" variant="outline" onClick={addRow}>
           <Plus className="h-3.5 w-3.5" />

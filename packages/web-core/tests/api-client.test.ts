@@ -69,6 +69,16 @@ describe("API client & attachments transport", () => {
       name: "Bot 2",
       envPatch: { set: { FOO: "bar" }, unset: ["OLD"] },
     });
+    await api.updateAgent("ag_1", { handle: "renamed", envPatch: { set: { A: "1" }, unset: [] } });
+    expect(JSON.parse(String(calls.at(-1)?.body))).toEqual({
+      handle: "renamed",
+      envPatch: { set: { A: "1" }, unset: [] },
+    });
+    await api.agentEnv("ag_1", new AbortController().signal);
+    expect(calls.at(-1)).toMatchObject({
+      url: "http://localhost:3000/api/core/agents/ag_1/env",
+      method: "GET",
+    });
     await api.deleteAgent("ag_1");
     await api.agentLimits("ag_1");
     await api.agentChannels("ag_1");

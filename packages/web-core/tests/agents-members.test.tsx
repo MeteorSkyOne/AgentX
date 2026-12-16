@@ -610,6 +610,49 @@ describe("Agents & Members UI (M-FE4 TDD)", () => {
     expect(open).toBe(false);
   });
 
+  test("Env loads raw values only on demand for admins, retries and drops them when closed", async () => {
+    const { AgentDetailsPanel } = await import("../src/components/agents/AgentDetailsPanel.tsx");
+    const { useAuthStore } = await import("../src/stores/authStore.ts");
+    const qc = trackQc();
+    let requests = 0;
+    let value = "original";
+    globalThis.fetch = (async (input: string | Request | URL, init?: RequestInit) => {
+      const path = new URL(input instanceof Request ? input.url : String(input), "http://localhost")
+        .pathname;
+      if (path.endsWith("/ag_1/env")) {
+        if (++requests === 1) return new Response("Unavailable", { status: 503 });
+        return Response.json({ API_SECRET: value });
+      }
+      if (init?.method === "PATCH") {
+        value = JSON.parse(String(init.body)).envPatch.set.API_SECRET;
+        return Response.json(makeAgent());
+      }
+      return Response.json([]);
+    }) as typeof fetch;
+    useAuthStore.getState().setOrgRole("admin");
+    const panel = rtl.render(
+      <QueryClientProvider client={qc}>
+        <AgentDetailsPanel agents={[makeAgent()]} workspaces={sampleWorkspaces} />
+      </QueryClientProvider>,
+    );
+    const user = userEventMod.default.setup({ document });
+    expect(requests).toBe(0);
+    await user.click(panel.getByRole("tab", { name: /Env/i }));
+    await user.click(await panel.findByRole("button", { name: "Retry" }));
+    const field = await panel.findByDisplayValue("original");
+    rtl.fireEvent.change(field, { target: { value: "updated" } });
+    await user.click(panel.getByRole("button", { name: "Save env" }));
+    await panel.findByText("Saved");
+    expect(value).toBe("updated");
+    expect(requests).toBe(3);
+    await user.click(panel.getByRole("tab", { name: /Settings/i }));
+    await rtl.waitFor(() => expect(qc.getQueriesData({ queryKey: ["agent-env"] })).toEqual([]));
+    rtl.act(() => useAuthStore.getState().setOrgRole("member"));
+    await user.click(panel.getByRole("tab", { name: /Env/i }));
+    expect(panel.getByDisplayValue("[REDACTED]")).toBeTruthy();
+    expect(requests).toBe(3);
+  });
+
   test("AgentDetailsPanel covers empty state, all basic fields, errors, delete, channels, and env", async () => {
     const { AgentDetailsPanel } = await import("../src/components/agents/AgentDetailsPanel.tsx");
     const { useNavStore } = await import("../src/stores/navStore.ts");

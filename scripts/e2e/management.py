@@ -26,7 +26,7 @@ def run(s):
         page.get_by_role("option").filter(has_text="alice-secret").first.click()
         page.get_by_label("Message", exact=True).wait_for(timeout=5000)
 
-    # 4. MembersPanel + AgentDetailsPanel ([REDACTED] env preservation + Limits/Channels) + Project/Channel Edit & Archive
+    # 4. MembersPanel + AgentDetailsPanel (Env persistence + Limits/Channels) + Project/Channel Edit & Archive
     disp_ws_dir = os.path.join(tmp_dir, "ws-entities")
     os.makedirs(disp_ws_dir, exist_ok=True)
     disp_ws = api_req(
@@ -65,7 +65,7 @@ def run(s):
     members_panel.get_by_role("button", name="Reset context (/clear)", exact=True).click()
     close_panel(s, "Toggle Members")
 
-    # AgentDetailsPanel: Env [REDACTED] preservation + Settings + Channels
+    # Agent settings, configuration files and environment variables
     trigger = page.get_by_label("Toggle Agent Config")
     if not s.mobile:
         workspace = page.locator("main").first
@@ -110,11 +110,14 @@ def run(s):
     agent_panel.get_by_label("Variable name").last.fill("E2E_SECRET_ENV")
     agent_panel.get_by_label("Value for E2E_SECRET_ENV").last.fill("super-secret-value")
     agent_panel.get_by_role("button", name="Save env", exact=True).click()
-    page.wait_for_function(
-        "() => document.querySelector('[data-testid=\"agent-details-panel\"] input[aria-label=\"Value for E2E_SECRET_ENV\"]')?.value === '[REDACTED]'",
-        timeout=5000,
-    )
-    # Add second key without touching redacted E2E_SECRET_ENV -> verify backend keeps super-secret-value!
+    expect(agent_panel.get_by_text("Saved", exact=True)).to_be_visible()
+    agent_panel.get_by_role("tab", name="Settings").click()
+    agent_panel.get_by_role("tab", name="Env").click()
+    # covers: packages/kernel/src/http-admin.ts packages/web-core/src/api/client.ts packages/web-core/src/components/agents/AgentDetailsPanel.tsx packages/web-core/src/components/agents/AgentEnvEditor.tsx
+    expect(agent_panel.get_by_label("Value for E2E_SECRET_ENV")).to_have_value("super-secret-value")
+    listed = next(a for a in s.api(f"orgs/{org_id}/agents") if a["id"] == bot1["id"])
+    assert listed["env"]["E2E_SECRET_ENV"] == "[REDACTED]"
+    # Saving another key must preserve the existing value.
     agent_panel.get_by_role("button", name="Add", exact=True).click()
     agent_panel.get_by_label("Variable name").last.fill("E2E_PLAIN_ENV")
     agent_panel.get_by_label("Value for E2E_PLAIN_ENV").last.fill("plain-val")
@@ -124,7 +127,7 @@ def run(s):
     raw_env_json = conn_env.execute("SELECT env_json FROM agents WHERE id = ?", (bot1["id"],)).fetchone()[0]
     conn_env.close()
     assert json.loads(raw_env_json).get("E2E_SECRET_ENV") == "super-secret-value", (
-        f"[REDACTED] env secret was overwritten instead of preserved! env_json={raw_env_json}"
+        "Existing env value was overwritten"
     )
     agent_panel.get_by_role("tab", name="Settings").click()
     if s.mobile:

@@ -1,6 +1,8 @@
-import type { Agent, Workspace } from "@agentx/protocol";
+import type { Agent, AgentEnvPatch, Workspace } from "@agentx/protocol";
+import { useQuery } from "@tanstack/react-query";
 import { Bot, FolderOpen, Hash, Key, Plus, Save, Settings, Trash2 } from "lucide-react";
 import { useState } from "react";
+import { createApiClient } from "../../api/client.ts";
 import { useAuthStore } from "../../stores/authStore.ts";
 import { useNavStore } from "../../stores/navStore.ts";
 import { useSlotStore } from "../../stores/slotStore.ts";
@@ -303,9 +305,53 @@ export function AgentDetailsPanel({
         </TabsContent>
 
         <TabsContent value="env" className="min-h-0 flex-1 overflow-y-auto p-3">
-          <AgentEnvEditor key={selected.id} env={selected.env} onSave={saveEnvPatch} />
+          <AgentEnvTab key={selected.id} agent={selected} onSave={saveEnvPatch} />
         </TabsContent>
       </Tabs>
     </div>
+  );
+}
+
+function AgentEnvTab({
+  agent,
+  onSave,
+}: {
+  agent: Agent;
+  onSave: (patch: AgentEnvPatch) => Promise<void>;
+}) {
+  const { token, user, orgRole, orgId } = useAuthStore();
+  const canRead = Boolean(
+    token && user && orgId === agent.orgId && (orgRole === "owner" || orgRole === "admin"),
+  );
+  const env = useQuery({
+    queryKey: ["agent-env", user?.id, orgId, agent.id],
+    queryFn: ({ signal }) => createApiClient(() => token).agentEnv(agent.id, signal),
+    enabled: canRead,
+    gcTime: 0,
+    retry: false,
+    refetchOnWindowFocus: false,
+    refetchOnReconnect: false,
+  });
+
+  if (!canRead) return <AgentEnvEditor env={agent.env} onSave={onSave} />;
+  if (env.isError) {
+    return (
+      <div role="alert" className="space-y-2 text-sm">
+        <p>Unable to load environment variables.</p>
+        <Button type="button" size="sm" onClick={() => void env.refetch()}>
+          Retry
+        </Button>
+      </div>
+    );
+  }
+  if (env.isPending) return <p role="status">Loading environment variables…</p>;
+  return (
+    <AgentEnvEditor
+      env={env.data}
+      onSave={async (patch) => {
+        await onSave(patch);
+        await env.refetch();
+      }}
+    />
   );
 }

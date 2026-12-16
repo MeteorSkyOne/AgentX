@@ -155,6 +155,10 @@ export function createApiClient(
     },
     deleteAgent: async (agentId: string) =>
       unwrapVoid(await core.agents[":agentId"].$delete({ param: { agentId } })),
+    agentEnv: async (agentId: string, signal: AbortSignal): Promise<Record<string, string>> =>
+      unwrapJson(
+        await core.agents[":agentId"].env.$get({ param: { agentId } }, { init: { signal } }),
+      ),
     agentLimits: async (
       agentId: string,
       opts?: { force?: boolean },

@@ -176,6 +176,15 @@ export function createAdminRoutes(deps: HttpAdminDeps) {
       const agent = chat.createAgent({ orgId, ...body });
       return c.json(sanitizeAgentForApi(agent), 201);
     })
+    .get("/agents/:agentId/env", (c) => {
+      const agent = chat.getAgent(c.req.param("agentId"));
+      if (!agent) throw new HttpError(404, "agent_not_found");
+      if (!auth.isOrgAdmin(c.get("user").id, agent.orgId)) {
+        throw new HttpError(403, "forbidden");
+      }
+      c.header("Cache-Control", "no-store");
+      return c.json(agent.env);
+    })
     .patch("/agents/:agentId", zJson(AgentUpdateSchema), (c) => {
       const agent = chat.getAgent(c.req.param("agentId"));
       if (!agent) throw new HttpError(404, "agent_not_found");

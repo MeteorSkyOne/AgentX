@@ -472,6 +472,40 @@ describe("Kernel HTTP Parity (M-FE1)", () => {
     expect(setup.org.id).toBeTruthy();
   });
 
+  test("agent env is scoped to organization admins and never cached or returned in lists", async () => {
+    const { kernel, setup, authHeaders, agent, workspace, project, channel } =
+      await setupBasicKernel();
+    const url = `/api/core/agents/${agent.id}/env`;
+    const get = (path = url) => kernel.httpApp.request(path, { headers: authHeaders });
+    expect((await kernel.httpApp.request(url)).status).toBe(401);
+    expect((await get("/api/core/agents/missing/env")).status).toBe(404);
+    const env = await get();
+    expect(env.headers.get("cache-control")).toBe("no-store");
+    expect(await env.json()).toEqual({ SECRET_KEY: "super-secret-123", KEEP_KEY: "keep-val" });
+    const agents = await get(`/api/core/orgs/${setup.org.id}/agents`);
+    expect(await agents.json()).toMatchObject([{ env: { SECRET_KEY: "[REDACTED]" } }]);
+    const membership = eq(orgMembers.userId, setup.user.id);
+    kernel.db.db.update(orgMembers).set({ role: "admin" }).where(membership).run();
+    expect((await get()).status).toBe(200);
+    kernel.db.db.update(orgMembers).set({ role: "member" }).where(membership).run();
+    expect((await get()).status).toBe(403);
+    // Members can still resolve the agent's workspace and project without reading secrets.
+    for (const [path, id] of [
+      [`orgs/${setup.org.id}/workspaces`, workspace.id],
+      [`orgs/${setup.org.id}/projects`, project.id],
+      [`projects/${project.id}/channels`, channel.id],
+      [`orgs/${setup.org.id}/agents`, agent.id],
+    ] as const) {
+      const result = await get(`/api/core/${path}`);
+      expect(result.status).toBe(200);
+      const body = await result.text();
+      expect(body).toContain(id);
+      expect(body).not.toContain("super-secret-123");
+    }
+    kernel.db.db.delete(orgMembers).where(membership).run();
+    expect((await get()).status).toBe(403);
+  });
+
   test("agent PATCH preserves [REDACTED] secrets + applies envPatch, limits, channels, and DELETE", async () => {
     const { kernel, authHeaders, jsonHeaders, workspace, channel, agent } =
       await setupBasicKernel();
