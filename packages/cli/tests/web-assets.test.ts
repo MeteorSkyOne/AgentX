@@ -1,14 +1,76 @@
 import { describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { compileWithWebAssets, packWebAssets } from "../../../scripts/build-bin.ts";
 import {
   contentTypeForPath,
   createStaticWebHandler,
   resolveWebBuildFingerprint,
+  unpackWebAssets,
 } from "../src/web-assets.ts";
 
 describe("web-assets static & gzip serving", () => {
+  test("a standalone executable reads packed bytes and leaves the source stub untouched", async () => {
+    const dist = join(import.meta.dir, "../../../dist");
+    mkdirSync(dist, { recursive: true });
+    const dir = mkdtempSync(join(dist, "web-embed-test-"));
+    const stub = join(import.meta.dir, "../src/embedded-web.json");
+    const before = readFileSync(stub);
+    try {
+      const html = "<html>Standalone build fixture</html>".repeat(50);
+      const webDir = join(dir, "dist-web");
+      mkdirSync(webDir);
+      writeFileSync(join(webDir, "index.html"), html);
+      const expected = packWebAssets(webDir);
+      const entrypoint = join(dir, "probe.ts");
+      writeFileSync(
+        entrypoint,
+        `import path from ${JSON.stringify(stub)};
+        await Bun.write(Bun.stdout, Bun.file(path));`,
+      );
+      const binary = join(dir, "probe");
+      await compileWithWebAssets(entrypoint, webDir, binary);
+      const probe = Bun.spawnSync([binary], { cwd: dir });
+      expect(probe.exitCode).toBe(0);
+      expect(probe.stdout).toEqual(expected);
+      expect(readFileSync(stub)).toEqual(before);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 30000);
+
+  test("round-trips nested assets, empty files, and binary data with exact gzip bytes", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "agentx-web-pack-"));
+    try {
+      expect(() => packWebAssets(dir)).toThrow("Built web dist not found");
+      mkdirSync(join(dir, "assets"));
+      const html = Buffer.from("<html>hello</html>".repeat(200));
+      const font = Buffer.from([0, 10, 255, 240, 127, 0]);
+      writeFileSync(join(dir, "index.html"), html);
+      writeFileSync(join(dir, "assets", "字.woff2"), font);
+      writeFileSync(join(dir, "empty.txt"), "");
+      const archive = packWebAssets(dir);
+      const assets = unpackWebAssets(archive);
+      expect(Object.keys(assets)).toHaveLength(3);
+      expect(assets["/assets/字.woff2"]?.bytes).toEqual(font);
+      expect(assets["/assets/字.woff2"]?.bytes.buffer).toBe(archive.buffer);
+      expect(assets["/assets/字.woff2"]?.gzip).toBe(false);
+      expect(assets["/empty.txt"]?.bytes.byteLength).toBe(0);
+      const handler = createStaticWebHandler({ assets });
+      const gzip = handler(
+        new Request("http://localhost/", { headers: { "Accept-Encoding": "gzip" } }),
+      );
+      expect(await gzip?.bytes()).toEqual(Bun.gzipSync(html, { level: 9 }));
+      expect(await handler(new Request("http://localhost/"))?.text()).toBe(html.toString());
+      expect(() => unpackWebAssets(archive.subarray(0, -1))).toThrow("Invalid embedded");
+      expect(() => unpackWebAssets(Buffer.concat([archive, font]))).toThrow("trailing");
+      expect(() => unpackWebAssets(Buffer.from("[]"))).toThrow("Missing embedded");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   test("contentTypeForPath resolves font, wasm, webp, and fallback MIME types", () => {
     expect(contentTypeForPath("/assets/font.woff")).toBe("font/woff");
     expect(contentTypeForPath("/assets/font.woff2")).toBe("font/woff2");
@@ -21,16 +83,15 @@ describe("web-assets static & gzip serving", () => {
 
   test("createStaticWebHandler serves gzipped assets, caches /assets/*, sets no-cache on HTML, and reuses decoded buffers", async () => {
     const rawJs = "console.log('cached-bundle');".repeat(10);
-    const gzJs = Buffer.from(Bun.gzipSync(Buffer.from(rawJs))).toString("base64");
+    const gzJs = Bun.gzipSync(Buffer.from(rawJs));
     const handler = createStaticWebHandler({
       assets: {
         "/index.html": {
-          contentType: "text/html; charset=utf-8",
-          base64: Buffer.from("<!doctype html><html></html>").toString("base64"),
+          gzip: false,
+          bytes: Buffer.from("<!doctype html><html></html>"),
         },
         "/assets/main-abc.js": {
-          contentType: "application/javascript; charset=utf-8",
-          base64: gzJs,
+          bytes: gzJs,
           gzip: true,
         },
       },
@@ -59,22 +120,30 @@ describe("web-assets static & gzip serving", () => {
 
     const htmlRes = handler(new Request("http://localhost/"));
     expect(htmlRes?.headers.get("cache-control")).toBe("no-cache");
+    expect(await handler(new Request("http://localhost/projects/1"))?.text()).toContain("doctype");
+    expect(handler(new Request("http://localhost/assets/missing.js"))).toBeNull();
+    expect(handler(new Request("http://localhost/api/status"))).toBeNull();
+  });
+
+  test("the source stub selects the CLI dist-web directory when available", () => {
+    const diskDir = join(import.meta.dir, "../dist-web");
+    expect(resolveWebBuildFingerprint()).toBe(resolveWebBuildFingerprint({ assets: {}, diskDir }));
   });
 
   test("resolveWebBuildFingerprint hashes assets/diskDir and enforces sibling-prefix path containment", async () => {
     const fp1 = resolveWebBuildFingerprint({
       assets: {
         "/index.html": {
-          contentType: "text/html",
-          base64: Buffer.from("<html>v1</html>").toString("base64"),
+          gzip: false,
+          bytes: Buffer.from("<html>v1</html>"),
         },
       },
     });
     const fp2 = resolveWebBuildFingerprint({
       assets: {
         "/index.html": {
-          contentType: "text/html",
-          base64: Buffer.from("<html>v2</html>").toString("base64"),
+          gzip: false,
+          bytes: Buffer.from("<html>v2</html>"),
         },
       },
     });

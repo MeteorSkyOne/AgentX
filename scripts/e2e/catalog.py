@@ -11,6 +11,7 @@ class Case(NamedTuple):
 
 CASES = [
     Case("signin", "desktop", "empty"),
+    Case("web_assets", webkit=True),
     Case("dual_cancel", webkit=True),
     Case("reconnect"),
     Case("reconnect_race"),

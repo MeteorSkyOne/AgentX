@@ -1,15 +1,39 @@
 import { createHash } from "node:crypto";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { extname, join, normalize, resolve, sep } from "node:path";
-import embeddedJson from "./embedded-web.json";
+import embeddedPath from "./embedded-web.json";
 
-export interface EmbeddedWebAsset {
-  contentType: string;
-  base64: string;
-  gzip?: boolean;
+export interface WebAssetEntry {
+  path: string;
+  length: number;
+  gzip: boolean;
 }
 
-const embeddedAssets = embeddedJson as Record<string, EmbeddedWebAsset>;
+interface EmbeddedWebAsset {
+  bytes: Uint8Array<ArrayBuffer>;
+  gzip: boolean;
+}
+
+export function unpackWebAssets(archive: Buffer<ArrayBuffer>): Record<string, EmbeddedWebAsset> {
+  const assets: Record<string, EmbeddedWebAsset> = Object.create(null);
+  const end = archive.indexOf(10);
+  if (end < 0) throw new Error("Missing embedded web index");
+  const entries: WebAssetEntry[] = JSON.parse(archive.toString("utf8", 0, end));
+  let offset = end + 1;
+  for (const { path, length, gzip } of entries) {
+    if (!Number.isSafeInteger(length) || length < 0 || offset + length > archive.length) {
+      throw new Error(`Invalid embedded web asset length for ${path}`);
+    }
+    assets[path] = { bytes: archive.subarray(offset, offset + length), gzip };
+    offset += length;
+  }
+  if (offset !== archive.length) throw new Error("Unexpected trailing web asset data");
+  return assets;
+}
+
+const embeddedAssets: Record<string, EmbeddedWebAsset> = embeddedPath
+  ? unpackWebAssets(readFileSync(embeddedPath))
+  : {};
 
 const MIME_TYPES: Record<string, string> = {
   ".html": "text/html; charset=utf-8",
@@ -59,9 +83,9 @@ export function resolveWebBuildFingerprint(options?: {
       if (!asset) continue;
       hash.update(key);
       hash.update(":");
-      hash.update(String(asset.base64.length));
+      hash.update(String(asset.bytes.length));
       hash.update(":");
-      hash.update(key === "/index.html" ? asset.base64 : asset.base64.slice(0, 128));
+      hash.update(key === "/index.html" ? asset.bytes : asset.bytes.subarray(0, 96));
       hash.update("\n");
     }
     return hash.digest("hex").slice(0, 8);
@@ -113,7 +137,6 @@ export function createStaticWebHandler(options?: {
 }): (req: Request) => Response | null {
   const assetMap = options?.assets ?? embeddedAssets;
   const hasEmbedded = Object.keys(assetMap).length > 0;
-  const rawBufferCache = new Map<string, Uint8Array<ArrayBuffer>>();
   const plainBufferCache = new Map<string, Uint8Array<ArrayBuffer>>();
 
   return (req: Request): Response | null => {
@@ -130,17 +153,14 @@ export function createStaticWebHandler(options?: {
       const exact = assetKey ? assetMap[assetKey] : undefined;
       if (!assetKey || !exact) return null;
 
-      let rawBytes = rawBufferCache.get(assetKey);
-      if (!rawBytes) {
-        rawBytes = new Uint8Array(Buffer.from(exact.base64, "base64"));
-        rawBufferCache.set(assetKey, rawBytes);
-      }
+      const rawBytes = exact.bytes;
+      const contentType = contentTypeForPath(assetKey);
 
       if (exact.gzip) {
         if (acceptsGzipEncoding(req)) {
           return new Response(rawBytes, {
             status: 200,
-            headers: responseHeadersForPath(pathname, exact.contentType, true),
+            headers: responseHeadersForPath(pathname, contentType, true),
           });
         }
         let plain = plainBufferCache.get(assetKey);
@@ -150,13 +170,13 @@ export function createStaticWebHandler(options?: {
         }
         return new Response(plain, {
           status: 200,
-          headers: responseHeadersForPath(pathname, exact.contentType, false),
+          headers: responseHeadersForPath(pathname, contentType, false),
         });
       }
 
       return new Response(rawBytes, {
         status: 200,
-        headers: responseHeadersForPath(pathname, exact.contentType, false),
+        headers: responseHeadersForPath(pathname, contentType, false),
       });
     }
 

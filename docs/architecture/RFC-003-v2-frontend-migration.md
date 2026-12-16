@@ -62,7 +62,8 @@ AgentX v2 已完成后端微内核、5 大持久化 Runtime、全部业务插件
 | **Mermaid** | 独立 `mermaid` chunk（或保留后端渲染 + 浏览器端按需渲染） | 渲染 Mermaid 图表 / 打开 Diagrams Studio 时 | 与 `plugins/diagrams` 现有 SVG 渲染引擎协调，复杂图表支持客户端 Mermaid 完整语法兜底 |
 | **各业务插件视图** | `React.lazy()` 按视图分包 | 点击对应导航/面板/浮层时 | `packages/cli/web/main.tsx` 仅同步注册轻量的 Slot 元数据，视图组件本体懒加载 |
 
-- **`scripts/build-bin.ts` 同步增强**：补充 `.woff`、`.ttf`、`.wasm`、`.map`（构建时关闭 sourcemap）的 MIME 映射；将 `packages/cli/dist-web` 全量静态资源打入 `embedded-web.json` 并编译进 `dist/agentx`。
+- **静态资源嵌入**由 `scripts/build-bin.ts` 逐文件比较原始字节与 Gzip Level 9 结果，在路径、长度和压缩标志索引后依次写入较小的一份。Bun 编译插件在内存中将 `embedded-web.json` 替换为指向内嵌资源的文件路径。源码中的空字符串让开发环境继续从磁盘读取资源。
+- **字体格式**要求浏览器支持 WOFF2。构建时仅去除 Nunito、Baloo 2 和 KaTeX 同路径同名字体的 WOFF、TTF 回退，保留全部字重、字符集和独立的 Codicon TTF。
 - **单二进制体积控制**：通过 `vite.config.ts` 的 `manualChunks` 避免重复打包、关闭生产 sourcemap、对 Monaco 仅打包核心 editor + 常用 language worker（TS/JS/JSON/CSS/HTML/default），确保离线可用且二进制体积可控。
 
 ---

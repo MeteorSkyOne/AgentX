@@ -238,12 +238,12 @@ describe("@agentx/cli (TDD)", () => {
   test("P1 #13 & P2 #14: serves embedded SPA assets, runs typed Hono RPC client end-to-end, and registers Notes web plugin via UI Slot", async () => {
     const embedded = {
       "/index.html": {
-        contentType: "text/html; charset=utf-8",
-        base64: Buffer.from("<!doctype html><div id='root'>AgentX v2</div>").toString("base64"),
+        gzip: false,
+        bytes: Buffer.from("<!doctype html><div id='root'>AgentX v2</div>"),
       },
       "/assets/app.js": {
-        contentType: "application/javascript; charset=utf-8",
-        base64: Buffer.from("console.log('ok');").toString("base64"),
+        gzip: false,
+        bytes: Buffer.from("console.log('ok');"),
       },
     };
 

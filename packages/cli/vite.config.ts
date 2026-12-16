@@ -5,6 +5,22 @@ import { defineConfig, type Plugin } from "vite";
 
 const apiTarget = process.env.AGENTX_API_TARGET ?? "http://127.0.0.1:3000";
 
+// Only remove fallback formats of the same local face. Keep standalone fonts (e.g. Codicon).
+export function preferWoff2(src: string): string {
+  const [first, ...fallbacks] = src.split(",");
+  const stem = first?.match(
+    /^url\(["']?([^"'()]*\/(?:nunito-|baloo-2-|KaTeX_)[\w-]+)\.woff2["']?\)\s*format\(["']?woff2["']?\)$/,
+  )?.[1];
+  if (!first || !stem || stem.includes(":")) return src;
+  for (const fallback of fallbacks) {
+    const match = fallback
+      .trim()
+      .match(/^url\(["']?([^"'()]+)\.(?:woff|ttf)["']?\)\s*format\(["']?(?:woff|truetype)["']?\)$/);
+    if (match?.[1] !== stem) return src;
+  }
+  return first;
+}
+
 function stripMonacoCdnPlugin(): Plugin {
   return {
     name: "agentx-strip-monaco-cdn",
@@ -62,6 +78,23 @@ function resolveManualChunk(id: string): string | undefined {
 export default defineConfig({
   root: resolve(__dirname, "web"),
   plugins: [stripMonacoCdnPlugin(), tailwindcss(), react()],
+  css: {
+    postcss: {
+      plugins: [
+        {
+          postcssPlugin: "agentx-woff2",
+          // Run before Vite resolves URLs, so discarded fonts never become build assets.
+          Once(root) {
+            root.walkAtRules("font-face", (face) => {
+              face.walkDecls("src", (decl) => {
+                decl.value = preferWoff2(decl.value);
+              });
+            });
+          },
+        },
+      ],
+    },
+  },
   resolve: {
     dedupe: ["react", "react-dom", "@tanstack/react-query"],
   },
