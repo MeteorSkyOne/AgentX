@@ -457,6 +457,7 @@ describe("M1 Behavioral Parity Regressions", () => {
     });
     const expText = await exp.text();
     expect(expText).toContain("Alpha (@alpha_v2)");
+    expect(expText).toContain("Replying to [1]");
     expect(expText).not.toContain("__deleted_");
 
     const msgs = kernel.chat.listMessages("thread", t1.id);
@@ -668,6 +669,7 @@ describe("M1 Behavioral Parity Regressions", () => {
       conversationId: thr.id,
       senderType: "agent",
       senderId: "agt_missing",
+      replyToId: childMsg.id,
       body: "Part 1\n<!-- process-break:0 -->\nPart 2",
       metadata: {
         thinking: "deep thought",
@@ -701,6 +703,7 @@ describe("M1 Behavioral Parity Regressions", () => {
     const md = await mdRes.text();
     expect(md).toContain("- Messages: 522");
     expect(md).toContain("_Reply to a deleted message_");
+    expect(md).not.toContain("Replying to [1]");
     expect(md).not.toContain("process-break:");
     expect(md).toContain("Part 1\n\nPart 2");
     expect(md).toContain("<summary>Input</summary>");

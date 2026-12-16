@@ -362,6 +362,10 @@ def main() -> None:
             messages_pane.get_by_text("Fake Agent", exact=False).first.wait_for(timeout=10000)
             wait_until(lambda: composer.input_value() == "", timeout_s=5.0, desc="composer cleared")
 
+            # Wait for the saved answer, then verify its automatic trigger is not a quote.
+            messages_pane.get_by_role("button", name="Retry", exact=True).wait_for(timeout=10000)
+            assert messages_pane.get_by_role("button", name="Open referenced message").count() == 0
+
             # Copy raw markdown from the user message
             user_row = messages_pane.locator("[data-message-id]").filter(has_text="mobile ping hello").first
             user_row.get_by_role("button", name="Copy message").click()

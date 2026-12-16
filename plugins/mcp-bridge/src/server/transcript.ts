@@ -165,7 +165,7 @@ function renderMessageMarkdown(
   const parts: string[] = [
     `\n---\n\n## [${msg.index}] ${msg.senderName} (${msg.senderType}) - ${formatUtc(msg.createdAt)}\n\n`,
   ];
-  if (msg.replyToId) {
+  if (msg.senderType !== "agent" && msg.replyToId) {
     const idx = indexById.get(msg.replyToId);
     parts.push(idx !== undefined ? `_Reply to [${idx}]_\n\n` : "_Reply to a deleted message_\n\n");
   }

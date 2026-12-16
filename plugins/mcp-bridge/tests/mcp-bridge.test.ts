@@ -346,7 +346,7 @@ function createMcpHarness(options: { dataDir: string; pluginOptions?: McpBridgeP
               },
             ],
           },
-          replyToId: null,
+          replyToId: "msg_1",
           attachments: [],
           createdAt: now + 1000,
           updatedAt: now + 1000,
@@ -548,6 +548,7 @@ describe("@agentx/plugin-mcp-bridge (sandboxed built-in tools, isolation, RBAC &
       const postText = (postRes.data.result as { content: { text: string }[] }).content[0]?.text;
       expect(postText).toContain("Architecture Discussion");
       expect(postText).toContain("Keyword_Alpha");
+      expect(postText).not.toContain("_Reply to [1]_");
       expect(postText).not.toContain("Thinking_Token_XYZ");
 
       // get_post with include_process=true reveals thinking & tool calls

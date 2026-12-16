@@ -334,7 +334,7 @@ export function exportThreadMarkdownRecord(
       `## [${idx + 1}] ${resolveSender(m)} (${m.senderType}) - ${formatIso(m.createdAt)}`,
       "",
     );
-    if (m.replyToId) {
+    if (m.senderType !== "agent" && m.replyToId) {
       const refIdx = indexById.get(m.replyToId);
       if (refIdx) out.push(`> Replying to [${refIdx}]`, "");
       else out.push("> _Reply to a deleted message_", "");

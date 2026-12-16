@@ -145,8 +145,8 @@ describe("MessagePane & MessageItems", () => {
       rtl.fireEvent.click(getByText(/Team discussion/));
       expect(getByText("Discuss 1")).toBeTruthy();
 
-      // Quote-reply preview & metrics visible (m1 body + m3 quote-reply excerpt)
-      expect(getAllByText("Ask question")).toHaveLength(2);
+      // An agent summary retains its trigger for retry without repeating the question.
+      expect(getAllByText("Ask question")).toHaveLength(1);
       expect(getByText("TTFT 250ms")).toBeTruthy();
       expect(getByText("TPS 42.5")).toBeTruthy();
       expect(getByText("Working 1.2s")).toBeTruthy();
@@ -376,17 +376,24 @@ describe("MessagePane & MessageItems", () => {
       });
       const m3 = makeMsg({
         id: "m_rep",
-        senderType: "agent",
-        senderId: "ag_1",
         body: "fail-copy",
         replyToId: "m_ref",
         createdAt: 2000,
+      });
+      const answer = makeMsg({
+        id: "m_answer",
+        senderType: "agent",
+        senderId: "ag_1",
+        body: "Answer",
+        replyToId: m3.id,
+        replyTo: { id: m3.id, senderType: "user", senderId: m3.senderId, body: m3.body },
+        createdAt: 2100,
       });
 
       const { getAllByRole, getByRole, getByText } = rtl.render(
         <MessagePane
           conversationKey="channel:ch_cov"
-          messages={[m1, m2, m3]}
+          messages={[m1, m2, m3, answer]}
           isLoading={false}
           isLoadingOlder={false}
           hasOlderMessages={false}
@@ -407,7 +414,7 @@ describe("MessagePane & MessageItems", () => {
         />,
       );
 
-      // Jump to referenced message
+      // Only the user quote links to a message. The agent reply has no quote card.
       rtl.fireEvent.click(getByRole("button", { name: "Open referenced message" }));
       expect(scrollIntoViewCalls.some((o) => o?.block === "center")).toBe(true);
 

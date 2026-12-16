@@ -141,7 +141,8 @@ function ConversationMessageItem({
   const footerMetricsParts = [workingLabel, ...metricsParts, contextLabel].filter(
     (part): part is string => Boolean(part),
   );
-  const replyTarget = message.replyToId ? messagesByID.get(message.replyToId) : undefined;
+  // For agents this link identifies the triggering turn for retry, not a user-selected quote.
+  const quoteId = isBot ? undefined : (message.replyToId ?? message.replyTo?.id);
 
   useEffect(() => {
     if (!editing) setDraftBody(message.body);
@@ -329,10 +330,10 @@ function ConversationMessageItem({
           )}
         </div>
 
-        {(message.replyToId || message.replyTo) && (
+        {quoteId && (
           <MessageReferencePreview
-            replyToId={message.replyToId ?? message.replyTo?.id ?? ""}
-            target={replyTarget}
+            replyToId={quoteId}
+            target={messagesByID.get(quoteId)}
             preview={message.replyTo}
             agentByID={agentByID}
             onOpen={onJumpToReplyMessage}
