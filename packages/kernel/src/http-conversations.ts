@@ -108,7 +108,7 @@ export function createConversationRoutes(deps: HttpConversationsDeps) {
           thr.id,
           mentionedMembers.map((m) => ({
             agentId: m.agent.id,
-            runWorkspaceId: m.runWorkspaceId,
+            runWorkspaceId: null,
           })),
         );
       }
@@ -195,6 +195,7 @@ export function createConversationRoutes(deps: HttpConversationsDeps) {
       requireOrgMember(c.get("user").id, thread.orgId);
       return c.json(
         chat.resolveConversationMembers("thread", thread.id).map((m) => ({
+          workspaceInherited: m.workspaceInherited,
           agent: sanitizeAgentForApi(m.agent),
           runWorkspaceId: m.runWorkspaceId,
         })),
@@ -298,6 +299,7 @@ export function createConversationRoutes(deps: HttpConversationsDeps) {
 
       const members = chat.resolveConversationMembers(type, convId);
       for (const m of members) {
+        if (!isAgentEnabled(m.agent)) continue;
         const agentSkills = await discoverAgentSkills({
           chat,
           runtimes,

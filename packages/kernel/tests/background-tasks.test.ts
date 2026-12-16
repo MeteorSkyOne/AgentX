@@ -626,6 +626,12 @@ describe("M2 Batch 3d: Orchestrator Background Tasks, HTTP/WS Isolation, and Lif
 
       // --- P1 #2b: Thread member removed -> same strict filter ---
       const thrKeyA = `thread:${thr.id}:${agentA.id}`;
+      rtOld.emit(thrKeyA, [makeTask({ id: "unbound", startedAt: 500 })]);
+      expect(kernel.orchestrator.listBackgroundTasks("thread", thr.id)).toEqual([]);
+      kernel.chat.setConversationMembers("channel", ch.id, [
+        { agentId: agentA.id },
+        { agentId: agentB.id },
+      ]);
       rtOld.emit(thrKeyA, [makeTask({ id: "thr_old", startedAt: 1_000 })]);
       await kernel.httpApp.request(`/api/core/threads/${thr.id}/members`, {
         method: "PUT",

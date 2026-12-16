@@ -144,6 +144,7 @@ export function setConversationMemberRecords(
 }
 
 export interface ResolvedConversationMember {
+  workspaceInherited?: boolean;
   agent: Agent;
   runWorkspaceId: string | null;
 }

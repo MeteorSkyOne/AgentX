@@ -809,10 +809,18 @@ describe("Agents & Members UI (M-FE4 TDD)", () => {
         return new Response("Op failed", { status: 500 });
       }
       if (path.endsWith("/channels/ch_1/members") && method === "GET") {
-        return Response.json([{ agent: ag1, runWorkspaceId: null }]);
+        const saved = apiCalls.some((call) => call.method === "PUT" && call.path === path);
+        return Response.json(
+          saved
+            ? [
+                { agent: ag1, runWorkspaceId: "ws_2" },
+                { agent: ag2, runWorkspaceId: null },
+              ]
+            : [{ agent: ag1, runWorkspaceId: null }],
+        );
       }
       if (path.endsWith("/threads/thr_1/members") && method === "GET") {
-        return Response.json([{ agent: ag1, runWorkspaceId: "ws_2" }]);
+        return Response.json([{ agent: ag1, runWorkspaceId: "ws_2", workspaceInherited: true }]);
       }
       if (path.endsWith("/members") && method === "PUT") {
         return Response.json({ ok: true });
@@ -912,7 +920,7 @@ describe("Agents & Members UI (M-FE4 TDD)", () => {
     rerender(
       <QueryClientProvider client={qc}>
         <MembersPanel
-          agents={[ag1, ag2]}
+          agents={[ag1, ag2, makeAgent({ id: "ag_3", name: "Unbound" })]}
           workspaces={sampleWorkspaces}
           activeChannel={{ ...sampleChannel, type: "forum" }}
           activeThread={{
@@ -933,6 +941,8 @@ describe("Agents & Members UI (M-FE4 TDD)", () => {
 
     await rtl.waitFor(() => expect(getByText("RFC Thread")).toBeTruthy());
     await rtl.waitFor(() => expect(getByText(/In this post — 1/)).toBeTruthy());
+    expect(document.querySelector('[aria-label="Include Unbound"]')).toBeNull();
+    expect((getByLabelText("Architect run workspace") as HTMLSelectElement).value).toBe("");
     rtl.fireEvent.click(getByLabelText("Include Coder"));
     rtl.fireEvent.click(getByRole("button", { name: "Save members" }));
     await rtl.waitFor(() =>

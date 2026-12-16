@@ -15,7 +15,7 @@ import type {
 } from "@agentx/protocol";
 import { and, asc, eq, isNull } from "drizzle-orm";
 import type { KernelDatabase } from "../db/database.ts";
-import { agents, channels, messages, projects } from "../db/schema.ts";
+import { agents, channels, conversationMembers, messages, projects } from "../db/schema.ts";
 import type { AttachmentStorageService } from "./attachment-storage.ts";
 import * as ca from "./chat-admin.ts";
 import * as cc from "./chat-channels.ts";
@@ -182,20 +182,31 @@ export class ChatService {
     conversationType: ConversationType,
     conversationId: string,
   ): cr.ResolvedConversationMember[] {
-    const direct = cr.listDirectConversationMembers(this.kdb, conversationType, conversationId);
-    if (conversationType !== "thread") return direct;
-    const thread = this.getThread(conversationId);
-    if (!thread) return direct;
-    const channelMembers = cr.listDirectConversationMembers(this.kdb, "channel", thread.channelId);
-    if (direct.length === 0) return channelMembers;
+    const thread = conversationType === "thread" ? this.getThread(conversationId) : null;
+    if (!thread)
+      return cr.listDirectConversationMembers(this.kdb, conversationType, conversationId);
 
-    const channelWsByAgent = new Map(
-      channelMembers.map((m) => [m.agent.id, m.runWorkspaceId] as const),
-    );
-    return direct.map((m) => ({
-      ...m,
-      runWorkspaceId: m.runWorkspaceId ?? channelWsByAgent.get(m.agent.id) ?? null,
-    }));
+    // A post narrows the current channel roster. Even if every selected agent has
+    // since left, this post must not silently begin broadcasting to the whole channel.
+    const scope = this.kdb.db
+      .select({ id: conversationMembers.agentId, workspace: conversationMembers.runWorkspaceId })
+      .from(conversationMembers)
+      .where(
+        and(
+          eq(conversationMembers.conversationType, "thread"),
+          eq(conversationMembers.conversationId, conversationId),
+        ),
+      )
+      .all();
+    const overrides = new Map(scope.map((row) => [row.id, row.workspace]));
+    return cr
+      .listDirectConversationMembers(this.kdb, "channel", thread.channelId)
+      .filter(({ agent }) => !overrides.size || overrides.has(agent.id))
+      .map((m) => ({
+        ...m,
+        runWorkspaceId: overrides.get(m.agent.id) ?? m.runWorkspaceId,
+        workspaceInherited: overrides.get(m.agent.id) == null,
+      }));
   }
 
   resolveConversationAgents(conversationType: ConversationType, conversationId: string): Agent[] {

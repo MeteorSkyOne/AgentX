@@ -44,6 +44,18 @@ export function MembersPanel({
     },
   });
 
+  const parentId = activeThread?.channelId;
+  const parentMembers = useQuery({
+    queryKey: ["channel-members", userId, parentId],
+    enabled: Boolean(token && userId && parentId),
+    queryFn: () => (parentId ? api.channelMembers(parentId) : Promise.resolve([])),
+  });
+  const eligible = useMemo(() => {
+    if (!threadMode) return agents;
+    const ids = new Set(parentMembers.data?.map((m) => m.agent.id));
+    return agents.filter((agent) => ids.has(agent.id));
+  }, [agents, parentMembers.data, threadMode]);
+
   const contextQuery = useQuery<ConversationContext>({
     queryKey: ["conversation-context", userId, convType, convId],
     enabled: Boolean(token && userId && convId),
@@ -70,7 +82,8 @@ export function MembersPanel({
     for (const item of membersQuery.data ?? []) {
       if (!item?.agent?.id) continue;
       nextChecked[item.agent.id] = true;
-      nextWs[item.agent.id] = item.runWorkspaceId ?? "";
+      nextWs[item.agent.id] =
+        "workspaceInherited" in item && item.workspaceInherited ? "" : (item.runWorkspaceId ?? "");
     }
     setChecked(nextChecked);
     setRunWorkspaces(nextWs);
@@ -81,7 +94,7 @@ export function MembersPanel({
   const saveMut = useMutation({
     mutationFn: async () => {
       if (!convId) return;
-      const payload = agents
+      const payload = eligible
         .filter((ag) => checked[ag.id])
         .map((ag) => ({
           agentId: ag.id,
@@ -100,8 +113,11 @@ export function MembersPanel({
         queryKey: ["channel-members", userId, activeChannel?.id],
       });
       void queryClient.invalidateQueries({
-        queryKey: ["thread-members", userId, activeThread?.id],
+        queryKey: activeThread
+          ? ["thread-members", userId, activeThread.id]
+          : ["thread-members", userId],
       });
+      void queryClient.invalidateQueries({ queryKey: ["conversation-skills"] });
     },
     onError: (err) => {
       setError(err instanceof Error ? err.message : "Failed to save members");
@@ -136,8 +152,8 @@ export function MembersPanel({
     );
   }
 
-  const bound = agents.filter((ag) => checked[ag.id]);
-  const available = agents.filter((ag) => !checked[ag.id]);
+  const bound = eligible.filter((ag) => checked[ag.id]);
+  const available = eligible.filter((ag) => !checked[ag.id]);
   const saveDisabled = saveMut.isPending || (threadMode && bound.length === 0);
 
   return (
@@ -196,7 +212,9 @@ export function MembersPanel({
                   }}
                   selectClassName="h-8 text-xs"
                 >
-                  <option value="">Inherit project / agent workspace</option>
+                  <option value="">
+                    {threadMode ? "Inherit channel workspace" : "Inherit project / agent workspace"}
+                  </option>
                   {workspaces.map((ws) => (
                     <option key={ws.id} value={ws.id}>
                       {formatWorkspaceLabel(ws)}

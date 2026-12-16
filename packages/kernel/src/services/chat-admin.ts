@@ -285,7 +285,16 @@ export function deleteAgentRecord(kdb: KernelDatabase, agentId: string): void {
   });
 
   kdb.sqlite.transaction(() => {
-    kdb.db.delete(conversationMembers).where(eq(conversationMembers.agentId, agentId)).run();
+    // Keep post restrictions until their members are replaced, even after soft deletion.
+    kdb.db
+      .delete(conversationMembers)
+      .where(
+        and(
+          eq(conversationMembers.agentId, agentId),
+          eq(conversationMembers.conversationType, "channel"),
+        ),
+      )
+      .run();
     kdb.db.delete(agentSessions).where(eq(agentSessions.agentId, agentId)).run();
     kdb.db
       .update(agents)

@@ -139,7 +139,7 @@ export async function executeAgentOrForumTask(params: {
           thread.id,
           targetMembers.map((m) => ({
             agentId: m.agent.id,
-            runWorkspaceId: m.runWorkspaceId,
+            runWorkspaceId: null,
           })),
         );
       }

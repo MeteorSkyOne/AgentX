@@ -819,6 +819,14 @@ describe("Kernel Slash Commands v1 Parity", () => {
       await env.kernel.orchestrator.waitForIdle(2_000);
       expect(env.captured.at(-1)?.input.prompt).toContain("Review the current workspace changes");
       expect(env.captured.at(-1)?.input.prompt).not.toContain("SHOULD NEVER RUN");
+      env.kernel.chat.updateAgent(alpha.id, { flags: { enabled: false } });
+      const disabled = await env.kernel.httpApp.request(
+        `/api/core/conversations/channel/${env.channel.id}/skills`,
+        { headers: env.authHeaders },
+      );
+      expect(await disabled.json()).toEqual([
+        { name: "ping", description: "Ping command", source: "command" },
+      ]);
     } finally {
       await env.cleanup();
       rmSync(tmpSkillDir, { recursive: true, force: true });
@@ -1288,6 +1296,25 @@ describe("Kernel Slash Commands v1 Parity", () => {
       );
       const openMembers = (await openMembersRes.json()) as Array<{ agent: { handle: string } }>;
       expect(openMembers.map((m) => m.agent.handle).sort()).toEqual(["claude", "codex"]);
+
+      const chat = env.kernel.chat;
+      const selected = () => chat.resolveConversationMembers("thread", scopedThread.id);
+      chat.setConversationMembers("channel", forum.id, [
+        { agentId: alpha.id },
+        { agentId: beta.id },
+      ]);
+      expect(selected()[0]?.runWorkspaceId).toBeNull();
+      chat.setConversationMembers("thread", scopedThread.id, [
+        { agentId: beta.id, runWorkspaceId: env.ws.id },
+      ]);
+      expect(selected()[0]).toMatchObject({ runWorkspaceId: env.ws.id, workspaceInherited: false });
+      chat.setConversationMembers("channel", forum.id, [{ agentId: alpha.id }]);
+      expect(selected()).toEqual([]);
+      expect(chat.resolveConversationAgents("thread", openThread.id).map((a) => a.id)).toEqual([
+        alpha.id,
+      ]);
+      chat.deleteAgent(beta.id);
+      expect(selected()).toEqual([]);
     } finally {
       await env.cleanup();
     }
