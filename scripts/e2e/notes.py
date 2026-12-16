@@ -26,3 +26,10 @@ def run(s):
     press(s, button(item, "Delete"))
     expect(view).to_contain_text("0 notes")
     expect(item).to_have_count(0)
+    navigate(page, "# alice-secret")
+    s.reload()
+    with page.expect_response("**/api/plugins/example-notes/notes") as refreshed:
+        open_view(page, "Notes")
+    # covers: plugins/example-notes/src/web/NotesView.tsx
+    assert refreshed.value.ok and refreshed.value.json()["notes"] == []
+    expect(view).to_contain_text("0 notes")

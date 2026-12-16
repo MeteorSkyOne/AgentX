@@ -93,6 +93,8 @@ def run_one(name, args, output, stop):
         env = {k: v for k, v in os.environ.items() if not k.startswith(("AGENTX_", "GIT_"))}
         env.update(TMPDIR=tmp, PYTHONDONTWRITEBYTECODE="1", GIT_CONFIG_GLOBAL=os.devnull)
         cmd = [sys.executable, "-u", str(HERE / "worker.py"), module, device, args.browser, tmp, str(path)]
+        if args.record_lines:
+            cmd.append("--record-lines")
         proc = subprocess.Popen(
             cmd, env=env, cwd=tmp, stdout=log, stderr=subprocess.STDOUT, start_new_session=True
         )
@@ -108,6 +110,7 @@ def run_one(name, args, output, stop):
         reason = f"worker exited {proc.returncode}"
     return {
         "case": name,
+        "lines": json.loads((path / "lines.json").read_text()) if args.record_lines and not reason else [],
         "passed": not reason,
         "seconds": round(time.monotonic() - started, 2),
         "error": reason,
@@ -156,6 +159,7 @@ def main(default_device="both"):
     )
     parser.add_argument("--shard", type=shard, default=(1, 1), help="run one partition, e.g. 2/4")
     parser.add_argument("--list", action="store_true")
+    parser.add_argument("--record-lines", action="store_true", help="record executed scenario lines for CI")
     parser.add_argument("--output", type=Path, default=ROOT / ".agentx-e2e")
     args = parser.parse_args()
     if args.jobs is None:

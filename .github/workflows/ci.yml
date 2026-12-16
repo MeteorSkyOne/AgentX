@@ -5,6 +5,7 @@ on:
     branches:
       - "**"
   pull_request:
+    types: [opened, synchronize, reopened, edited, labeled, unlabeled, ready_for_review]
 
 permissions:
   contents: read
@@ -30,11 +31,20 @@ jobs:
       - name: Install dependencies
         run: bun install --frozen-lockfile
 
-      - name: Verify E2E catalogue and CI shards
-        run: python3 -B scripts/e2e/test_runner.py
+      - name: Verify E2E catalogue, shards and feature checks
+        run: python3 -B -m unittest discover -s scripts/e2e
 
       - name: Run full check gate
+        env:
+          AGENTX_COVERAGE_DIR: ${{ runner.temp }}/coverage
         run: bun run check
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gate-coverage
+          path: ${{ runner.temp }}/coverage
+          if-no-files-found: error
+          retention-days: 1
 
   binary:
     name: Build E2E binary
@@ -89,7 +99,15 @@ jobs:
         run: >-
           python3 -B scripts/e2e/runner.py
           --browser ${{ matrix.browser }} --device ${{ matrix.device }}
-          --shard ${{ matrix.part }}/${{ matrix.total }} --jobs 2
+          --shard ${{ matrix.part }}/${{ matrix.total }} --jobs 2 --record-lines
+      - uses: actions/upload-artifact@v4
+        if: matrix.browser == 'chromium'
+        with:
+          name: gate-e2e-${{ matrix.device }}-${{ matrix.part }}
+          path: .agentx-e2e/run-*/report.json
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 1
       - uses: actions/upload-artifact@v4
         if: failure()
         with:
@@ -97,3 +115,25 @@ jobs:
           path: .agentx-e2e/run-*/
           include-hidden-files: true
           retention-days: 7
+
+  feature-gate:
+    name: Feature coverage and E2E
+    needs: [check, binary, e2e]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require all upstream checks and browser shards
+        if: needs.check.result != 'success' || needs.binary.result != 'success' || needs.e2e.result != 'success'
+        run: exit 1
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: gate-*
+          path: ${{ runner.temp }}/gate
+      - name: Require 90% lines and functions per feature file and executed E2E assertions
+        run: >-
+          python3 -B scripts/e2e/feature_gate.py
+          --coverage "${{ runner.temp }}/gate/gate-coverage"
+          --reports "${{ runner.temp }}/gate"

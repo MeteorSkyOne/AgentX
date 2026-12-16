@@ -167,8 +167,14 @@ async function spawnBunTest(
   const stdoutPath = join(scratchDir, `stdout-${taskId}.log`);
   const stderrPath = join(scratchDir, `stderr-${taskId}.log`);
   const startedAt = performance.now();
-
-  const proc = Bun.spawn(["bun", "test", ...targets], {
+  // Each concurrent Bun process writes its own lcov.info. Never reuse a timed-out batch.
+  const root = process.env.AGENTX_COVERAGE_DIR;
+  const dir = root ? join(root, String(taskId)) : undefined;
+  // Instrumented DOM imports can take longer than Bun's 5s hook timeout.
+  const coverage = dir
+    ? ["--coverage", "--coverage-reporter=lcov", `--coverage-dir=${dir}`, "--timeout=20000"]
+    : [];
+  const proc = Bun.spawn(["bun", "test", ...coverage, ...targets], {
     cwd: process.cwd(),
     stdin: "ignore",
     stdout: Bun.file(stdoutPath),
@@ -200,6 +206,7 @@ async function spawnBunTest(
   const stderr = existsSync(stderrPath) ? readFileSync(stderrPath, "utf8") : "";
   safeUnlink(stdoutPath);
   safeUnlink(stderrPath);
+  if (dir && (timedOut || exitCode !== 0)) safeUnlink(join(dir, "lcov.info"));
 
   return {
     exitCode,

@@ -26,6 +26,8 @@ bun run e2e          # Run desktop and mobile Chromium scenarios in parallel
 3. **Every new feature also requires E2E coverage.** Add or extend scenarios that verify the user-visible result and key failure paths. Cover both desktop and mobile for shared features and the affected platform for platform-specific features. For CLI or API features, exercise the actual command or endpoint end to end. Rebuild with `bun run build:bin` and run `bun run e2e` for browser features.
 4. **Report verification** with the commands run, results, measured coverage and E2E scenarios exercised. If a required check fails or cannot run, explain the blocker and leave the change marked unverified.
 
+Use a `feat(scope): ...` commit for new behavior. CI also recognizes a `feat` PR title, the `feat` or `feature` label, and newly added production JS/TS files. In a registered Python E2E scenario, put `# covers: path/to/source.ts` immediately above a new or changed `assert` or Playwright `expect(...).to_...` assertion. List all relevant source paths separated by spaces. Shared features require executed assertions on both desktop and mobile. See [the CI gate instructions](scripts/e2e/README.md#ci-功能门禁) for platform-specific features and local verification.
+
 Example coverage check for one feature file. Repeat `--enforce` for additional files.
 
 ```bash

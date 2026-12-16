@@ -36,20 +36,20 @@ python3 -B scripts/e2e/test_runner.py
 
 每个场景是可独立启动和复现的一组操作与断言。`catalog.py` 是两端共享的执行清单。下表列出主要功能和定位失败时可用的模块名。
 
-| 功能 | 两端共用 | 端特有或补充 |
-| --- | --- | --- |
-| 初始设置、登录、组织隔离、偏好 | switch_account、settings、preferences | 桌面 signin，移动 onboarding |
-| 项目、频道、成员、代理管理 | management、agents、forum_members | 移动 drawer、sheets |
-| 聊天、富文本、附件、输入法、草稿、编辑和引用 | chat、input_methods、delivery、drafts、mentions、quotes | 移动 messaging、timeline |
-| 取消、断线恢复、并发快照、历史翻页 | dual_cancel、reconnect、reconnect_race、pagination | |
-| 队列、插入当前轮、失败重试、后台任务、协作与交互授权 | queue_edit、queue_stop、steering、failure_retry、background、team、pi_selection、agy_permissions | |
-| 论坛、搜索、导出、归档 | forum、forum_members | 移动 thread |
-| 工作区文件、下载、移动、删除、编码、搜索、Git | workspace | 桌面 files，移动 editor、git_changes |
-| 终端中断、多标签、退出、回放 | terminal_tabs | 桌面 terminal，移动 dock |
-| 计划、任务、指标、笔记 | roadmap、scheduler、prompt_schedule、agent_schedule、metrics、notes | |
-| 图表、分页、冲突、保存、重试、筛选、渲染 | diagrams、diagram_pages、diagram_conflict、diagram_saves、diagram_retry、diagram_filters、diagram_render | |
-| 通知、MCP、插件配置、系统运维、v1 导入 | notifications、mcp、settings、migration | 桌面 extensions，移动 plugin_lifecycle |
-| 视口、溢出和模式切换 | | 桌面 responsive，移动 narrow、layouts、resize |
+| 功能                                                 | 两端共用                                                                                                 | 端特有或补充                                  |
+| ---------------------------------------------------- | -------------------------------------------------------------------------------------------------------- | --------------------------------------------- |
+| 初始设置、登录、组织隔离、偏好                       | switch_account、settings、preferences                                                                    | 桌面 signin，移动 onboarding                  |
+| 项目、频道、成员、代理管理                           | management、agents、forum_members                                                                        | 移动 drawer、sheets                           |
+| 聊天、富文本、附件、输入法、草稿、编辑和引用         | chat、input_methods、delivery、drafts、mentions、quotes                                                  | 移动 messaging、timeline                      |
+| 取消、断线恢复、并发快照、历史翻页                   | dual_cancel、reconnect、reconnect_race、pagination                                                       |                                               |
+| 队列、插入当前轮、失败重试、后台任务、协作与交互授权 | queue_edit、queue_stop、steering、failure_retry、background、team、pi_selection、agy_permissions         |                                               |
+| 论坛、搜索、导出、归档                               | forum、forum_members                                                                                     | 移动 thread                                   |
+| 工作区文件、下载、移动、删除、编码、搜索、Git        | workspace                                                                                                | 桌面 files，移动 editor、git_changes          |
+| 终端中断、多标签、退出、回放                         | terminal_tabs                                                                                            | 桌面 terminal，移动 dock                      |
+| 计划、任务、指标、笔记                               | roadmap、scheduler、prompt_schedule、agent_schedule、metrics、notes                                      |                                               |
+| 图表、分页、冲突、保存、重试、筛选、渲染             | diagrams、diagram_pages、diagram_conflict、diagram_saves、diagram_retry、diagram_filters、diagram_render |                                               |
+| 通知、MCP、插件配置、系统运维、v1 导入               | notifications、mcp、settings、migration                                                                  | 桌面 extensions，移动 plugin_lifecycle        |
+| 视口、溢出和模式切换                                 |                                                                                                          | 桌面 responsive，移动 narrow、layouts、resize |
 
 ## 隔离与边界
 
@@ -58,3 +58,30 @@ python3 -B scripts/e2e/test_runner.py
 Claude、Codex、Pi、Agy 使用本地协议替身，通过应用的运行时插件和进程通信验证交互，不调用付费模型。移动 Chromium 使用触摸模拟，主视口为 390×844，另含 360×740 窄屏。WebKit 仅跑标记为 `webkit=True` 的场景。真机系统键盘、系统权限弹窗、推送服务、外部模型返回质量和每一种浏览器版本仍需另外验证。
 
 新增场景时，在本目录添加定义 `run(s)` 的 Python 文件，并在 `catalog.py` 登记。默认两端执行。只有需要特定设备入口时才限制设备。共享夹具在 `fixture.py`，导航与操作在 `ui.py` 和 `actions.py`。等待用户能观察到的结果或后端响应，避免依赖其他场景留下的数据。
+
+## CI 功能门禁
+
+GitHub Actions 的 `Feature coverage and E2E` 汇总检查依赖单元测试、构建和所有浏览器分片。任一前置任务失败或跳过时，汇总检查失败。
+
+CI 比较推送前后的提交，PR 则比较目标分支基线和合并结果。范围内任一提交或 PR 标题采用 `feat(scope): ...`、PR 带 `feature` 或 `feat` 标签、或新增生产 JS/TS 文件时，CI 检查本次变更的所有生产 JS/TS 文件。范围包括 `packages/*` 和 `plugins/*` 下的包根目录、`src/` 和 `web/`，排除测试、类型声明和已删除文件。在已有文件内增加功能时必须使用 `feat` 提交，CI 无法根据代码意图识别误标的修复提交。
+
+- 每个文件的行覆盖率和函数覆盖率都必须达到 90%。缺少报告、文件未被加载或没有可执行行均会失败。同一文件的可执行行集合一致时，命中行取并集。不同集合保留最高的实测行覆盖率，避免只导入模块的批次增加分母。Bun 1.3 的 LCOV 只提供函数计数，CI 采用各批次中最高的命中函数数和最高的函数总数，避免重复累加。若函数分散在多个测试批次中，可能低估覆盖率。
+- 在已登记场景的新断言或更新过的断言正上方写明覆盖的源文件。使用相对于仓库根目录的完整路径，多个路径用空格隔开。只添加注释、只改断言失败文案、未执行断言或只在 WebKit 运行都不能通过。
+- 共享功能默认要求桌面和移动 Chromium 均执行相应断言。两个平台可使用不同场景。仅单端可用的功能使用 `# covers[desktop]:` 或 `# covers[mobile]:`。纯 API 或 CLI 功能使用 `# covers[api]:` 或 `# covers[cli]:`，在场景内调用真实接口或可执行文件并检查结果。评审时须核对路径、端别和断言是否与功能相符。
+
+```python
+# covers: plugins/example-notes/src/web/NotesView.tsx
+expect(view.get_by_text("Draft saved")).to_be_visible()
+```
+
+本地可在提交后运行以下命令复现。将 `BASE` 设为功能开发前的提交。每轮使用新目录，防止读入历史报告。加 `--feature` 可强制检查已有文件的改动。
+
+```bash
+BASE=$(git rev-parse HEAD^)
+OUT=$(mktemp -d)
+AGENTX_COVERAGE_DIR="$OUT/coverage" bun run check
+bun run build:bin
+bun run e2e --record-lines --output "$OUT/reports"
+python3 -B scripts/e2e/feature_gate.py --base "$BASE" --feature \
+  --coverage "$OUT/coverage" --reports "$OUT/reports"
+```

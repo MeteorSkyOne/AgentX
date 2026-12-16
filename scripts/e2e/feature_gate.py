@@ -1,0 +1,227 @@
+"""Enforce per-file feature coverage using CI's Bun and Chromium results."""
+
+import argparse
+import ast
+import json
+import os
+import re
+import subprocess
+import sys
+from collections import defaultdict
+from pathlib import Path
+
+from runner import select_cases
+
+FEATURE = re.compile(r"^feat(?:\([^)]+\))?!?:\s", re.IGNORECASE)
+SOURCE = re.compile(r"^(?:packages|plugins)/[^/]+/(?:(?:src|web)/.*)?[^/]+\.[cm]?[jt]sx?$")
+MARKER = re.compile(r"# covers(?:\[(desktop|mobile|api|cli)\])?:\s+(.+)")
+DEVICES = {"desktop", "mobile"}
+
+
+def git(*args):
+    return subprocess.check_output(["git", *args], text=True)
+
+
+def event_base(event):
+    if "pull_request" in event:
+        # actions/checkout tests the PR merge commit against this exact base.
+        return event["pull_request"]["base"]["sha"]
+    before = event["before"]
+    if before != "0" * 40:
+        return before
+    # A new branch has no before SHA. Use the parent of the first pushed commit
+    # when available, otherwise compare with the default branch.
+    commits = event.get("commits", [])
+    if commits:
+        parents = git("show", "-s", "--format=%P", commits[0]["id"]).split()
+        if parents:
+            return parents[0]
+        return subprocess.check_output(["git", "hash-object", "-t", "tree", "--stdin"], input=b"").decode().strip()
+    return git("merge-base", "HEAD", "origin/" + event["repository"]["default_branch"]).strip()
+
+
+def production(path):
+    return (
+        bool(SOURCE.fullmatch(path))
+        and not re.search(r"\.(?:d|test|spec)\.[cm]?[jt]sx?$", path)
+        and not set(Path(path).parts) & {"tests", "__tests__", "__mocks__"}
+    )
+
+
+def scope(base, feature=False):
+    # No rename detection: moving a file must never hide the destination from the gate.
+    diff = ["diff", "--no-renames", "--name-only", "-z", base, "HEAD"]
+    changed = set(git(*diff, "--diff-filter=ACMT").split("\0")) - {""}
+    sources = {p for p in changed if production(p)}
+    revision = "HEAD" if git("cat-file", "-t", base).strip() == "tree" else f"{base}..HEAD"
+    subjects = git("log", "--format=%s", revision).splitlines()
+    new = set(git(*diff, "--diff-filter=A").split("\0"))
+    if not (feature or any(FEATURE.match(s) for s in subjects) or sources & new):
+        return set(), {}
+    scenarios = {}
+    for path in sorted(changed):
+        if re.fullmatch(r"scripts/e2e/\w+\.py", path):
+            old = "" if path in new else git("show", f"{base}:{path}")
+            scenarios[Path(path).stem] = (old, git("show", f"HEAD:{path}"))
+    return sources, scenarios
+
+
+def coverage_errors(files, directory):
+    """Combine hits only for compatible executable-line maps."""
+    lines = defaultdict(lambda: defaultdict(set))
+    funcs = defaultdict(list)
+    for report in directory.rglob("lcov.info"):
+        for record in report.read_text().split("end_of_record"):
+            path = None
+            total = hits = None
+            executable = set()
+            covered = set()
+            for raw in record.splitlines():
+                key, _, value = raw.partition(":")
+                if key == "SF":
+                    path = os.path.relpath(value)
+                    if path not in files:
+                        break
+                elif key == "DA" and path:
+                    line, count, *_ = value.split(",")
+                    executable.add(line)
+                    if int(count) > 0:
+                        covered.add(line)
+                elif key == "FNF":
+                    total = int(value)
+                elif key == "FNH":
+                    hits = int(value)
+            if path in files and executable and total is not None and hits is not None:
+                if not 0 <= hits <= total:
+                    raise ValueError(f"Invalid function counts for {path} in {report}")
+                lines[path][frozenset(executable)].update(covered)
+                funcs[path].append((hits, total))
+
+    errors = []
+    for path in sorted(files):
+        if not lines[path] or not funcs[path]:
+            errors.append(f"{path}: missing line or function coverage")
+            continue
+        # Bun can mark extra lines as uncovered if a module was only imported.
+        # Keep the strongest observed coverage instead of inflating the denominator.
+        covered, count = max(
+            ((len(visited), len(mapping)) for mapping, visited in lines[path].items()),
+            key=lambda pair: pair[0] / pair[1],
+        )
+        # Without identities, adding FNH across batches could count the same function twice.
+        hit = max(h for h, _ in funcs[path])
+        found = max(n for _, n in funcs[path])
+        summary = f"{path}: lines {covered}/{count} ({covered / count:.2%}), functions {hit}/{found}"
+        if found:
+            summary += f" ({hit / found:.2%})"
+        if 10 * covered < 9 * count or 10 * hit < 9 * found:
+            errors.append(summary + " (minimum 90% each)")
+        else:
+            print("PASS", summary)
+    return errors
+
+
+def assertions(source):
+    """Ignore edits to comments, whitespace and assertion failure messages."""
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.Assert):
+            expr = node.test
+            if not any(isinstance(n, (ast.Name, ast.Call)) for n in ast.walk(expr)):
+                continue
+        elif isinstance(node, ast.Expr) and isinstance(node.value, ast.Call):
+            expr = node.value
+            if not (
+                isinstance(expr.func, ast.Attribute)
+                and expr.func.attr.startswith(("to_", "not_to_"))
+                and any(
+                    isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "expect"
+                    for n in ast.walk(expr)
+                )
+            ):
+                continue
+        else:
+            continue
+        yield node.lineno, ast.dump(expr)
+
+
+def evidence(directory):
+    expected = set(select_cases("both", "chromium", [], (1, 1)))
+    executed = {}
+    for path in directory.rglob("report.json"):
+        report = json.loads(path.read_text())
+        if report["browser"] != "chromium":
+            continue
+        for result in report["results"]:
+            name = result["case"]
+            if name not in expected or name in executed or not result["passed"] or not result["lines"]:
+                raise ValueError(f"Invalid, duplicate, failed or unrecorded Chromium result: {name}")
+            executed[name] = set(result["lines"])
+    if missing := expected - executed.keys():
+        raise ValueError("Missing Chromium results: " + ", ".join(sorted(missing)))
+    return executed
+
+
+def e2e_errors(files, scenarios, executed):
+    needed = defaultdict(set)
+    seen = defaultdict(set)
+    for module, (old, new) in scenarios.items():
+        previous = {signature for _, signature in assertions(old)}
+        lines = new.splitlines()
+        for line, signature in assertions(new):
+            if line < 2 or signature in previous:
+                continue
+            marker = MARKER.fullmatch(lines[line - 2].strip())
+            if not marker:
+                continue
+            device, paths = marker.groups()
+            for path in set(paths.split()) & files:
+                if device in ("api", "cli") and (
+                    "/web/" in path or path.startswith("packages/web-core/") or path.endswith(("tsx", "jsx"))
+                ):
+                    continue
+                required = {device} if device else DEVICES
+                needed[path].update(required)
+                for platform in DEVICES:
+                    case = f"{platform}.{module}"
+                    if line in executed.get(case, ()):
+                        seen[path].add(device if device in ("api", "cli") else platform)
+                        print(f"E2E {path} <- {case}:{line}")
+    errors = []
+    for path in sorted(files):
+        missing = (needed[path] or DEVICES) - seen[path]
+        if missing:
+            errors.append(
+                f"{path}: missing executed E2E assertion ({', '.join(sorted(missing))}). "
+                "Add # covers: <source-path> immediately above a new or changed assertion."
+            )
+    return errors
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--base", help="base commit for local runs, defaults to GitHub event")
+    parser.add_argument("--feature", action="store_true", help="force feature checks")
+    parser.add_argument("--coverage", type=Path, required=True)
+    parser.add_argument("--reports", type=Path, required=True)
+    args = parser.parse_args()
+    event = {} if args.base else json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
+    base = args.base or event_base(event)
+    pr = event.get("pull_request", {})
+    feature = (
+        args.feature
+        or FEATURE.match(pr.get("title", ""))
+        or any(label["name"] in ("feature", "feat") for label in pr.get("labels", []))
+    )
+    files, scenarios = scope(base, feature)
+    print(f"Comparing {base}..HEAD. Checking {len(files)} feature source files.", flush=True)
+    if not files:
+        return 0
+    errors = coverage_errors(files, args.coverage)
+    errors.extend(e2e_errors(files, scenarios, evidence(args.reports)))
+    for message in errors:
+        print("FAIL", message, file=sys.stderr)
+    return int(bool(errors))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

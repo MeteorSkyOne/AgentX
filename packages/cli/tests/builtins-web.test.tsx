@@ -1,15 +1,9 @@
-import { afterEach, beforeAll, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, test } from "bun:test";
+import * as webCore from "@agentx/web-core";
 import { installDomTestEnvironment } from "../../web-core/tests/setup-dom.ts";
+import * as builtinsWeb from "../web/builtinsWeb.ts";
 
 installDomTestEnvironment();
-
-let webCore: typeof import("@agentx/web-core");
-let builtinsWeb: typeof import("../web/builtinsWeb.ts");
-
-beforeAll(async () => {
-  webCore = await import("@agentx/web-core");
-  builtinsWeb = await import("../web/builtinsWeb.ts");
-});
 
 describe("@agentx/cli builtinsWeb", () => {
   afterEach(() => {
