@@ -55,20 +55,12 @@ export function WorkspaceFilesView({
   );
   const [treeCollapsed, setTreeCollapsed] = useState(false);
   const isCompact = useIsCompactViewport() || compact;
-  const [mobilePane, setMobilePane] = useState<"tree" | "editor">(() =>
-    isCompact && initialPath ? "editor" : "tree",
-  );
+  const [mobilePane, setMobilePane] = useState<"tree" | "editor">("tree");
   const revealSeq = c.activeTab?.revealSeq ?? 0;
   const lastOpenedRef = useRef<{ path: string | null; revealSeq: number }>({
     path: null,
     revealSeq: 0,
   });
-
-  useEffect(() => {
-    if (isCompact && initialPath) {
-      setMobilePane("editor");
-    }
-  }, [isCompact, initialPath]);
 
   useEffect(() => {
     if (!isCompact) return;

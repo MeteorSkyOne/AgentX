@@ -663,15 +663,17 @@ describe("M5 parity regressions (D-43..D-49)", () => {
       return jsonRes({});
     }) as typeof fetch;
 
-    const browserCalls: Array<{ workspaceId: string; initialPath?: string }> = [];
-    const disposeBrowser = registerWorkspaceBrowser(({ workspaceId, initialPath }) => {
-      browserCalls.push({ workspaceId, initialPath });
-      return (
-        <div data-testid="mock-agent-workspace-browser">
-          {workspaceId}:{initialPath}
-        </div>
-      );
-    });
+    const browserCalls: Array<{ workspaceId: string; initialPath?: string; compact: boolean }> = [];
+    const disposeBrowser = registerWorkspaceBrowser(
+      ({ workspaceId, initialPath, compact = false }) => {
+        browserCalls.push({ workspaceId, initialPath, compact });
+        return (
+          <div data-testid="mock-agent-workspace-browser">
+            {workspaceId}:{initialPath}
+          </div>
+        );
+      },
+    );
 
     const workspaces: Workspace[] = [
       {
@@ -717,7 +719,9 @@ describe("M5 parity regressions (D-43..D-49)", () => {
         "ws_cfg:CLAUDE.md",
       ),
     );
-    expect(browserCalls).toEqual([{ workspaceId: "ws_cfg", initialPath: "CLAUDE.md" }]);
+    expect(browserCalls).toEqual([
+      { workspaceId: "ws_cfg", initialPath: "CLAUDE.md", compact: false },
+    ]);
 
     panel.unmount();
     disposeBrowser();

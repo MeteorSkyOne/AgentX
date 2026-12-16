@@ -223,8 +223,17 @@ export function useWorkspaceFilesController(
       }
       if (cancelled || !targetWs) return;
       setWorkspace(targetWs);
-      await refreshTree(targetWs.id);
-      if (!cancelled && explicitInitialPath) {
+      const root = await refreshTree(targetWs.id);
+      if (cancelled || !root || !explicitInitialPath) return;
+      // A complete root listing can rule out a missing default instruction file.
+      if (
+        root.truncated ||
+        explicitInitialPath.includes("/") ||
+        explicitInitialPath.startsWith(".") ||
+        root.entries.some(
+          (entry) => entry.path === explicitInitialPath && entry.type !== "directory",
+        )
+      ) {
         await openFile(targetWs.id, explicitInitialPath, { preview: false }).catch(() => {});
       }
     })();

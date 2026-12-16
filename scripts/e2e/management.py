@@ -5,7 +5,7 @@ import sqlite3
 from playwright.sync_api import expect
 
 from actions import close_panel
-from ui import api_req, navigate, open_mobile_nav, open_view
+from ui import api_req, navigate, open_mobile_nav, open_view, ws_monaco_text, ws_monaco_wait
 
 
 def run(s):
@@ -83,6 +83,28 @@ def run(s):
     agent_panel.wait_for(timeout=5000)
     agent_panel.get_by_role("tab", name="Channels").click()
     agent_panel.get_by_text("e2e-entity-ch").wait_for(timeout=5000)
+    # The agent's config workspace differs from the current project's workspace.
+    with open(os.path.join(s.alice_ws_path, "agent-config.txt"), "w", encoding="utf-8") as fixture:
+        fixture.write("agent-config-content")
+    agent_panel.get_by_role("tab", name="Files").click()
+    browser = agent_panel.get_by_test_id("agent-config-files-browser")
+    tree = browser.get_by_test_id("project-file-tree-pane")
+    if not s.mobile:
+        # covers[desktop]: packages/web-core/src/components/shell/DesktopShell.tsx packages/web-core/src/components/agents/AgentDetailsPanel.tsx
+        expect(tree).to_be_visible()
+        browser.get_by_label("Hide project file tree").click()
+        expect(tree).to_be_hidden()
+        browser.get_by_label("Show project file tree").click()
+    # covers: packages/web-core/src/components/agents/AgentDetailsPanel.tsx plugins/workspace-files/src/web/WorkspaceFilesView.tsx plugins/workspace-files/src/web/useWorkspaceFilesController.ts plugins/workspace-files/src/web/useWorkspaceTreeState.ts
+    expect(tree.get_by_test_id("ws-entry-agent-config.txt")).to_be_visible()
+    tree.get_by_test_id("ws-entry-agent-config.txt").click()
+    expect(browser.get_by_test_id("ws-selected-file-path")).to_have_text("agent-config.txt")
+    ws_monaco_wait(page)
+    assert "agent-config-content" in ws_monaco_text(page)
+    if s.mobile:
+        browser.get_by_role("button", name="File tree", exact=True).click()
+    expect(tree).to_be_visible()
+
     agent_panel.get_by_role("tab", name="Env").click()
     agent_panel.get_by_role("button", name="Add", exact=True).click()
     agent_panel.get_by_label("Variable name").last.fill("E2E_SECRET_ENV")

@@ -1,5 +1,5 @@
 import { useCallback, useRef, useState } from "react";
-import type { WorkspaceTreeEntry } from "../schema.ts";
+import type { WorkspaceTreeEntry, WorkspaceTreeResponse } from "../schema.ts";
 import type { createWorkspaceFilesClient } from "./client.ts";
 
 export function useWorkspaceTreeState(
@@ -19,8 +19,12 @@ export function useWorkspaceTreeState(
   const includeHiddenRef = useRef(includeHidden);
   includeHiddenRef.current = includeHidden;
 
-  const fetchDirEntries = useCallback(
-    async (wsId: string, relDir: string, hidden: boolean): Promise<WorkspaceTreeEntry[] | null> => {
+  const fetchDirectory = useCallback(
+    async (
+      wsId: string,
+      relDir: string,
+      hidden: boolean,
+    ): Promise<WorkspaceTreeResponse | null> => {
       const res = await client.workspaces[":workspaceId"].tree.$get({
         param: { workspaceId: wsId },
         query: { path: relDir, includeHidden: hidden ? "true" : "false" },
@@ -29,8 +33,7 @@ export function useWorkspaceTreeState(
         onError(`Failed to load directory (${res.status})`);
         return null;
       }
-      const data = await res.json();
-      return data.entries;
+      return res.json();
     },
     [client, onError],
   );
@@ -45,8 +48,9 @@ export function useWorkspaceTreeState(
         setLoadingDirs((prev) => new Set(prev).add(relDir));
       }
       try {
-        const entries = await fetchDirEntries(wsId, relDir, hidden);
-        if (treeSeqRef.current !== seq || !entries) return;
+        const directory = await fetchDirectory(wsId, relDir, hidden);
+        if (treeSeqRef.current !== seq || !directory) return;
+        const { entries } = directory;
         if (relDir === "") {
           setRootEntries(entries);
         } else {
@@ -65,7 +69,7 @@ export function useWorkspaceTreeState(
         }
       }
     },
-    [fetchDirEntries, onError],
+    [fetchDirectory, onError],
   );
 
   const refreshTree = useCallback(
@@ -76,24 +80,25 @@ export function useWorkspaceTreeState(
       const dirsToReload = Array.from(openDirsRef.current);
       try {
         const [root, ...dirResults] = await Promise.all([
-          fetchDirEntries(wsId, "", hidden),
+          fetchDirectory(wsId, "", hidden),
           ...dirsToReload.map(async (dir) => ({
             dir,
-            entries: await fetchDirEntries(wsId, dir, hidden),
+            entries: (await fetchDirectory(wsId, dir, hidden))?.entries,
           })),
         ]);
         if (treeSeqRef.current !== seq) return;
-        if (root) setRootEntries(root);
+        if (root) setRootEntries(root.entries);
         const nextChildren: Record<string, WorkspaceTreeEntry[]> = {};
         for (const item of dirResults) {
           if (item.entries) nextChildren[item.dir] = item.entries;
         }
         setChildrenByDir(nextChildren);
+        return root;
       } finally {
         if (treeSeqRef.current === seq) setTreeLoading(false);
       }
     },
-    [fetchDirEntries, onError],
+    [fetchDirectory, onError],
   );
 
   const toggleDir = useCallback(

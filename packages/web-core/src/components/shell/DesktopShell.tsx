@@ -305,7 +305,7 @@ export function DesktopShell({
           <DialogContent
             showCloseButton={false}
             aria-describedby={undefined}
-            className="flex h-[min(85dvh,52rem)] flex-col gap-0 overflow-hidden p-0 sm:max-w-3xl"
+            className="flex h-[min(85dvh,52rem)] flex-col gap-0 overflow-hidden p-0 sm:max-w-3xl sm:has-[[data-slot=agent-files]]:max-w-6xl"
           >
             <div className="flex h-12 shrink-0 items-center justify-between border-b-2 border-border px-4">
               <DialogTitle>Agent settings</DialogTitle>

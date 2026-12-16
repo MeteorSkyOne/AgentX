@@ -271,6 +271,7 @@ export function AgentDetailsPanel({
             if (WorkspaceBrowser) {
               return (
                 <div
+                  data-slot="agent-files"
                   data-testid="agent-config-files-browser"
                   className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-lg border border-border"
                 >
@@ -280,7 +281,6 @@ export function AgentDetailsPanel({
                     workspaceId={selected.configWorkspaceId}
                     workspacePath={configWs?.path}
                     initialPath={defaultAgentInstructionPath(selected.kind)}
-                    compact
                   />
                 </div>
               );

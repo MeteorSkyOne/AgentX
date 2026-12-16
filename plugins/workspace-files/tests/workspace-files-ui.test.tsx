@@ -551,6 +551,35 @@ describe("@agentx/plugin-workspace-files UI (TDD)", () => {
     expect(testSpies.editorDisposed).toBeGreaterThanOrEqual(1);
     expect(testSpies.diffDisposed).toBeGreaterThanOrEqual(1);
 
+    // A narrow configuration browser can return to the tree from files and diffs.
+    const compact = rtl.render(
+      <monacoCtx.MonacoTestProvider Editor={FakeMonacoEditor} DiffEditor={FakeMonacoDiffEditor}>
+        <wsMod.WorkspaceFilesView
+          token="tok_1"
+          workspaceId="ws_1"
+          initialPath="missing.md"
+          compact
+        />
+      </monacoCtx.MonacoTestProvider>,
+    );
+    rtl.fireEvent.click(await compact.findByTestId("ws-entry-README.md"));
+    await compact.findByTestId("mock-monaco-editor");
+    rtl.fireEvent.click(compact.getByLabelText("Preview Markdown"));
+    expect(compact.getByLabelText("Preview Markdown").getAttribute("aria-pressed")).toBe("true");
+    rtl.fireEvent.click(compact.getByLabelText("Refresh tree"));
+    rtl.fireEvent.change(compact.getByLabelText("File path"), { target: { value: "src/app.ts" } });
+    rtl.fireEvent.click(compact.getByRole("button", { name: "Open" }));
+    await rtl.waitFor(() =>
+      expect(compact.getByTestId("ws-selected-file-path").textContent).toContain("src/app.ts"),
+    );
+    rtl.fireEvent.click(compact.getByRole("button", { name: "File tree" }));
+    rtl.fireEvent.click(compact.getByRole("button", { name: "Changes" }));
+    rtl.fireEvent.click(await compact.findByTestId("git-change-src/app.ts"));
+    await compact.findByTestId("mock-monaco-diff");
+    rtl.fireEvent.click(compact.getByRole("button", { name: "Changes" }));
+    expect(await compact.findByTestId("project-file-tree-pane")).toBeTruthy();
+    compact.unmount();
+
     await disposePlugin();
     expect(webCore.useSlotStore.getState().getSlot("nav.projectViews")).toEqual([]);
   });
@@ -1537,6 +1566,14 @@ describe("@agentx/plugin-workspace-files UI (TDD)", () => {
     });
     expect(seenUrls.some((u) => u.includes("/projects/"))).toBe(false);
     directView.unmount();
+
+    seenUrls.length = 0;
+    const missingDefault = rtl.render(
+      <WorkspaceFilesView token="tok_1" workspaceId="ws_agent" initialPath="README.md" compact />,
+    );
+    expect(await missingDefault.findByTestId("ws-entry-AGENTS.md")).toBeTruthy();
+    expect(seenUrls.some((u) => u.includes("/workspaces/ws_agent/files"))).toBe(false);
+    missingDefault.unmount();
 
     // Plugin registration wires workspaceFileFetcher & workspaceBrowser seams, and disposal cleans up
     webCore.useAuthStore.getState().setSession("tok_1", {
