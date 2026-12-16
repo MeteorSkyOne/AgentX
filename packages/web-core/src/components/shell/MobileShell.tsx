@@ -1,6 +1,8 @@
 import type { Agent, Channel, Organization, Project, Thread, Workspace } from "@agentx/protocol";
+import { useQueryClient } from "@tanstack/react-query";
 import { X } from "lucide-react";
-import { type ReactNode, useState } from "react";
+import { type ReactNode, useMemo, useState } from "react";
+import { createApiClient } from "../../api/client.ts";
 import type { WsConnectionStatus } from "../../api/wsClient.ts";
 import { useAuthStore } from "../../stores/authStore.ts";
 import { useLayoutStore } from "../../stores/layoutStore.ts";
@@ -12,6 +14,7 @@ import { AgentDetailsPanel } from "../agents/AgentDetailsPanel.tsx";
 import { MembersPanel } from "../agents/MembersPanel.tsx";
 import { MobileHeader } from "./MobileHeader.tsx";
 import { MobileNavDrawer } from "./MobileNavDrawer.tsx";
+import { ProjectDialog } from "./ProjectDialog.tsx";
 
 export interface MobileShellProps {
   orgs: Organization[];
@@ -61,10 +64,14 @@ export function MobileShell({
   children,
 }: MobileShellProps) {
   const token = useAuthStore((s) => s.token);
+  const userId = useAuthStore((s) => s.user?.id ?? null);
   const orgId = useAuthStore((s) => s.orgId);
   const projectId = useNavStore((s) => s.projectId);
   const channelId = useNavStore((s) => s.channelId);
   const threadId = useNavStore((s) => s.threadId);
+  const selectProject = useNavStore((s) => s.selectProject);
+  const queryClient = useQueryClient();
+  const api = useMemo(() => createApiClient(() => token), [token]);
 
   const rightPanelId = useLayoutStore((s) => s.rightPanelId);
   const bottomDockId = useLayoutStore((s) => s.bottomDockId);
@@ -78,6 +85,7 @@ export function MobileShell({
   const overlays = useSlotStore((s) => s.slots["shell.overlays"]);
 
   const [navOpen, setNavOpen] = useState(false);
+  const [projectSettingsOpen, setProjectSettingsOpen] = useState(false);
 
   const activeRightPanel = rightPanels.find((p) => p.id === rightPanelId);
   const activeBottomDock = bottomDocks.find((d) => d.id === bottomDockId);
@@ -179,7 +187,6 @@ export function MobileShell({
                       projectId={projectId}
                       channelId={channelId}
                       threadId={threadId}
-                      onClose={closeBottomDock}
                       {...(activeBottomDock.props ?? {})}
                     />
                   );
@@ -212,6 +219,7 @@ export function MobileShell({
         activeProject={activeProject}
         organization={orgs.find((o) => o.id === orgId)}
         onOpenSearch={onOpenSearch}
+        onOpenProjectSettings={activeProject ? () => setProjectSettingsOpen(true) : undefined}
         onOpenAccountSettings={onOpenAccountSettings}
         onOpenAgents={() => setRightPanel(rightPanelId === "agent" ? null : "agent")}
         onInspectAgent={(id) => {
@@ -224,6 +232,24 @@ export function MobileShell({
         onSignOut={onSignOut}
       />
 
+      <ProjectDialog
+        open={projectSettingsOpen && Boolean(activeProject)}
+        mode="edit"
+        project={activeProject}
+        workspaces={workspaces}
+        onOpenChange={setProjectSettingsOpen}
+        onCreate={async () => {}}
+        onUpdate={async (id, patch) => {
+          await api.updateProject(id, patch);
+          void queryClient.invalidateQueries({ queryKey: ["projects", userId, orgId] });
+        }}
+        onDelete={async (id) => {
+          await api.deleteProject(id);
+          void queryClient.invalidateQueries({ queryKey: ["projects", userId, orgId] });
+          if (projectId === id) selectProject(null);
+        }}
+      />
+
       <Dialog
         open={Boolean(activeSheet)}
         onOpenChange={(next) => {
@@ -232,15 +258,15 @@ export function MobileShell({
       >
         <DialogContent
           showCloseButton={false}
-          className="left-0 top-0 !h-svh !w-[100svw] !max-w-[100svw] !translate-x-0 !translate-y-0 gap-0 overflow-hidden rounded-none border-0 p-0"
+          className="left-0 top-0 flex !h-dvh !w-[100dvw] !max-w-[100dvw] !translate-x-0 !translate-y-0 flex-col gap-0 overflow-hidden rounded-none border-0 p-0"
         >
           <DialogTitle className="sr-only">{activeSheet?.title ?? "Panel"}</DialogTitle>
           <DialogDescription className="sr-only">Mobile workspace sheet</DialogDescription>
           {activeSheet ? (
-            <div className="flex h-full min-h-0 flex-col overflow-hidden bg-background">
+            <div className="flex h-full min-h-0 min-w-0 w-full flex-col overflow-hidden bg-background">
               {activeSheet.hideHeader ? null : (
                 <div className="flex h-12 shrink-0 items-center justify-between border-b-2 border-border px-3">
-                  <span className="truncate font-display text-sm font-bold">
+                  <span className="min-w-0 truncate font-display text-sm font-bold">
                     {activeSheet.title}
                   </span>
                   <Button
@@ -258,8 +284,8 @@ export function MobileShell({
               <div
                 className={
                   activeSheet.scrollable
-                    ? "flex min-h-0 flex-1 flex-col overflow-y-auto"
-                    : "flex min-h-0 flex-1 flex-col overflow-hidden"
+                    ? "flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto pb-[env(safe-area-inset-bottom)]"
+                    : "flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden"
                 }
               >
                 {activeSheet.render()}

@@ -1130,6 +1130,10 @@ describe("@agentx/plugin-terminal UI (TDD)", () => {
 
     await rtl.waitFor(() => expect(view.getByText("Shell 1")).toBeDefined());
     expect(view.queryAllByTestId("terminal-pane-group")).toHaveLength(0);
+    // Mobile quick-key bar is rendered for active running session
+    expect(view.getByTestId("terminal-mobile-keys")).toBeDefined();
+    expect(view.getByRole("button", { name: "Send Escape" })).toBeDefined();
+    expect(view.getByRole("button", { name: "Send Tab" })).toBeDefined();
 
     // Clicking Split with 1 session creates Shell 2 directly into the right pane
     rtl.fireEvent.click(view.getByRole("button", { name: "Split terminal" }));

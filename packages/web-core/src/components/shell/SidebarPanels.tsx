@@ -251,6 +251,7 @@ export function SidebarPanels({
         onOpenChange={closeProjectDialog}
         onCreate={async (data) => {
           await createProjectWithWorkspace(data.name, data.workspacePath);
+          onAfterNavigate?.();
         }}
         onUpdate={async (id, patch) => {
           await api.updateProject(id, patch);
@@ -269,6 +270,7 @@ export function SidebarPanels({
         onOpenChange={setChannelDialogOpen}
         onCreate={async (data) => {
           await createChannelMut.mutateAsync(data);
+          onAfterNavigate?.();
         }}
       />
 

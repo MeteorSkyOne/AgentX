@@ -71,7 +71,7 @@ export function AgentProviderLimitsView({
         </p>
       ) : null}
 
-      {limits && limits.windows.length > 0 ? (
+      {limits && Array.isArray(limits.windows) && limits.windows.length > 0 ? (
         <div className="mt-3 space-y-2.5">
           {limits.windows.map((win) => (
             <ProviderLimitWindowBar key={win.label} window={win} />

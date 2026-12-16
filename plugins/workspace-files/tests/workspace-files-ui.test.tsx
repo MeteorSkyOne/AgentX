@@ -1678,6 +1678,11 @@ describe("@agentx/plugin-workspace-files UI (TDD)", () => {
     await rtl.waitFor(() =>
       expect(compactView.getByTestId("race-editor").textContent).toBe("AGENT_2_CONTENT"),
     );
+    // Collapsing editor header in compact mode still keeps the File tree back button accessible
+    rtl.fireEvent.click(compactView.getByRole("button", { name: "Hide file path bar" }));
+    expect(compactView.getByRole("button", { name: "File tree" })).toBeTruthy();
+    rtl.fireEvent.click(compactView.getByRole("button", { name: "File tree" }));
+    await rtl.waitFor(() => expect(compactView.queryByTestId("race-editor")).toBeNull());
     compactView.unmount();
   });
 });

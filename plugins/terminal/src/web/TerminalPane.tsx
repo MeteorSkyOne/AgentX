@@ -17,6 +17,7 @@ import { useXtermTestOverrides, type XtermLike } from "./xtermContext.tsx";
 
 export interface TerminalPaneControls {
   sendCtrlC: () => void;
+  sendInput: (data: string) => void;
   sendResize: (cols: number, rows: number) => void;
 }
 
@@ -198,6 +199,9 @@ export function TerminalPane({
       controlsTargetRef.current.current = {
         sendCtrlC: () => {
           wsHandle.sendInput("\x03", "utf8");
+        },
+        sendInput: (data) => {
+          wsHandle.sendInput(data, "utf8");
         },
         sendResize: (cols, rows) => {
           if (!wsHandle.sendResize(cols, rows)) {

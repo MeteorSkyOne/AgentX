@@ -31,7 +31,8 @@ function ScrollArea({
         onScroll={onViewportScroll}
         data-slot="scroll-area-viewport"
         className={cn(
-          "focus-visible:ring-ring/50 size-full rounded-[inherit] transition-[color,box-shadow] outline-none focus-visible:ring-[3px] focus-visible:outline-1",
+          "focus-visible:ring-ring/50 max-h-[inherit] size-full rounded-[inherit] transition-[color,box-shadow] outline-none focus-visible:ring-[3px] focus-visible:outline-1",
+          orientation === "vertical" && "[&>div]:!block [&>div]:w-full [&>div]:min-w-0",
           viewportClassName,
         )}
       >

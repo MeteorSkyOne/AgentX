@@ -33,6 +33,7 @@ import {
   terminalUiActions,
   useTerminalUiSnapshot,
 } from "./state.ts";
+import { TerminalMobileKeysBar } from "./TerminalMobileKeysBar.tsx";
 import type { TerminalPaneControls } from "./TerminalPane.tsx";
 import { TerminalPaneHost } from "./TerminalPaneHost.tsx";
 import { TerminalRenameDialog } from "./TerminalRenameDialog.tsx";
@@ -405,6 +406,15 @@ export function TerminalView({ token, projectId, compact = false, onClose }: Ter
           />
         ) : null}
       </div>
+
+      {activeSession ? (
+        <TerminalMobileKeysBar
+          disabled={activeSession.status !== "running"}
+          onSendInput={(data) =>
+            paneControlsMapRef.current[activePane?.id ?? PRIMARY_PANE_ID]?.sendInput(data)
+          }
+        />
+      ) : null}
 
       <TerminalRenameDialog
         open={renameTarget !== null}

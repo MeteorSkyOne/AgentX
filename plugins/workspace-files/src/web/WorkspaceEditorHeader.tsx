@@ -87,7 +87,20 @@ export function WorkspaceEditorHeader({
   return (
     <>
       {headerCollapsed ? (
-        <div className="flex h-9 shrink-0 items-center gap-2 border-b border-border px-3">
+        <div className="flex h-10 shrink-0 items-center gap-2 border-b border-border px-3">
+          {showTreeButton && onOpenTree ? (
+            <Button
+              type="button"
+              size="icon-sm"
+              variant="ghost"
+              className="h-8 w-8 shrink-0 md:hidden"
+              title="File tree"
+              aria-label="File tree"
+              onClick={onOpenTree}
+            >
+              <FolderOpen className="h-4 w-4" />
+            </Button>
+          ) : null}
           <span
             data-testid="ws-selected-file-path"
             className="min-w-0 flex-1 truncate text-sm font-semibold text-foreground"

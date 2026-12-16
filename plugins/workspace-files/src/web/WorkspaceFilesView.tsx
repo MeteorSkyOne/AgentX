@@ -1,6 +1,6 @@
 import { Button, ResizableHandle, ResizablePanel, ResizablePanelGroup } from "@agentx/web-core/ui";
 import { ChevronLeft, ChevronRight, FolderOpen } from "lucide-react";
-import { lazy, Suspense, useEffect, useState } from "react";
+import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { FileTabsBar } from "./FileTabsBar.tsx";
 import { useWorkspaceFilesController } from "./useWorkspaceFilesController.ts";
 import { WorkspaceSidebarPane } from "./WorkspaceSidebarPane.tsx";
@@ -54,16 +54,36 @@ export function WorkspaceFilesView({
     workspaceId ? { workspaceId, workspacePath, initialPath } : undefined,
   );
   const [treeCollapsed, setTreeCollapsed] = useState(false);
-  const [mobilePane, setMobilePane] = useState<"tree" | "editor">(() =>
-    compact && initialPath ? "editor" : "tree",
-  );
   const isCompact = useIsCompactViewport() || compact;
+  const [mobilePane, setMobilePane] = useState<"tree" | "editor">(() =>
+    isCompact && initialPath ? "editor" : "tree",
+  );
+  const revealSeq = c.activeTab?.revealSeq ?? 0;
+  const lastOpenedRef = useRef<{ path: string | null; revealSeq: number }>({
+    path: null,
+    revealSeq: 0,
+  });
 
   useEffect(() => {
-    if (compact && initialPath) {
+    if (isCompact && initialPath) {
       setMobilePane("editor");
     }
-  }, [compact, initialPath]);
+  }, [isCompact, initialPath]);
+
+  useEffect(() => {
+    if (!isCompact) return;
+    const prev = lastOpenedRef.current;
+    if (c.activeFilePath && (c.activeFilePath !== prev.path || revealSeq !== prev.revealSeq)) {
+      setMobilePane("editor");
+    }
+    lastOpenedRef.current = { path: c.activeFilePath, revealSeq };
+  }, [isCompact, c.activeFilePath, revealSeq]);
+
+  useEffect(() => {
+    if (isCompact && c.paneView === "changes" && c.gitDiff) {
+      setMobilePane("editor");
+    }
+  }, [isCompact, c.paneView, c.gitDiff]);
 
   if (!projectId && !workspaceId) {
     return (

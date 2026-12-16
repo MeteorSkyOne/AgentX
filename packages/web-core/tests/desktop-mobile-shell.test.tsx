@@ -528,6 +528,13 @@ describe("DesktopShell, MobileShell & shellUtils (M-FE3 TDD)", () => {
     expect(getByTestId("ws-status-badge").textContent).toContain("Disconnected");
     expect(getByText("MobHdr")).toBeTruthy();
     expect(queryByRole("button", { name: "Toggle DupMobileDock" })).toBeNull();
+    // Thread share/edit/archive actions live in the dedicated secondary bar, keeping main header uncrowded
+    const threadBar = getByTestId("mobile-thread-bar");
+    expect(threadBar.querySelector('button[aria-label="Copy post ID"]')).toBeTruthy();
+    expect(threadBar.querySelector('button[aria-label="Export post as Markdown"]')).toBeTruthy();
+    expect(
+      getByTestId("mobile-shell").querySelector('header button[aria-label="Copy post ID"]'),
+    ).toBeNull();
 
     // Header dock, panel, members & agent toggles
     rtl.fireEvent.click(getByRole("button", { name: "Toggle Console" }));
@@ -561,6 +568,17 @@ describe("DesktopShell, MobileShell & shellUtils (M-FE3 TDD)", () => {
     rtl.act(() => useNavStore.getState().selectThread("thr_1"));
     rtl.fireEvent.click(getByRole("button", { name: "Back to posts" }));
     expect(useNavStore.getState().threadId).toBeNull();
+
+    // Open nav drawer -> Project settings closes drawer and opens Project settings dialog cleanly
+    rtl.fireEvent.click(getByRole("button", { name: "Navigation" }));
+    expect(getByTestId("mobile-nav-drawer")).toBeTruthy();
+    rtl.fireEvent.click(getByRole("button", { name: "Project settings" }));
+    await rtl.waitFor(() => expect(queryByTestId("mobile-nav-drawer") === null).toBe(true));
+    expect(getByRole("heading", { name: "Project settings" })).toBeTruthy();
+    rtl.fireEvent.click(getByRole("button", { name: "Cancel" }));
+    await rtl.waitFor(() =>
+      expect(queryByRole("heading", { name: "Project settings" })).toBeNull(),
+    );
 
     // Open nav drawer -> inspect/create/manage agent, theme, search, account settings, sign-out
     rtl.fireEvent.click(getByRole("button", { name: "Navigation" }));

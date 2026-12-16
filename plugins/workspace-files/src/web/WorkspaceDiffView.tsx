@@ -148,7 +148,7 @@ export function WorkspaceDiffView({
       className="flex h-full min-h-0 min-w-0 flex-col bg-background"
       data-testid="project-git-diff-pane"
     >
-      <div className="flex shrink-0 items-center gap-2 border-b border-border p-3 text-xs text-muted-foreground">
+      <div className="flex shrink-0 flex-wrap items-center gap-2 border-b border-border p-3 text-xs text-muted-foreground">
         {showTreeButton && onOpenTree ? (
           <Button
             type="button"

@@ -22,6 +22,7 @@ export interface MobileNavDrawerProps {
   activeProject?: Project;
   organization?: Organization;
   onOpenSearch: () => void;
+  onOpenProjectSettings?: () => void;
   onOpenAccountSettings?: () => void;
   onOpenAgents?: () => void;
   onInspectAgent?: (agentId: string) => void;
@@ -37,6 +38,7 @@ export function MobileNavDrawer({
   activeProject,
   organization,
   onOpenSearch,
+  onOpenProjectSettings,
   onOpenAccountSettings,
   onOpenAgents,
   onInspectAgent,
@@ -56,11 +58,11 @@ export function MobileNavDrawer({
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent
         showCloseButton={false}
-        className="left-0 top-0 !h-svh !w-[100svw] !max-w-[100svw] !translate-x-0 !translate-y-0 gap-0 overflow-hidden rounded-none border-y-0 border-l-0 p-0 sm:!w-[22rem] sm:!max-w-sm"
+        className="left-0 top-0 flex !h-dvh !w-[100dvw] !max-w-[100dvw] !translate-x-0 !translate-y-0 flex-col gap-0 overflow-hidden rounded-none border-y-0 border-l-0 p-0 sm:!w-[22rem] sm:!max-w-sm"
       >
         <div
           data-testid="mobile-nav-drawer"
-          className="flex h-full min-h-0 flex-col bg-sidebar text-sidebar-foreground"
+          className="flex h-full min-h-0 min-w-0 w-full flex-col bg-sidebar text-sidebar-foreground"
         >
           <div
             className="flex h-14 shrink-0 items-center justify-between gap-2 border-b-2 border-border px-4"
@@ -95,7 +97,14 @@ export function MobileNavDrawer({
                 title="Project settings"
                 aria-label="Project settings"
                 disabled={!activeProject}
-                onClick={() => setEditProjectOpen(true)}
+                onClick={() => {
+                  if (onOpenProjectSettings) {
+                    onOpenChange(false);
+                    onOpenProjectSettings();
+                  } else {
+                    setEditProjectOpen(true);
+                  }
+                }}
               >
                 <Settings className="h-5 w-5" />
               </Button>
@@ -113,7 +122,10 @@ export function MobileNavDrawer({
             </div>
           </div>
 
-          <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+          <div
+            data-testid="mobile-nav-scroll"
+            className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden"
+          >
             <SidebarPanels
               mobileMode
               onOpenAgents={

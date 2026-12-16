@@ -45,7 +45,7 @@ export function TerminalHeaderAction({
       type="button"
       variant="ghost"
       size="icon"
-      className={cn("h-10 w-10 md:h-8 md:w-8", isOpen && "bg-accent text-accent-foreground")}
+      className={cn("h-9 w-9 shrink-0 md:h-8 md:w-8", isOpen && "bg-accent text-accent-foreground")}
       title="Toggle Terminal Dock"
       aria-label="Toggle Terminal Dock"
       aria-pressed={isOpen}
