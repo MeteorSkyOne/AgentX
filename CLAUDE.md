@@ -9,12 +9,29 @@ Authoritative architecture specs:
 ## Commands
 
 ```bash
-bun run check        # Full gate: typecheck + biome lint + architecture guardrails + bun test
+bun run check        # Typecheck + Biome lint + architecture guardrails + bun test
 bun run typecheck    # Strict TypeScript check (tsc --noEmit)
 bun run lint         # Biome check across packages/, plugins/, scripts/
 bun run lint:fix     # Biome auto-format & safe fixes
 bun run guardrails   # Enforce file size limits & package boundary rules
 bun run test         # Run all bun:test suites under packages/ and plugins/
+bun run build:bin    # Rebuild dist/agentx with the current frontend and backend
+bun run e2e          # Run desktop and mobile Chromium scenarios in parallel
+```
+
+## Mandatory Testing
+
+1. **Every code change** must pass `bun run check` before completion. Run the tests that exercise the changed behavior, including any relevant suites outside `bun run check`.
+2. **Every new feature** must include unit or integration tests with **at least 90% line coverage and 90% function coverage** for each production source file added or modified to implement the feature. Run the coverage check for each affected package or plugin. Pass each feature file explicitly via `--enforce` so missing coverage fails the check.
+3. **Every new feature also requires E2E coverage.** Add or extend scenarios that verify the user-visible result and key failure paths. Cover both desktop and mobile for shared features and the affected platform for platform-specific features. For CLI or API features, exercise the actual command or endpoint end to end. Rebuild with `bun run build:bin` and run `bun run e2e` for browser features.
+4. **Report verification** with the commands run, results, measured coverage and E2E scenarios exercised. If a required check fails or cannot run, explain the blocker and leave the change marked unverified.
+
+Example coverage check for one feature file. Repeat `--enforce` for additional files.
+
+```bash
+bun run scripts/check-coverage.ts --target packages/web-core \
+  --enforce packages/web-core/src/components/AuthGate.tsx \
+  --min-lines 90 --min-funcs 90
 ```
 
 ## Architecture & Four-Layer Boundaries
