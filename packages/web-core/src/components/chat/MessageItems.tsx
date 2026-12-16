@@ -10,6 +10,7 @@ import {
   Trash2,
 } from "lucide-react";
 import { memo, useEffect, useMemo, useRef, useState } from "react";
+import { useAuthStore } from "../../stores/authStore.ts";
 import { usePreferencesStore } from "../../stores/preferencesStore.ts";
 import { Avatar, AvatarFallback } from "../../ui/avatar.tsx";
 import { Badge } from "../../ui/badge.tsx";
@@ -103,11 +104,21 @@ function ConversationMessageItem({
   const [error, setError] = useState<string | null>(null);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
+  const userId = useAuthStore((s) => s.user?.id);
+  const role = useAuthStore((s) => s.orgRole);
+  const isAuthor = message.senderType === "user" && (!userId || userId === message.senderId);
+  const canDelete = isAuthor || role === "owner" || role === "admin";
   const isBot = message.senderType === "agent";
   const isSystem = message.senderType === "system";
   const systemCommandName = isSystem ? getSystemCommandName(message) : null;
   const agent = isBot ? agentByID.get(message.senderId) : undefined;
-  const label = isBot ? (agent?.name ?? message.senderId) : isSystem ? "System" : "You";
+  const label = isBot
+    ? (agent?.name ?? message.senderId)
+    : isSystem
+      ? "System"
+      : isAuthor
+        ? "You"
+        : message.senderId;
   const initial = label.charAt(0).toUpperCase();
   const process = useMemo(
     () => display?.process ?? (isBot ? processFromMetadata(message.metadata) : []),
@@ -282,7 +293,7 @@ function ConversationMessageItem({
                   <Copy className="h-3.5 w-3.5" />
                 )}
               </Button>
-              {onUpdateMessage && (
+              {onUpdateMessage && isAuthor && (
                 <Button
                   type="button"
                   variant="ghost"
@@ -300,7 +311,7 @@ function ConversationMessageItem({
                   <Pencil className="h-3.5 w-3.5" />
                 </Button>
               )}
-              {onDeleteMessage && (
+              {onDeleteMessage && canDelete && (
                 <Button
                   type="button"
                   variant="ghost"

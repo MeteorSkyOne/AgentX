@@ -178,6 +178,7 @@ describe("MessagePane & MessageItems", () => {
 
       // Edit first message
       const editButtons = getAllByRole("button", { name: "Edit message" });
+      expect(editButtons).toHaveLength(1);
       const editBtn = editButtons[0];
       if (!editBtn) throw new Error("Expected edit button");
       rtl.fireEvent.click(editBtn);

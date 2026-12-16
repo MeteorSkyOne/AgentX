@@ -80,54 +80,72 @@ export function hasMessageInPages(
   return false;
 }
 
-/**
- * Upserts a live message directly into the cached infinite pages without re-fetching earlier pages.
- * Keeps `pages[0].nextBefore` untouched so loaded historical page boundaries never drift.
- */
+/** Update both the message and cached quotes, even when the original is outside the loaded tail. */
+function changeCachedMessage(
+  data: InfiniteData<MessagePage>,
+  id: string,
+  updated?: Message,
+): InfiniteData<MessagePage> {
+  let changed = false;
+  let newerCursor: string | undefined;
+  const pages = data.pages.map((page) => {
+    const affected = page.items.some((m) => m.id === id || m.replyToId === id);
+    if (!affected) {
+      newerCursor = page.items[0]?.id ?? newerCursor;
+      return page;
+    }
+    changed = true;
+    const items: Message[] = [];
+    for (const m of page.items) {
+      if (m.id === id) {
+        if (updated) items.push(updated);
+      } else if (m.replyToId === id) {
+        const replyTo: Message["replyTo"] = updated
+          ? {
+              id,
+              senderType: updated.senderType,
+              senderId: updated.senderId,
+              body: updated.body,
+              senderName: m.replyTo?.senderName,
+            }
+          : { id, senderType: "system", senderId: "", body: "", deleted: true };
+        items.push({ ...m, replyTo });
+      } else {
+        items.push(m);
+      }
+    }
+    newerCursor = items[0]?.id ?? newerCursor;
+    // The server uses a live message ID as its pagination cursor.
+    const nextBefore = page.nextBefore === id ? newerCursor : page.nextBefore;
+    return { ...page, items, nextBefore };
+  });
+  return changed ? { ...data, pages } : data;
+}
+
 export function upsertMessageInPages(
   data: InfiniteData<MessagePage> | undefined,
   msg: Message,
+  mode: "create" | "update" = "create",
 ): InfiniteData<MessagePage> | undefined {
   if (!data || data.pages.length === 0) return data;
-
-  for (let pIdx = 0; pIdx < data.pages.length; pIdx += 1) {
-    const page = data.pages[pIdx];
-    if (!page) continue;
-    const mIdx = page.items.findIndex((m) => m.id === msg.id);
-    if (mIdx >= 0) {
-      const nextItems = [...page.items];
-      nextItems[mIdx] = msg;
-      const nextPages = [...data.pages];
-      nextPages[pIdx] = { ...page, items: nextItems };
-      return { ...data, pages: nextPages };
-    }
+  if (mode === "update" || hasMessageInPages(data, msg.id)) {
+    return changeCachedMessage(data, msg.id, msg);
   }
-
   const newestPage = data.pages[0];
   if (!newestPage) return data;
   const nextItems = [...newestPage.items, msg];
-  const lastExisting = newestPage.items[newestPage.items.length - 1];
+  const lastExisting = newestPage.items.at(-1);
   if (lastExisting && msg.createdAt < lastExisting.createdAt) {
-    nextItems.sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id));
+    nextItems.sort((a, b) => a.createdAt - b.createdAt);
   }
-  const nextPages = [...data.pages];
-  nextPages[0] = { ...newestPage, items: nextItems };
-  return { ...data, pages: nextPages };
+  return { ...data, pages: [{ ...newestPage, items: nextItems }, ...data.pages.slice(1)] };
 }
 
 export function removeMessageFromPages(
   data: InfiniteData<MessagePage> | undefined,
   messageId: string,
 ): InfiniteData<MessagePage> | undefined {
-  if (!data || data.pages.length === 0 || !messageId) return data;
-  let changed = false;
-  const nextPages = data.pages.map((page) => {
-    const filtered = page.items.filter((m) => m.id !== messageId);
-    if (filtered.length === page.items.length) return page;
-    changed = true;
-    return { ...page, items: filtered };
-  });
-  return changed ? { ...data, pages: nextPages } : data;
+  return data && messageId ? changeCachedMessage(data, messageId) : data;
 }
 
 export function shouldAutoLoadEarlier(metrics: ScrollMetrics, thresholdPx = 160): boolean {

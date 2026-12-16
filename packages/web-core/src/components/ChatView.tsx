@@ -224,7 +224,7 @@ export function ChatView({
       const updated = await api.updateMessage(messageId, body);
       queryClient.setQueryData<InfiniteData<MessagePage>>(
         ["messages", userId, convType, convId],
-        (old) => upsertMessageInPages(old, updated),
+        (old) => upsertMessageInPages(old, updated, "update"),
       );
       return updated;
     },

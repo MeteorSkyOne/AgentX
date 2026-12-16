@@ -109,6 +109,29 @@ describe("web-core tail-first message pagination & scroll helpers (TDD)", () => 
     expect(removeMessageFromPages(undefined, "msg_99")).toBeUndefined();
   });
 
+  test("edits outside the tail refresh quoted text without inserting history, and deletion repairs the cursor", () => {
+    const quoted = mkMsg(60, {
+      replyToId: "msg_5",
+      replyTo: { id: "msg_5", senderType: "user", senderId: "usr_1", body: "old" },
+    });
+    const old = {
+      pages: [
+        { items: [quoted], nextBefore: "msg_60" },
+        { items: [mkMsg(30), mkMsg(31, { replyToId: "msg_30" })], nextBefore: "msg_30" },
+      ],
+      pageParams: [undefined, "msg_60"],
+    };
+    const edited = upsertMessageInPages(old, mkMsg(5, { body: "corrected" }), "update");
+    expect(edited?.pages[0]?.items[0]?.replyTo?.body).toBe("corrected");
+    expect(hasMessageInPages(edited, "msg_5")).toBe(false);
+    expect(quoted.replyTo?.body).toBe("old");
+    const deleted = removeMessageFromPages(removeMessageFromPages(edited, "msg_5"), "msg_30");
+    expect(deleted?.pages[0]?.items[0]?.replyTo?.deleted).toBe(true);
+    expect(deleted?.pages[1]?.items[0]?.replyTo?.deleted).toBe(true);
+    expect(deleted?.pages[1]?.nextBefore).toBe("msg_31");
+    expect(removeMessageFromPages(deleted, "msg_31")?.pages[1]?.nextBefore).toBe("msg_60");
+  });
+
   test("scroll helpers detect top/bottom thresholds and preserve viewport anchor on prepend", () => {
     expect(shouldAutoLoadEarlier({ scrollTop: 0, scrollHeight: 500, clientHeight: 500 })).toBe(
       false,

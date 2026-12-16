@@ -102,7 +102,10 @@ export function MessagePane({
   const retryableMessageID =
     onRetryMessage &&
     liveStreaming.filter((r) => !r.error).length === 0 &&
-    lastMessage?.senderType === "agent"
+    lastMessage?.senderType === "agent" &&
+    lastMessage.metadata.backgroundTurn !== true &&
+    !lastMessage.replyTo?.deleted &&
+    (!lastMessage.replyTo || lastMessage.replyTo.senderType === "user")
       ? lastMessage.id
       : undefined;
   const hasRenderableItems =

@@ -92,7 +92,11 @@ export function useKernelWsBridge(token: string | null): {
             if (payload?.message?.id) {
               const incoming = payload.message;
               queryClient.setQueryData<InfiniteData<MessagePage>>(scopedMsgKey, (old) =>
-                upsertMessageInPages(old, incoming),
+                upsertMessageInPages(
+                  old,
+                  incoming,
+                  env.type === "message.updated" ? "update" : "create",
+                ),
               );
               if (
                 env.type === "message.created" &&
