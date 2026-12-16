@@ -73,18 +73,13 @@ export class PromptQueueManager {
    * Lifecycle is bound to the queued siblings themselves (zero fixed-size eviction, zero leak).
    */
   recordDeliveredMessage(messageId: string): void {
-    if (!messageId) return;
-    const siblings = this.byMessageId.get(messageId);
-    if (!siblings) return;
-    for (const item of siblings) {
+    for (const item of this.byMessageId.get(messageId) ?? []) {
       item.deliveredBySibling = true;
     }
   }
 
   isMessageDelivered(messageId: string): boolean {
-    const siblings = this.byMessageId.get(messageId);
-    if (!siblings) return false;
-    for (const item of siblings) {
+    for (const item of this.forMessage(messageId)) {
       if (item.deliveredBySibling) return true;
     }
     return false;
@@ -373,8 +368,12 @@ export class PromptQueueManager {
     return removed.length;
   }
 
+  forMessage(id: string): Iterable<Readonly<QueuedPrompt>> {
+    return this.byMessageId.get(id) ?? [];
+  }
+
   isQueuedFor(key: string, messageId: string): boolean {
-    for (const item of this.byMessageId.get(messageId) ?? []) {
+    for (const item of this.forMessage(messageId)) {
       if (item.key === key) return true;
     }
     return false;
@@ -396,8 +395,7 @@ export class PromptQueueManager {
   }
 
   hasMessageReference(messageId: string): boolean {
-    const set = this.byMessageId.get(messageId);
-    return Boolean(set && set.size > 0);
+    return this.byMessageId.has(messageId);
   }
 
   private untrackItem(item: QueuedPrompt): void {

@@ -899,6 +899,17 @@ describe("M2 Batch 3a: Orchestrator Steer & Queue Management (TDD)", () => {
         fifoQ[0]?.queueId ?? "",
       );
       await steerAEnteredP;
+      const url = `/api/core/messages/${fifoQ[0]?.messageId}`;
+      const edit = await kernel.httpApp.request(url, {
+        method: "PATCH",
+        headers: authHdr,
+        body: JSON.stringify({ body: "changed" }),
+      });
+      expect(edit.status).toBe(409);
+      expect(
+        (await kernel.httpApp.request(url, { method: "DELETE", headers: authHdr })).status,
+      ).toBe(409);
+      expect(kernel.chat.getMessage(fifoQ[0]?.messageId ?? "")?.body).toBe("A");
 
       // base completes while steer(A) is still pending
       baseTurn.resolveTurn("completed", "base-done");

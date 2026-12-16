@@ -18,6 +18,21 @@ export class OrchestratorActionError extends Error {
   }
 }
 
+export function assertQueuedMessageMutable(
+  items: Iterable<Readonly<import("./orchestrator-queue.ts").QueuedPrompt>>,
+  action: "edit" | "delete",
+): void {
+  for (const item of items) {
+    if (item.steering) {
+      throw new OrchestratorActionError(409, "Message is being delivered to an active run");
+    }
+    // Command expansion and runtime options are already bound to the original arguments.
+    if (action === "edit" && item.options?.isCommand) {
+      throw new OrchestratorActionError(409, "Delete and resend the queued command to change it");
+    }
+  }
+}
+
 export async function submitInputRequestAnswer(
   engine: PluginEngine,
   pendingQuestions: Map<string, PendingQuestion>,

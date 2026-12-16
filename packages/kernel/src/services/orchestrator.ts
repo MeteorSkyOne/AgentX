@@ -9,6 +9,7 @@ import type { AttachmentStorageService } from "./attachment-storage.ts";
 import type { ChatService } from "./chat.ts";
 import type { ResolvedConversationMember } from "./chat-records.ts";
 import {
+  assertQueuedMessageMutable,
   cancelConversationRuns,
   dispatchNextQueuedItem,
   enqueueOrStartRun,
@@ -41,6 +42,7 @@ import {
 } from "./orchestrator-helpers.ts";
 import {
   PromptQueueManager,
+  type QueuedPrompt,
   QueuedPromptNotFoundError,
   QueuedPromptNotSteerableError,
   type QueuedPromptView,
@@ -192,16 +194,19 @@ export class OrchestratorService {
     return buildPendingInputRequestViews(this.pendingQuestions, type, id);
   }
 
+  private readonly canSteer = (item: QueuedPrompt) =>
+    isQueuedPromptSteerable(item, this.activeRuns.get(item.key), this.shuttingDown);
+
   listQueuedPrompts(type: ConversationType, id: string): QueuedPromptView[] {
-    return this.queue.list(type, id, (item) =>
-      isQueuedPromptSteerable(item, this.activeRuns.get(item.key), this.shuttingDown),
-    );
+    return this.queue.list(type, id, this.canSteer);
+  }
+
+  assertMessageMutable(id: string, action: "edit" | "delete"): void {
+    assertQueuedMessageMutable(this.queue.forMessage(id), action);
   }
 
   syncQueuedMessage(id: string, updated?: Message): void {
-    this.queue.syncMessage(id, updated, (item) =>
-      isQueuedPromptSteerable(item, this.activeRuns.get(item.key), this.shuttingDown),
-    );
+    this.queue.syncMessage(id, updated, this.canSteer);
   }
 
   private coreDeps() {
@@ -320,9 +325,7 @@ export class OrchestratorService {
   }
 
   private notifySteerReady(key: string, runId: string): void {
-    this.queue.notifySteerReady(key, runId, (item) =>
-      isQueuedPromptSteerable(item, this.activeRuns.get(item.key), this.shuttingDown),
-    );
+    this.queue.notifySteerReady(key, runId, this.canSteer);
   }
 
   private handleBackgroundTurnOffer(

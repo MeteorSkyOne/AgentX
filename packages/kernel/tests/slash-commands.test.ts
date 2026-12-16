@@ -1042,6 +1042,25 @@ describe("Kernel Slash Commands v1 Parity", () => {
       });
       await Promise.all([softStarted, hardStarted]);
 
+      const command = await env.postMsg("/plan @claude original");
+      expect(command.status).toBe(201);
+      const queuedCommand = (await command.json()) as Message;
+      expect(env.kernel.orchestrator.listQueuedPrompts("channel", env.channel.id)).toMatchObject([
+        { messageId: queuedCommand.id, canSteer: false },
+      ]);
+      const url = `/api/core/messages/${queuedCommand.id}`;
+      const edit = await env.kernel.httpApp.request(url, {
+        method: "PATCH",
+        headers: env.jsonHeaders,
+        body: JSON.stringify({ body: "/plan @claude changed" }),
+      });
+      expect(edit.status).toBe(409);
+      expect(env.kernel.chat.getMessage(queuedCommand.id)?.body).toBe("/plan @claude original");
+      expect(
+        (await env.kernel.httpApp.request(url, { method: "DELETE", headers: env.authHeaders }))
+          .status,
+      ).toBe(204);
+
       // Queue a follow-up prompt for @fake
       const queuedForFake = await env.kernel.orchestrator.dispatchMessage({
         orgId: env.org.id,

@@ -178,6 +178,7 @@ export function createMessageRoutes(deps: HttpMessagesDeps) {
       if (!trimmed && msg.attachments.length === 0) {
         throw new HttpError(400, "Message body cannot be empty");
       }
+      orchestrator.assertMessageMutable(msg.id, "edit");
       const updated = chat.updateMessage(msg.id, { body: trimmed });
       orchestrator.syncQueuedMessage(msg.id, updated);
       await engine.events.emit("message.updated", {
@@ -197,6 +198,7 @@ export function createMessageRoutes(deps: HttpMessagesDeps) {
       if (!isAuthor && !auth.isOrgAdmin(userId, msg.orgId)) {
         throw new HttpError(403, "forbidden");
       }
+      orchestrator.assertMessageMutable(msg.id, "delete");
       chat.deleteMessage(msg.id);
       orchestrator.syncQueuedMessage(msg.id);
       await engine.events.emit("message.deleted", {

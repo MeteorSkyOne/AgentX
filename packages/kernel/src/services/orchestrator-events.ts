@@ -180,7 +180,8 @@ export async function dispatchIncomingMessage(params: {
         options: turnOptions,
         dispatchSignal: dispatchAbort.signal,
         onSettled: settle,
-        allowSteer: input.allowSteer,
+        // A steer cannot apply command options or start a fresh session.
+        allowSteer: turnOptions?.isCommand || turnOptions?.freshContext ? false : input.allowSteer,
       });
       if (enq.deliveredDirectly) deliveredDirectly = true;
       if (enq.queueId) queuedIds.push(enq.queueId);
