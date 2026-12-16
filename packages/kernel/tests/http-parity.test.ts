@@ -326,10 +326,28 @@ describe("Kernel HTTP Parity (M-FE1)", () => {
       body: JSON.stringify({ members: [{ agentId: agent.id }] }),
     });
 
+    const hiddenPost = await kernel.httpApp.request(`/api/core/channels/${channel.id}/threads`, {
+      method: "POST",
+      headers: jsonHeaders,
+      body: JSON.stringify({ title: "Invisible in a text channel" }),
+    });
+    expect(hiddenPost.status).toBe(400);
+    expect(kernel.chat.listThreads(channel.id)).toHaveLength(0);
+
+    const invalidTitle = new FormData();
+    invalidTitle.set("title", "a".repeat(201));
+    const tooLong = await kernel.httpApp.request(`/api/core/channels/${forum.id}/threads`, {
+      method: "POST",
+      headers: authHeaders,
+      body: invalidTitle,
+    });
+    expect(tooLong.status).toBe(400);
+    expect(kernel.chat.listThreads(forum.id)).toHaveLength(0);
+
     // Multipart thread create with body + file attachment
     const form = new FormData();
     form.set("title", "Auth Bug");
-    form.set("body", "Investigate token leak");
+    form.set("body", "  Investigate token leak  ");
     form.append("files", new File(["trace-line-1"], "trace.txt", { type: "text/plain" }));
 
     const thrCreate = await kernel.httpApp.request(`/api/core/channels/${forum.id}/threads`, {
@@ -550,17 +568,24 @@ describe("Kernel HTTP Parity (M-FE1)", () => {
       releaseHoldRun,
     } = await setupBasicKernel();
 
+    const blank = await kernel.httpApp.request(
+      `/api/core/conversations/channel/${channel.id}/messages`,
+      { method: "POST", headers: jsonHeaders, body: JSON.stringify({ body: "  \n   " }) },
+    );
+    expect(blank.status).toBe(400);
+
     // Send a user message -> agent replies
     const sendRes = await kernel.httpApp.request(
       `/api/core/conversations/channel/${channel.id}/messages`,
       {
         method: "POST",
         headers: jsonHeaders,
-        body: JSON.stringify({ body: "first question" }),
+        body: JSON.stringify({ body: "   first question   " }),
       },
     );
     expect(sendRes.status).toBe(201);
-    const userMsg = (await sendRes.json()) as { id: string };
+    const userMsg = (await sendRes.json()) as { id: string; body: string };
+    expect(userMsg.body).toBe("first question");
     await kernel.orchestrator.waitForIdle(2_000);
 
     // List messages -> user + agent reply

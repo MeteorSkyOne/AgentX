@@ -353,7 +353,7 @@ describe("M1 Behavioral Parity Regressions", () => {
         headers: jsonHeaders,
         body: JSON.stringify({ title: "First" }),
       })
-    ).json()) as { id: string };
+    ).json()) as { id: string; updatedAt: number };
     await Bun.sleep(5);
     const t2 = (await (
       await kernel.httpApp.request(`/api/core/channels/${forumChannel.id}/threads`, {
@@ -377,15 +377,18 @@ describe("M1 Behavioral Parity Regressions", () => {
       body: JSON.stringify({ title: "  First Updated  " }),
     });
     expect(renameT1.status).toBe(200);
-    expect(((await renameT1.json()) as { title: string }).title).toBe("First Updated");
+    expect(await renameT1.json()).toMatchObject({
+      title: "First Updated",
+      updatedAt: t1.updatedAt,
+    });
 
-    // Threads sorted by updatedAt DESC (t1 was just updated, so t1 comes before t2)
+    // Renaming an older post preserves catalog order.
     const listedThreads = (await (
       await kernel.httpApp.request(`/api/core/channels/${forumChannel.id}/threads`, {
         headers: authHeaders,
       })
     ).json()) as Array<{ id: string }>;
-    expect(listedThreads.map((t) => t.id)).toEqual([t1.id, t2.id]);
+    expect(listedThreads.map((t) => t.id)).toEqual([t2.id, t1.id]);
 
     // PUT /threads/:id/members rejects empty list & non-channel member a2
     expect(

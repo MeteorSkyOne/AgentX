@@ -99,7 +99,7 @@ export const ChannelPatchSchema = z.object({
 });
 export const ThreadCreateSchema = z.object({
   title: z.string().trim().min(1).max(200),
-  body: z.string().optional(),
+  body: z.string().trim().optional(),
 });
 export const ThreadPatchSchema = z.object({
   title: z.string().trim().min(1).max(200).optional(),
@@ -115,7 +115,7 @@ export const MessageQuerySchema = z.object({
   before: z.string().optional(),
 });
 export const MessageCreateSchema = z.object({
-  body: z.string().min(1),
+  body: z.string().trim().min(1),
   replyToId: z.string().nullable().optional(),
 });
 export const MessagePatchSchema = z.object({

@@ -71,22 +71,24 @@ export function createConversationRoutes(deps: HttpConversationsDeps) {
       if (!channel) throw new HttpError(404, "channel_not_found");
       requireOrgMember(c.get("user").id, channel.orgId);
 
+      if (channel.type !== "forum") throw new HttpError(400, "forum_channel_required");
       let title = "";
       let bodyText = "";
       let uploadedFiles: Array<{ filename: string; contentType: string; data: Uint8Array }> = [];
 
       if (isMultipartContentType(c)) {
         const form = await c.req.formData();
-        const rawTitle = form.get("title");
-        title = typeof rawTitle === "string" ? rawTitle.trim() : "";
-        const rawBody = form.get("body") ?? form.get("initial_body");
-        bodyText = typeof rawBody === "string" ? rawBody : "";
+        const parsed = ThreadCreateSchema.parse({
+          title: form.get("title"),
+          body: form.get("body") ?? form.get("initial_body") ?? undefined,
+        });
+        title = parsed.title;
+        bodyText = parsed.body ?? "";
         uploadedFiles = await parseMultipartFiles(form);
-        if (!title) throw new HttpError(400, "title is required");
         validateUploadedFiles(uploadedFiles);
       } else {
         const json = c.req.valid("json");
-        title = json.title.trim();
+        title = json.title;
         bodyText = json.body ?? "";
       }
 
@@ -114,7 +116,7 @@ export function createConversationRoutes(deps: HttpConversationsDeps) {
       }
 
       let initialMessage: Message | undefined;
-      if (bodyText.trim() || uploadedFiles.length > 0) {
+      if (bodyText || uploadedFiles.length > 0) {
         let attachmentsPersisted = false;
         const persistAttachments = (created: Message) => {
           if (attachmentsPersisted || uploadedFiles.length === 0) return;

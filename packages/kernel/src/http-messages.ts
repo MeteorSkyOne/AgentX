@@ -99,11 +99,11 @@ export function createMessageRoutes(deps: HttpMessagesDeps) {
       if (isMultipartContentType(c)) {
         const form = await c.req.formData();
         const rawBody = form.get("body");
-        bodyText = typeof rawBody === "string" ? rawBody : "";
+        bodyText = typeof rawBody === "string" ? rawBody.trim() : "";
         const rawReply = form.get("replyToId") ?? form.get("reply_to_message_id");
         replyToId = typeof rawReply === "string" && rawReply.trim() ? rawReply.trim() : null;
         uploadedFiles = await parseMultipartFiles(form);
-        if (!bodyText.trim() && uploadedFiles.length === 0) {
+        if (!bodyText && uploadedFiles.length === 0) {
           throw new HttpError(400, "empty_message");
         }
         validateUploadedFiles(uploadedFiles);

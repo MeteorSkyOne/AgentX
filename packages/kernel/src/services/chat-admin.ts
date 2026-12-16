@@ -129,9 +129,11 @@ export function updateThreadRecord(
         ? (existing.archivedAt ?? now)
         : null;
 
+  // Renaming a post must not move it to the top of the forum.
+  const updatedAt = nextArchivedAt === (existing.archivedAt ?? null) ? existing.updatedAt : now;
   kdb.db
     .update(threads)
-    .set({ title: nextTitle, archivedAt: nextArchivedAt, updatedAt: now })
+    .set({ title: nextTitle, archivedAt: nextArchivedAt, updatedAt })
     .where(eq(threads.id, threadId))
     .run();
 
@@ -144,7 +146,7 @@ export function updateThreadRecord(
     createdBy: existing.createdBy,
     archivedAt: nextArchivedAt,
     createdAt: existing.createdAt,
-    updatedAt: now,
+    updatedAt,
   };
 }
 

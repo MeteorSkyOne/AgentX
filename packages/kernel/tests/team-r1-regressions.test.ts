@@ -644,7 +644,17 @@ describe("M2 Batch 3b R1 regressions (TDD)", () => {
           ],
         }),
       });
-      const thrRes = await env.kernel.httpApp.request(`/api/core/channels/${channel.id}/threads`, {
+      const forum = env.kernel.chat.createChannel({
+        orgId: channel.orgId,
+        projectId: channel.projectId,
+        type: "forum",
+        name: "team-forum",
+      });
+      env.kernel.chat.setConversationMembers("channel", forum.id, [
+        { agentId: lead.id, runWorkspaceId: wsOld.id },
+        { agentId: dev.id, runWorkspaceId: wsOld.id },
+      ]);
+      const thrRes = await env.kernel.httpApp.request(`/api/core/channels/${forum.id}/threads`, {
         method: "POST",
         headers,
         body: JSON.stringify({ title: "Thread R1" }),
