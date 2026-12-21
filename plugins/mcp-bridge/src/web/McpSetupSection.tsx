@@ -1,4 +1,4 @@
-import { Button, Card } from "@agentx/web-core/ui";
+import { Button, Card, copyTextToClipboard } from "@agentx/web-core/ui";
 import { Check, Copy, Terminal } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import type { McpSetupCommands } from "../schema.ts";
@@ -56,16 +56,20 @@ export function McpSetupSection({ setup, copyResetDelayMs = 1_500 }: McpSetupSec
   const visibleEntries =
     activeTab === "all" ? entries : entries.filter((item) => item.group === activeTab);
 
-  const handleCopy = (key: string, text: string) => {
-    void navigator.clipboard?.writeText(text).catch(() => undefined);
-    setCopiedKey(key);
-    if (copyTimerRef.current !== null) {
-      clearTimeout(copyTimerRef.current);
+  const handleCopy = async (key: string, text: string) => {
+    try {
+      await copyTextToClipboard(text);
+      setCopiedKey(key);
+      if (copyTimerRef.current !== null) {
+        clearTimeout(copyTimerRef.current);
+      }
+      copyTimerRef.current = setTimeout(() => {
+        copyTimerRef.current = null;
+        setCopiedKey((prev) => (prev === key ? null : prev));
+      }, copyResetDelayMs);
+    } catch {
+      // Ignore clipboard permission errors
     }
-    copyTimerRef.current = setTimeout(() => {
-      copyTimerRef.current = null;
-      setCopiedKey((prev) => (prev === key ? null : prev));
-    }, copyResetDelayMs);
   };
 
   return (
@@ -127,7 +131,7 @@ export function McpSetupSection({ setup, copyResetDelayMs = 1_500 }: McpSetupSec
               variant="outline"
               size="sm"
               aria-label={`Copy ${item.label}`}
-              onClick={() => handleCopy(item.key, item.code)}
+              onClick={() => void handleCopy(item.key, item.code)}
               className="shrink-0"
             >
               {copiedKey === item.key ? (

@@ -216,7 +216,7 @@ describe("@agentx/plugin-mcp-bridge UI (M-FE6c TDD)", () => {
     // Copy setup command twice (tests timer replacement) & filter setup tabs (Claude, Codex, Cursor, Generic, All)
     rtl.fireEvent.click(rtl.screen.getByLabelText("Copy Stdio Bridge"));
     rtl.fireEvent.click(rtl.screen.getByLabelText("Copy Claude Code"));
-    expect(copiedTexts.length).toBeGreaterThan(1);
+    await rtl.waitFor(() => expect(copiedTexts.length).toBeGreaterThan(1));
 
     rtl.fireEvent.click(getByText("Cursor"));
     expect(getByTestId("mcp-setup-cursor").textContent).toContain("mcpServers");
@@ -375,7 +375,7 @@ describe("@agentx/plugin-mcp-bridge UI (M-FE6c TDD)", () => {
     );
     const btn = getByLabelText("Copy Stdio Bridge");
     rtl.fireEvent.click(btn);
-    expect(btn.textContent).toContain("Copied");
+    await rtl.waitFor(() => expect(btn.textContent).toContain("Copied"));
     await rtl.waitFor(() => expect(btn.textContent).toContain("Copy"));
   });
 

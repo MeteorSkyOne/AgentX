@@ -1,5 +1,5 @@
 import { useLayoutStore } from "@agentx/web-core";
-import { Button, cn, Input } from "@agentx/web-core/ui";
+import { Button, cn, copyTextToClipboard, Input } from "@agentx/web-core/ui";
 import { FitAddon } from "@xterm/addon-fit";
 import { Terminal as XTerm } from "@xterm/xterm";
 import "@xterm/xterm/css/xterm.css";
@@ -261,7 +261,7 @@ export function TerminalPane({
       const isCtrlShift = event.ctrlKey && event.shiftKey && !event.altKey;
       if (isCtrlShift && event.key.toLowerCase() === "c") {
         const selected = term.getSelection();
-        if (selected) void navigator.clipboard?.writeText(selected).catch(() => {});
+        if (selected) void copyTextToClipboard(selected).catch(() => {});
         return false;
       }
       if (isCtrlShift && event.key.toLowerCase() === "v") {

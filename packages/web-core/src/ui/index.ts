@@ -2,6 +2,7 @@ export * from "./avatar.tsx";
 export * from "./badge.tsx";
 export * from "./button.tsx";
 export * from "./card.tsx";
+export * from "./clipboard.ts";
 export * from "./cn.ts";
 export * from "./collapsible.tsx";
 export * from "./context-menu.tsx";

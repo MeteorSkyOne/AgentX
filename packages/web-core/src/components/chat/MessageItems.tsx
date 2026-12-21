@@ -15,6 +15,7 @@ import { usePreferencesStore } from "../../stores/preferencesStore.ts";
 import { Avatar, AvatarFallback } from "../../ui/avatar.tsx";
 import { Badge } from "../../ui/badge.tsx";
 import { Button } from "../../ui/button.tsx";
+import { copyTextToClipboard } from "../../ui/clipboard.ts";
 import { Textarea } from "../../ui/textarea.tsx";
 import { AgentAvatar } from "../AgentAvatar.tsx";
 import { getSystemCommandName, isContextSeparatorMessage } from "./commandMetadata.ts";
@@ -158,7 +159,7 @@ function ConversationMessageItem({
   async function copyMessage() {
     setError(null);
     try {
-      await navigator.clipboard?.writeText(message.body);
+      await copyTextToClipboard(message.body);
       setCopied(true);
       if (copyTimerRef.current !== null) clearTimeout(copyTimerRef.current);
       copyTimerRef.current = setTimeout(() => setCopied(false), 1500);

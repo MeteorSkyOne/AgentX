@@ -1,5 +1,5 @@
 import { useLayoutStore, type WorkspacePathTarget } from "@agentx/web-core";
-import { cn } from "@agentx/web-core/ui";
+import { cn, copyTextToClipboard } from "@agentx/web-core/ui";
 import Editor, { type OnMount } from "@monaco-editor/react";
 import type { editor } from "monaco-editor";
 import {
@@ -222,7 +222,7 @@ export function WorkspaceEditorPanel({
               const text = workspaceEditorCopyText(instance, includeContent, activePathRef.current);
               if (text === null) return;
               try {
-                await navigator.clipboard?.writeText(text);
+                await copyTextToClipboard(text);
               } catch {
                 setCopyError("Copy failed. Please try again.");
               } finally {

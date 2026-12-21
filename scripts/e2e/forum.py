@@ -23,6 +23,47 @@ def run(s):
     page.get_by_label("Post body").fill("MFE6 Forum Body")
     page.get_by_role("button", name="Create post", exact=True).click()
     page.get_by_text("MFE6 Forum Body").wait_for(timeout=5000)
+
+    # Verify post ID and message copy work even when navigator.clipboard is unavailable (HTTP).
+    copy_post_btn = page.get_by_role("button", name="Copy post ID", exact=True)
+    copy_post_title = copy_post_btn.get_attribute("title") or ""
+    post_id_match = re.search(r"\(([^)]+)\)", copy_post_title)
+    assert post_id_match is not None, f"Missing post ID in button title: {copy_post_title!r}"
+    expected_post_id = post_id_match.group(1)
+
+    page.evaluate(
+        """() => {
+            window.__origClipboard = navigator.clipboard;
+            Object.defineProperty(navigator, "clipboard", { value: undefined, configurable: true });
+        }"""
+    )
+    try:
+        copy_post_btn.click()
+        page.get_by_role("button", name="Post ID copied", exact=True).wait_for(timeout=4000)
+        copied_post_id = page.evaluate("() => window.__origClipboard.readText()")
+        # covers: packages/web-core/src/ui/clipboard.ts packages/web-core/src/components/shell/PostShareActions.tsx
+        assert copied_post_id == expected_post_id, f"Copied post ID mismatch: {copied_post_id!r} != {expected_post_id!r}"
+
+        msg_row = page.locator("[data-message-id]").filter(has_text="MFE6 Forum Body").first
+        msg_row.hover()
+        msg_row.get_by_role("button", name="Copy message", exact=True).click()
+        msg_row.get_by_role("button", name="Message copied", exact=True).wait_for(timeout=4000)
+        copied_msg = page.evaluate("() => window.__origClipboard.readText()")
+        # covers: packages/web-core/src/ui/clipboard.ts packages/web-core/src/components/chat/MessageItems.tsx
+        assert copied_msg == "MFE6 Forum Body", f"Copied message mismatch: {copied_msg!r}"
+    finally:
+        page.evaluate(
+            """() => {
+                if ("__origClipboard" in window) {
+                    Object.defineProperty(navigator, "clipboard", {
+                        value: window.__origClipboard,
+                        configurable: true,
+                    });
+                    delete window.__origClipboard;
+                }
+            }"""
+        )
+
     mobile = page.get_by_test_id("mobile-shell").count()
     if not mobile:
         status = page.get_by_test_id("ws-status-badge")

@@ -2,6 +2,7 @@ import { Check, Copy } from "lucide-react";
 import { Component, type ReactNode, useCallback, useEffect, useRef, useState } from "react";
 import { useLayoutStore } from "../../stores/layoutStore.ts";
 import { useSlotStore } from "../../stores/slotStore.ts";
+import { copyTextToClipboard } from "../../ui/clipboard.ts";
 import {
   ensurePrismLanguage,
   loadPrismBundle,
@@ -135,7 +136,7 @@ function FencedCodeBlock({
 
   const handleCopy = useCallback(async () => {
     try {
-      await navigator.clipboard?.writeText(code);
+      await copyTextToClipboard(code);
       setCopied(true);
       if (copyTimerRef.current !== null) {
         clearTimeout(copyTimerRef.current);

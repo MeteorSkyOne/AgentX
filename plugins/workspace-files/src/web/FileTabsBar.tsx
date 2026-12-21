@@ -5,6 +5,7 @@ import {
   ContextMenuSeparator,
   ContextMenuTrigger,
   cn,
+  copyTextToClipboard,
 } from "@agentx/web-core/ui";
 import { FileText, X } from "lucide-react";
 import { type DragEvent, useState } from "react";
@@ -175,7 +176,7 @@ export function FileTabsBar({
               <ContextMenuSeparator />
               <ContextMenuItem
                 onSelect={() => {
-                  void navigator.clipboard?.writeText(tab.path);
+                  void copyTextToClipboard(tab.path).catch(() => {});
                 }}
               >
                 Copy Path

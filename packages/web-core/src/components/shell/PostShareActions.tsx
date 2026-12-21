@@ -4,6 +4,7 @@ import { useEffect, useMemo, useState } from "react";
 import { createApiClient } from "../../api/client.ts";
 import { useAuthStore } from "../../stores/authStore.ts";
 import { Button } from "../../ui/button.tsx";
+import { copyTextToClipboard } from "../../ui/clipboard.ts";
 import {
   Dialog,
   DialogContent,
@@ -51,7 +52,7 @@ export function CopyPostIDButton({
 
   async function copy() {
     try {
-      await navigator.clipboard?.writeText(thread.id);
+      await copyTextToClipboard(thread.id);
       setCopied(true);
     } catch {
       // Ignore clipboard permission errors
