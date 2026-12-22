@@ -255,23 +255,21 @@ export function createMessageRoutes(deps: HttpMessagesDeps) {
           },
         });
       }
+      // Serving file.stream() on Bun 1.3.8–1.3.13 can end unrelated subprocess stdout
+      // readers (oven-sh/bun#29792). Pass the file or slice directly to avoid that path.
+      const file = Bun.file(resolvedPath);
       if (range) {
-        return new Response(
-          Bun.file(resolvedPath)
-            .slice(range.start, range.end + 1)
-            .stream(),
-          {
-            status: 206,
-            headers: {
-              ...baseHeaders,
-              "Content-Range": `bytes ${range.start}-${range.end}/${size}`,
-              "Content-Length": String(range.end - range.start + 1),
-            },
+        return new Response(file.slice(range.start, range.end + 1), {
+          status: 206,
+          headers: {
+            ...baseHeaders,
+            "Content-Range": `bytes ${range.start}-${range.end}/${size}`,
+            "Content-Length": String(range.end - range.start + 1),
           },
-        );
+        });
       }
 
-      return new Response(Bun.file(resolvedPath).stream(), {
+      return new Response(file, {
         status: 200,
         headers: {
           ...baseHeaders,

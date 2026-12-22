@@ -75,5 +75,6 @@ CASES = [
     Case("pi_selection"),
     Case("agy_permissions"),
     Case("agy_recovery", weight=3),
+    Case("attachment_stream", webkit=True),
     Case("reply_order", weight=3),
 ]

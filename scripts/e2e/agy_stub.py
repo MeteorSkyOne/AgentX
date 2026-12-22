@@ -46,6 +46,14 @@ for line in sys.stdin:
                 update("agent_message_chunk", text=text)
             send(id=prompt_id, result={"stopReason": "end_turn"})
             continue
+        if prompt == "attachment-test":
+            update("agent_message_chunk", text="Reading")
+            wait_for_browser("image")
+            update("agent_message_chunk", text=" image")
+            wait_for_browser("finish")
+            update("agent_message_chunk", text=" complete")
+            send(id=prompt_id, result={"stopReason": "end_turn"})
+            continue
         if prompt == "disconnect":
             update("agent_message_chunk", text="Response before disconnection")
             os.close(1)  # Broken transport with a live PID and stdin.

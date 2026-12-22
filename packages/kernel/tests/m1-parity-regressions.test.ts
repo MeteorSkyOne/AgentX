@@ -464,6 +464,53 @@ describe("M1 Behavioral Parity Regressions", () => {
     expect(msgs[1]?.replyTo?.senderName).toBe("Alpha");
   });
 
+  test("HTTP attachment downloads leave a live subprocess stdout readable", async () => {
+    const { kernel, authHeaders, textChannel } = await setupHttpEnv();
+    const bytes = Buffer.alloc(1_648_543, "0123456789abcdef");
+    const form = new FormData();
+    form.append("files", new File([bytes], "download.bin"));
+    const upload = await kernel.httpApp.request(
+      `/api/core/conversations/channel/${textChannel.id}/messages`,
+      { method: "POST", headers: authHeaders, body: form },
+    );
+    expect(upload.status).toBe(201);
+    const { attachments } = (await upload.json()) as { attachments: [{ id: string }] };
+    // The regression requires Bun.serve to actually send the body over a socket.
+    const server = kernel.listen(0, "127.0.0.1");
+    const url = `http://127.0.0.1:${server.port}/api/core/attachments/${attachments[0].id}/content`;
+    const child = Bun.spawn(["cat"], { stdin: "pipe", stdout: "pipe", detached: true });
+    const reader = child.stdout.getReader();
+    const echo = async (pending: ReturnType<typeof reader.read>) => {
+      await child.stdin.write("x");
+      await child.stdin.flush();
+      const { done, value } = await pending;
+      expect(child.exitCode).toBeNull();
+      expect(done).toBe(false);
+      expect(new TextDecoder().decode(value)).toBe("x");
+    };
+    try {
+      await echo(reader.read());
+      for (const range of [false, false, true, true]) {
+        const pending = reader.read();
+        const res = await fetch(url, {
+          headers: range ? { ...authHeaders, Range: "bytes=17-1600000" } : authHeaders,
+        });
+        const expected = range ? bytes.subarray(17, 1_600_001) : bytes;
+        expect(res.status).toBe(range ? 206 : 200);
+        expect(res.headers.get("Content-Range")).toBe(
+          range ? `bytes 17-1600000/${bytes.length}` : null,
+        );
+        expect(Buffer.from(await res.arrayBuffer()).equals(expected)).toBe(true);
+        await echo(pending);
+        expect(res.headers.get("Content-Length")).toBe(String(expected.length));
+      }
+    } finally {
+      child.kill();
+      await child.exited;
+      reader.releaseLock();
+    }
+  });
+
   test("D-13: attachment caps, 0-byte rejection, magic sniffing, UTF-8, Range 206/416, RFC 5987 & XSS guards", async () => {
     const { kernel, authHeaders, textChannel } = await setupHttpEnv();
 
