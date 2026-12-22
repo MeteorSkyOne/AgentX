@@ -9,10 +9,23 @@ from pathlib import Path
 from unittest.mock import patch
 
 from catalog import CASES
-from runner import launch_local_webkit, select_cases, worker_python
+from runner import default_jobs, launch_local_webkit, select_cases, worker_python
 
 
 class RunnerTest(unittest.TestCase):
+    def test_standalone_jobs_respect_cpu_affinity_and_limit_browser_count(self):
+        for cpus, chromium, webkit in [(1, 1, 1), (4, 2, 2), (7, 3, 3), (24, 12, 8), (40, 20, 12), (128, 20, 12)]:
+            with self.subTest(cpus=cpus), patch(
+                "runner.os.sched_getaffinity", return_value=range(cpus), create=True
+            ):
+                self.assertEqual(default_jobs("chromium"), chromium)
+                self.assertEqual(default_jobs("webkit"), webkit)
+
+    def test_long_flows_start_before_short_checks_without_dropping_weight_zero(self):
+        for engine in ("chromium", "webkit"):
+            names = select_cases("mobile", engine, ["web_assets", "notes", "queue_stop"], (1, 1))
+            self.assertEqual(names, ["mobile.notes", "mobile.queue_stop", "mobile.web_assets"])
+
     @patch("runner.os.execve")
     def test_webkit_launcher_preserves_selection_and_never_recurses(self, execute):
         args = ["--browser", "webkit", "--case", "desktop.web_assets", "--jobs", "2"]

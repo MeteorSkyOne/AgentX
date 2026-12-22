@@ -75,8 +75,8 @@ def run(s):
     s.page.goto("about:blank")
     s.server_process.terminate()
     s.server_process.wait(timeout=10)
-    with server(s.tmp_dir, s.tmp_dir) as (url, _, _proc):
-        s.base_url = url
+    with server(s.tmp_dir, s.tmp_dir) as wait_ready:
+        s.base_url, _, s.server_process = wait_ready()
         s.visit(s.alice_token)
         navigate(s.page, "# provider")
         # covers: packages/kernel/src/services/orchestrator-runner.ts packages/kernel/src/services/orchestrator-stream.ts packages/kernel/src/services/orchestrator-failure.ts

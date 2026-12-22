@@ -15,7 +15,6 @@ def run(s):
     alice_token = s.alice_token
     base_url = s.base_url
     bot1 = s.bot1
-    browser = s.browser
     console_errors = s.console_errors
     db_path = s.db_path
     dual_ch = s.dual_ch
@@ -278,7 +277,7 @@ def run(s):
         conn_m.commit()
         conn_m.close()
 
-        member_ctx = browser.new_context(**s.context_options)
+        member_ctx = s.new_context(**s.context_options)
         member_admin_reqs: list[str] = []
         member_ctx.add_init_script(
             """

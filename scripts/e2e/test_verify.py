@@ -30,10 +30,13 @@ class VerificationTest(unittest.TestCase):
         jobs, pins = verify.resources([7])
         self.assertEqual(set(jobs.values()), {1})
         self.assertEqual(pins, {})
-        self.assertEqual(verify.resources(list(range(16)))[0]["check"], 4)
+        self.assertEqual(verify.resources(list(range(16)))[0], {"check": 4, "chromium": 5, "webkit": 1})
+        self.assertEqual(verify.resources(list(range(32)))[0]["check"], 8)
+        self.assertEqual(verify.resources(list(range(48)))[0], {"check": 10, "chromium": 16, "webkit": 4})
+        self.assertEqual(verify.resources(list(range(128)))[0]["chromium"], 20)
         cpus = list(range(3, 123, 2))
         jobs, pins = verify.resources(cpus)
-        self.assertEqual(jobs["check"], 8)
+        self.assertEqual(jobs, {"check": 10, "chromium": 20, "webkit": 4})
         self.assertEqual(set(pins["build"]) - set(pins["chromium"]), set())
         concurrent = pins["check"] + pins["chromium"] + pins["webkit"]
         self.assertCountEqual(concurrent, cpus)
@@ -78,6 +81,7 @@ class VerificationTest(unittest.TestCase):
                 await checking.wait()
                 binary.touch(mode=0o700)
             if name == "check":
+                self.assertEqual(env["AGENTX_TEST_JOBS"], "3")
                 self.assertEqual(env["AGENTX_COVERAGE_DIR"], str(output / "coverage"))
                 shared = Path(env["AGENTX_VERIFY_BINARY"])
                 self.assertFalse(shared.exists())
@@ -86,6 +90,7 @@ class VerificationTest(unittest.TestCase):
                 self.assertTrue(shared.samefile(binary))
             if name in ("chromium", "webkit"):
                 self.assertTrue(binary.exists())
+                self.assertEqual(env["AGENTX_E2E_JOBS"], "2" if name == "chromium" else "1")
                 self.assertEqual(env["AGENTX_E2E_BINARY"], str(binary))
                 self.assertIn("--record-lines", cmd)
                 self.assertIn(output / "reports", cmd)
@@ -93,7 +98,8 @@ class VerificationTest(unittest.TestCase):
                     browsers.set()
                 await browsers.wait()
 
-        with patch("verify.stage", record):
+        limits = {"AGENTX_TEST_JOBS": "3", "AGENTX_E2E_JOBS": "2", "AGENTX_WEBKIT_JOBS": "1"}
+        with patch("verify.stage", record), patch.dict(os.environ, limits):
             asyncio.run(asyncio.wait_for(verify.pipeline(self.output, self.build), 3))
         self.assertEqual(started, {"check", "catalogue", "build", "chromium", "webkit"})
 

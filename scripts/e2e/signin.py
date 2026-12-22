@@ -1,5 +1,6 @@
 import sqlite3
 import time
+from urllib.parse import urlsplit
 
 from ui import navigate
 
@@ -8,7 +9,14 @@ def run(s):
     base_url = s.base_url
     db_path = s.db_path
     external_requests = s.external_requests
-    initial_asset_urls = s.initial_asset_urls
+    initial_asset_urls = []
+
+    def record_asset(request):
+        path = urlsplit(request.url).path
+        if "/assets/" in path:
+            initial_asset_urls.append(path)
+
+    s.context.on("request", record_asset)
     page = s.page
     setup_token = s.setup_token
     ws_e2e_dir = s.ws_e2e_dir
@@ -47,6 +55,8 @@ def run(s):
 
     # Offline Zero-CDN & Lazy-Chunk Isolation on initial plain #alice-secret chat render
 
+    s.context.remove_listener("request", record_asset)
+    assert any(path.endswith(".js") for path in initial_asset_urls), "No initial JS assets observed"
     assert not external_requests, f"External CDN/non-localhost requests attempted: {external_requests}"
     forbidden_initial_chunks = ("chunk-monaco", "chunk-xterm", "chunk-mermaid", "chunk-prism", "chunk-katex", "KaTeX_")
     eager_heavy_chunks = [u for u in initial_asset_urls if any(tok in u for tok in forbidden_initial_chunks)]

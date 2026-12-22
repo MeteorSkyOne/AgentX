@@ -14,7 +14,7 @@ from contextlib import suppress
 from pathlib import Path
 
 from feature_gate import coverage_errors, e2e_errors, evidence, scope
-from runner import ROOT
+from runner import MAX_CHROMIUM_JOBS, ROOT
 
 
 def browser_command(name):
@@ -40,8 +40,8 @@ def resources(cpus):
     """Reserve independent CPU sets on large Linux hosts. Respect container affinity."""
     n = len(cpus)
     jobs = {
-        "check": min(8, max(1, n // 4)),
-        "chromium": min(14, max(1, n // 3)),
+        "check": min(10, max(1, n // 4)),
+        "chromium": min(MAX_CHROMIUM_JOBS, max(1, n // 3)),
         "webkit": min(4, max(1, n // 10)),
     }
     pins = {}

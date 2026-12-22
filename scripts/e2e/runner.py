@@ -3,6 +3,7 @@
 import argparse
 import fnmatch
 import json
+import math
 import os
 import signal
 import subprocess
@@ -19,11 +20,14 @@ from ui import BINARY, DEFAULT_BINARY
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
+MAX_CHROMIUM_JOBS = 20
 
 
-def default_jobs():
+def default_jobs(browser="chromium"):
     cpus = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count() or 2
-    return min(12, max(1, cpus // 2))
+    if browser == "webkit":
+        return min(12, max(1, math.ceil(cpus / 3)))
+    return min(MAX_CHROMIUM_JOBS, max(1, cpus // 2))
 
 
 def positive(value):
@@ -189,7 +193,7 @@ def main(default_device="both"):
     parser.add_argument("--output", type=Path, default=ROOT / ".agentx-e2e")
     args = parser.parse_args()
     if args.jobs is None:
-        args.jobs = min(2, default_jobs()) if args.browser == "webkit" else default_jobs()
+        args.jobs = default_jobs(args.browser)
     try:
         names = select_cases(args.device, args.browser, args.case, args.shard)
     except ValueError as err:

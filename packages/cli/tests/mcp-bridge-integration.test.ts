@@ -3260,14 +3260,14 @@ cmd = json.loads(sys.argv[1]) + ["--data-dir", sys.argv[2]]
 def frame(**data):
     return (json.dumps(dict(jsonrpc="2.0", **data)) + "\\n").encode()
 
-def rss_mib(pid):
-    try:
-        for line in open(f"/proc/{pid}/status"):
-            if line.startswith("VmRSS:"):
-                return int(line.split()[1]) // 1024
-    except OSError:
+def peak_rss_mib(pid):
+    if sys.platform != "linux":
         return -1
-    return -1
+    with open(f"/proc/{pid}/status") as status:
+        for line in status:
+            if line.startswith("VmHWM:"):
+                return int(line.split()[1]) / 1024
+    raise AssertionError("Missing peak RSS for running CLI")
 
 def run_mode(mode):
     p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -3278,7 +3278,7 @@ def run_mode(mode):
         p.stdin.write(b"".join(frame(id=i, method="ping") for i in range(2, 10)))
         p.stdin.flush()
         time.sleep(0.1)
-        samples = [rss_mib(p.pid)]
+        samples = [peak_rss_mib(p.pid)]
         for r in range(1, 5):
             chunk = bytearray()
             for j in range(128):
@@ -3290,7 +3290,7 @@ def run_mode(mode):
             p.stdin.write(chunk)
             p.stdin.flush()
             time.sleep(0.1)
-            samples.append(rss_mib(p.pid))
+            samples.append(peak_rss_mib(p.pid))
         p.stdin.close()
         msgs = [json.loads(line) for line in p.stdout]
         rc = p.wait(timeout=5)
@@ -3324,14 +3324,16 @@ print(json.dumps({"notify": run_mode("notify"), "cancel": run_mode("cancel")}))
       expect(res.cancel.rc).toBe(0);
       expect(res.notify.responses).toBe(9);
       expect(res.cancel.responses).toBe(41);
-      // On Linux (/proc/<pid>/status available), cancel RSS must stay flat and close to notify control
-      // (previously leaked +60..75 MiB over 512 x 64KiB cancelled requests).
-      const cancelFirst = res.cancel.samples[1] ?? -1;
-      const cancelLast = res.cancel.samples[res.cancel.samples.length - 1] ?? -1;
-      const notifyLast = res.notify.samples[res.notify.samples.length - 1] ?? -1;
-      if (cancelFirst > 0 && cancelLast > 0 && notifyLast > 0) {
-        expect(cancelLast - cancelFirst).toBeLessThan(24);
-        expect(cancelLast - notifyLast).toBeLessThan(28);
+      // Compare peak RSS after the first burst and across all 512 requests.
+      // Instantaneous RSS can sample opposite sides of GC in the two processes.
+      if (process.platform === "linux") {
+        const firstBurst = res.cancel.samples[1] ?? -1;
+        const cancelPeak = Math.max(...res.cancel.samples);
+        const notifyPeak = Math.max(...res.notify.samples);
+        expect(firstBurst).toBeGreaterThan(0);
+        expect(notifyPeak).toBeGreaterThan(0);
+        expect(cancelPeak - firstBurst).toBeLessThan(24);
+        expect(cancelPeak - notifyPeak).toBeLessThan(28);
       }
     } finally {
       if (existsSync(dir)) rmSync(dir, { recursive: true, force: true });

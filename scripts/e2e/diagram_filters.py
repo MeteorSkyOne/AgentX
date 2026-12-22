@@ -1,6 +1,15 @@
 from ui import api_req, navigate, open_view
 
 
+def change_format(page, new_format, source):
+    # A preview can run between the two controls. Clear the old syntax first
+    # so a slow edit never sends a D2 document to the Mermaid renderer or vice versa.
+    editor = page.get_by_test_id("diagram-source-editor")
+    editor.clear()
+    page.get_by_label("Edit diagram format").select_option(new_format)
+    editor.fill(source)
+
+
 def run(s):
     s.seed_diagrams("Arch Diagram Twice Safe")
     alice_token = s.alice_token
@@ -17,8 +26,7 @@ def run(s):
     )
     before_mermaid_items = page.locator('[data-testid^="diagram-item-"]').count()
     page.get_by_test_id("diagrams-list").get_by_text("Arch Diagram Twice Safe").click()
-    page.get_by_label("Edit diagram format").select_option("d2")
-    page.get_by_test_id("diagram-source-editor").fill("A -> B")
+    change_format(page, "d2", "A -> B")
     page.get_by_test_id("diagram-save-btn").click()
     page.get_by_test_id("diagrams-status-banner").wait_for(timeout=5000)
     page.wait_for_function(
@@ -34,8 +42,7 @@ def run(s):
         timeout=5000,
     )
     page.get_by_test_id("diagrams-list").get_by_text("Arch Diagram Twice Safe").click()
-    page.get_by_label("Edit diagram format").select_option("mermaid")
-    page.get_by_test_id("diagram-source-editor").fill("flowchart LR\n  Restored --> Mermaid")
+    change_format(page, "mermaid", "flowchart LR\n  Restored --> Mermaid")
     page.get_by_test_id("diagram-save-btn").click()
     page.get_by_test_id("diagrams-status-banner").wait_for(timeout=5000)
     console_errors[:] = [e for e in console_errors if e != expected_dgm_503]
@@ -71,8 +78,12 @@ def run(s):
     page.wait_for_function("() => window.__r8ReleasePatch !== null", timeout=5000)
     page.get_by_test_id("diagram-source-editor").fill("flowchart LR\n  Intermediate --> Draft")
     page.evaluate("() => { window.__r8ReleasePatch(); window.__restoreR8Undo(); }")
-    page.wait_for_function("() => window.__r8PatchDone === true", timeout=5000)
-    page.wait_for_timeout(150)
+    # Releasing fetch precedes parsing its response and committing the saved state.
+    page.wait_for_function(
+        """() => window.__r8PatchDone === true &&
+            document.querySelector('[data-testid="diagram-save-btn"]')?.textContent.trim() === 'Save Diagram'""",
+        timeout=5000,
+    )
     # Revert intermediate edit back to SAVE --> THIS after PATCH ack
     page.get_by_test_id("diagram-source-editor").fill("flowchart LR\n  SAVE --> THIS")
     # Clicking already-selected A AND switching B -> A must keep SAVE --> THIS!
@@ -143,8 +154,7 @@ def run(s):
             }
             """
         )
-        page.get_by_label("Edit diagram format").select_option("d2")
-        page.get_by_test_id("diagram-source-editor").fill("A -> B")
+        change_format(page, "d2", "A -> B")
         page.get_by_test_id("diagram-save-btn").click()
         page.wait_for_function("() => window.__r8fReleasePatch !== null", timeout=5000)
 
@@ -191,8 +201,7 @@ def run(s):
             timeout=5000,
         )
         page.get_by_test_id("diagrams-list").get_by_text("Arch Diagram Twice Safe").click()
-        page.get_by_label("Edit diagram format").select_option("mermaid")
-        page.get_by_test_id("diagram-source-editor").fill("flowchart LR\n  Restored --> R8P2")
+        change_format(page, "mermaid", "flowchart LR\n  Restored --> R8P2")
         page.get_by_test_id("diagram-save-btn").click()
         page.get_by_test_id("diagrams-status-banner").wait_for(timeout=5000)
         console_errors[:] = [e for e in console_errors if e != expected_dgm_503]

@@ -48,6 +48,7 @@ class WebKitRequests:
 
 @contextmanager
 def server(tmp_dir, data_dir):
+    """Start the kernel now and yield a readiness check so the browser can start in parallel."""
     # Port 0 lets the OS allocate the port atomically, including during simultaneous CI runs.
     log = Path(tmp_dir, "kernel.log")
     # Use local protocol peers even when real CLIs and credentials exist on the host.
@@ -74,18 +75,20 @@ def server(tmp_dir, data_dir):
             stdout=out,
             stderr=subprocess.STDOUT,
         )
-        try:
-            deadline = time.monotonic() + 20
+        deadline = time.monotonic() + 20
+
+        def wait_ready():
             while time.monotonic() < deadline and proc.poll() is None:
                 text = log.read_text(errors="replace")
                 match = re.search(r"listening on (http://127\.0\.0\.1:\d+)", text)
                 if match:
                     token = re.search(r"Initial admin setup token:\s*(\S+)", text)
-                    yield match[1], token[1] if token else None, proc
-                    break
+                    return match[1], token[1] if token else None, proc
                 time.sleep(0.03)
-            else:
-                raise RuntimeError("AgentX failed to start: " + log.read_text()[-1200:])
+            raise RuntimeError("AgentX failed to start: " + log.read_text()[-1200:])
+
+        try:
+            yield wait_ready
         finally:
             if proc.poll() is None:
                 proc.terminate()
@@ -111,13 +114,12 @@ class Session:
             is_mobile=mobile,
             has_touch=mobile,
         )
-        self.context = browser.new_context(**self.context_options)
+        self.external_requests = []
+        self.context = self.new_context(**self.context_options)
         self.engine = engine
         if engine == "chromium":
             self.context.grant_permissions(["clipboard-read", "clipboard-write"], origin=base_url)
-        self.external_requests, self.initial_asset_urls = [], []
         self.page_errors, self.console_errors = [], []
-        self.context.route("**/*", self.offline_route)
         self.context.add_init_script("""
             const OrigWS = window.WebSocket;
             window.__testSockets = [];
@@ -132,6 +134,13 @@ class Session:
         self.page.on("console", lambda msg: self.console_errors.append(msg.text) if msg.type == "error" else None)
         self.requests = WebKitRequests(self.page) if engine == "webkit" else None
 
+    def new_context(self, **options):
+        context = self.browser.new_context(**options)
+        # Synchronous API/file polling cannot pump Playwright route callbacks.
+        # Pass kernel traffic in the driver, including its new port after a restart.
+        context.route(re.compile(r"^(?!http://127\.0\.0\.1:[0-9]+/)"), self.offline_route)
+        return context
+
     def offline_route(self, route):
         url = route.request.url
         parsed = urllib.parse.urlparse(url)
@@ -139,8 +148,6 @@ class Session:
             self.external_requests.append(url)
             route.abort()
             return
-        if "/assets/" in parsed.path:
-            self.initial_asset_urls.append(parsed.path)
         route.continue_()
 
     def api(self, path, body=None, method=None):
@@ -260,17 +267,17 @@ class Session:
 def execute(case, device, engine, tmp_dir, artifacts):
     from importlib import import_module
 
-    from playwright.sync_api import sync_playwright
-
     scenario = import_module(case.module)
     data_dir = scenario.prepare(tmp_dir) if case.setup == "migrated" else tmp_dir
     if case.module in ("extensions", "plugin_lifecycle"):
         from demo_plugins import install
 
         install(tmp_dir)
-    with server(tmp_dir, data_dir) as (url, token, proc), sync_playwright() as p:
-        browser = getattr(p, engine).launch(headless=True)
-        try:
+    with server(tmp_dir, data_dir) as wait_ready:
+        from playwright.sync_api import sync_playwright
+
+        with sync_playwright() as p, getattr(p, engine).launch(headless=True) as browser:
+            url, token, proc = wait_ready()
             s = Session(tmp_dir, url, token, browser, device == "mobile", engine)
             s.server_process = proc
             try:
@@ -289,5 +296,3 @@ def execute(case, device, engine, tmp_dir, artifacts):
                     except Exception:
                         pass
                 raise
-        finally:
-            browser.close()

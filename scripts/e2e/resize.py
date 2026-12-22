@@ -5,14 +5,11 @@ from ui import expect_all_visible_buttons_in_viewport, expect_no_horizontal_over
 
 def run(s):
     base_url = s.base_url
-    browser = s.browser
     console_errors = s.console_errors
-    offline_route = s.offline_route
     page_errors = s.page_errors
     token = s.token
     # 11. Live Desktop (1280x800) <-> Mobile (390x844) browser mode switching
-    ctx2 = browser.new_context(viewport={"width": 1280, "height": 800})
-    ctx2.route("**/*", offline_route)
+    ctx2 = s.new_context(viewport={"width": 1280, "height": 800})
     ctx2.add_init_script(f"localStorage.setItem('agentx_v2_token', {json.dumps(token)});")
     page2 = ctx2.new_page()
     page2.on("pageerror", lambda err: page_errors.append(f"[switch] {err}"))

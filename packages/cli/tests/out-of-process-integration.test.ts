@@ -2616,21 +2616,37 @@ for line in sys.stdin:
       ),
     );
 
+    const expectStopped = async (startedAt: number, expectedPids: number) => {
+      expect(kernel.engine.getSnapshot("probe").state).toBe("stopped");
+      expect(kernel.mcp.get("echo")).toBeUndefined();
+      const pids = readFileSync(join(dir, "pids"), "utf8")
+        .trim()
+        .split("\n")
+        .filter(Boolean)
+        .map(Number);
+      expect(pids.length).toBe(expectedPids);
+
+      // SIGKILL can still be pending when shutdown returns. Count actual process
+      // exit against the same time limit for each shutdown, including the first.
+      const limitMs = 400;
+      while (pids.some(isNonZombieAlive) && performance.now() - startedAt < limitMs) {
+        await Bun.sleep(1);
+      }
+      expect(pids.filter(isNonZombieAlive)).toEqual([]);
+      expect(performance.now() - startedAt).toBeLessThan(limitMs);
+    };
+
     try {
       for (const mode of ["engine-shutdown", "kernel-shutdown-queued"] as const) {
         if (mode === "engine-shutdown") {
           await kernel.engine.startPlugin("probe");
-          const t0 = Date.now();
+          const t0 = performance.now();
           const reloading = kernel.engine.reloadPlugin("probe", undefined, {
             totalTimeoutMs: 2_500,
           });
           const closing = kernel.engine.shutdownAll({ totalTimeoutMs: 200 });
           await Promise.allSettled([reloading, closing]);
-          const elapsed = Date.now() - t0;
-
-          expect(elapsed).toBeLessThan(400);
-          expect(kernel.engine.getSnapshot("probe").state).toBe("stopped");
-          expect(kernel.mcp.get("echo")).toBeUndefined();
+          await expectStopped(t0, 1);
         } else {
           const activeEntered = Promise.withResolvers<void>();
           const releaseActive = Promise.withResolvers<void>();
@@ -2651,28 +2667,17 @@ for line in sys.stdin:
             const reloading = kernel.engine.reloadPlugin("probe", undefined, {
               totalTimeoutMs: 2_500,
             });
-            const t0 = Date.now();
+            const t0 = performance.now();
             const closing = kernel.shutdown();
             releaseActive.resolve();
             await Promise.allSettled([starting, reloading, closing]);
-            const elapsed = Date.now() - t0;
-
-            expect(elapsed).toBeLessThan(400);
-            expect(kernel.engine.getSnapshot("probe").state).toBe("stopped");
-            expect(kernel.mcp.get("echo")).toBeUndefined();
+            await expectStopped(t0, 2);
           } finally {
             releaseActive.resolve();
             unsub();
           }
         }
       }
-      const pids = readFileSync(join(dir, "pids"), "utf8")
-        .trim()
-        .split("\n")
-        .filter(Boolean)
-        .map(Number);
-      expect(pids.length).toBe(2);
-      expect(pids.filter((pid) => isNonZombieAlive(pid))).toEqual([]);
     } finally {
       await kernel.engine.stopPlugin("probe", { force: true, cascade: true });
       await kernel.shutdown();
