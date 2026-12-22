@@ -1,7 +1,12 @@
 import type { ContextUsage, ProcessItem, RuntimeEvent } from "@agentx/plugin-sdk";
 import { completeClaudeContextUsage } from "./context.ts";
 import { ClaudeProgressTracker } from "./progress.ts";
+import type { ClaudeTextBlock } from "./stream-parse.ts";
 import { ClaudeBackgroundTracker, subagentSignalItems } from "./tracker.ts";
+
+function processBreak(count: number): string {
+  return `\n\n<!-- process-break:${count} -->\n\n`;
+}
 
 function sameNormalizedText(left: string, right: string): boolean {
   return left.trim().split(/\s+/).join(" ") === right.trim().split(/\s+/).join(" ");
@@ -18,7 +23,7 @@ export class ClaudeTurnState {
   lastContext?: ContextUsage;
 
   private textBuf = "";
-  private sawToolsSinceText = false;
+  private firstTextOffset?: number;
   private lastThinkingText = "";
   private processItemCount = 0;
 
@@ -36,6 +41,7 @@ export class ClaudeTurnState {
 
   handleAssistantOrUserDelta(params: {
     event: Extract<RuntimeEvent, { type: "delta" }>;
+    textBlocks?: ClaudeTextBlock[];
     parentToolUseId?: string;
     assistantContext?: ContextUsage;
   }): RuntimeEvent | null {
@@ -69,18 +75,26 @@ export class ClaudeTurnState {
       this.lastThinkingText = thinking;
     }
 
+    // A single Claude content array may contain text, tools, then more text.
+    // Offsets are relative to the start of this array, before filtering for display.
+    const blocks = params.textBlocks ?? [{ text, processOffset: 0 }];
+    text = "";
+    for (const block of blocks) {
+      if (!block.text.trim()) continue;
+      const at = this.processItemCount + block.processOffset;
+      if (!this.textBuf && !text) this.firstTextOffset = at;
+      if (this.textBuf || text) text += at ? processBreak(at) : "\n\n";
+      text += block.text;
+    }
     this.processItemCount += process.length;
-
-    if (text.trim() !== "") {
-      const needsBreak = this.sawToolsSinceText && this.textBuf.length > 0;
-      if (needsBreak) {
-        const marker = `\n\n<!-- process-break:${this.processItemCount} -->\n\n`;
-        text = marker + text;
-      } else if (this.textBuf.length > 0) {
-        this.textBuf += "\n";
-      }
-      this.textBuf += text;
-      this.sawToolsSinceText = false;
+    this.textBuf += text;
+    // Without an initial anchor the renderer puts ALL work above a lone paragraph.
+    const anchor = this.firstTextOffset;
+    const clearText = anchor !== undefined && this.processItemCount > anchor;
+    if (clearText) {
+      this.textBuf = processBreak(anchor) + this.textBuf;
+      text = this.textBuf;
+      this.firstTextOffset = undefined;
     }
 
     this.trackProcess(process);
@@ -91,6 +105,7 @@ export class ClaudeTurnState {
     return {
       type: "delta",
       text,
+      ...(clearText ? { clearText: true } : {}),
       ...(thinking ? { thinking } : {}),
       ...(process.length > 0 ? { process } : {}),
     };
@@ -129,8 +144,7 @@ export class ClaudeTurnState {
       if (accumulated.includes(result)) {
         return accumulated;
       }
-      const marker = `\n\n<!-- process-break:${this.processItemCount} -->\n\n`;
-      return accumulated + marker + result;
+      return accumulated + processBreak(this.processItemCount) + result;
     }
     if (accumulated) {
       return accumulated;
@@ -141,10 +155,8 @@ export class ClaudeTurnState {
   private trackProcess(process: ProcessItem[]): void {
     for (const item of process) {
       if (item.type === "tool_call") {
-        this.sawToolsSinceText = true;
         if (item.toolCallId) this.openTools.add(item.toolCallId);
       } else if (item.type === "tool_result") {
-        this.sawToolsSinceText = true;
         if (item.toolCallId) this.openTools.delete(item.toolCallId);
       }
     }

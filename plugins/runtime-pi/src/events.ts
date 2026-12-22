@@ -52,7 +52,7 @@ function promoteText(state: PiTurnState, events: RuntimeEvent[]): void {
     type: "delta",
     text: "",
     clearText: true,
-    process: [{ type: "thinking", text: commentary }],
+    process: [{ type: "commentary", text: commentary }],
   });
 }
 
@@ -126,10 +126,10 @@ export function applyPiEvent(rec: PiRecord, state: PiTurnState): PiEventApplyRes
       return { events };
     }
     case "tool_execution_start": {
-      promoteText(state, events);
       const callId = strVal(rec, "toolCallId");
       const toolName = strVal(rec, "toolName");
       const parentId = strVal(rec, "parentToolCallId");
+      if (!parentId && !state.openTools.has(callId)) promoteText(state, events);
       if (callId) state.openTools.set(callId, toolName);
       const item: ProcessItem = {
         type: "tool_call",

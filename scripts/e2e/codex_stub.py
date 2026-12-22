@@ -4,6 +4,8 @@
 import json
 import sys
 
+from reply_peer import wait_for_browser
+
 
 def send(**payload):
     print(json.dumps({"jsonrpc": "2.0", **payload}), flush=True)
@@ -33,6 +35,37 @@ for line in sys.stdin:
         event = {"threadId": thread, "turnId": turn["id"], "itemId": "assistant"}
         params = req["params"]
         prompt = params["input"][0]["text"]
+        if prompt.endswith("timeline-test") or prompt.endswith("timeline-goal"):
+            def item(method, **data):
+                send(method=method, params={"threadId": thread, "turnId": turn["id"], **data})
+
+            def tool(tid):
+                call = {"type": "commandExecution", "id": tid, "name": "read"}
+                item("item/started", item=call)
+                item("item/completed", item=call)
+
+            if prompt.endswith("timeline-goal"):
+                item("item/agentMessage/delta", itemId="reuse", delta="Goal update")
+                send(method="turn/completed", params={"threadId": thread, "turn": {**turn, "status": "completed"}})
+                turn = {"id": "next"}
+                send(method="turn/started", params={"threadId": thread, "turn": turn})
+                tool("t3")
+                item("item/agentMessage/delta", itemId="reuse", delta="Goal complete")
+                item("thread/goal/updated", goal={"objective": "timeline-goal", "status": "complete"})
+            else:
+                tool("t1")
+                item("item/agentMessage/delta", itemId="progress", delta="检查")
+                item("item/agentMessage/delta", itemId="progress", delta="完毕")
+                item("item/completed", item={"type": "agentMessage", "id": "progress",
+                                             "text": "检查完毕", "phase": "commentary"})
+                tool("t2")
+                wait_for_browser("codex")
+                item("item/agentMessage/delta", itemId="tmp", delta="This must disappear")
+                item("error", willRetry=True)
+                item("item/completed", item={"type": "agentMessage", "id": "done",
+                                             "text": "修复完成", "phase": "final_answer"})
+            send(method="turn/completed", params={"threadId": thread, "turn": {**turn, "status": "completed"}})
+            continue
         dinner = prompt.endswith("讨论下今晚吃什么")
         if dinner:
             instructions = params["collaborationMode"]["settings"]["developer_instructions"] or ""

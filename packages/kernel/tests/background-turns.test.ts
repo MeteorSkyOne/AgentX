@@ -411,6 +411,45 @@ describe("M2 Batch 3c: Orchestrator Background Turns (TDD)", () => {
         },
       });
 
+      // Shutdown during a background permission prompt must release the question and save
+      // the partial response, even when the disconnected provider fails its cleanup.
+      const startSession = rtBg.provider.startSession;
+      rtBg.provider.startSession = async (req, signal) => {
+        const handle = await startSession(req, signal);
+        return {
+          ...handle,
+          async close() {
+            await handle.close();
+            throw new Error("already disconnected");
+          },
+        };
+      };
+      const asked = new Promise<void>((resolve) => {
+        unsubAll.push(kernel.engine.events.subscribe("run.input_request", "t-bg", () => resolve()));
+      });
+      expect(rtBg.offer(validKey)).toBe(true);
+      const waiting = await rtBg.waitForBgTurn(2);
+      waiting.emit({ type: "steer_ready" });
+      waiting.emit({ type: "delta", text: "Background progress" });
+      waiting.emit({
+        type: "input_request",
+        request: { questionId: "perm", question: "Proceed?", options: [] },
+      });
+      await asked;
+      const [active] = kernel.orchestrator.listActiveRuns("channel", ch.id);
+      expect(active?.text).toBe("Background progress");
+      expect(active?.elapsedMs).toBeGreaterThanOrEqual(0);
+      kernel.orchestrator.quiesce();
+      expect(await kernel.orchestrator.waitForIdle(2_000)).toBe(true);
+      expect(kernel.orchestrator.listPendingInputRequests("channel", ch.id)).toHaveLength(0);
+      const afterShutdown = kernel.chat.listMessages("channel", ch.id);
+      expect(afterShutdown).toHaveLength(3);
+      expect(afterShutdown.at(-1)).toMatchObject({
+        replyToId: null,
+        body: "Background progress",
+        metadata: { backgroundTurn: true, interrupted: true, runId: active?.runId },
+      });
+      expect(observedEvents.slice(-2)).toEqual(["message.created", "run.canceled"]);
       for (const u of unsubAll) u();
     } finally {
       await kernel.shutdown();

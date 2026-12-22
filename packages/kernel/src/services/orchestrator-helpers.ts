@@ -75,6 +75,8 @@ export interface PendingQuestion extends PendingInputRequestView {
 
 export interface ActiveRunView {
   runId: string;
+  startedAt: number;
+  elapsedMs?: number;
   agentId: string;
   conversationType: ConversationType;
   conversationId: string;
@@ -89,6 +91,8 @@ export interface ActiveRunView {
 export interface ActiveRun extends ActiveRunView {
   orgId: string;
   messageId: string;
+  lastProgressText?: string;
+  interruptedReply?: Promise<boolean>;
   abortController: AbortController;
   runEndedAbort: AbortController;
   phase: "preparing" | "executing" | "finishing";
@@ -207,6 +211,7 @@ export function createActiveRun(
 ): ActiveRun {
   return {
     runId: newId(IdPrefix.run),
+    startedAt: Date.now(),
     agentId: member.agent.id,
     orgId: message.orgId,
     messageId: message.id,
@@ -252,6 +257,10 @@ export async function cancelRunTargets(
   return targets.length;
 }
 
+export function runTiming(run: ActiveRun, now = Date.now()) {
+  return { startedAt: run.startedAt, elapsedMs: Math.max(0, now - run.startedAt) };
+}
+
 export function buildActiveRunViews(
   activeRuns: Map<string, ActiveRun>,
   conversationType: ConversationType,
@@ -259,9 +268,11 @@ export function buildActiveRunViews(
 ): ActiveRunView[] {
   const result: ActiveRunView[] = [];
   for (const run of activeRuns.values()) {
+    if (run.terminalEmitted || run.completedMessageId) continue;
     if (run.conversationType === conversationType && run.conversationId === conversationId) {
       result.push({
         runId: run.runId,
+        ...runTiming(run),
         agentId: run.agentId,
         conversationType: run.conversationType,
         conversationId: run.conversationId,

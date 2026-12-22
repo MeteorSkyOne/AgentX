@@ -3,7 +3,11 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { definePlugin } from "@agentx/plugin-sdk";
-import type { AgentRuntimeProvider, RuntimeEvent } from "@agentx/protocol";
+import {
+  type AgentRuntimeProvider,
+  MessageMetricsSchema,
+  type RuntimeEvent,
+} from "@agentx/protocol";
 import { type AgentXKernel, createKernel } from "../src/kernel.ts";
 
 const tempDirs: string[] = [];
@@ -27,6 +31,126 @@ afterEach(async () => {
 });
 
 describe("Process Metadata Persistence, Redaction, Lazy Lookup & run.input_resolved WS Broadcast", () => {
+  test("shutdown preserves the last visible progress exactly once, but user cancel stays silent", async () => {
+    const dir = makeTempDir("agentx-interrupt-");
+    const dbPath = join(dir, "agentx.db");
+    const kernel = createKernel({ dbPath, setupToken: "restart", shutdownDrainTimeoutMs: 20 });
+    kernels.push(kernel);
+    let streamed!: () => void;
+    kernel.runtimes.register({
+      kind: "restart",
+      displayName: "Restart",
+      async startSession(_req, signal) {
+        let prompt = "";
+        return {
+          async send(input) {
+            prompt = input.prompt;
+          },
+          async *events(): AsyncIterable<RuntimeEvent> {
+            yield { type: "delta", text: "Deploying" };
+            yield {
+              type: "delta",
+              text: "",
+              clearText: true,
+              thinking: "Deploying",
+              process: [{ type: "thinking", text: "Deploying" }],
+            };
+            yield {
+              type: "delta",
+              text: "",
+              thinking: "internal",
+              process: [{ type: "tool_call", toolName: "shell" }],
+            };
+            if (prompt === "partial") yield { type: "delta", text: "Latest fragment" };
+            streamed();
+            await new Promise<void>((resolve) =>
+              signal?.addEventListener("abort", () => resolve(), { once: true }),
+            );
+            yield { type: "canceled" };
+          },
+          currentSessionId: () => "session-restart",
+          isAlive: () => true,
+          async close() {},
+          async respondToInputRequest() {},
+        };
+      },
+    });
+    await kernel.start();
+    const { org, user } = await kernel.auth.setupAdmin({
+      setupToken: "restart",
+      username: "admin",
+      displayName: "Admin",
+      password: "password123",
+    });
+    const ws = kernel.chat.createWorkspace({
+      orgId: org.id,
+      name: "Repo",
+      path: dir,
+      createdBy: user.id,
+    });
+    const project = kernel.chat.createProject({
+      orgId: org.id,
+      name: "P",
+      workspaceId: ws.id,
+      createdBy: user.id,
+    });
+    const agent = kernel.chat.createAgent({
+      orgId: org.id,
+      name: "Restart",
+      handle: "restart",
+      kind: "restart",
+      configWorkspaceId: ws.id,
+    });
+    async function launch(body: string) {
+      const channel = kernel.chat.createChannel({
+        orgId: org.id,
+        projectId: project.id,
+        type: "text",
+        name: body,
+      });
+      kernel.chat.setConversationMembers("channel", channel.id, [{ agentId: agent.id }]);
+      const ready = new Promise<void>((resolve) => {
+        streamed = resolve;
+      });
+      const handle = await kernel.orchestrator.dispatchMessage({
+        orgId: org.id,
+        conversationType: "channel",
+        conversationId: channel.id,
+        senderId: user.id,
+        body,
+      });
+      await ready;
+      return handle;
+    }
+    const manual = await launch("manual");
+    await manual.cancel();
+    const progress = await launch("progress");
+    const partial = await launch("partial");
+    const [live] = kernel.orchestrator.listActiveRuns("channel", progress.message.conversationId);
+    await kernel.shutdown();
+    expect(await progress.completion).toMatchObject([{ status: "canceled" }]);
+    const reopened = createKernel({ dbPath });
+    kernels.push(reopened);
+    const replies = (id: string) =>
+      reopened.chat.listMessages("channel", id).filter((m) => m.senderType === "agent");
+    expect(replies(manual.message.conversationId)).toHaveLength(0);
+    const messages = replies(progress.message.conversationId);
+    expect(messages).toHaveLength(1);
+    expect(messages[0]).toMatchObject({
+      replyToId: progress.message.id,
+      body: "Deploying",
+      metadata: {
+        interrupted: true,
+        runId: live?.runId,
+        error: "Server shutdown interrupted this response.",
+      },
+    });
+    expect(messages[0]?.metadata.process).toHaveLength(2);
+    const duration = MessageMetricsSchema.parse(messages[0]?.metadata.metrics).durationMs;
+    expect(duration).toBeGreaterThanOrEqual(live?.elapsedMs ?? 0);
+    expect(replies(partial.message.conversationId).map((m) => m.body)).toEqual(["Latest fragment"]);
+  });
+
   test("persists thinking/process/TTFT/TPS metrics, redacts message lists, fetches process-items/:index, and broadcasts run.input_resolved", async () => {
     const wsDir = makeTempDir("agentx-proc-ws-");
     const kernel = createKernel({ dbPath: ":memory:", setupToken: "setup-proc" });
@@ -37,6 +161,7 @@ describe("Process Metadata Persistence, Redaction, Lazy Lookup & run.input_resol
       kind: "stub",
       displayName: "Stub",
       async startSession() {
+        await Bun.sleep(30);
         const queue: RuntimeEvent[] = [];
         let waiter: (() => void) | null = null;
         let done = false;
@@ -291,6 +416,21 @@ describe("Process Metadata Persistence, Redaction, Lazy Lookup & run.input_resol
       await Bun.sleep(20);
     }
     expect(questionId).toBeTruthy();
+    const activeRes = await fetch(
+      `${baseUrl}/api/core/conversations/channel/${ch.id}/active-runs`,
+      { headers: authHeaders },
+    );
+    const [active] = (await activeRes.json()) as {
+      runId: string;
+      startedAt: number;
+      elapsedMs: number;
+    }[];
+    if (!active) throw new Error("missing running request");
+    const started = receivedEvents.find(
+      (e) => e.type === "run.started" && e.payload.runId === active.runId,
+    );
+    expect(started?.payload.startedAt).toBe(active.startedAt);
+    expect(active.elapsedMs).toBeGreaterThanOrEqual(25);
 
     const [inp1, inp2] = await Promise.all([
       fetch(`${baseUrl}/api/core/conversations/channel/${ch.id}/input-response`, {
@@ -311,6 +451,15 @@ describe("Process Metadata Persistence, Redaction, Lazy Lookup & run.input_resol
     const resolvedEv = receivedEvents.find((e) => e.type === "run.input_resolved");
     expect(resolvedEv).toBeDefined();
     expect(resolvedEv?.payload.questionId).toBe(questionId);
+    const delta = receivedEvents.find(
+      (e) => e.type === "run.delta" && e.payload.runId === active.runId,
+    );
+    expect(delta?.payload.startedAt).toBe(active.startedAt);
+    expect(delta?.payload.elapsedMs as number).toBeGreaterThanOrEqual(active.elapsedMs);
+    const final = kernel.chat.listMessages("channel", ch.id).at(-1);
+    expect(MessageMetricsSchema.parse(final?.metadata.metrics).durationMs).toBeGreaterThanOrEqual(
+      active.elapsedMs + 30,
+    );
 
     clientWs.close();
   });

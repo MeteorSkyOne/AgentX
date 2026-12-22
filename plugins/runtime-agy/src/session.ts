@@ -63,6 +63,7 @@ export class AgyPersistentSession implements AgentSessionHandle {
   private interruptSent = false;
   private turnInterruptAbort: AbortController | null = null;
   private activeSendPromise: Promise<void> | null = null;
+  private recycling?: Promise<void>;
 
   constructor(managed: ManagedProcess, rpc: AgyRpcClient, options: AgySessionOptions) {
     this.managed = managed;
@@ -84,6 +85,12 @@ export class AgyPersistentSession implements AgentSessionHandle {
     w?.();
   }
 
+  // interrupt() and the aborted setup can both request disposal of the same process.
+  private recycle(): Promise<void> {
+    this.recycling ??= this.opts.onRecycle().catch(() => {});
+    return this.recycling;
+  }
+
   async interrupt(): Promise<void> {
     if (this.interruptSent || !this.managed.isAlive) return;
     // Synchronously latch cancellation and claim pending permissions BEFORE any `await` so a
@@ -93,7 +100,7 @@ export class AgyPersistentSession implements AgentSessionHandle {
     this.turnInterruptAbort?.abort(new Error("agy turn interrupted"));
     if (this.phase === "preparing") {
       this.permissions.clear();
-      await this.opts.onRecycle().catch(() => {});
+      await this.recycle();
       return;
     }
     if (this.phase !== "running") {
@@ -119,7 +126,7 @@ export class AgyPersistentSession implements AgentSessionHandle {
       closeSessionTimeoutMs: this.opts.closeSessionTimeoutMs,
       closeSignal: this.closeAbort.signal,
       signal,
-      onMessage: (msg) => this.handleSetupMessage(msg),
+      onMessage: (msg) => this.rejectUnhandledRequest(msg),
       onSessionActivated: (sid, resumed) => this.opts.monitor?.activateSession(sid, resumed),
       onSessionClosed: () => this.opts.monitor?.closeSession(),
     });
@@ -232,7 +239,7 @@ export class AgyPersistentSession implements AgentSessionHandle {
         startupTimeoutMs: this.opts.startupTimeoutMs,
         closeSessionTimeoutMs: this.opts.closeSessionTimeoutMs,
         signal,
-        onMessage: (msg) => this.handleSetupMessage(msg),
+        onMessage: (msg) => this.rejectUnhandledRequest(msg),
         onSessionActivated: (sid, resumed) => this.opts.monitor?.activateSession(sid, resumed),
         onSessionClosed: () => this.opts.monitor?.closeSession(),
       });
@@ -261,7 +268,7 @@ export class AgyPersistentSession implements AgentSessionHandle {
       if (signal.aborted || this.interruptSent) {
         await this.cancelPreparingTurn();
       } else if (err instanceof StaleAgySessionError) {
-        await this.opts.onRecycle().catch(() => {});
+        await this.recycle();
         this.pushEvent({ type: "failed", error: err.message, staleSession: true });
       } else {
         const detail = this.rpc.isClosed && this.rpc.stderrText ? `: ${this.rpc.stderrText}` : "";
@@ -308,10 +315,7 @@ export class AgyPersistentSession implements AgentSessionHandle {
       return;
     }
     if (waitRes.kind === "eof") {
-      const detail = this.rpc.stderrText
-        ? `agy acp exited: ${this.rpc.stderrText}`
-        : "agy acp exited before completing turn";
-      this.pushEvent({ type: "failed", error: detail });
+      this.pushEvent({ type: "failed", error: this.rpc.transportError.message });
       return;
     }
 
@@ -331,16 +335,13 @@ export class AgyPersistentSession implements AgentSessionHandle {
     });
   }
 
-  private async handleSetupMessage(msg: AgyRpcMessage): Promise<void> {
-    if (msg.method === "session/request_permission" && msg.idPresent && msg.id !== undefined) {
+  private async rejectUnhandledRequest(msg: AgyRpcMessage): Promise<void> {
+    if (!msg.idPresent || msg.id === undefined) return;
+    if (msg.method === "session/request_permission") {
       await this.permissions.decline(msg.id, this.rpc);
       return;
     }
-    if (msg.idPresent && msg.id !== undefined) {
-      await this.rpc
-        .respondError(msg.id, -32601, `Method not found: ${msg.method}`)
-        .catch(() => {});
-    }
+    await this.rpc.respondError(msg.id, -32601, `Method not found: ${msg.method}`).catch(() => {});
   }
 
   private async handleTurnMessage(
@@ -371,16 +372,12 @@ export class AgyPersistentSession implements AgentSessionHandle {
       });
       return;
     }
-    if (msg.idPresent && msg.id !== undefined) {
-      await this.rpc
-        .respondError(msg.id, -32601, `Method not found: ${msg.method}`)
-        .catch(() => {});
-    }
+    await this.rejectUnhandledRequest(msg);
   }
 
   private async cancelPreparingTurn(): Promise<void> {
     this.permissions.clear();
-    await this.opts.onRecycle().catch(() => {});
+    await this.recycle();
     this.pushEvent({ type: "canceled" });
   }
 
@@ -393,7 +390,7 @@ export class AgyPersistentSession implements AgentSessionHandle {
       timeoutMs: this.opts.interruptTimeoutMs,
       declinePermission: (reqId) => this.permissions.decline(reqId, this.rpc),
     });
-    if (!confirmed) await this.opts.onRecycle().catch(() => {});
+    if (!confirmed) await this.recycle();
     this.pushEvent({ type: "canceled" });
   }
 

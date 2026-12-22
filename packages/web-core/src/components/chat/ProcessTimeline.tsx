@@ -12,7 +12,7 @@ import {
   MentionLabelsContext,
   messageBodyClassName,
 } from "./markdownHelpers.ts";
-import { workingDurationBetween } from "./messageMetrics.ts";
+import { workingDurationLabel } from "./messageMetrics.ts";
 import { type FetchProcessItemFn, ProcessEntryRow, processEntryKey } from "./ProcessItemCard.tsx";
 import { RunProgress } from "./RunProgress.tsx";
 import { StopSubagentButton, SubagentSection } from "./SubagentSection.tsx";
@@ -218,7 +218,7 @@ export function StreamingItem({
   const isError = Boolean(item.error);
   const label = agentName ?? item.agentId;
   const process = processFromStreaming(item);
-  const workingLabel = useStreamingWorkingLabel(item.startedAt, item.endedAt);
+  const workingLabel = useStreamingWorkingLabel(item);
   const subagents = useMemo(() => getSubagentSummary(process), [process]);
 
   return (
@@ -395,13 +395,14 @@ function SubagentBadge({
   );
 }
 
-function useStreamingWorkingLabel(startedAt?: number, endedAt?: number): string | null {
-  const [now, setNow] = useState(() => Date.now());
+function useStreamingWorkingLabel({ elapsedMs, sampledAt, error }: ActiveStreamRun): string | null {
+  const [now, setNow] = useState(() => performance.now());
+  const live = !error && elapsedMs !== undefined && sampledAt !== undefined;
   useEffect(() => {
-    if (startedAt === undefined || endedAt !== undefined) return;
-    setNow(Date.now());
-    const timer = setInterval(() => setNow(Date.now()), 1000);
+    if (!live) return;
+    const timer = setInterval(() => setNow(performance.now()), 1000);
     return () => clearInterval(timer);
-  }, [startedAt, endedAt]);
-  return workingDurationBetween(startedAt, endedAt, now);
+  }, [live]);
+  if (elapsedMs === undefined) return null;
+  return workingDurationLabel(elapsedMs + (live ? Math.max(0, now - sampledAt) : 0));
 }

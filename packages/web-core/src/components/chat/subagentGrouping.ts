@@ -273,6 +273,19 @@ export function skillInvocation(
 
 const PROCESS_BREAK_RE = /<!-- process-break:(\d+) -->/g;
 
+/** Only public progress belongs on the clipboard. Preserve indentation in Markdown. */
+export function replyPlainText(text: string, items: ExtendedProcessItem[]): string {
+  const paragraphs: string[] = [];
+  for (const item of items) {
+    if (item.type === "commentary" && !item.parentToolCallId && item.text?.trim()) {
+      paragraphs.push(item.text);
+    }
+  }
+  const body = text.replace(/\n*<!-- process-break:\d+ -->\n*/g, "\n\n").replace(/^\n+|\n+$/g, "");
+  if (body) paragraphs.push(body);
+  return paragraphs.join("\n\n");
+}
+
 export function splitByProcessBreaks(
   text: string,
   mainItems: ExtendedProcessItem[],
@@ -281,7 +294,32 @@ export function splitByProcessBreaks(
 ): TextProcessSegment[] | null {
   const safeText = text ?? "";
   const matches = [...safeText.matchAll(PROCESS_BREAK_RE)];
-  if (matches.length === 0) return null;
+  if (matches.length === 0) {
+    // ACP and Pi keep the final answer separate from public progress. A
+    // commentary item occupies its original position in the raw process list.
+    const segments: TextProcessSegment[] = [];
+    let start = 0;
+    let heading = "";
+    function append(end: number) {
+      segments.push({
+        text: heading,
+        processItems: mainItems.slice(start, end),
+        subagentGroups: subagentGroups.filter(
+          (group) => group.anchor >= start && group.anchor < end,
+        ),
+      });
+    }
+    for (const [index, item] of mainItems.entries()) {
+      if (item.type !== "commentary" || !item.text?.trim()) continue;
+      append(index);
+      heading = item.text;
+      start = index + 1;
+    }
+    if (!segments.length) return null;
+    append(Number.POSITIVE_INFINITY);
+    segments.push({ text: safeText, processItems: [], subagentGroups: [] });
+    return segments;
+  }
 
   const toMainCount = (n: number): number =>
     mainCounts[Math.max(0, Math.min(n, mainCounts.length - 1))] ?? 0;

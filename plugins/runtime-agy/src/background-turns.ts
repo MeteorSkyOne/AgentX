@@ -211,9 +211,7 @@ export async function runAgyBackgroundTurn(params: RunAgyBackgroundTurnParams): 
             pushEvent({
               type: "delta",
               text: "",
-              thinking: pre,
-              clearText: true,
-              process: [{ type: "thinking", text: pre }],
+              process: [{ type: "commentary", text: pre }],
             });
           }
           const items: ProcessItem[] = [];

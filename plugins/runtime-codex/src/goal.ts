@@ -1,9 +1,5 @@
 import type { AgentGoal, RuntimeEvent, RuntimeInput, RuntimeUsage } from "@agentx/plugin-sdk";
-import {
-  applyCodexNotification,
-  createTurnNotificationState,
-  type TurnNotificationState,
-} from "./notifications.ts";
+import { applyCodexNotification, createTurnNotificationState } from "./notifications.ts";
 import {
   extractTurnError,
   isForeignCodexMessage,
@@ -116,15 +112,16 @@ function isGoalActivityMethod(method: string | undefined): boolean {
   return Boolean(method && (method === "turn/started" || method.startsWith("item/")));
 }
 
-function joinTurnStateText(state: TurnNotificationState): string {
-  let pending = "";
-  for (const text of state.pendingAgentItems.values()) pending += text;
-  for (const text of state.pendingPlanItems.values()) pending += text;
-  return (state.completedPlanText || state.accumulatedText + pending).trim();
-}
-
 export async function runCodexGoalTurn(params: {
-  rpc: CodexRpcClient;
+  rpc: Pick<
+    CodexRpcClient,
+    | "call"
+    | "getThreadTokenTotals"
+    | "setThreadTokenTotals"
+    | "nextNotification"
+    | "stderrText"
+    | "isClosed"
+  >;
   threadId: string;
   resolvedModel: string;
   objective: string;
@@ -173,8 +170,6 @@ export async function runCodexGoalTurn(params: {
   let turnStartSent = false;
   let goalDone = false;
   let turnActive = true;
-  let transcript = "";
-  let processCount = 0;
   let accUsage: RuntimeUsage | undefined;
   let idleDeadline: number | null = null;
   let notifState = createTurnNotificationState(
@@ -183,18 +178,16 @@ export async function runCodexGoalTurn(params: {
     rpc.getThreadTokenTotals(threadId),
   );
 
+  const reply = notifState.reply;
   const flushTurn = (usage?: RuntimeUsage): void => {
     accUsage = mergeCodexGoalUsage(accUsage, usage ?? notifState.lastUsage);
-    const text = joinTurnStateText(notifState);
+    reply.endTurn();
     notifState = createTurnNotificationState(
       getLastGoal(),
       resolvedModel,
       rpc.getThreadTokenTotals(threadId),
+      reply,
     );
-    if (!text) return;
-    const chunk = `\n\n<!-- process-break:${processCount} -->\n\n${text}`;
-    transcript += chunk;
-    pushEvent({ type: "delta", text: chunk });
   };
 
   try {
@@ -220,7 +213,7 @@ export async function runCodexGoalTurn(params: {
         flushTurn();
         pushEvent({
           type: "completed",
-          text: transcript,
+          text: reply.text,
           usage: accUsage,
           goal: getLastGoal() ?? undefined,
         });
@@ -230,10 +223,10 @@ export async function runCodexGoalTurn(params: {
         flushTurn();
         if (signal.aborted || isInterruptSent()) {
           pushEvent({ type: "canceled" });
-        } else if (transcript) {
+        } else if (reply.text) {
           pushEvent({
             type: "completed",
-            text: transcript,
+            text: reply.text,
             usage: accUsage,
             goal: getLastGoal() ?? undefined,
           });
@@ -295,7 +288,7 @@ export async function runCodexGoalTurn(params: {
         if (goalDone) {
           pushEvent({
             type: "completed",
-            text: transcript,
+            text: reply.text,
             usage: accUsage,
             goal: getLastGoal() ?? undefined,
           });
@@ -319,7 +312,7 @@ export async function runCodexGoalTurn(params: {
             flushTurn();
             pushEvent({
               type: "completed",
-              text: transcript,
+              text: reply.text,
               usage: accUsage,
               goal: getLastGoal() ?? undefined,
             });
@@ -343,7 +336,7 @@ export async function runCodexGoalTurn(params: {
           flushTurn();
           pushEvent({
             type: "completed",
-            text: transcript,
+            text: reply.text,
             usage: accUsage,
             goal: getLastGoal() ?? undefined,
           });
@@ -356,10 +349,10 @@ export async function runCodexGoalTurn(params: {
       if (msg.method === "thread/closed") {
         flushTurn();
         pushEvent(
-          transcript
+          reply.text
             ? {
                 type: "completed",
-                text: transcript,
+                text: reply.text,
                 usage: accUsage,
                 goal: getLastGoal() ?? undefined,
               }
@@ -376,9 +369,6 @@ export async function runCodexGoalTurn(params: {
       if (applied.activeTurnId) setActiveTurnId(applied.activeTurnId);
       if (applied.clearActiveTurn && !getActiveTurnId()) setActiveTurnId("");
       for (const ev of applied.events) {
-        if (ev.type === "delta" && ev.process?.length) {
-          processCount += ev.process.length;
-        }
         pushEvent(ev);
         if (ev.type === "failed") return;
       }

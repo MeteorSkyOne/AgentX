@@ -20,8 +20,24 @@ export interface ActiveStreamRun {
   plan?: AgentPlan;
   team?: TeamMetadata;
   startedAt?: number;
-  endedAt?: number;
+  elapsedMs?: number;
+  sampledAt?: number;
   error?: string;
+}
+
+/** Anchor a server duration to the local monotonic clock for display between updates. */
+export function sampleRunTime(
+  sample: Pick<ActiveStreamRun, "startedAt" | "elapsedMs">,
+  previous?: ActiveStreamRun,
+) {
+  const startedAt = sample.startedAt ?? previous?.startedAt;
+  const elapsedMs = sample.elapsedMs ?? previous?.elapsedMs;
+  const cached = previous?.elapsedMs !== undefined && previous.elapsedMs >= (elapsedMs ?? 0);
+  return {
+    startedAt,
+    elapsedMs: cached ? previous.elapsedMs : elapsedMs,
+    sampledAt: cached ? previous.sampledAt : performance.now(),
+  };
 }
 
 export interface ScopedPendingQuestion extends InputRequestPayload {
@@ -88,7 +104,12 @@ export function mergeActiveRunsSnapshot(params: {
   for (const item of items) {
     if ((endedRunSeq[item.runId] ?? 0) > cutoff) continue;
     if ((runSeq[item.runId] ?? 0) > cutoff && next[item.runId]) continue;
-    next[item.runId] = { ...item, conversationType, conversationId };
+    next[item.runId] = {
+      ...item,
+      ...sampleRunTime(item, runs[item.runId]),
+      conversationType,
+      conversationId,
+    };
     nextRunSeq[item.runId] = cutoff;
   }
   return { runs: next, runSeq: nextRunSeq };

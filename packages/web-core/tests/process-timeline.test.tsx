@@ -11,6 +11,72 @@ beforeAll(async () => {
 });
 
 describe("ProcessTimeline, RunProgress, QuestionPrompt & Subagent grouping", () => {
+  test("renders the server duration, interpolates between updates and freezes on error", async () => {
+    const { StreamingItem } = await import("../src/components/chat/ProcessTimeline.tsx");
+    const item = {
+      runId: "timed",
+      agentId: "a",
+      thinking: "",
+      process: [],
+      text: "",
+      startedAt: 42,
+      elapsedMs: 125000,
+      sampledAt: performance.now() - 2100,
+    };
+    const view = rtl.render(<StreamingItem item={item} />);
+    try {
+      expect(view.getByText("Working 2m 7s")).toBeTruthy();
+      view.rerender(<StreamingItem item={{ ...item, elapsedMs: 132000, error: "disconnected" }} />);
+      expect(view.getByText("Working 2m 12s")).toBeTruthy();
+    } finally {
+      view.unmount();
+    }
+  });
+
+  test("keeps public progress in sequence in both timeline formats and leaves thinking collapsed", async () => {
+    const { InterleavedMessageBody } = await import("../src/components/chat/ProcessTimeline.tsx");
+    const { replyPlainText } = await import("../src/components/chat/subagentGrouping.ts");
+    const process: ProcessItem[] = [
+      { type: "thinking", text: "private note" },
+      { type: "commentary", text: "First" },
+      { type: "tool_call", toolName: "Agent", toolCallId: "a" },
+      { type: "subagent_started", toolCallId: "a" },
+      { type: "commentary", text: "child note", parentToolCallId: "a" },
+      { type: "tool_result", toolCallId: "a" },
+      { type: "commentary", text: "Second" },
+      { type: "tool_call", toolName: "read" },
+    ];
+    // Exercise the loaded Markdown renderer, not only the synchronous Suspense fallback.
+    await import("../src/components/chat/MarkdownRenderer.tsx");
+    const view = rtl.render(<InterleavedMessageBody text="**Answer**" processItems={process} />);
+    try {
+      await rtl.waitFor(() =>
+        expect(view.container.querySelector("strong")?.textContent).toBe("Answer"),
+      );
+      const order = () =>
+        Array.from(view.container.querySelectorAll('button, [data-testid="message-body"]'), (n) =>
+          n.tagName === "BUTTON" ? "Process" : n.textContent,
+        );
+      expect(order()).toEqual(["Process", "First", "Process", "Second", "Process", "Answer"]);
+      expect(view.container.textContent).not.toContain("private note");
+      expect(replyPlainText("Answer", process)).toBe("First\n\nSecond\n\nAnswer");
+      const text =
+        "<!-- process-break:1 -->\nFirst\n<!-- process-break:5 -->\nSecond\n<!-- process-break:6 -->\nAnswer";
+      view.rerender(
+        <InterleavedMessageBody
+          text={text}
+          processItems={process.filter(
+            (item) => item.type !== "commentary" || item.parentToolCallId,
+          )}
+        />,
+      );
+      expect(order()).toEqual(["Process", "First", "Process", "Second", "Process", "Answer"]);
+      expect(replyPlainText(text, [])).toBe("First\n\nSecond\n\nAnswer");
+    } finally {
+      view.unmount();
+    }
+  });
+
   test("groups subagent items under parent tool call and interleaves process-break segments", async () => {
     const { partitionSubagentItems } = await import("../src/components/chat/subagentGrouping.ts");
     const { InterleavedMessageBody } = await import("../src/components/chat/ProcessTimeline.tsx");

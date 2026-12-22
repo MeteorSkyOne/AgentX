@@ -6,6 +6,7 @@ import {
   type ScopedBackgroundTask,
   type ScopedPendingQuestion,
   type ScopedQueuedPrompt,
+  sampleRunTime,
 } from "./streamMerge.ts";
 
 export interface ConversationScope {
@@ -90,7 +91,7 @@ export function reduceStreamEvent<K extends KernelEventType>(
       thinking: "",
       process: [],
       team: p.team,
-      startedAt: Date.now(),
+      ...sampleRunTime(p, state.runs[p.runId]),
     };
     return {
       convSeq: nextSeq,
@@ -102,7 +103,7 @@ export function reduceStreamEvent<K extends KernelEventType>(
 
   if (type === "run.delta") {
     const p = payload as KernelEventPayloads["run.delta"];
-    const prev = state.runs[p.runId] ?? {
+    const prev: ActiveStreamRun = state.runs[p.runId] ?? {
       runId: p.runId,
       agentId: p.agentId,
       conversationType: scope?.conversationType,
@@ -111,7 +112,6 @@ export function reduceStreamEvent<K extends KernelEventType>(
       thinking: "",
       process: [],
       team: p.team,
-      startedAt: Date.now(),
     };
     return {
       convSeq: nextSeq,
@@ -126,7 +126,7 @@ export function reduceStreamEvent<K extends KernelEventType>(
           thinking: p.thinking ? prev.thinking + p.thinking : prev.thinking,
           process: p.process ? [...prev.process, ...p.process] : prev.process,
           team: p.team ?? prev.team,
-          startedAt: prev.startedAt ?? Date.now(),
+          ...sampleRunTime(p, prev),
         },
       },
     };
@@ -190,13 +190,7 @@ export function reduceStreamEvent<K extends KernelEventType>(
   }
 
   if (type === "run.completed" || type === "run.canceled" || type === "run.failed") {
-    const p = payload as {
-      runId: string;
-      agentId?: string;
-      error?: string;
-      persisted?: boolean;
-      team?: KernelEventPayloads["run.failed"]["team"];
-    };
+    const p = payload as KernelEventPayloads["run.failed"];
     const nextRuns = { ...state.runs };
     if (type === "run.failed" && !p.persisted) {
       const prev = state.runs[p.runId];
@@ -211,8 +205,7 @@ export function reduceStreamEvent<K extends KernelEventType>(
         goal: prev?.goal,
         plan: prev?.plan,
         team: p.team ?? prev?.team,
-        startedAt: prev?.startedAt,
-        endedAt: Date.now(),
+        ...sampleRunTime(p, prev),
         error: p.error?.trim() ? p.error : "Run failed",
       };
     } else {

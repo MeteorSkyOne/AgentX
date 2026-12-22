@@ -72,4 +72,6 @@ CASES = [
     Case("notes", webkit=True),
     Case("pi_selection"),
     Case("agy_permissions"),
+    Case("agy_recovery"),
+    Case("reply_order", weight=3),
 ]

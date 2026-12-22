@@ -9,16 +9,23 @@ import type {
   StartSessionRequest,
   Workspace,
 } from "@agentx/plugin-sdk";
+import { ProcessPool } from "@agentx/plugin-sdk";
 import { createTestHost } from "@agentx/plugin-sdk/testing";
+import { AgyBgTurnStream, runAgyBackgroundTurn } from "../src/background-turns.ts";
 import {
   AgyBrainMonitor,
+  AgyPersistentSession,
+  applyAgyUpdate,
   buildAgyPromptBlocks,
   buildAgyUsage,
   createAgyRuntimePlugin,
+  createAgyTurnState,
   encodeAgyProviderSessionId,
+  getOrCreateAgyRpc,
 } from "../src/index.ts";
 import { inspectAgyLimits } from "../src/inspect.ts";
 import { parseAgyAuth, parseAgyUsageWindows } from "../src/inspect-limits.ts";
+import { AgyPermissionTracker } from "../src/permissions.ts";
 
 const tempDirs: string[] = [];
 afterEach(() => {
@@ -337,6 +344,236 @@ printf '{"command":{"data":{"tierDisplayName":"Pro","groups":[{"name":"Flash","b
     }
   });
 
+  test("background transcript wakes the reader at each public message and closes on the final one", async () => {
+    const stream = new AgyBgTurnStream();
+    const waiting = stream.waitForUpdate(1000);
+    const update = {
+      type: "PLANNER_RESPONSE",
+      content: "Checking",
+      tool_calls: [{ name: "read_file" }],
+    };
+    expect(stream.push(update)).toBe(true);
+    expect(await waiting).toBe("wake");
+    expect(stream.drain()).toEqual({ steps: [update], closed: false });
+    const controller = new AbortController();
+    const canceled = stream.waitForUpdate(1000, controller.signal);
+    controller.abort();
+    expect(await canceled).toBe("aborted");
+    expect(await stream.waitForUpdate(3)).toBe("timeout");
+    stream.push({ type: "PLANNER_RESPONSE", content: "answer" });
+    expect(await stream.waitForUpdate(10)).toBe("wake");
+    expect(stream.drain().closed).toBe(true);
+  });
+
+  test("cancel on a broken background connection keeps public progress and releases the turn", async () => {
+    const dir = makeTempDir("agy-bg-interrupted-");
+    const pool = new ProcessPool();
+    try {
+      const managed = await pool.getOrCreate("bg", { cmd: ["cat"], cwd: dir });
+      const rpc = getOrCreateAgyRpc(managed);
+      // Simulate a transport disappearing when sending session/cancel.
+      rpc.notify = async () => {
+        throw new Error("closed");
+      };
+      for (const duringWork of [false, true]) {
+        const stream = new AgyBgTurnStream();
+        const controller = new AbortController();
+        const events: RuntimeEvent[] = [];
+        let released = false;
+        if (!duringWork) controller.abort();
+        stream.push({
+          type: "PLANNER_RESPONSE",
+          content: "Reading output",
+          tool_calls: [{ name: "read_file" }],
+        });
+        await runAgyBackgroundTurn({
+          managed,
+          rpc,
+          stream,
+          req: makeReq(dir),
+          runtimeOptions: {},
+          activeSessionId: "bg",
+          permissions: new AgyPermissionTracker(),
+          signal: controller.signal,
+          isInterrupted: () => false,
+          onFinishStream: () => {},
+          releaseTurn: () => {
+            released = true;
+          },
+          onKickPending: () => {},
+          onPhaseChange: () => {},
+          pushEvent: (ev) => {
+            events.push(ev);
+            if (ev.type === "delta") controller.abort();
+          },
+        });
+        expect(released).toBe(true);
+        expect(events.at(-1)).toEqual({ type: "canceled" });
+        if (duringWork)
+          expect(events[0]).toMatchObject({
+            process: [{ type: "commentary", text: "Reading output" }],
+          });
+        else expect(events).toHaveLength(1);
+      }
+    } finally {
+      await pool.shutdown();
+    }
+  });
+
+  test("late tool results and repeated status updates never clear an in-progress answer", () => {
+    const state = createAgyTurnState("check files");
+    const chunk = (text: string) =>
+      applyAgyUpdate({ sessionUpdate: "agent_message_chunk", text }, state);
+    const tool = { sessionUpdate: "tool_call", toolCallId: "t", locations: [{ path: "notes" }] };
+    chunk("checking");
+    expect(applyAgyUpdate(tool, state)[0]).toMatchObject({
+      clearText: true,
+      process: [{ type: "commentary", text: "checking" }],
+    });
+    chunk("答");
+    expect(applyAgyUpdate(tool, state)).toEqual([]);
+    const result = {
+      sessionUpdate: "tool_call_update",
+      toolCallId: "t",
+      status: "completed",
+      content: [{ type: "diff", path: "notes" }],
+    };
+    expect(applyAgyUpdate(result, state)[0]).toMatchObject({
+      process: [{ type: "tool_result", output: "Updated notes" }],
+    });
+    expect(applyAgyUpdate(result, state)).toEqual([]);
+    applyAgyUpdate({ ...result, toolCallId: "late", content: "ok" }, state);
+    chunk("案");
+    expect(state.text).toBe("答案");
+  });
+
+  test("interrupt racing ACP initialization recycles once even when cleanup fails", async () => {
+    const dir = makeTempDir("agy-abort-");
+    const pool = new ProcessPool();
+    try {
+      const managed = await pool.getOrCreate("init", {
+        cmd: [process.execPath, "-e", "await Bun.sleep(30000)"],
+        cwd: dir,
+      });
+      let attempts = 0;
+      const session = new AgyPersistentSession(managed, getOrCreateAgyRpc(managed), {
+        req: makeReq(dir),
+        runtimeOptions: {},
+        providerSessionId: "",
+        desiredRawSessionId: "",
+        needsNewSession: true,
+        startupTimeoutMs: 5000,
+        interruptTimeoutMs: 50,
+        closeSessionTimeoutMs: 50,
+        async onRecycle() {
+          attempts++;
+          await pool.remove("init", managed);
+          throw new Error("transport already closed");
+        },
+      });
+      const sending = session.send({ prompt: "setup", attachments: [] });
+      await Promise.resolve(); // Allow the uncontended acquireTurn to finish.
+      await session.interrupt();
+      await sending;
+      expect(await Array.fromAsync(session.events())).toEqual([{ type: "canceled" }]);
+      expect(attempts).toBe(1);
+      expect(managed.isAlive).toBe(false);
+      await session.close();
+    } finally {
+      await pool.shutdown();
+    }
+  });
+
+  test("recycles a live ACP peer after stdout EOF, stops background offers and resumes once", async () => {
+    const dir = makeTempDir("agy-eof-");
+    const logs = join(dir, "brain", "session-1", ".system_generated", "logs");
+    mkdirSync(logs, { recursive: true });
+    const script = join(dir, "acp.py");
+    writeFileSync(
+      script,
+      `
+import json, os, sys
+
+def send(**kwargs):
+    print(json.dumps(dict(jsonrpc="2.0", **kwargs)), flush=True)
+
+resumed = False
+for line in sys.stdin:
+    req = json.loads(line)
+    method, rid = req["method"], req["id"]
+    if method == "session/resume":
+        resumed = req["params"]["sessionId"] == "session-1"
+    if method == "session/prompt":
+        prompt = req["params"]["prompt"][0]["text"]
+        with open("prompts", "a") as out:
+            print(prompt, file=out)
+        send(method="session/update", params={"sessionId":"session-1","update":{
+            "sessionUpdate":"agent_message_chunk","text":"resumed" if resumed else "partial"}})
+        if prompt == "disconnect":
+            os.close(1)  # remain alive and keep stdin open
+            continue
+        send(id=rid, result={"stopReason":"end_turn"})
+    else:
+        send(id=rid, result={"sessionId":"session-1"})
+`,
+    );
+    const host = createTestHost();
+    const providers = new Map<string, AgentRuntimeProvider>();
+    host.engine.provideHostService("runtimes", {
+      register(provider) {
+        providers.set(provider.kind, provider);
+        return () => {
+          providers.delete(provider.kind);
+        };
+      },
+      get: (k) => providers.get(k),
+      list: () => [],
+    });
+    host.register(
+      createAgyRuntimePlugin({
+        command: "python3",
+        prefixArgs: [script],
+        appDataDir: dir,
+        brainPollIntervalMs: 10,
+      }),
+    );
+    await host.start();
+    try {
+      const provider = providers.get("agy");
+      if (!provider) throw new Error("missing agy");
+      let offers = 0;
+      provider.onBackgroundTurn?.(() => {
+        offers++;
+        return false;
+      });
+      const session = await provider.startSession(makeReq(dir));
+      await session.send({ prompt: "disconnect", attachments: [] });
+      const events = await Array.fromAsync(session.events());
+      const previousSessionId = session.currentSessionId();
+      await session.close();
+      expect(events.map((ev) => ev.type)).toEqual(["delta", "failed"]);
+      expect(events[0]).toMatchObject({ text: "partial" });
+      appendFileSync(
+        join(logs, "transcript_full.jsonl"),
+        '{"step_index":1,"type":"SYSTEM_MESSAGE"}\n',
+      );
+      await Bun.sleep(65);
+      expect(offers).toBe(0);
+      expect(session.isAlive()).toBe(false);
+
+      const next = await provider.startSession(makeReq(dir, { previousSessionId }));
+      await next.send({ prompt: "next", attachments: [] });
+      expect((await Array.fromAsync(next.events())).at(-1)).toMatchObject({
+        type: "completed",
+        text: "resumed",
+      });
+      await next.close();
+      expect(await Bun.file(join(dir, "prompts")).text()).toBe("disconnect\nnext\n");
+    } finally {
+      await host.close();
+    }
+  });
+
   test("D-32(a) & D-41(b): onBackgroundTurn / adoptBackgroundTurn streams wakeup turns, respects LOW priority & abandon, and resetIdle evicts only idle processes", async () => {
     const dir = makeTempDir("agy-bg-turn-");
     const appDataDir = join(dir, "appdata");
@@ -452,6 +689,7 @@ for await (const chunk of Bun.stdin.stream()) {
             step_index: 3,
             type: "PLANNER_RESPONSE",
             thinking: "Checking task output",
+            content: "Reading output",
             tool_calls: [{ id: "tc_bg_1", name: "invoke_subagent", args: { role: "Worker" } }],
           }),
           JSON.stringify({
@@ -494,6 +732,13 @@ for await (const chunk of Bun.stdin.stream()) {
       }
       await bgSession.close();
 
+      expect(
+        bgEvents.flatMap((e) => (e.type === "delta" ? (e.process ?? []) : [])).slice(0, 3),
+      ).toMatchObject([
+        { type: "thinking", text: "Checking task output" },
+        { type: "commentary", text: "Reading output" },
+        { type: "tool_call", toolCallId: "tc_bg_1" },
+      ]);
       const completed = bgEvents.find((e) => e.type === "completed");
       expect(completed?.type).toBe("completed");
       if (completed?.type === "completed") {

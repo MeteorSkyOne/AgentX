@@ -26,16 +26,24 @@ export const InputRequestPayloadSchema = z.object({
 });
 export type InputRequestPayload = z.infer<typeof InputRequestPayloadSchema>;
 
+// Optional for events originating from older hosts and plugins.
+const runTiming = {
+  startedAt: TimestampMsSchema.optional(),
+  elapsedMs: z.number().int().nonnegative().optional(),
+};
+
 export const KernelEventMapSchema = {
   "message.created": z.object({ message: MessageSchema }),
   "message.updated": z.object({ message: MessageSchema }),
   "message.deleted": z.object({ messageId: NonEmptyIdSchema }),
   "run.started": z.object({
+    ...runTiming,
     runId: NonEmptyIdSchema,
     agentId: NonEmptyIdSchema,
     team: TeamMetadataSchema.optional(),
   }),
   "run.delta": z.object({
+    ...runTiming,
     runId: NonEmptyIdSchema,
     agentId: NonEmptyIdSchema,
     text: z.string().default(""),
@@ -63,6 +71,7 @@ export const KernelEventMapSchema = {
     team: TeamMetadataSchema.optional(),
   }),
   "run.failed": z.object({
+    ...runTiming,
     runId: NonEmptyIdSchema,
     agentId: NonEmptyIdSchema.optional(),
     error: z.string(),

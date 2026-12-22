@@ -90,7 +90,11 @@ describe("streamStore & chatStore", () => {
     const store = useStreamStore.getState();
     const scope = { conversationType: "channel" as const, conversationId: "ch_1" };
 
-    store.applyEvent("run.started", { runId: "run_1", agentId: "ag_1" }, scope);
+    store.applyEvent(
+      "run.started",
+      { runId: "run_1", agentId: "ag_1", startedAt: 100, elapsedMs: 10 },
+      scope,
+    );
     store.applyEvent(
       "run.delta",
       {
@@ -120,7 +124,35 @@ describe("streamStore & chatStore", () => {
     expect(runs[0]?.process).toHaveLength(1);
     expect(runs[0]?.goal?.objective).toBe("Fix tests");
     expect(runs[0]?.plan?.steps[0]?.status).toBe("in_progress");
-    expect(typeof runs[0]?.startedAt).toBe("number");
+    expect(runs[0]).toMatchObject({ startedAt: 100, elapsedMs: 10 });
+  });
+
+  test("server timing survives a missed start, reconnect, stale snapshots and failure", () => {
+    const store = useStreamStore.getState();
+    const scope = { conversationType: "thread" as const, conversationId: "thr_1" };
+    const run = {
+      runId: "run_1",
+      agentId: "ag_1",
+      text: "partial",
+      startedAt: 100,
+      elapsedMs: 73000,
+    };
+    store.applyEvent("run.delta", run, scope);
+    const current = () => useStreamStore.getState().runs.run_1;
+    expect(current()).toMatchObject(run);
+    const snapshot = { ...run, thinking: "", process: [], elapsedMs: 84000 };
+    store.hydrateActiveRuns("thread", "thr_1", [snapshot]);
+    expect(current()).toMatchObject(snapshot);
+    const sampledAt = current()?.sampledAt;
+    expect(typeof sampledAt).toBe("number");
+    store.hydrateActiveRuns("thread", "thr_1", [{ ...snapshot, elapsedMs: 500 }]);
+    expect(current()).toMatchObject({ elapsedMs: 84000, sampledAt });
+    store.applyEvent(
+      "run.failed",
+      { ...run, elapsedMs: 90000, error: "closed", persisted: false },
+      scope,
+    );
+    expect(current()).toMatchObject({ startedAt: 100, elapsedMs: 90000, error: "closed" });
   });
 
   test("chatStore manages replyTo, drafts, unread markers, and jump-target state per conversation", () => {

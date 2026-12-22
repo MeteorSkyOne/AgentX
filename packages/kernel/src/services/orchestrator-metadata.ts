@@ -207,7 +207,7 @@ function summarizeProcessItem(
   const parentToolCallId = readStr(item, "parentToolCallId", "parent_tool_call_id");
   if (parentToolCallId) summary.parentToolCallId = parentToolCallId;
 
-  if (type === "thinking") {
+  if (type === "thinking" || type === "commentary") {
     if (typeof item.text === "string") summary.text = item.text;
     return summary;
   }

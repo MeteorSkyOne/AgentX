@@ -107,7 +107,7 @@ class FakeSession implements AgentSessionHandle {
       });
 
       const reply = `Fake reply: ${prompt}`;
-      const chunks = reply.match(/.{1,12}/g) ?? [reply];
+      const chunks = reply.match(/.{1,12}/gsu) ?? [reply];
       for (const chunk of chunks) {
         if (signal?.aborted || this.closed) {
           this.push({ type: "canceled" });

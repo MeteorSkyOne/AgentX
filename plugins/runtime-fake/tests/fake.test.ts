@@ -42,13 +42,20 @@ describe("plugins/runtime-fake (TDD)", () => {
       sessionKey: "k1",
       runtimeConfig: {},
     });
-    const send1 = s1.send({ prompt: "hello world", attachments: [] });
+    expect(s1.currentSessionId()).toBe("fake:k1");
+    expect(s1.isAlive()).toBe(true);
+    const prompt = "hello world\n\n第二段\r\n😀 last line";
+    const send1 = s1.send({ prompt, attachments: [] });
     const events1: RuntimeEvent[] = [];
     for await (const ev of s1.events()) events1.push(ev);
     await send1;
     expect(events1.some((e) => e.type === "delta" && e.plan?.steps.length)).toBe(true);
     expect(events1.at(-1)?.type).toBe("completed");
+    const streamed = events1.map((e) => (e.type === "delta" ? e.text : "")).join("");
+    expect(streamed).toBe(`Fake reply: ${prompt}`);
+    expect(events1.at(-1)).toMatchObject({ type: "completed", text: streamed });
     await s1.close();
+    expect(s1.isAlive()).toBe(false);
 
     // 2. Interactive input_request turn
     const s2 = await rt.startSession({

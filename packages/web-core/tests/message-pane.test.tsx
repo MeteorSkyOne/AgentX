@@ -385,7 +385,8 @@ describe("MessagePane & MessageItems", () => {
         id: "m_answer",
         senderType: "agent",
         senderId: "ag_1",
-        body: "Answer",
+        body: "<!-- process-break:0 -->\n\nUpdate\n\n<!-- process-break:1 -->\n\nAnswer",
+        metadata: { process: [{ type: "thinking", text: "private note" }] },
         replyToId: m3.id,
         replyTo: { id: m3.id, senderType: "user", senderId: m3.senderId, body: m3.body },
         createdAt: 2100,
@@ -425,6 +426,9 @@ describe("MessagePane & MessageItems", () => {
       await rtl.waitFor(() => expect(copied).toEqual(["Original text"]));
       rtl.fireEvent.click(copyButtons[1] as HTMLElement);
       await rtl.waitFor(() => expect(getByText("Clipboard denied")).toBeTruthy());
+
+      rtl.fireEvent.click(copyButtons[2] as HTMLElement);
+      await rtl.waitFor(() => expect(copied.at(-1)).toBe("Update\n\nAnswer"));
 
       // Edit error then Cancel
       rtl.fireEvent.click(getAllByRole("button", { name: "Edit message" })[0] as HTMLElement);

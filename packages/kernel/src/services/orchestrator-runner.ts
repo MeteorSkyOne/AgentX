@@ -13,8 +13,8 @@ import {
   isWorkspaceSessionMismatch,
   joinRuntimeContext,
 } from "./orchestrator-context.ts";
-import { persistFailedTurn } from "./orchestrator-failure.ts";
-import { type ActiveRun, resolveRunWorkspaces } from "./orchestrator-helpers.ts";
+import { persistFailedTurn, preserveInterruptedReply } from "./orchestrator-failure.ts";
+import { type ActiveRun, resolveRunWorkspaces, runTiming } from "./orchestrator-helpers.ts";
 
 export type { TurnExecutionOptions, TurnRunnerDeps };
 
@@ -30,6 +30,7 @@ export async function runAgentTurn(
   const agent = member.agent;
   const { runId, abortController } = activeRun;
   const runTeam = options.team ?? activeRun.team;
+  preserveInterruptedReply(deps, activeRun, options.replyMetadata, runTeam);
   const scope = {
     orgId: message.orgId,
     conversationType: message.conversationType,
@@ -41,6 +42,7 @@ export async function runAgentTurn(
     if (activeRun.terminalEmitted) return false;
     activeRun.terminalEmitted = true;
     activeRun.phase = "finishing";
+    if (activeRun.interruptedReply) await activeRun.interruptedReply;
     activeRun.terminalStatus =
       eventType === "run.completed"
         ? "completed"
@@ -59,6 +61,7 @@ export async function runAgentTurn(
       );
       await engine.events.emit("run.failed", {
         ...scope,
+        ...runTiming(activeRun),
         runId,
         agentId: agent.id,
         ...(runTeam ? { team: runTeam } : {}),
@@ -115,6 +118,7 @@ export async function runAgentTurn(
 
     await engine.events.emit("run.started", {
       ...scope,
+      ...runTiming(activeRun),
       runId,
       agentId: agent.id,
       ...(runTeam ? { team: runTeam } : {}),

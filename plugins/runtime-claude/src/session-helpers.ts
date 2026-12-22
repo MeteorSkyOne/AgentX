@@ -61,6 +61,7 @@ export function consumeDetachedClaudeTurnLines(params: {
       if (parsed.event.type === "delta") {
         const delta = state.handleAssistantOrUserDelta({
           event: parsed.event,
+          textBlocks: parsed.textBlocks,
           parentToolUseId: parsed.parentToolUseId,
           assistantContext: parsed.assistantContext,
         });
@@ -158,6 +159,7 @@ export async function processClaudeTurnLine(params: {
   if (parsed.event.type === "delta") {
     const delta = state.handleAssistantOrUserDelta({
       event: parsed.event,
+      textBlocks: parsed.textBlocks,
       parentToolUseId: parsed.parentToolUseId,
       assistantContext: parsed.assistantContext,
     });

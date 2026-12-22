@@ -20,7 +20,8 @@ def server(tmp_dir, data_dir):
     log = Path(tmp_dir, "kernel.log")
     # Use local protocol peers even when real CLIs and credentials exist on the host.
     bin_dir = Path(tmp_dir, "bin")
-    bin_dir.mkdir()
+    bin_dir.mkdir(exist_ok=True)
+    shutil.copyfile(Path(__file__).with_name("reply_peer.py"), bin_dir / "reply_peer.py")
     for name in ("claude", "codex", "pi", "agy"):
         cmd = bin_dir / name
         shutil.copyfile(Path(__file__).with_name(name + "_stub.py"), cmd)
@@ -48,7 +49,7 @@ def server(tmp_dir, data_dir):
                 match = re.search(r"listening on (http://127\.0\.0\.1:\d+)", text)
                 if match:
                     token = re.search(r"Initial admin setup token:\s*(\S+)", text)
-                    yield match[1], token[1] if token else None
+                    yield match[1], token[1] if token else None, proc
                     break
                 time.sleep(0.03)
             else:
@@ -232,10 +233,11 @@ def execute(case, device, engine, tmp_dir, artifacts):
         from demo_plugins import install
 
         install(tmp_dir)
-    with server(tmp_dir, data_dir) as (url, token), sync_playwright() as p:
+    with server(tmp_dir, data_dir) as (url, token, proc), sync_playwright() as p:
         browser = getattr(p, engine).launch(headless=True)
         try:
             s = Session(tmp_dir, url, token, browser, device == "mobile", engine)
+            s.server_process = proc
             try:
                 if case.setup == "standard":
                     s.seed()

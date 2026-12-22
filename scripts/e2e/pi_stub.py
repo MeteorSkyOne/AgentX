@@ -4,6 +4,8 @@
 import json
 import sys
 
+from reply_peer import wait_for_browser
+
 
 def send(**data):
     print(json.dumps(data), flush=True)
@@ -37,6 +39,18 @@ for line in sys.stdin:
             success=True,
             data={"disposition": "handled" if mode else "started"},
         )
+        if not mode and req["message"].endswith("timeline-test"):
+            for idx, text in enumerate(["检查完毕", "修复完成"]):
+                send(type="tool_execution_start", toolCallId=str(idx), toolName="read")
+                send(type="tool_execution_end", toolCallId=str(idx), toolName="read", result={})
+                if idx:
+                    wait_for_browser("pi")
+                send(type="message_start", message={"role": "assistant"})
+                send(type="message_update", assistantMessageEvent={"type": "text_delta", "delta": text})
+                send(type="message_end", message={"role": "assistant", "stopReason": "toolUse" if not idx else "stop",
+                                                  "content": [{"type": "text", "text": text}]})
+            send(type="agent_settled", aborted=False)
+            continue
         if not mode:
             send(
                 type="extension_ui_request",

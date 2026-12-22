@@ -54,7 +54,7 @@ export class AgyRpcClient {
   private readonly pending = new Map<string, PendingCall>();
   private readonly inbox: AgyRpcMessage[] = [];
   private inboxWaiter: (() => void) | null = null;
-  private closed = false;
+  private closed?: Error;
   private nextId = 1;
   private stderrBuf = "";
 
@@ -73,7 +73,11 @@ export class AgyRpcClient {
   }
 
   get isClosed(): boolean {
-    return this.closed || !this.managed.isAlive;
+    return !!this.closed || !this.managed.isAlive;
+  }
+
+  get transportError(): Error {
+    return this.closed ?? new Error("agy acp process exited");
   }
 
   get isInitialized(): boolean {
@@ -123,6 +127,7 @@ export class AgyRpcClient {
   }
 
   async ensureInitialized(signal?: AbortSignal, timeoutMs = 30_000): Promise<void> {
+    if (this.isClosed) throw this.transportError;
     if (this.initialized) return;
     if (this.initPromise) {
       await this.initPromise;
@@ -147,10 +152,7 @@ export class AgyRpcClient {
     await promise;
   }
 
-  /**
-   * Discards buffered turn notifications from a prior turn ONLY while holding Turn lock,
-   * while preserving any config/mode/context updates they carried.
-   */
+  /** Only discard stale notifications under the turn lock. */
   discardStaleMessages(): void {
     while (this.inbox.length > 0) {
       const msg = this.inbox.shift();
@@ -170,7 +172,7 @@ export class AgyRpcClient {
     signal?: AbortSignal,
     timeoutMs?: number,
   ): Promise<unknown> {
-    if (this.isClosed) throw new Error("agy acp process is not alive");
+    if (this.isClosed) throw this.transportError;
     if (signal?.aborted) {
       throw signal.reason instanceof Error ? signal.reason : new Error(`acp ${method} aborted`);
     }
@@ -285,9 +287,15 @@ export class AgyRpcClient {
   }
 
   private async writeJson(payload: AgyRecord): Promise<void> {
-    if (this.isClosed) throw new Error("agy acp process is not alive");
-    this.managed.proc.stdin.write(`${JSON.stringify(payload)}\n`);
-    await this.managed.proc.stdin.flush();
+    if (this.isClosed) throw this.transportError;
+    const line = `${JSON.stringify(payload)}\n`;
+    try {
+      this.managed.proc.stdin.write(line);
+      await this.managed.proc.stdin.flush();
+    } catch (err) {
+      this.markClosed("stdin write failed", err);
+      throw this.transportError;
+    }
   }
 
   private applySessionPayload(payload: AgyRecord): void {
@@ -397,12 +405,12 @@ export class AgyRpcClient {
             nl = buffer.indexOf("\n");
           }
         }
-        this.dispatchLine(buffer);
-      } catch {
-        // stream closed on kill
+        this.dispatchLine(buffer + decoder.decode());
+      } catch (err) {
+        this.markClosed("stdout read failed", err);
       } finally {
         reader.releaseLock();
-        this.markClosed();
+        this.markClosed("stdout closed");
       }
     })();
   }
@@ -428,20 +436,14 @@ export class AgyRpcClient {
     })();
   }
 
-  private markClosed(): void {
+  private markClosed(reason: string, cause?: unknown): void {
     if (this.closed) return;
-    this.closed = true;
-    const err = new Error(
-      this.stderrBuf.trim()
-        ? `agy acp process exited: ${this.stderrBuf.trim()}`
-        : "agy acp process exited",
-    );
-    for (const pending of this.pending.values()) {
-      pending.reject(err);
-    }
-    this.pending.clear();
-    const w = this.inboxWaiter;
-    this.inboxWaiter = null;
-    w?.();
+    const detail = cause instanceof Error ? cause.message : this.stderrText;
+    this.closed = new Error(`agy acp ${reason}${detail ? `: ${detail}` : ""}`);
+    // Pipe EOF can precede process exit indefinitely. Retire this exact pool entry
+    // synchronously so neither new prompts nor transcript wakeups can claim it.
+    if (this.managed.isAlive) void this.managed.kill();
+    for (const pending of this.pending.values()) pending.reject(this.closed);
+    this.inboxWaiter?.();
   }
 }

@@ -7,6 +7,8 @@ import re
 import sys
 from pathlib import Path
 
+from reply_peer import wait_for_browser
+
 
 def send(**payload):
     print(json.dumps(payload), flush=True)
@@ -18,6 +20,16 @@ for line in sys.stdin:
     req = json.loads(line)
     if req["type"] == "user":
         send(type="system", subtype="init", session_id=sid)
+        if "timeline-test" in str(req["message"]):
+            send(type="assistant", message={"content": [
+                {"type": "tool_use", "id": "t1", "name": "Read"},
+                {"type": "text", "text": "检查完毕"},
+                {"type": "tool_use", "id": "t2", "name": "Edit"},
+            ]})
+            wait_for_browser("claude")
+            send(type="assistant", message={"content": [{"type": "text", "text": "修复完成"}]})
+            send(type="result", subtype="success", result="修复完成", session_id=sid)
+            continue
         workspace = re.sub("[^a-zA-Z0-9]", "-", os.getcwd())
         path = Path(os.environ["TMPDIR"], f"claude-{os.getuid()}", workspace, sid, "tasks")
         path.mkdir(parents=True, exist_ok=True)

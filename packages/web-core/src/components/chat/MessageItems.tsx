@@ -30,7 +30,11 @@ import {
 } from "./messageMetrics.ts";
 import { type FetchProcessItemFn, InterleavedMessageBody } from "./ProcessTimeline.tsx";
 import { RunProgress } from "./RunProgress.tsx";
-import { type ExtendedProcessItem, processFromMetadata } from "./subagentGrouping.ts";
+import {
+  type ExtendedProcessItem,
+  processFromMetadata,
+  replyPlainText,
+} from "./subagentGrouping.ts";
 import {
   ContextSeparator,
   formatMessageTimestamp,
@@ -159,7 +163,10 @@ function ConversationMessageItem({
   async function copyMessage() {
     setError(null);
     try {
-      await copyTextToClipboard(message.body);
+      const body = isBot
+        ? replyPlainText(message.body, processFromMetadata(message.metadata))
+        : message.body;
+      await copyTextToClipboard(body);
       setCopied(true);
       if (copyTimerRef.current !== null) clearTimeout(copyTimerRef.current);
       copyTimerRef.current = setTimeout(() => setCopied(false), 1500);

@@ -9,7 +9,7 @@ import {
   type TeamMetadata,
 } from "@agentx/protocol";
 import type { GroupAddress } from "./orchestrator-context.ts";
-import type { ActiveRun, PendingQuestion } from "./orchestrator-helpers.ts";
+import { type ActiveRun, type PendingQuestion, runTiming } from "./orchestrator-helpers.ts";
 
 export interface RunEventScope {
   orgId: string;
@@ -139,7 +139,12 @@ export async function handleDeltaEvent(params: {
     }
   }
   acc.generationTimer?.observeDelta(ev, now);
-  if (ev.clearText) acc.text = "";
+  if (ev.clearText) {
+    // A runtime can move a visible progress update into the tool timeline.
+    // Retain only text already shown, never promote internal reasoning into a reply.
+    activeRun.lastProgressText = ev.thinking === acc.text.trim() ? activeRun.text : undefined;
+    acc.text = "";
+  }
   acc.text += ev.text;
   if (ev.thinking) acc.thinking += ev.thinking;
   if (ev.process) acc.process.push(...ev.process);
@@ -154,6 +159,7 @@ export async function handleDeltaEvent(params: {
 
   await engine.events.emit("run.delta", {
     ...scope,
+    ...runTiming(activeRun, now),
     runId,
     agentId,
     text,

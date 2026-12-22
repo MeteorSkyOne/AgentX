@@ -1,12 +1,13 @@
 import type { AgentGoal, AgentPlan, AgentSessionHandle, Message } from "@agentx/protocol";
 import type { ResolvedConversationMember } from "./chat-records.ts";
 import type { BackgroundOfferDeps } from "./orchestrator-background.ts";
-import { persistFailedTurn } from "./orchestrator-failure.ts";
+import { persistFailedTurn, preserveInterruptedReply } from "./orchestrator-failure.ts";
 import {
   choosePersistedSessionId,
   createActiveRun,
   interruptActiveRun,
   resolveRunWorkspaces,
+  runTiming,
 } from "./orchestrator-helpers.ts";
 import { buildReplyMessageMetadata } from "./orchestrator-metadata.ts";
 import {
@@ -86,6 +87,7 @@ export async function executeAdoptedBackgroundTurn(params: {
     if (activeRun.terminalEmitted) return false;
     activeRun.terminalEmitted = true;
     activeRun.phase = "finishing";
+    if (activeRun.interruptedReply) await activeRun.interruptedReply;
     activeRun.terminalStatus =
       eventType === "run.completed"
         ? "completed"
@@ -96,7 +98,7 @@ export async function executeAdoptedBackgroundTurn(params: {
       const error =
         typeof extra.error === "string" && extra.error ? extra.error : "Background run failed";
       const persisted = await persistFailedTurn(deps, activeRun, error, { backgroundTurn: true });
-      extra = { ...extra, error, persisted };
+      extra = { ...extra, ...runTiming(activeRun), error, persisted };
     }
     await engine.events.emit(eventType, { ...scope, runId, agentId: agent.id, ...extra });
     return true;
@@ -161,9 +163,15 @@ export async function executeAdoptedBackgroundTurn(params: {
     };
     checkSteerReady();
 
-    await engine.events.emit("run.started", { ...scope, runId, agentId: agent.id });
+    preserveInterruptedReply(deps, activeRun, { backgroundTurn: true });
+    await engine.events.emit("run.started", {
+      ...scope,
+      ...runTiming(activeRun),
+      runId,
+      agentId: agent.id,
+    });
 
-    const startedAt = Date.now();
+    const { startedAt } = activeRun;
     const acc: StreamAccumulator = {
       text: "",
       thinking: "",

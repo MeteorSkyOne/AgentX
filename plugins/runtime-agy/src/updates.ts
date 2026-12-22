@@ -119,9 +119,8 @@ function promotePreToolText(state: AgyTurnState): RuntimeEvent | undefined {
   return {
     type: "delta",
     text: "",
-    thinking: preText,
     clearText: true,
-    process: [{ type: "thinking", text: preText }],
+    process: [{ type: "commentary", text: preText }],
   };
 }
 
@@ -333,9 +332,17 @@ export function applyAgyUpdate(update: AgyRecord | undefined, state: AgyTurnStat
   } else if (kind === "tool_call" || kind === "tool_call_update") {
     const flushed = flushThinking(state);
     if (flushed) events.push(flushed);
-    const promoted = promotePreToolText(state);
-    if (promoted) events.push(promoted);
     const items = handleToolUpdate(kind, update, state);
+    // A late result or duplicate status can arrive after the answer has started.
+    // Only a new tool invocation makes the preceding text commentary.
+    if (
+      items[0]?.type === "tool_call" &&
+      !items[0].parentToolCallId &&
+      !items.some((item) => item.type === "tool_result")
+    ) {
+      const promoted = promotePreToolText(state);
+      if (promoted) events.push(promoted);
+    }
     if (items.length > 0) events.push({ type: "delta", text: "", process: items });
   } else if (kind === "plan") {
     const flushed = flushThinking(state);

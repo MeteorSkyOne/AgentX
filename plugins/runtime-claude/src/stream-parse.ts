@@ -6,7 +6,13 @@ import type {
 } from "@agentx/plugin-sdk";
 import { extractClaudeAssistantContextUsage } from "./context.ts";
 
+export interface ClaudeTextBlock {
+  text: string;
+  processOffset: number;
+}
+
 export interface ParsedClaudeLine {
+  textBlocks?: ClaudeTextBlock[];
   sessionId?: string;
   parentToolUseId?: string;
   rawPayload?: Record<string, unknown>;
@@ -102,7 +108,7 @@ export function parseClaudeStreamLine(line: string): ParsedClaudeLine | null {
     const isAssistant = type === "assistant";
     const message = asRecord(obj.message);
     const blocks = Array.isArray(message?.content) ? message.content : [];
-    let text = "";
+    const textBlocks: ClaudeTextBlock[] = [];
     let thinking = "";
     const process: ProcessItem[] = [];
 
@@ -110,7 +116,7 @@ export function parseClaudeStreamLine(line: string): ParsedClaudeLine | null {
       const block = asRecord(rawBlock);
       if (!block) continue;
       if (isAssistant && block.type === "text" && typeof block.text === "string") {
-        text += block.text;
+        textBlocks.push({ text: block.text, processOffset: process.length });
       } else if (block.type === "thinking") {
         const thought =
           typeof block.thinking === "string"
@@ -156,6 +162,7 @@ export function parseClaudeStreamLine(line: string): ParsedClaudeLine | null {
       }
     }
 
+    const text = textBlocks.map((block) => block.text).join("\n\n");
     const assistantContext = isAssistant ? extractClaudeAssistantContextUsage(obj) : undefined;
     if (!text && !thinking && process.length === 0 && !assistantContext) {
       return { sessionId, rawPayload: obj };
@@ -164,6 +171,7 @@ export function parseClaudeStreamLine(line: string): ParsedClaudeLine | null {
     return {
       sessionId,
       parentToolUseId,
+      textBlocks,
       rawPayload: obj,
       assistantContext,
       event: {

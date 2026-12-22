@@ -22,6 +22,17 @@ import {
 } from "../src/index.ts";
 
 describe("@agentx/protocol M-FE1 contracts", () => {
+  test("run events preserve server timing and accept older payloads without timing", () => {
+    const base = { runId: "run_1", agentId: "agt_1", error: "disconnected" };
+    const timing = { startedAt: 1200, elapsedMs: 4550 };
+    for (const type of ["run.started", "run.delta", "run.failed"] as const) {
+      const schema = KernelEventMapSchema[type];
+      expect(schema.parse({ ...base, ...timing })).toMatchObject(timing);
+      expect(schema.parse(base).elapsedMs).toBeUndefined();
+      expect(schema.safeParse({ ...base, elapsedMs: -1 }).success).toBe(false);
+    }
+  });
+
   test("validates expanded UiSlotIdSchema (11 slots) and UiSlotContributionMetaSchema", () => {
     expect(UiSlotIdSchema.options).toHaveLength(11);
     expect(UiSlotIdSchema.options).toContain("shell.bottomDocks");

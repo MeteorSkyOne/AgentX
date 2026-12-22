@@ -178,7 +178,7 @@ export async function executeSessionAttempt(params: {
   };
   checkSteerReady();
 
-  const startedAt = Date.now();
+  const { startedAt } = activeRun;
   const acc: StreamAccumulator = {
     text: "",
     thinking: "",
