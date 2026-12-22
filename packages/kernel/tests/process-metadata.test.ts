@@ -6,9 +6,14 @@ import { definePlugin } from "@agentx/plugin-sdk";
 import {
   type AgentRuntimeProvider,
   MessageMetricsSchema,
+  MessageSchema,
   type RuntimeEvent,
 } from "@agentx/protocol";
 import { type AgentXKernel, createKernel } from "../src/kernel.ts";
+import {
+  lookupMessageProcessItem,
+  redactMessageProcessDetails,
+} from "../src/services/orchestrator-metadata.ts";
 
 const tempDirs: string[] = [];
 const kernels: AgentXKernel[] = [];
@@ -31,6 +36,47 @@ afterEach(async () => {
 });
 
 describe("Process Metadata Persistence, Redaction, Lazy Lookup & run.input_resolved WS Broadcast", () => {
+  test("public progress survives redaction without shifting tool detail indices", () => {
+    const reply = MessageSchema.parse({
+      id: "reply",
+      orgId: "org",
+      conversationType: "thread",
+      conversationId: "thread",
+      senderType: "agent",
+      senderId: "agent",
+      body: "Done",
+      createdAt: 1,
+      updatedAt: 1,
+      metadata: {
+        process: [
+          { type: "tool_call", toolName: "Skill", input: { skill: "check", args: "a", extra: 1 } },
+          { type: "commentary", text: "Checking files", output: "omitted" },
+          { type: "subagent_started", toolCallId: "child" },
+          { type: "tool_result", toolName: "Read", output: "unrelated" },
+          { type: "tool_result", toolName: "Skill", output: "passed" },
+        ],
+      },
+    });
+    expect(redactMessageProcessDetails(reply).metadata.process).toEqual([
+      {
+        type: "tool_call",
+        processIndex: 0,
+        toolName: "Skill",
+        input: { skill: "check", args: "a" },
+        hasDetails: true,
+      },
+      { type: "commentary", processIndex: 1, text: "Checking files" },
+      { type: "subagent_started", processIndex: 2, toolCallId: "child" },
+      { type: "tool_result", processIndex: 3, toolName: "Read", hasDetails: true },
+      { type: "tool_result", processIndex: 4, toolName: "Skill", hasDetails: true },
+    ]);
+    expect(lookupMessageProcessItem(reply, 0)?.result).toMatchObject({
+      processIndex: 4,
+      output: "passed",
+    });
+    expect(lookupMessageProcessItem(reply, 1)?.result).toBeUndefined();
+  });
+
   test("shutdown preserves the last visible progress exactly once, but user cancel stays silent", async () => {
     const dir = makeTempDir("agentx-interrupt-");
     const dbPath = join(dir, "agentx.db");
