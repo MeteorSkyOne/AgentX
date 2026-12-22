@@ -2,6 +2,10 @@ import { z } from "zod";
 
 export const WORKSPACE_FILES_PLUGIN_ID = "@agentx/plugin-workspace-files";
 
+export const MAX_WORKSPACE_UPLOAD_FILE_BYTES = 32 * 1024 * 1024;
+export const MAX_WORKSPACE_UPLOAD_BATCH_BYTES = 64 * 1024 * 1024;
+export const MAX_WORKSPACE_UPLOAD_FILES = 100;
+
 export const WorkspaceEntryTypeSchema = z.enum(["file", "directory", "symlink"]);
 export type WorkspaceEntryType = z.infer<typeof WorkspaceEntryTypeSchema>;
 
@@ -66,6 +70,13 @@ export const MoveWorkspaceEntryInputSchema = z.object({
   toPath: z.string().min(1),
 });
 export type MoveWorkspaceEntryInput = z.infer<typeof MoveWorkspaceEntryInputSchema>;
+
+export const WorkspaceUploadResponseSchema = z.object({
+  workspaceId: z.string(),
+  targetDir: z.string(),
+  entries: z.array(WorkspaceTreeEntrySchema),
+});
+export type WorkspaceUploadResponse = z.infer<typeof WorkspaceUploadResponseSchema>;
 
 export const WorkspaceSearchResultSchema = z.object({
   path: z.string(),

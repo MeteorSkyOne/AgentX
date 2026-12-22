@@ -32,12 +32,25 @@ import {
   parsePositiveInt,
   qStr,
 } from "./routes-helpers.ts";
+import {
+  parseMultipartUploadRequest,
+  uploadWorkspaceFiles,
+  WorkspaceUploadConflictError,
+} from "./upload.ts";
+
+export interface WorkspaceFilesRouterOptions {
+  preferRipgrep?: boolean;
+  rgPath?: string | null;
+  maxUploadFileBytes?: number;
+  maxUploadBatchBytes?: number;
+  maxUploadFiles?: number;
+}
 
 export function createWorkspaceFilesRouter(
   chat: ChatServiceContract,
   auth: AuthServiceContract,
   tracker: ActiveOperationsTracker,
-  options: { preferRipgrep?: boolean; rgPath?: string | null } = {},
+  options: WorkspaceFilesRouterOptions = {},
 ) {
   const getUser = (env: unknown): User => {
     const envObj = env as { hostVars?: { user?: User } } | undefined;
@@ -63,6 +76,9 @@ export function createWorkspaceFilesRouter(
 
   const app = new Hono();
   app.onError((err, c) => {
+    if (err instanceof WorkspaceUploadConflictError) {
+      return c.json({ error: err.code, message: err.message, conflicts: err.conflicts }, 409);
+    }
     if (err instanceof WorkspaceFilesError) {
       return c.json(
         { error: err.code, message: err.message },
@@ -171,6 +187,22 @@ export function createWorkspaceFilesRouter(
         );
       },
     )
+    .post("/workspaces/:workspaceId/upload", async (c) => {
+      const { workspace, rootReal } = resolveAuthorizedWorkspace(c.env, c.req.param("workspaceId"));
+      const parsed = await parseMultipartUploadRequest(c.req.raw, {
+        maxFileBytes: options.maxUploadFileBytes,
+        maxBatchBytes: options.maxUploadBatchBytes,
+        maxFiles: options.maxUploadFiles,
+      });
+      const result = uploadWorkspaceFiles(rootReal, workspace.id, parsed.files, {
+        targetDir: parsed.targetDir,
+        overwrite: parsed.overwrite,
+        maxFileBytes: options.maxUploadFileBytes,
+        maxBatchBytes: options.maxUploadBatchBytes,
+        maxFiles: options.maxUploadFiles,
+      });
+      return c.json(result, 201);
+    })
     .post(
       "/workspaces/:workspaceId/entries",
       validator("json", (value) => {

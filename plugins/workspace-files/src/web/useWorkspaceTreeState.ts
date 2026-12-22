@@ -73,10 +73,24 @@ export function useWorkspaceTreeState(
   );
 
   const refreshTree = useCallback(
-    async (wsId: string, hidden = includeHiddenRef.current) => {
+    async (wsId: string, hidden = includeHiddenRef.current, extraOpenDirs?: Iterable<string>) => {
       const seq = ++treeSeqRef.current;
       setTreeLoading(true);
       onError(null);
+      if (extraOpenDirs) {
+        const merged = new Set(openDirsRef.current);
+        let changed = false;
+        for (const dir of extraOpenDirs) {
+          if (dir && !merged.has(dir)) {
+            merged.add(dir);
+            changed = true;
+          }
+        }
+        if (changed) {
+          openDirsRef.current = merged;
+          setOpenDirs(merged);
+        }
+      }
       const dirsToReload = Array.from(openDirsRef.current);
       try {
         const [root, ...dirResults] = await Promise.all([

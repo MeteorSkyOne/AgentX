@@ -222,7 +222,7 @@ beforeAll(async () => {
   rtl = await import("@testing-library/react/pure");
   userEventMod = await import("@testing-library/user-event");
   webCore = await import("@agentx/web-core");
-});
+}, 60_000);
 
 function FakeDirectWsEditor({
   value,
@@ -1721,5 +1721,609 @@ describe("@agentx/plugin-workspace-files UI (TDD)", () => {
     rtl.fireEvent.click(compactView.getByRole("button", { name: "File tree" }));
     await rtl.waitFor(() => expect(compactView.queryByTestId("race-editor")).toBeNull());
     compactView.unmount();
+  });
+
+  test("uploadFiles helpers handle folder entries, DataTransfer fallbacks, ancestor expansion, and client/server errors", async () => {
+    const {
+      UploadConflictError,
+      ancestorDirsToExpand,
+      extractDroppedUploadItems,
+      filesFromInputList,
+      hasDraggedExternalFiles,
+      postWorkspaceUpload,
+    } = await import("../src/web/uploadFiles.ts");
+
+    expect(hasDraggedExternalFiles(null, false)).toBe(false);
+    expect(hasDraggedExternalFiles({ types: ["Files"] } as unknown as DataTransfer, true)).toBe(
+      false,
+    );
+    expect(hasDraggedExternalFiles({ types: ["Files"] } as unknown as DataTransfer, false)).toBe(
+      true,
+    );
+    expect(
+      hasDraggedExternalFiles({ types: ["text/plain"] } as unknown as DataTransfer, false),
+    ).toBe(false);
+
+    expect(filesFromInputList(null)).toEqual([]);
+    const relFile = new File(["nested"], "icon.svg");
+    Object.defineProperty(relFile, "webkitRelativePath", { value: "pkg/icon.svg" });
+    expect(filesFromInputList([relFile])[0]?.relativePath).toBe("pkg/icon.svg");
+
+    expect(await extractDroppedUploadItems(null)).toEqual([]);
+
+    const plainFile = new File(["abc"], "plain.txt");
+    const fallbackItems = await extractDroppedUploadItems({
+      files: [plainFile],
+      items: [],
+    } as unknown as DataTransfer);
+    expect(fallbackItems.map((i) => i.relativePath)).toEqual(["plain.txt"]);
+
+    const synthFile = new File(["synth"], "synth.md");
+    const synthItems = await extractDroppedUploadItems({
+      files: [synthFile],
+      items: [{ kind: "file", webkitGetAsEntry: () => null, getAsFile: () => synthFile }],
+    } as unknown as DataTransfer);
+    expect(synthItems.map((i) => i.relativePath)).toEqual(["synth.md"]);
+
+    const nestedA = new File(["a"], "a.ts");
+    const nestedB = new File(["b"], "b.ts");
+    let rootReadCount = 0;
+    let subReadCount = 0;
+    const fakeDirEntry = {
+      isFile: false,
+      isDirectory: true,
+      name: "pkg",
+      createReader: () => ({
+        readEntries: (cb: (entries: unknown[]) => void) => {
+          rootReadCount += 1;
+          if (rootReadCount === 1) {
+            cb([
+              {
+                isFile: true,
+                isDirectory: false,
+                name: "a.ts",
+                file: (ok: (f: File) => void) => ok(nestedA),
+              },
+            ]);
+          } else if (rootReadCount === 2) {
+            cb([
+              {
+                isFile: false,
+                isDirectory: true,
+                name: "sub",
+                createReader: () => ({
+                  readEntries: (subCb: (entries: unknown[]) => void) => {
+                    subReadCount += 1;
+                    if (subReadCount === 1) {
+                      subCb([
+                        {
+                          isFile: true,
+                          isDirectory: false,
+                          name: "b.ts",
+                          file: (ok: (f: File) => void) => ok(nestedB),
+                        },
+                      ]);
+                    } else {
+                      subCb([]);
+                    }
+                  },
+                }),
+              },
+            ]);
+          } else {
+            cb([]);
+          }
+        },
+      }),
+    };
+    const folderItems = await extractDroppedUploadItems({
+      files: [],
+      items: [
+        { kind: "string" },
+        { kind: "file", webkitGetAsEntry: () => fakeDirEntry, getAsFile: () => null },
+      ],
+    } as unknown as DataTransfer);
+    expect(folderItems.map((i) => i.relativePath)).toEqual(["pkg/a.ts", "pkg/sub/b.ts"]);
+
+    expect(ancestorDirsToExpand("src/ui", ["src/ui/icons/star.svg"])).toEqual([
+      "src",
+      "src/ui",
+      "src/ui/icons",
+    ]);
+
+    const itemA = { file: new File(["123456"], "a.txt"), relativePath: "a.txt" };
+    await expect(
+      postWorkspaceUpload({
+        workspaceId: "ws_1",
+        targetDir: "",
+        items: [itemA, itemA],
+        maxFiles: 1,
+      }),
+    ).rejects.toThrow("Cannot upload more than 1");
+    await expect(
+      postWorkspaceUpload({
+        workspaceId: "ws_1",
+        targetDir: "",
+        items: [itemA],
+        maxFileBytes: 3,
+      }),
+    ).rejects.toThrow("exceeds 3 byte");
+    await expect(
+      postWorkspaceUpload({
+        workspaceId: "ws_1",
+        targetDir: "",
+        items: [itemA, itemA],
+        maxFileBytes: 10,
+        maxBatchBytes: 8,
+      }),
+    ).rejects.toThrow("Upload batch exceeds 8 byte");
+
+    globalThis.fetch = (async () =>
+      Response.json(
+        { error: "already_exists", conflicts: ["a.txt", "b.txt"] },
+        { status: 409 },
+      )) as unknown as typeof fetch;
+    let caughtConflict: unknown;
+    try {
+      await postWorkspaceUpload({ workspaceId: "ws_1", targetDir: "", items: [itemA] });
+    } catch (err) {
+      caughtConflict = err;
+    }
+    expect(caughtConflict).toBeInstanceOf(UploadConflictError);
+    expect((caughtConflict as InstanceType<typeof UploadConflictError>).conflicts).toEqual([
+      "a.txt",
+      "b.txt",
+    ]);
+
+    globalThis.fetch = (async () =>
+      Response.json({ error: "file_too_large" }, { status: 413 })) as unknown as typeof fetch;
+    await expect(
+      postWorkspaceUpload({ workspaceId: "ws_1", targetDir: "", items: [itemA] }),
+    ).rejects.toThrow("file_too_large");
+  });
+
+  test("supports dragging & dropping files onto tree root and folders, toolbar/context-menu upload, conflict dialog (cancel & replace with tab reload), internal tree drag-move, and search/git sidebar interactions", async () => {
+    const { MonacoTestProvider } = await import("../src/web/monacoContext.tsx");
+    const { WorkspaceFilesView } = await import("../src/web/WorkspaceFilesView.tsx");
+    const { WorkspaceUploadConflictDialog } = await import("../src/web/WorkspaceUploadWidgets.tsx");
+
+    const disk = new Map<string, string>([
+      ["README.md", "# Initial\n"],
+      ["src/app.ts", "export const x = 1;\n"],
+    ]);
+    const moved: Array<{ fromPath: string; toPath: string }> = [];
+    let failNextUpload = false;
+    let searchModeOverride: "normal" | "error" | "empty" = "normal";
+
+    const listDirEntries = (dir: string) => {
+      const dirs = new Set<string>();
+      const files: Array<{
+        name: string;
+        path: string;
+        type: "file";
+        size: number;
+        modifiedAt: number;
+      }> = [];
+      for (const [path, body] of disk.entries()) {
+        if (dir && !path.startsWith(`${dir}/`)) continue;
+        const rest = dir ? path.slice(dir.length + 1) : path;
+        if (!rest) continue;
+        const slash = rest.indexOf("/");
+        if (slash >= 0) {
+          dirs.add(rest.slice(0, slash));
+        } else {
+          files.push({
+            name: rest,
+            path,
+            type: "file",
+            size: body.length,
+            modifiedAt: 1,
+          });
+        }
+      }
+      return [
+        ...Array.from(dirs)
+          .sort()
+          .map((d) => ({
+            name: d,
+            path: dir ? `${dir}/${d}` : d,
+            type: "directory" as const,
+            size: 0,
+            modifiedAt: 1,
+            hasChildren: true,
+          })),
+        ...files.sort((a, b) => a.name.localeCompare(b.name)),
+      ];
+    };
+
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const urlStr =
+        typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const method = (
+        init?.method ?? (input instanceof Request ? input.method : "GET")
+      ).toUpperCase();
+      const url = new URL(urlStr, "http://localhost");
+      const p = url.pathname;
+
+      if (p.endsWith("/projects/prj_up/workspace")) {
+        return Response.json({
+          workspace: { id: "ws_up", orgId: "org_1", name: "UploadRepo", path: "/repo" },
+        });
+      }
+      if (p.endsWith("/workspaces/ws_up/tree")) {
+        const dir = url.searchParams.get("path") ?? "";
+        return Response.json({
+          workspaceId: "ws_up",
+          path: dir,
+          truncated: false,
+          entries: listDirEntries(dir),
+        });
+      }
+      if (p.endsWith("/workspaces/ws_up/files") && method === "GET") {
+        const fp = url.searchParams.get("path") ?? "";
+        const content = disk.get(fp) ?? "";
+        return Response.json({
+          workspaceId: "ws_up",
+          path: fp,
+          name: fp.split("/").pop() ?? fp,
+          size: content.length,
+          modifiedAt: 2,
+          contentType: "text/plain",
+          isBinary: false,
+          editable: true,
+          encoding: "utf-8",
+          hasBom: false,
+          lineEnding: "lf",
+          content,
+        });
+      }
+      if (p.endsWith("/workspaces/ws_up/files/content")) {
+        return new Response("raw-bytes", { status: 200 });
+      }
+      if (p.endsWith("/workspaces/ws_up/upload") && method === "POST") {
+        if (failNextUpload) {
+          failNextUpload = false;
+          return Response.json({ message: "Disk quota exceeded" }, { status: 507 });
+        }
+        const form = (init?.body as FormData) ?? (await (input as Request).formData());
+        const targetDir = String(form.get("targetDir") ?? "");
+        const overwrite = form.get("overwrite") === "true";
+        const files = form.getAll("files") as File[];
+        const paths = form.getAll("paths") as string[];
+        const conflicts: string[] = [];
+        const entries: Array<{
+          name: string;
+          path: string;
+          type: "file";
+          size: number;
+          modifiedAt: number;
+        }> = [];
+        for (let i = 0; i < files.length; i++) {
+          const f = files[i];
+          if (!f) continue;
+          const rel = paths[i] || f.name;
+          const fullRel = targetDir ? `${targetDir}/${rel}` : rel;
+          if (!overwrite && disk.has(fullRel)) {
+            conflicts.push(fullRel);
+          }
+        }
+        if (conflicts.length > 0) {
+          return Response.json(
+            { error: "already_exists", message: "Already exists", conflicts },
+            { status: 409 },
+          );
+        }
+        for (let i = 0; i < files.length; i++) {
+          const f = files[i];
+          if (!f) continue;
+          const rel = paths[i] || f.name;
+          const fullRel = targetDir ? `${targetDir}/${rel}` : rel;
+          const txt = await f.text();
+          disk.set(fullRel, txt);
+          entries.push({
+            name: fullRel.split("/").pop() ?? fullRel,
+            path: fullRel,
+            type: "file",
+            size: txt.length,
+            modifiedAt: 3,
+          });
+        }
+        return Response.json({ workspaceId: "ws_up", targetDir, entries }, { status: 201 });
+      }
+      if (p.endsWith("/workspaces/ws_up/entries") && method === "PATCH") {
+        const raw = init?.body ?? (input instanceof Request ? await input.text() : "");
+        const body = JSON.parse(String(raw)) as { fromPath: string; toPath: string };
+        moved.push(body);
+        const old = disk.get(body.fromPath) ?? "";
+        disk.delete(body.fromPath);
+        disk.set(body.toPath, old);
+        return Response.json(body);
+      }
+      if (p.endsWith("/workspaces/ws_up/entries") && method === "POST") {
+        const raw = init?.body ?? (input instanceof Request ? await input.text() : "");
+        const body = JSON.parse(String(raw)) as { path: string; type: string };
+        if (body.type === "directory") disk.set(`${body.path}/.keep`, "");
+        else disk.set(body.path, "");
+        return Response.json(
+          { name: body.path, path: body.path, type: body.type, size: 0, modifiedAt: 1 },
+          { status: 201 },
+        );
+      }
+      if (p.endsWith("/workspaces/ws_up/search")) {
+        if (searchModeOverride === "error") {
+          return Response.json({ error: "search_failed" }, { status: 500 });
+        }
+        if (searchModeOverride === "empty") {
+          return Response.json({
+            workspaceId: "ws_up",
+            query: url.searchParams.get("q") ?? "",
+            mode: url.searchParams.get("mode") ?? "content",
+            truncated: false,
+            results: [],
+          });
+        }
+        return Response.json({
+          workspaceId: "ws_up",
+          query: url.searchParams.get("q") ?? "",
+          mode: url.searchParams.get("mode") ?? "content",
+          truncated: true,
+          results: [{ path: "src/app.ts", name: "app.ts", line: 1, preview: "const x = 1;" }],
+        });
+      }
+      if (p.endsWith("/workspaces/ws_up/git/status")) {
+        return Response.json({
+          workspaceId: "ws_up",
+          isGitRepo: true,
+          branch: "main",
+          ahead: 0,
+          behind: 0,
+          staged: [],
+          unstaged: [{ path: "README.md", status: "M" }],
+          untracked: [],
+          branches: ["main", "dev"],
+        });
+      }
+      if (p.endsWith("/workspaces/ws_up/git/history")) {
+        return Response.json({
+          workspaceId: "ws_up",
+          isGitRepo: true,
+          offset: 0,
+          hasMore: false,
+          commits: [{ hash: "h1", shortHash: "h1", author: "A", date: "2026-01-01", subject: "s" }],
+        });
+      }
+      return new Response("not found", { status: 404 });
+    }) as unknown as typeof fetch;
+
+    const view = rtl.render(
+      <MonacoTestProvider Editor={FakeMonacoEditor} DiffEditor={FakeMonacoDiffEditor}>
+        <WorkspaceFilesView token="tok_up" orgId="org_1" projectId="prj_up" />
+      </MonacoTestProvider>,
+    );
+
+    try {
+      await rtl.waitFor(() => {
+        expect(view.getByTestId("ws-entry-README.md")).toBeDefined();
+        expect(view.getByTestId("ws-entry-src")).toBeDefined();
+      });
+
+      // 1. Drag external file over root dropzone, verify hint & dragLeave, then drop to upload
+      const dropzone = view.getByTestId("ws-tree-dropzone");
+      const rootDropped = new File(["hello from drag"], "dragged.txt", { type: "text/plain" });
+      const dtRoot = {
+        types: ["Files"],
+        files: [rootDropped],
+        items: [{ kind: "file", webkitGetAsEntry: () => null, getAsFile: () => rootDropped }],
+        dropEffect: "none",
+      };
+
+      rtl.fireEvent.dragOver(dropzone, { dataTransfer: dtRoot });
+      expect(view.getByTestId("ws-tree-drop-hint").textContent).toContain(
+        "Drop files to upload to /",
+      );
+      rtl.fireEvent.dragLeave(dropzone, { relatedTarget: document.body });
+      expect(view.queryByTestId("ws-tree-drop-hint")).toBeNull();
+
+      rtl.fireEvent.dragOver(dropzone, { dataTransfer: dtRoot });
+      rtl.fireEvent.drop(dropzone, { dataTransfer: dtRoot });
+      await rtl.waitFor(() => {
+        expect(view.getByTestId("ws-entry-dragged.txt")).toBeDefined();
+        expect(view.getByTestId("ws-upload-status").textContent).toContain("Uploaded dragged.txt");
+      });
+      rtl.fireEvent.click(view.getByRole("button", { name: "Dismiss upload message" }));
+      expect(view.queryByTestId("ws-upload-status")).toBeNull();
+
+      // 2. Drag external multi-files onto collapsed folder 'src' -> auto-expands 'src' and shows uploaded children
+      const srcRow = view.getByTestId("ws-entry-src");
+      const subFile1 = new File(["one"], "one.ts");
+      const subFile2 = new File(["two"], "two.ts");
+      const dtFolder = {
+        types: ["Files"],
+        files: [subFile1, subFile2],
+        items: [
+          { kind: "file", webkitGetAsEntry: () => null, getAsFile: () => subFile1 },
+          { kind: "file", webkitGetAsEntry: () => null, getAsFile: () => subFile2 },
+        ],
+        dropEffect: "none",
+      };
+      rtl.fireEvent.dragOver(srcRow, { dataTransfer: dtFolder });
+      expect(view.getByTestId("ws-tree-drop-hint").textContent).toContain(
+        "Drop files to upload to src/",
+      );
+      rtl.fireEvent.drop(srcRow, { dataTransfer: dtFolder });
+      await rtl.waitFor(() => {
+        expect(view.getByTestId("ws-entry-src/one.ts")).toBeDefined();
+        expect(view.getByTestId("ws-entry-src/two.ts")).toBeDefined();
+        expect(view.getByTestId("ws-upload-status").textContent).toContain(
+          "Uploaded 2 files to src",
+        );
+      });
+
+      // 3. Upload failure shows alert banner
+      failNextUpload = true;
+      const errFile = new File(["fail"], "quota.bin");
+      rtl.fireEvent.drop(dropzone, {
+        dataTransfer: { types: ["Files"], files: [errFile], items: [], dropEffect: "none" },
+      });
+      await rtl.waitFor(() => {
+        expect(view.getByTestId("ws-upload-error").textContent).toContain("Disk quota exceeded");
+      });
+      rtl.fireEvent.click(view.getByRole("button", { name: "Dismiss upload message" }));
+      expect(view.queryByTestId("ws-upload-error")).toBeNull();
+
+      // 4. Conflict flow: open README.md in editor -> drop conflicting README.md -> Cancel -> Escape -> Replace reloads open tab
+      rtl.fireEvent.click(view.getByTestId("ws-entry-README.md"));
+      await rtl.waitFor(() =>
+        expect((view.getByTestId("mock-monaco-editor") as HTMLTextAreaElement).value).toBe(
+          "# Initial\n",
+        ),
+      );
+
+      const replacementReadme = new File(["# Replaced via drag\n"], "README.md");
+      const dtConflict = {
+        types: ["Files"],
+        files: [replacementReadme],
+        items: [],
+        dropEffect: "none",
+      };
+      rtl.fireEvent.drop(dropzone, { dataTransfer: dtConflict });
+      await rtl.waitFor(() => {
+        expect(rtl.screen.getByText("Replace existing file?")).toBeDefined();
+      });
+      rtl.fireEvent.keyDown(rtl.screen.getByRole("dialog"), { key: "Escape" });
+      await rtl.waitFor(() => {
+        expect(rtl.screen.queryByText("Replace existing file?")).toBeNull();
+      });
+      expect(disk.get("README.md")).toBe("# Initial\n");
+
+      rtl.fireEvent.drop(dropzone, { dataTransfer: dtConflict });
+      await rtl.waitFor(() => {
+        expect(rtl.screen.getByText("Replace existing file?")).toBeDefined();
+      });
+      rtl.fireEvent.click(rtl.screen.getByRole("button", { name: "Replace" }));
+      await rtl.waitFor(() => {
+        expect(disk.get("README.md")).toBe("# Replaced via drag\n");
+        expect((view.getByTestId("mock-monaco-editor") as HTMLTextAreaElement).value).toBe(
+          "# Replaced via drag\n",
+        );
+      });
+
+      // 5. Toolbar "Upload files" button & input onChange while on Changes tab -> switches back to Files tab
+      rtl.fireEvent.click(view.getByRole("button", { name: "Changes" }));
+      await rtl.waitFor(() => expect(view.getByTestId("git-change-README.md")).toBeDefined());
+      rtl.fireEvent.click(view.getByRole("button", { name: "Refresh git status" }));
+      rtl.fireEvent.change(view.getByLabelText("Git diff scope"), { target: { value: "branch" } });
+      await rtl.waitFor(() => expect(view.getByLabelText("Base branch")).toBeDefined());
+      rtl.fireEvent.change(view.getByLabelText("Base branch"), { target: { value: "dev" } });
+      rtl.fireEvent.change(view.getByLabelText("Compare branch"), { target: { value: "dev" } });
+      rtl.fireEvent.change(view.getByLabelText("Git diff scope"), { target: { value: "commit" } });
+      await rtl.waitFor(() => expect(view.getByLabelText("Filter commits")).toBeDefined());
+      rtl.fireEvent.change(view.getByLabelText("Filter commits"), {
+        target: { value: "init" },
+      });
+
+      rtl.fireEvent.click(view.getByRole("button", { name: "Upload files" }));
+      const uploadInput = view.getByTestId("ws-upload-input") as HTMLInputElement;
+      const pickedFile = new File(["picked"], "from-picker.txt");
+      Object.defineProperty(uploadInput, "files", { configurable: true, value: [pickedFile] });
+      rtl.fireEvent.change(uploadInput);
+      await rtl.waitFor(() => {
+        expect(view.getByTestId("ws-entry-from-picker.txt")).toBeDefined();
+      });
+
+      // 6. Context menu on directory 'src' (and touch pointerDown): Upload Files, New Folder, Download on file
+      rtl.fireEvent.click(view.getByRole("button", { name: "Files" }));
+      rtl.fireEvent.pointerDown(view.getByTestId("ws-entry-src"), { pointerType: "touch" });
+      rtl.fireEvent.contextMenu(view.getByTestId("ws-entry-src"));
+      const uploadMenuItem = await rtl.waitFor(() => rtl.screen.getByText("Upload Files"));
+      rtl.fireEvent.click(uploadMenuItem);
+      const ctxPicked = new File(["ctx"], "ctx-uploaded.ts");
+      Object.defineProperty(uploadInput, "files", { configurable: true, value: [ctxPicked] });
+      rtl.fireEvent.change(uploadInput);
+      await rtl.waitFor(() => {
+        expect(view.getByTestId("ws-entry-src/ctx-uploaded.ts")).toBeDefined();
+      });
+
+      rtl.fireEvent.contextMenu(view.getByTestId("ws-entry-src"));
+      const newFolderItem = await rtl.waitFor(() => rtl.screen.getByText("New Folder"));
+      rtl.fireEvent.click(newFolderItem);
+      const folderInput = await rtl.waitFor(() => rtl.screen.getByLabelText("Entry path"));
+      rtl.fireEvent.change(folderInput, { target: { value: "src/sub" } });
+      rtl.fireEvent.click(rtl.screen.getByRole("button", { name: "Confirm" }));
+      await rtl.waitFor(() => expect(view.getByTestId("ws-entry-src/sub")).toBeDefined());
+
+      const origCreateObjUrl = URL.createObjectURL;
+      const origRevokeObjUrl = URL.revokeObjectURL;
+      URL.createObjectURL = () => "blob:dl";
+      URL.revokeObjectURL = () => {};
+      try {
+        rtl.fireEvent.contextMenu(view.getByTestId("ws-entry-README.md"));
+        const dlItem = await rtl.waitFor(() => rtl.screen.getByText("Download"));
+        rtl.fireEvent.click(dlItem);
+      } finally {
+        URL.createObjectURL = origCreateObjUrl;
+        URL.revokeObjectURL = origRevokeObjUrl;
+      }
+
+      // 7. Internal tree entry drag-and-drop move (dragged.txt -> src/dragged.txt)
+      const moveData = new Map<string, string>();
+      const dtMove = {
+        types: ["text/plain"],
+        effectAllowed: "all",
+        dropEffect: "none",
+        setData: (k: string, v: string) => moveData.set(k, v),
+        getData: (k: string) => moveData.get(k) ?? "",
+      };
+      rtl.fireEvent.dragStart(view.getByTestId("ws-entry-dragged.txt"), { dataTransfer: dtMove });
+      rtl.fireEvent.dragOver(dropzone, { dataTransfer: dtMove });
+      rtl.fireEvent.dragOver(view.getByTestId("ws-entry-src"), { dataTransfer: dtMove });
+      rtl.fireEvent.drop(view.getByTestId("ws-entry-src"), { dataTransfer: dtMove });
+      await rtl.waitFor(() => {
+        expect(moved).toContainEqual({ fromPath: "dragged.txt", toPath: "src/dragged.txt" });
+      });
+      rtl.fireEvent.dragEnd(view.getByTestId("ws-entry-src"));
+
+      // 8. Search controls & results states (debounced search, error, empty, Escape clear, mode toggle)
+      const searchInput = view.getByLabelText("Search workspace");
+      rtl.fireEvent.click(view.getByRole("button", { name: "Search filenames" }));
+      rtl.fireEvent.click(view.getByRole("button", { name: "Search file content" }));
+
+      searchModeOverride = "error";
+      rtl.fireEvent.change(searchInput, { target: { value: "boom" } });
+      await rtl.waitFor(() => expect(view.getByText("Search failed")).toBeDefined(), {
+        timeout: 2000,
+      });
+
+      searchModeOverride = "empty";
+      rtl.fireEvent.change(searchInput, { target: { value: "nothing" } });
+      rtl.fireEvent.keyDown(searchInput, { key: "Enter" });
+      await rtl.waitFor(() => expect(view.getByText("No results.")).toBeDefined());
+
+      searchModeOverride = "normal";
+      rtl.fireEvent.change(searchInput, { target: { value: "const" } });
+      rtl.fireEvent.keyDown(searchInput, { key: "Enter" });
+      await rtl.waitFor(() => expect(view.getByText(/1 result \(limited\)/)).toBeDefined());
+      rtl.fireEvent.keyDown(searchInput, { key: "Escape" });
+      expect((searchInput as HTMLInputElement).value).toBe("");
+    } finally {
+      view.unmount();
+    }
+
+    // Multi-file conflict dialog (>5 items summary)
+    const dlg = rtl.render(
+      <WorkspaceUploadConflictDialog
+        conflict={{
+          targetDir: "",
+          items: [],
+          conflicts: ["a.ts", "b.ts", "c.ts", "d.ts", "e.ts", "f.ts"],
+        }}
+        uploading={false}
+        onConfirm={() => {}}
+        onCancel={() => {}}
+      />,
+    );
+    expect(rtl.screen.getByText("Replace existing files?")).toBeDefined();
+    expect(rtl.screen.getByText(/and 1 more/)).toBeDefined();
+    dlg.unmount();
   });
 });

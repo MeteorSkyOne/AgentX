@@ -11,12 +11,13 @@ import {
   unlinkSync,
 } from "node:fs";
 import { basename, join } from "node:path";
-import type {
-  CreateWorkspaceEntryInput,
-  WorkspaceFileResponse,
-  WorkspaceLineEnding,
-  WorkspaceTreeEntry,
-  WorkspaceTreeResponse,
+import {
+  type CreateWorkspaceEntryInput,
+  MAX_WORKSPACE_UPLOAD_FILE_BYTES,
+  type WorkspaceFileResponse,
+  type WorkspaceLineEnding,
+  type WorkspaceTreeEntry,
+  type WorkspaceTreeResponse,
 } from "../schema.ts";
 import {
   isErrnoCode,
@@ -160,7 +161,7 @@ export function readWorkspaceFileContent(
   rawRelPath: string,
 ): { bytes: Uint8Array; contentType: string; size: number; name: string; isBinary: boolean } {
   const target = resolveExistingWorkspacePath(rootReal, rawRelPath, { allowRoot: false });
-  const file = readRegularFileSafely(target.realPath);
+  const file = readRegularFileSafely(target.realPath, MAX_WORKSPACE_UPLOAD_FILE_BYTES);
   const contentType = inferContentType(target.relPath, file.isBinary);
   return {
     bytes: file.bytes,

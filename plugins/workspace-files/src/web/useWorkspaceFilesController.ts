@@ -4,6 +4,13 @@ import type { WorkspaceGitScope, WorkspaceSearchResponse } from "../schema.ts";
 import { createWorkspaceFilesClient } from "./client.ts";
 import { disposeWorkspaceModels } from "./monacoSetup.ts";
 import { useWorkspaceFilesUiSnapshot, workspaceFilesUiActions } from "./state.ts";
+import {
+  ancestorDirsToExpand,
+  postWorkspaceUpload,
+  UploadConflictError,
+  type WorkspaceUploadConflict,
+  type WorkspaceUploadItem,
+} from "./uploadFiles.ts";
 import { useWorkspaceGitController } from "./useWorkspaceGitController.ts";
 import { useWorkspaceTabsState } from "./useWorkspaceTabsState.ts";
 import { useWorkspaceTreeState } from "./useWorkspaceTreeState.ts";
@@ -25,6 +32,10 @@ export function useWorkspaceFilesController(
   const [paneView, setPaneView] = useState<WorkspacePaneView>("files");
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [uploading, setUploading] = useState(false);
+  const [uploadStatus, setUploadStatus] = useState<string | null>(null);
+  const [uploadError, setUploadError] = useState<string | null>(null);
+  const [uploadConflict, setUploadConflict] = useState<WorkspaceUploadConflict | null>(null);
 
   const [searchQuery, setSearchQuery] = useState("");
   const [searchMode, setSearchMode] = useState<"content" | "files">("content");
@@ -48,10 +59,71 @@ export function useWorkspaceFilesController(
 
   const { resetGitState, loadGitStatus, loadGitDiff, setGitScope } = git;
   const { resetTree, refreshTree, includeHidden } = tree;
-  const { openFile, removeTabsMatching, resetTabs } = tabsState;
+  const { openFile, removeTabsMatching, resetTabs, activeFilePath, activeTab } = tabsState;
 
   const searchSeqRef = useRef(0);
   const { pendingOpen, pendingDiff, pluginBridgeActive } = useWorkspaceFilesUiSnapshot();
+
+  const dismissUploadMessage = useCallback(() => {
+    setUploadStatus(null);
+    setUploadError(null);
+  }, []);
+
+  const uploadFiles = useCallback(
+    async (items: WorkspaceUploadItem[], targetDir = "", options?: { overwrite?: boolean }) => {
+      if (!workspace || items.length === 0) return;
+      const wsId = workspace.id;
+      setUploading(true);
+      setUploadError(null);
+      setUploadStatus(null);
+      try {
+        const res = await postWorkspaceUpload({
+          token,
+          workspaceId: wsId,
+          targetDir,
+          items,
+          overwrite: options?.overwrite,
+        });
+        setUploadConflict(null);
+        setPaneView("files");
+        const uploadedPaths = res.entries.map((entry) => entry.path);
+        const dirsToOpen = ancestorDirsToExpand(res.targetDir, uploadedPaths);
+        await refreshTree(wsId, undefined, dirsToOpen);
+        if (
+          options?.overwrite &&
+          activeFilePath &&
+          !activeTab?.dirty &&
+          uploadedPaths.includes(activeFilePath)
+        ) {
+          await openFile(wsId, activeFilePath, { preview: activeTab?.preview ?? false });
+        }
+        const single = res.entries.length === 1 ? res.entries[0] : undefined;
+        setUploadStatus(
+          single
+            ? `Uploaded ${single.path}`
+            : `Uploaded ${res.entries.length} files${res.targetDir ? ` to ${res.targetDir}` : ""}`,
+        );
+      } catch (err) {
+        if (err instanceof UploadConflictError) {
+          setUploadConflict({ targetDir, items, conflicts: err.conflicts });
+        } else {
+          setUploadError(err instanceof Error ? err.message : "Upload failed");
+        }
+      } finally {
+        setUploading(false);
+      }
+    },
+    [workspace, token, refreshTree, activeFilePath, activeTab, openFile],
+  );
+
+  const confirmReplaceUpload = useCallback(async () => {
+    if (!uploadConflict) return;
+    await uploadFiles(uploadConflict.items, uploadConflict.targetDir, { overwrite: true });
+  }, [uploadConflict, uploadFiles]);
+
+  const cancelReplaceUpload = useCallback(() => {
+    setUploadConflict(null);
+  }, []);
 
   const createEntry = useCallback(
     async (path: string, type: "file" | "directory") => {
@@ -197,6 +269,10 @@ export function useWorkspaceFilesController(
     setWorkspace(null);
     setStatusMessage(null);
     setErrorMessage(null);
+    setUploading(false);
+    setUploadStatus(null);
+    setUploadError(null);
+    setUploadConflict(null);
     setSearchResult(null);
     setSearchError(null);
     resetGitState();
@@ -320,6 +396,14 @@ export function useWorkspaceFilesController(
     createEntry,
     moveEntry,
     deleteEntry,
+    uploading,
+    uploadStatus,
+    uploadError,
+    uploadConflict,
+    dismissUploadMessage,
+    uploadFiles,
+    confirmReplaceUpload,
+    cancelReplaceUpload,
     fetchFileBlob,
     handleDownload,
   };
