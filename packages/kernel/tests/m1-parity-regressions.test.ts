@@ -710,7 +710,7 @@ describe("M1 Behavioral Parity Regressions", () => {
     expect(listed[0]?.replyTo?.deleted).toBe(true);
 
     // Add a message with process-break markers and tool input/output, plus > 500 filler messages
-    kernel.chat.createMessage({
+    const reply = kernel.chat.createMessage({
       orgId: setup.org.id,
       conversationType: "thread",
       conversationId: thr.id,
@@ -731,6 +731,20 @@ describe("M1 Behavioral Parity Regressions", () => {
         ],
       },
     });
+    // The process-break index must also resolve through the on-demand detail endpoint.
+    const itemUrl = `/api/core/messages/${reply.id}/process-items`;
+    const detail = await kernel.httpApp.request(`${itemUrl}/0`, { headers: authHeaders });
+    expect(detail.status).toBe(200);
+    expect(await detail.json()).toMatchObject({
+      item: { processIndex: 0, toolName: "bash", input: { cmd: "ls -la" }, output: "total 0" },
+    });
+    expect((await kernel.httpApp.request(`${itemUrl}/1`, { headers: authHeaders })).status).toBe(
+      404,
+    );
+    expect((await kernel.httpApp.request(`${itemUrl}/-1`, { headers: authHeaders })).status).toBe(
+      400,
+    );
+
     for (let i = 0; i < 520; i++) {
       kernel.chat.createMessage({
         orgId: setup.org.id,
