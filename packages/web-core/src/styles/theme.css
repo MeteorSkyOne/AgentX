@@ -177,7 +177,7 @@
   content: none;
 }
 .prose {
-  --tw-prose-bold: var(--muted-foreground);
+  --tw-prose-bold: #000;
   --tw-prose-quotes: var(--muted-foreground);
 }
 .prose :where(a, p, li, blockquote, td, th):not(:where(pre *, code *)) {

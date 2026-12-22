@@ -265,4 +265,11 @@ describe("MarkdownRenderer & CodeBlock", () => {
     expect(container.querySelector('a[href="https://example.com"]')).not.toBeNull();
     expect(container.querySelector(".katex")).not.toBeNull();
   });
+
+  test("theme.css renders light-mode markdown bold in black rather than muted gray", async () => {
+    const css = await Bun.file(new URL("../src/styles/theme.css", import.meta.url)).text();
+    const proseBlock = css.match(/^\.prose\s*\{[\s\S]*?\}/m)?.[0] ?? "";
+    expect(proseBlock).toContain("--tw-prose-bold: #000;");
+    expect(proseBlock).not.toContain("--tw-prose-bold: var(--muted-foreground);");
+  });
 });

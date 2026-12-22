@@ -29,3 +29,7 @@ def run(s):
     bold = s.page.get_by_test_id("message-body").locator("strong").filter(has_text="Reconnected")
     # covers: plugins/runtime-codex/src/index.ts plugins/runtime-codex/src/session-helpers.ts
     expect(bold).to_be_visible()
+    s.page.evaluate("document.documentElement.classList.remove('dark')")
+    expect(bold).to_have_css("color", "rgb(0, 0, 0)")
+    s.page.evaluate("document.documentElement.classList.add('dark')")
+    expect(bold).not_to_have_css("color", "rgb(0, 0, 0)")
