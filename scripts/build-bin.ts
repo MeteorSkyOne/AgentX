@@ -3,8 +3,6 @@ import { dirname, join, relative, resolve } from "node:path";
 import type { WebAssetEntry } from "../packages/cli/src/web-assets.ts";
 
 const ROOT = resolve(import.meta.dir, "..");
-const WEB_DIST_DIR = resolve(ROOT, "packages/cli/dist-web");
-const OUT_BIN = resolve(ROOT, "dist/agentx");
 
 export function packWebAssets(dir: string): Buffer<ArrayBuffer> {
   if (!existsSync(join(dir, "index.html"))) {
@@ -60,8 +58,18 @@ export async function compileWithWebAssets(
 }
 
 if (import.meta.main) {
-  if (process.env.SKIP_WEB_BUILD !== "1" && !process.argv.includes("--skip-web")) {
+  // A verification run must never replace a deployed binary or reuse stale frontend assets.
+  const flag = process.argv.indexOf("--test-dir");
+  const name = flag < 0 ? "" : (process.argv[flag + 1] ?? "");
+  if (flag >= 0 && !/^verify-[\w-]+$/.test(name)) {
+    throw new Error("--test-dir requires a verify-* directory name under dist/");
+  }
+  const out = resolve(ROOT, "dist", name);
+  const web = name ? join(out, "dist-web") : resolve(ROOT, "packages/cli/dist-web");
+  if (name) {
+    await Bun.$`bun run --cwd packages/cli build:web --outDir ${web}`.cwd(ROOT);
+  } else if (process.env.SKIP_WEB_BUILD !== "1" && !process.argv.includes("--skip-web")) {
     await Bun.$`bun run --cwd packages/cli build:web`.cwd(ROOT);
   }
-  await compileWithWebAssets(resolve(ROOT, "packages/cli/src/index.ts"), WEB_DIST_DIR, OUT_BIN);
+  await compileWithWebAssets(resolve(ROOT, "packages/cli/src/index.ts"), web, join(out, "agentx"));
 }

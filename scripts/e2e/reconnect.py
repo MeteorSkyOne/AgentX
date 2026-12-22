@@ -1,3 +1,4 @@
+from actions import expect_saved_reply
 from ui import answer_question_option, api_req, navigate
 
 
@@ -38,7 +39,7 @@ def run(s):
     # Without manual page reload, automatic WS reconnect must recover the pending question!
     page.get_by_text("missed-while-offline", exact=True).wait_for(timeout=5000)
     answer_question_option(page, "proceed")
-    page.get_by_text("Fake received answer: proceed").wait_for(timeout=5000)
+    expect_saved_reply(s, "Fake received answer: proceed")
 
     # P1 #4 (R3) Reverse reconnect: question visible -> disconnect WS -> cancel via HTTP -> auto-reconnect clears both buttons!
     composer = page.get_by_label("Message", exact=True)

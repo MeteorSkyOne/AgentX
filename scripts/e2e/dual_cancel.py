@@ -1,3 +1,4 @@
+from actions import expect_saved_reply
 from ui import answer_question_option, navigate
 
 
@@ -22,4 +23,4 @@ def run(s):
     # bot2 must STILL be active and have its question card!
     assert page.locator(f'button[aria-label="Cancel {bot2["id"]}"]').is_visible()
     answer_question_option(page, "proceed")
-    page.get_by_text("Fake received answer: proceed").wait_for(timeout=5000)
+    expect_saved_reply(s, "Fake received answer: proceed")

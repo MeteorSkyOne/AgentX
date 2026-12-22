@@ -7,13 +7,14 @@ import {
   statSync,
   unlinkSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
+import { availableParallelism, tmpdir } from "node:os";
 import { join, relative } from "node:path";
 
 interface TestBatch {
   pkgDir: string;
   label: string;
   targets: string[];
+  largestFileBytes: number;
   timeoutMs: number;
 }
 
@@ -36,11 +37,31 @@ interface PackageSummary {
 
 const TEST_FILE_RE = /\.(test|spec)\.(ts|tsx)$/;
 const DEFAULT_BATCH_SIZE = 4;
-const DEFAULT_JOBS = 4;
+const DEFAULT_JOBS = defaultJobs();
 const DEFAULT_TIMEOUT_MS = 90_000;
 const HEAVY_CLI_TIMEOUT_MS = 150_000;
 
 let nextTaskId = 0;
+
+function defaultJobs(): number {
+  let cpus = availableParallelism();
+  // Bun 1.3.8 reports the host CPU count even under taskset. Count the bits
+  // allowed by the Linux scheduler, keeping the OS estimate as an upper bound.
+  if (process.platform === "linux") {
+    try {
+      const mask = readFileSync("/proc/self/status", "utf8").match(
+        /^Cpus_allowed:\s*([\da-f,]+)/m,
+      )?.[1];
+      if (mask) {
+        const bits = BigInt(`0x${mask.replaceAll(",", "")}`).toString(2);
+        cpus = Math.min(cpus, bits.replaceAll("0", "").length);
+      }
+    } catch {
+      // /proc can be unavailable in restricted environments.
+    }
+  }
+  return Math.min(8, Math.max(1, cpus));
+}
 
 function collectTestFiles(dir: string): string[] {
   const results: string[] = [];
@@ -106,6 +127,7 @@ function buildBatchesForPackage(pkgDir: string, files: string[]): TestBatch[] {
         pkgDir,
         label: `${pkgDir}${tsFiles.length > 0 && tsxFiles.length > 0 ? suffix : chunks.length > 1 ? ` #${idx + 1}` : ""}`,
         targets,
+        largestFileBytes: Math.max(...targets.map((file) => statSync(file).size)),
         timeoutMs,
       });
     }
@@ -164,18 +186,23 @@ async function spawnBunTest(
   durationMs: number;
 }> {
   const taskId = ++nextTaskId;
+  // CLI and provider tests can create same-named mock peers in the same millisecond.
+  const batchTmp = mkdtempSync(join(scratchDir, "batch-"));
   const stdoutPath = join(scratchDir, `stdout-${taskId}.log`);
   const stderrPath = join(scratchDir, `stderr-${taskId}.log`);
   const startedAt = performance.now();
   // Each concurrent Bun process writes its own lcov.info. Never reuse a timed-out batch.
   const root = process.env.AGENTX_COVERAGE_DIR;
   const dir = root ? join(root, String(taskId)) : undefined;
-  // Instrumented DOM imports can take longer than Bun's 5s hook timeout.
-  const coverage = dir
-    ? ["--coverage", "--coverage-reporter=lcov", `--coverage-dir=${dir}`, "--timeout=20000"]
-    : [];
-  const proc = Bun.spawn(["bun", "test", ...coverage, ...targets], {
+  const coverage = dir ? ["--coverage", "--coverage-reporter=lcov", `--coverage-dir=${dir}`] : [];
+  // Cold DOM imports can exceed Bun's 5s hook timeout even without instrumentation.
+  const timeout = dir || targets.some((file) => file.endsWith(".tsx")) ? ["--timeout=20000"] : [];
+  // Pass exact paths so Bun doesn't walk the entire repository for every batch.
+  const paths = targets.map((file) => `./${file}`);
+  const proc = Bun.spawn(["bun", "test", ...coverage, ...timeout, ...paths], {
     cwd: process.cwd(),
+    // A Bun 1.3.8 transpiler worker can spin before the first test timeout starts.
+    env: { BUN_FEATURE_FLAG_DISABLE_ASYNC_TRANSPILER: "1", ...process.env, TMPDIR: batchTmp },
     stdin: "ignore",
     stdout: Bun.file(stdoutPath),
     stderr: Bun.file(stderrPath),
@@ -207,6 +234,9 @@ async function spawnBunTest(
   safeUnlink(stdoutPath);
   safeUnlink(stderrPath);
   if (dir && (timedOut || exitCode !== 0)) safeUnlink(join(dir, "lcov.info"));
+  if (dir && !timedOut && exitCode === 0 && !existsSync(join(dir, "lcov.info"))) {
+    throw new Error(`Missing coverage report for ${targets.join(", ")}`);
+  }
 
   return {
     exitCode,
@@ -232,40 +262,12 @@ async function runBatch(
   batch: TestBatch,
   scratchDir: string,
 ): Promise<{ pass: number; fail: number }> {
-  let result = await spawnBunTest(batch.targets, batch.timeoutMs, scratchDir);
-
-  if (result.timedOut && batch.targets.length > 1) {
-    let pass = 0;
-    let fail = 0;
-    for (const file of batch.targets) {
-      let fileResult = await spawnBunTest([file], batch.timeoutMs, scratchDir);
-      if (fileResult.timedOut) {
-        fileResult = await spawnBunTest([file], batch.timeoutMs, scratchDir);
-      }
-      const counts = parseBunTestCounts(`${fileResult.stdout}\n${fileResult.stderr}`);
-      if (fileResult.timedOut || fileResult.exitCode !== 0) {
-        throw new BatchFailureError(
-          `FAIL ${file} (${fileResult.timedOut ? "timeout" : `exit=${fileResult.exitCode}`}, ${counts.pass} pass, ${counts.fail} fail)`,
-          fileResult.exitCode === 0 ? 1 : fileResult.exitCode,
-          fileResult.stdout,
-          fileResult.stderr,
-        );
-      }
-      pass += counts.pass;
-      fail += counts.fail;
-    }
-    return { pass, fail };
-  }
-
-  if (result.timedOut && batch.targets.length === 1) {
-    result = await spawnBunTest(batch.targets, batch.timeoutMs, scratchDir);
-  }
-
+  const result = await spawnBunTest(batch.targets, batch.timeoutMs, scratchDir);
   const counts = parseBunTestCounts(`${result.stdout}\n${result.stderr}`);
   if (result.timedOut || result.exitCode !== 0) {
     const reason = result.timedOut ? `timeout=${batch.timeoutMs}ms` : `exit=${result.exitCode}`;
     throw new BatchFailureError(
-      `FAIL ${batch.label} (${reason}, ${counts.pass} pass, ${counts.fail} fail, ${(result.durationMs / 1000).toFixed(2)}s)`,
+      `FAIL ${batch.label} (${reason}, ${counts.pass} pass, ${counts.fail} fail, ${(result.durationMs / 1000).toFixed(2)}s)\nFiles: ${batch.targets.join(", ")}`,
       result.exitCode === 0 ? 1 : result.exitCode,
       result.stdout,
       result.stderr,
@@ -323,6 +325,9 @@ async function main(): Promise<void> {
   }
 
   const workerCount = Math.min(jobs, queue.length);
+  // Start large integration suites early. Use the largest file so a batch of
+  // small tests doesn't outrank a single long-running subprocess suite.
+  queue.sort((a, b) => b.largestFileBytes - a.largestFileBytes);
   console.log(
     `Running ${buckets.size} workspace package(s) (${queue.length} batch(es), jobs=${workerCount})...`,
   );

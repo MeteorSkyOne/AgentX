@@ -1,6 +1,7 @@
 import threading
 import time
 
+from actions import expect_saved_reply
 from ui import answer_question_option, api_req, navigate
 
 
@@ -100,7 +101,7 @@ def run(s):
     assert page.locator(f'button[aria-label="Cancel {bot2["id"]}"]').count() == 1
     snapshot_ctrl["delay"] = False
     answer_question_option(page, "proceed")
-    page.get_by_text("Fake received answer: proceed").wait_for(timeout=5000)
+    expect_saved_reply(s, "Fake received answer: proceed")
 
     # Scenario B: offline bot1 asks question + while 250ms reconnect snapshot is in flight, bot2 asks via live WS
     snapshot_ctrl["delay"] = True

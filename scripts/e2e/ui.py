@@ -1,9 +1,11 @@
 import json
+import os
 import time
 import urllib.request
 from pathlib import Path
 
-BINARY = str(Path(__file__).resolve().parents[2] / "dist" / "agentx")
+DEFAULT_BINARY = Path(__file__).resolve().parents[2] / "dist" / "agentx"
+BINARY = str(Path(os.environ.get("AGENTX_E2E_BINARY", DEFAULT_BINARY)).resolve())
 
 
 def api_req(base_url: str, path: str, token: str, method: str = "GET", body=None):
@@ -188,10 +190,11 @@ def open_mobile_nav(page):
     nav.wait_for(timeout=5000)
     return nav
 
+
 def wait_until(predicate, timeout_s: float = 10.0, interval_s: float = 0.1, desc: str = "condition"):
-    deadline = time.time() + timeout_s
+    deadline = time.monotonic() + timeout_s
     last_val = None
-    while time.time() < deadline:
+    while time.monotonic() < deadline:
         last_val = predicate()
         if last_val:
             return last_val

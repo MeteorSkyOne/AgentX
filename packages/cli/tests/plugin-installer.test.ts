@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
-import { createHash, randomUUID } from "node:crypto";
+import { createHash } from "node:crypto";
 import {
   cpSync,
   existsSync,
@@ -23,6 +23,7 @@ import {
 } from "@agentx/plugin-sdk";
 import { assembleAgentX, runCli } from "../src/cli.ts";
 import { classifyPluginSource, pluginIdToDirName } from "../src/plugin-installer.ts";
+import { installerBinary } from "./cli-build.ts";
 
 const REPO_ROOT = resolve(import.meta.dir, "../../..");
 const EXAMPLE_PY_DIR = resolve(REPO_ROOT, "plugins/example-python-hello");
@@ -463,15 +464,9 @@ describe("CLI plugin installer & management (local / git / npm) (M3 Batch 8 TDD)
   }, 20_000);
 
   test("R1 P1 #1 & P2 #1: compiled single binary installs scoped npm plugin with same-scope sibling dep and git plugin with deps, and activates both", async () => {
+    using binary = await installerBinary();
+    const testBinPath = binary.path;
     const dir = mkdtempSync(join(tmpdir(), "agentx-cli-bin-install-"));
-    const testBinPath = resolve(REPO_ROOT, "dist", `.test-agentx-installer-${randomUUID()}`);
-    mkdirSync(resolve(REPO_ROOT, "dist"), { recursive: true });
-
-    // Build real single binary into project dist/ (never /tmp)
-    await runCmd(
-      ["bun", "build", "--compile", "packages/cli/src/index.ts", "--outfile", testBinPath],
-      REPO_ROOT,
-    );
 
     // Prepare @review/utils and @review/demo tarballs
     const makePkgTarball = async (
@@ -702,7 +697,6 @@ export default {
       }
     } finally {
       registryServer.stop(true);
-      rmSync(testBinPath, { force: true });
       rmSync(dir, { recursive: true, force: true });
     }
   }, 45_000);

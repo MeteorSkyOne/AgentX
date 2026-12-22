@@ -621,7 +621,9 @@ describe("Kernel Workspace Resolution, Graceful Shutdown, and InputRequest Isola
       shutdownDrainTimeoutMs: 30,
     });
 
-    let releaseStuckInterrupt: (() => void) | undefined;
+    const started = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    let interrupted = false;
     kernel.engine.register(
       definePlugin({
         manifest: {
@@ -639,35 +641,23 @@ describe("Kernel Workspace Resolution, Graceful Shutdown, and InputRequest Isola
               displayName: "Stuck",
               async startSession() {
                 let done = false;
-                let waiter: (() => void) | null = null;
                 return {
                   async send() {
-                    await new Promise<void>((r) => {
-                      releaseStuckInterrupt = r;
-                    });
+                    started.resolve();
+                    await release.promise;
                   },
                   async *events() {
-                    while (!done) {
-                      await new Promise<void>((r) => {
-                        waiter = r;
-                      });
-                    }
+                    await release.promise;
+                    yield { type: "canceled" as const };
                   },
                   currentSessionId: () => "stuck_1",
                   isAlive: () => !done,
                   async interrupt() {
-                    // Intentionally hang until explicitly released
-                    await new Promise<void>((r) => {
-                      const prev = releaseStuckInterrupt;
-                      releaseStuckInterrupt = () => {
-                        prev?.();
-                        r();
-                      };
-                    });
+                    interrupted = true;
+                    await release.promise;
                   },
                   async close() {
                     done = true;
-                    waiter?.();
                   },
                   async respondToInputRequest() {},
                 };
@@ -719,13 +709,17 @@ describe("Kernel Workspace Resolution, Graceful Shutdown, and InputRequest Isola
       senderId: user.id,
       body: "hang",
     });
-    await Bun.sleep(20);
-
-    const t0 = Date.now();
-    await kernel.shutdown();
-    const elapsed = Date.now() - t0;
-    releaseStuckInterrupt?.();
-    expect(elapsed).toBeLessThan(800);
+    await started.promise;
+    try {
+      const t0 = performance.now();
+      await kernel.shutdown();
+      const elapsed = performance.now() - t0;
+      expect(interrupted).toBe(true);
+      expect(elapsed).toBeLessThan(800);
+    } finally {
+      // Neither send nor interrupt may resolve before shutdown returns.
+      release.resolve();
+    }
   });
 
   test("P1 #1 (R4): runaway plugin disposer exceeding shutdownPluginTimeoutMs gets controlled storage-closed error without unhandled rejection", async () => {

@@ -15,7 +15,7 @@ from contextlib import suppress
 from pathlib import Path
 
 from catalog import CASES
-from ui import BINARY
+from ui import BINARY, DEFAULT_BINARY
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
@@ -81,6 +81,31 @@ def terminate(proc):
     proc.wait()
 
 
+def worker_python(env):
+    # Keep the optional checkout-local Playwright and its browsers together.
+    # An explicitly activated virtual environment or browser cache takes priority.
+    local = ROOT / ".playwright-libs"
+    python = local / "venv/bin/python3"
+    if sys.prefix == sys.base_prefix and os.access(python, os.X_OK):
+        env.setdefault("PLAYWRIGHT_BROWSERS_PATH", str(local))
+        return str(python)
+    return sys.executable
+
+
+def launch_local_webkit(device):
+    # The optional launcher loads checkout-local Linux libraries, then calls
+    # e2e:webkit again. Forward the original device, even from the "both" CLI.
+    launcher = ROOT / ".playwright-libs/run-webkit"
+    if (
+        sys.prefix == sys.base_prefix
+        and "PLAYWRIGHT_BROWSERS_PATH" not in os.environ
+        and "AGENTX_WEBKIT_WRAPPED" not in os.environ
+        and os.access(launcher, os.X_OK)
+    ):
+        cmd = [str(launcher), "--device", device, *sys.argv[1:]]
+        os.execve(launcher, cmd, {**os.environ, "AGENTX_WEBKIT_WRAPPED": "1"})
+
+
 def run_one(name, args, output, stop):
     device, module = name.split(".")
     path = output / name
@@ -92,7 +117,8 @@ def run_one(name, args, output, stop):
         # Keep the browser cache available, but isolate app settings, temp files and Git configuration.
         env = {k: v for k, v in os.environ.items() if not k.startswith(("AGENTX_", "GIT_"))}
         env.update(TMPDIR=tmp, PYTHONDONTWRITEBYTECODE="1", GIT_CONFIG_GLOBAL=os.devnull)
-        cmd = [sys.executable, "-u", str(HERE / "worker.py"), module, device, args.browser, tmp, str(path)]
+        env["AGENTX_E2E_BINARY"] = BINARY
+        cmd = [worker_python(env), "-u", str(HERE / "worker.py"), module, device, args.browser, tmp, str(path)]
         if args.record_lines:
             cmd.append("--record-lines")
         proc = subprocess.Popen(
@@ -175,6 +201,8 @@ def main(default_device="both"):
         parser.error("Build the application first with bun run build:bin")
     if not __debug__:
         parser.error("Python assertions must be enabled")
+    if args.browser == "webkit":
+        launch_local_webkit(args.device)
     args.output.mkdir(parents=True, exist_ok=True)
     output = Path(tempfile.mkdtemp(prefix="run-", dir=args.output.resolve()))
     print(f"Running {len(names)} cases on {args.browser}, jobs={args.jobs}, reports: {output}", flush=True)
@@ -193,8 +221,10 @@ def main(default_device="both"):
     (output / "report.json").write_text(json.dumps(report, indent=2) + "\n")
     print(f"{passed}/{len(names)} passed in {elapsed}s", flush=True)
     failed = set(names) - {r["case"] for r in results if r["passed"]}
-    if failed:
+    if failed and BINARY == str(DEFAULT_BINARY.resolve()):
         print(f"Retry: bun run e2e --browser {args.browser} " + " ".join(f"--case {n}" for n in sorted(failed)))
+    elif failed:
+        print("Failed cases in isolated build: " + ", ".join(sorted(failed)))
     return int(bool(failed))
 
 

@@ -8,7 +8,7 @@ import {
   unlinkSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, relative } from "node:path";
+import { join, relative, resolve } from "node:path";
 
 export interface CoverageRow {
   file: string;
@@ -160,8 +160,10 @@ async function spawnCoverage(
   const id = ++nextTaskId;
   const stdoutPath = join(scratchDir, `stdout-${id}.log`);
   const stderrPath = join(scratchDir, `stderr-${id}.log`);
-  const proc = Bun.spawn(["bun", "test", "--coverage", ...files], {
+  const paths = files.map((file) => resolve(file));
+  const proc = Bun.spawn(["bun", "test", "--coverage", "--timeout=20000", ...paths], {
     cwd: process.cwd(),
+    env: { BUN_FEATURE_FLAG_DISABLE_ASYNC_TRANSPILER: "1", ...process.env },
     stdin: "ignore",
     stdout: Bun.file(stdoutPath),
     stderr: Bun.file(stderrPath),

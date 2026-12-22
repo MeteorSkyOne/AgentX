@@ -1,14 +1,65 @@
 """Fast checks for the suite catalogue and CI sharding. No browser required."""
 
 import ast
+import os
+import sys
+import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from catalog import CASES
-from runner import select_cases
+from runner import launch_local_webkit, select_cases, worker_python
 
 
 class RunnerTest(unittest.TestCase):
+    @patch("runner.os.execve")
+    def test_webkit_launcher_preserves_selection_and_never_recurses(self, execute):
+        args = ["--browser", "webkit", "--case", "desktop.web_assets", "--jobs", "2"]
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch("runner.ROOT", Path(tmp)),
+            patch("runner.sys.prefix", sys.base_prefix),
+            patch("runner.sys.argv", ["runner.py", *args]),
+            patch.dict(os.environ, {"AGENTX_E2E_BINARY": "/fresh/agentx"}, clear=True),
+        ):
+            launch_local_webkit("both")
+            execute.assert_not_called()
+            launcher = Path(tmp, ".playwright-libs/run-webkit")
+            launcher.parent.mkdir()
+            launcher.touch(mode=0o700)
+            launch_local_webkit("both")
+            path, cmd, env = execute.call_args.args
+            self.assertEqual(path, launcher)
+            self.assertEqual(cmd, [str(launcher), "--device", "both", *args])
+            self.assertEqual(env["AGENTX_E2E_BINARY"], "/fresh/agentx")
+            with patch.dict(os.environ, env):
+                launch_local_webkit("mobile")
+            with patch.dict(os.environ, {"PLAYWRIGHT_BROWSERS_PATH": "custom"}):
+                launch_local_webkit("mobile")
+            with patch("runner.sys.prefix", "active-venv"):
+                launch_local_webkit("mobile")
+            execute.assert_called_once()
+
+    def test_optional_local_browser_environment(self):
+        with tempfile.TemporaryDirectory() as tmp, patch("runner.ROOT", Path(tmp)), patch(
+            "runner.sys.prefix", sys.base_prefix
+        ):
+            env = {}
+            self.assertEqual(worker_python(env), sys.executable)
+            self.assertEqual(env, {})
+            local = Path(tmp, ".playwright-libs")
+            python = local / "venv/bin/python3"
+            python.parent.mkdir(parents=True)
+            python.symlink_to(sys.executable)
+            self.assertEqual(worker_python(env), str(python))
+            self.assertEqual(env, {"PLAYWRIGHT_BROWSERS_PATH": str(local)})
+            env["PLAYWRIGHT_BROWSERS_PATH"] = "custom"
+            self.assertEqual(worker_python(env), str(python))
+            self.assertEqual(env["PLAYWRIGHT_BROWSERS_PATH"], "custom")
+            with patch("runner.sys.prefix", "another-venv"):
+                self.assertEqual(worker_python({}), sys.executable)
+
     def test_registered_cases(self):
         modules = {c.module for c in CASES}
         self.assertEqual(len(modules), len(CASES))

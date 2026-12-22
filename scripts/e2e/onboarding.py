@@ -43,8 +43,13 @@ def run(s):
     channel.get_by_label("Channel name").fill("welcome")
     press(s, button(channel, "Create channel"))
     with page.expect_response(lambda r: r.request.method == "POST" and r.url.endswith("/messages")) as saved:
-        send(s, "First mobile message")
+        send(s, "**First mobile message**")
     assert saved.value.ok
-    expect(page.get_by_text("First mobile message", exact=True)).to_be_visible()
+    # Plain text is also visible in the Suspense fallback. Reloading there
+    # interrupts the first lazy Markdown import on WebKit.
+    message = page.get_by_test_id("message-body").locator("strong")
+    expect(message).to_be_visible()
+    expect(message).to_have_text("First mobile message")
     s.reload()
-    expect(page.get_by_text("First mobile message", exact=True)).to_be_visible()
+    expect(message).to_be_visible()
+    expect(message).to_have_text("First mobile message")

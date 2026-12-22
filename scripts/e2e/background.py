@@ -1,4 +1,4 @@
-from actions import button, press, provider_channel, send
+from actions import button, expect_saved_reply, press, provider_channel, send
 from playwright.sync_api import expect
 
 
@@ -7,6 +7,7 @@ def run(s):
     send(s, "watch local task")
     task = s.page.locator('[data-task-id="e2e_shell"]')
     expect(task).to_contain_text("Build docs")
+    expect_saved_reply(s, "Task started")
     s.reload()
     press(s, button(task, "Show output"))
     expect(task).to_contain_text("background output from local provider")

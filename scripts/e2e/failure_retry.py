@@ -1,4 +1,4 @@
-from actions import button, press, provider_channel, send
+from actions import button, expect_saved_reply, press, provider_channel, send
 from playwright.sync_api import expect
 
 
@@ -12,6 +12,7 @@ def run(s):
     original, failed = s.api(path)
     assert failed["metadata"]["error"] and failed["replyToId"] == original["id"]
     press(s, button(s.page, "Retry"))
+    expect_saved_reply(s, "streaming answer")
     expect(s.page.get_by_text("streaming answer", exact=True)).to_be_visible()
     expect(button(s.page, "Retry")).to_be_visible()
     previous, recovered = s.api(path)

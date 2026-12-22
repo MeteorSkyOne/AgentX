@@ -17,6 +17,7 @@ import { createOutOfProcessPlugin } from "@agentx/plugin-sdk";
 import { loadLocalDirectoryPlugins } from "../src/builtins.ts";
 import { assembleAgentX, runCli } from "../src/cli.ts";
 import { loadMcpToolLocalPlugins } from "../src/mcp-plugins.ts";
+import { createCliFixture } from "./cli-build.ts";
 
 const EXAMPLE_PY_DIR = resolve(import.meta.dir, "../../../plugins/example-python-hello");
 
@@ -30,6 +31,8 @@ function isPidAlive(pid: number): boolean {
 }
 
 describe("Out-of-process Python plugin full Kernel + HTTP + Orchestrator + MCP CLI integration (M3 Batch 7)", () => {
+  const getCliCommand = createCliFixture();
+
   test("loads local Python plugin into Kernel, serves slash commands, hooks, HTTP routes, MCP bridge HTTP/CLI, hot-reload, and clean shutdown", async () => {
     const dir = mkdtempSync(join(tmpdir(), "agentx-oop-kernel-"));
     const dataDir = join(dir, "data");
@@ -435,19 +438,7 @@ for line in sys.stdin:
   }, 20_000);
 
   test("R1 P1 #2: CLI start & mcp reap stubborn Python plugins on slow-init SIGTERM, double SIGTERM, and listen failure", async () => {
-    const bundleDir = mkdtempSync(join(tmpdir(), "agentx-oop-cli-bundle-"));
-    const bundleFile = join(bundleDir, "cli.js");
-    const buildProc = Bun.spawn(
-      [
-        process.execPath,
-        "build",
-        resolve(import.meta.dir, "../src/index.ts"),
-        "--target=bun",
-        `--outfile=${bundleFile}`,
-      ],
-      { stdout: "pipe", stderr: "pipe" },
-    );
-    expect(await buildProc.exited).toBe(0);
+    const cliCommand = await getCliCommand();
 
     const makeStubbornPlugin = (pluginsDir: string, phase: "init" | "double") => {
       const pDir = join(pluginsDir, "probe");
@@ -504,8 +495,7 @@ for line in sys.stdin:
       const td = mkdtempSync(join(tmpdir(), `agentx-oop-sig-${mode}-${phase}-`));
       const pDir = makeStubbornPlugin(join(td, "plugins"), phase);
       const args = [
-        process.execPath,
-        bundleFile,
+        ...cliCommand,
         mode,
         "--data-dir",
         td,
@@ -560,53 +550,37 @@ for line in sys.stdin:
       }
     };
 
-    try {
-      await runScenario("start", "init");
-      await runScenario("start", "double");
-      await runScenario("mcp", "init");
+    await runScenario("start", "init");
+    await runScenario("start", "double");
+    await runScenario("mcp", "init");
 
-      // Listen failure (port already occupied) cleans up started out-of-process child cleanly
-      const occupied = Bun.serve({
-        port: 0,
-        hostname: "127.0.0.1",
-        fetch: () => new Response("ok"),
-      });
-      const tdFail = mkdtempSync(join(tmpdir(), "agentx-oop-listen-fail-"));
-      try {
-        const pDir = makeStubbornPlugin(join(tdFail, "plugins"), "double");
-        const errOut: string[] = [];
-        const rc = await runCli(
-          ["start", "--data-dir", tdFail, "--port", String(occupied.port), "--host", "127.0.0.1"],
-          { writeOut: () => {}, writeErr: (s) => errOut.push(s) },
-        );
-        expect(rc).toBe(1);
-        expect(errOut.join("")).toContain("AgentX start failed");
-        const pid = Number(readFileSync(join(pDir, "pid"), "utf8").trim());
-        await Bun.sleep(100);
-        expect(isPidAlive(pid)).toBe(false);
-      } finally {
-        occupied.stop(true);
-        rmSync(tdFail, { recursive: true, force: true });
-      }
+    // Listen failure (port already occupied) cleans up started out-of-process child cleanly
+    const occupied = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch: () => new Response("ok"),
+    });
+    const tdFail = mkdtempSync(join(tmpdir(), "agentx-oop-listen-fail-"));
+    try {
+      const pDir = makeStubbornPlugin(join(tdFail, "plugins"), "double");
+      const errOut: string[] = [];
+      const rc = await runCli(
+        ["start", "--data-dir", tdFail, "--port", String(occupied.port), "--host", "127.0.0.1"],
+        { writeOut: () => {}, writeErr: (s) => errOut.push(s) },
+      );
+      expect(rc).toBe(1);
+      expect(errOut.join("")).toContain("AgentX start failed");
+      const pid = Number(readFileSync(join(pDir, "pid"), "utf8").trim());
+      await Bun.sleep(100);
+      expect(isPidAlive(pid)).toBe(false);
     } finally {
-      rmSync(bundleDir, { recursive: true, force: true });
+      occupied.stop(true);
+      rmSync(tdFail, { recursive: true, force: true });
     }
   }, 45_000);
 
   test("R2 P1 #3: listen failure reaps stubborn Python plugins even when gracefulKillTimeoutMs is 3000ms, 10000ms, or shared across multiple plugins", async () => {
-    const bundleDir = mkdtempSync(join(tmpdir(), "agentx-oop-p13-bundle-"));
-    const bundleFile = join(bundleDir, "cli.js");
-    const buildProc = Bun.spawn(
-      [
-        process.execPath,
-        "build",
-        resolve(import.meta.dir, "../src/index.ts"),
-        "--target=bun",
-        `--outfile=${bundleFile}`,
-      ],
-      { stdout: "pipe", stderr: "pipe" },
-    );
-    expect(await buildProc.exited).toBe(0);
+    const cliCommand = await getCliCommand();
 
     const writeStubborn = (pluginsDir: string, id: string, gracefulKillTimeoutMs: number) => {
       const pDir = join(pluginsDir, id);
@@ -650,8 +624,7 @@ time.sleep(30)
       const dirs = specs.map((s) => writeStubborn(join(td, "plugins"), s.id, s.ms));
       const proc = Bun.spawn(
         [
-          process.execPath,
-          bundleFile,
+          ...cliCommand,
           "start",
           "--data-dir",
           td,
@@ -690,15 +663,18 @@ time.sleep(30)
       }
     };
 
-    try {
-      await runListenFail([{ id: "stub-3s", ms: 3_000 }]);
-      await runListenFail([{ id: "stub-10s", ms: 10_000 }]);
-      await runListenFail([
+    // Each fixture owns its port and data directory. Wait for all cleanup
+    // before removing the shared CLI bundle, including on assertion failure.
+    const results = await Promise.allSettled([
+      runListenFail([{ id: "stub-3s", ms: 3_000 }]),
+      runListenFail([{ id: "stub-10s", ms: 10_000 }]),
+      runListenFail([
         { id: "stub-a", ms: 3_000 },
         { id: "stub-b", ms: 3_000 },
-      ]);
-    } finally {
-      rmSync(bundleDir, { recursive: true, force: true });
+      ]),
+    ]);
+    for (const result of results) {
+      if (result.status === "rejected") throw result.reason;
     }
   }, 45_000);
 

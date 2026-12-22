@@ -7,7 +7,7 @@
     "plugins/*"
   ],
   "scripts": {
-    "typecheck": "tsc --noEmit",
+    "typecheck": "tsc --noEmit --incremental",
     "lint": "biome check packages plugins scripts",
     "lint:fix": "biome check --write packages plugins scripts",
     "test": "bun run scripts/run-tests.ts",
@@ -18,7 +18,8 @@
     "e2e:browser": "python3 -B scripts/e2e-browser.py",
     "e2e:mobile": "python3 -B scripts/e2e-mobile.py",
     "e2e:webkit": "python3 -B scripts/e2e-mobile.py --browser webkit",
-    "check": "bun run typecheck && bun run lint && bun run guardrails && bun run test"
+    "check": "bun run typecheck && bun run lint && bun run guardrails && bun run test",
+    "verify": "python3 -B scripts/e2e/verify.py"
   },
   "devDependencies": {
     "@biomejs/biome": "^2.0.0",

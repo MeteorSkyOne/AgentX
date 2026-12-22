@@ -1,3 +1,4 @@
+from playwright.sync_api import expect
 from ui import api_req, navigate
 
 
@@ -58,19 +59,24 @@ def run(s):
         )
 
         # Scroll back to top -> automatically loads earlier page (46..75) and preserves scroll anchor!
-        scroll_box.evaluate("el => { el.scrollTop = 0; el.dispatchEvent(new Event('scroll')); }")
+        scroll_box.evaluate("el => { el.scrollTop = 0; }")
         page.get_by_text("PAG-MSG-75", exact=True).wait_for(timeout=5000)
         page.get_by_text("PAG-MSG-46", exact=True).wait_for(timeout=5000)
         after_prepend_top = scroll_box.evaluate("el => el.scrollTop")
         assert after_prepend_top > 100, f"Expected scroll anchor preserved after prepend, got scrollTop={after_prepend_top}"
 
-        # Load remaining earlier pages until PAG-MSG-1 is reached (and Load earlier button disappears)
-        while page.get_by_text("PAG-MSG-1", exact=True).count() == 0:
-            page.get_by_role("button", name="Load earlier messages").click()
-            page.wait_for_timeout(150)
-        page.get_by_text("PAG-MSG-1", exact=True).wait_for(timeout=5000)
+        # A pointer click first scrolls the button into view, triggering automatic pagination
+        # before it can be clicked. Activate it by keyboard and wait for each page boundary.
+        earlier = page.get_by_role("button", name="Load earlier messages")
+        for oldest in (16, 1):
+            expect(earlier).to_be_enabled()
+            earlier.evaluate("el => el.focus({preventScroll: true})")
+            page.keyboard.press("Enter")
+            expect(page.get_by_text(f"PAG-MSG-{oldest}", exact=True)).to_be_visible()
         page.get_by_text("PAG-MSG-6", exact=True).wait_for(timeout=5000)
-        assert page.get_by_role("button", name="Load earlier messages").count() == 0
+        expect(earlier).to_have_count(0)
+        expect(scroll_box.locator("[data-message-id]")).to_have_count(105)
+        assert len(pag_msg_gets) == 4, f"Expected four pages for 105 messages, got {pag_msg_gets}"
 
         # Now send #106 -> appends in-place with ZERO extra GET refetches and ZERO gap!
         gets_before_send = len(pag_msg_gets)

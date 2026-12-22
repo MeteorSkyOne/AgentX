@@ -1,4 +1,4 @@
-import { afterAll, describe, expect, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -13,6 +13,7 @@ import {
 import { IdPrefix, newId, type PluginDefinition } from "@agentx/plugin-sdk";
 import { useSlotStore } from "@agentx/web-core";
 import { assembleAgentX, runCli } from "../src/cli.ts";
+import { createCliFixture } from "./cli-build.ts";
 
 async function addOrgUser(
   kernel: ReturnType<typeof createKernel>,
@@ -42,85 +43,8 @@ function isPidAlive(pid: number): boolean {
   }
 }
 
-async function buildIsolatedCliBundle(outDir: string): Promise<string> {
-  const entry = join(import.meta.dir, "..", "src", "index.ts");
-  const outFile = join(outDir, "index.js");
-  const maxAttempts = 2;
-  const perAttemptTimeoutMs = 2_500;
-  const diagnostics: string[] = [];
-
-  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-    const t0 = Date.now();
-    const proc = Bun.spawn(
-      [process.execPath, "build", entry, "--target=bun", "--outfile", outFile],
-      { stdin: "ignore", stdout: "pipe", stderr: "pipe" },
-    );
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    let timedOut = false;
-    try {
-      const code = await Promise.race([
-        proc.exited,
-        new Promise<number>((resolve) => {
-          timer = setTimeout(() => {
-            timedOut = true;
-            try {
-              proc.kill("SIGKILL");
-            } catch {
-              // already exited
-            }
-            resolve(-1);
-          }, perAttemptTimeoutMs);
-        }),
-      ]);
-      if (timer !== undefined) clearTimeout(timer);
-      if (timedOut) {
-        await proc.exited.catch(() => undefined);
-      }
-      const [outText, errText] = await Promise.all([
-        new Response(proc.stdout).text().catch(() => ""),
-        new Response(proc.stderr).text().catch(() => ""),
-      ]);
-      const elapsedMs = Date.now() - t0;
-      if (!timedOut && code === 0 && existsSync(outFile)) {
-        return outFile;
-      }
-      diagnostics.push(
-        `attempt ${attempt} (${elapsedMs}ms, timedOut=${timedOut}, exit=${code}): stdout=${outText.trim()} stderr=${errText.trim()}`,
-      );
-    } finally {
-      if (timer !== undefined) clearTimeout(timer);
-    }
-  }
-
-  throw new Error(`Isolated CLI test bundle build failed:\n${diagnostics.join("\n")}`);
-}
-
 describe("@agentx/plugin-mcp-bridge full Kernel + SQLite + HTTP + CLI stdio + hot-reload integration (M3 Batch 6)", () => {
-  let bundledCliDir = "";
-  let bundledCliPromise: Promise<string> | null = null;
-
-  const getBundledCliEntry = (): Promise<string> => {
-    if (!bundledCliPromise) {
-      bundledCliDir = mkdtempSync(join(tmpdir(), "agentx-cli-bundle-"));
-      bundledCliPromise = buildIsolatedCliBundle(bundledCliDir).catch((err) => {
-        if (bundledCliDir && existsSync(bundledCliDir)) {
-          rmSync(bundledCliDir, { recursive: true, force: true });
-        }
-        bundledCliDir = "";
-        bundledCliPromise = null;
-        throw err;
-      });
-    }
-    return bundledCliPromise;
-  };
-
-  afterAll(() => {
-    if (bundledCliDir && existsSync(bundledCliDir)) {
-      rmSync(bundledCliDir, { recursive: true, force: true });
-    }
-    bundledCliDir = "";
-    bundledCliPromise = null;
-  });
+  const getCliCommand = createCliFixture();
 
   test("persists policies across hot-reload & kernel restart, cleans up downstream child on reload, isolates orgs, mounts UI slot, and serves `agentx mcp` over stdio", async () => {
     const dir = mkdtempSync(join(tmpdir(), "agentx-mcp-int-"));
@@ -1208,16 +1132,13 @@ export default {
       expect(outChunks.join("")).not.toContain("UNRELATED_STDOUT_POLLUTION");
 
       // Also verify real subprocess stdout purity line-by-line (both global console.* AND named `node:console` imports never leak to stdout)
-      const bundledCliEntry = await getBundledCliEntry();
-      const subProc = Bun.spawn(
-        [process.execPath, bundledCliEntry, "mcp", "--db", dbPath, "--data-dir", dataDir],
-        {
-          stdin: "pipe",
-          stdout: "pipe",
-          stderr: "pipe",
-          env: { ...process.env, AGENTX_TEST_NAMED_CONSOLE: "1" },
-        },
-      );
+      const cliCommand = await getCliCommand();
+      const subProc = Bun.spawn([...cliCommand, "mcp", "--db", dbPath, "--data-dir", dataDir], {
+        stdin: "pipe",
+        stdout: "pipe",
+        stderr: "pipe",
+        env: { ...process.env, AGENTX_TEST_NAMED_CONSOLE: "1" },
+      });
       subProc.stdin.write(
         `${JSON.stringify({ jsonrpc: "2.0", id: 7, method: "tools/call", params: { name: "custom_hello", arguments: {} } })}\n`,
       );
@@ -1578,11 +1499,10 @@ while (true) {
       if (existsSync(childPidFile)) rmSync(childPidFile);
       if (existsSync(gcPidFile)) rmSync(gcPidFile);
 
-      const bundledCliEntry = await getBundledCliEntry();
+      const cliCommand = await getCliCommand();
       const cliProc = Bun.spawn(
         [
-          process.execPath,
-          bundledCliEntry,
+          ...cliCommand,
           "mcp",
           "--db",
           dbPath,
@@ -1642,6 +1562,7 @@ while (true) {
     }
   });
 
+  // Three independent shutdowns share the test budget. Each still has its own 3s deadline.
   test("R4 P1 #2: EOF followed by SIGTERM, SIGINT, or repeated SIGTERM cleanly finishes kernel.shutdown and reaps stubborn child + grandchild", async () => {
     const dir = mkdtempSync(join(tmpdir(), "agentx-mcp-r4-eof-"));
     const dataDir = join(dir, "data");
@@ -1743,15 +1664,14 @@ if (isCliChild) {
       });
       expect(createRes.status).toBe(201);
 
-      const bundledCliEntry = await getBundledCliEntry();
+      const cliCommand = await getCliCommand();
       for (const mode of ["eof-sigterm", "eof-sigint", "eof-double-sigterm"] as const) {
         for (const f of [childPidFile, gcPidFile, closingFile]) {
           if (existsSync(f)) rmSync(f);
         }
         const proc = Bun.spawn(
           [
-            process.execPath,
-            bundledCliEntry,
+            ...cliCommand,
             "mcp",
             "--db",
             dbPath,
@@ -1828,7 +1748,7 @@ if (isCliChild) {
       await kernel.shutdown();
       if (existsSync(dir)) rmSync(dir, { recursive: true, force: true });
     }
-  });
+  }, 20_000);
 
   test("R5 P1: real 64KiB POSIX pipe backpressure on >140KB PNG get_attachment handles normal read, pause-resume, broken-pipe EPIPE, and EOF->SIGTERM without freezing or orphaning downstream child", async () => {
     const dir = mkdtempSync(join(tmpdir(), "agentx-mcp-r5-bp-"));
@@ -2075,10 +1995,9 @@ print(json.dumps(results))
 `,
       );
 
-      const bundledCliEntry = await getBundledCliEntry();
+      const cliCommand = await getCliCommand();
       const cliCmd = [
-        process.execPath,
-        bundledCliEntry,
+        ...cliCommand,
         "mcp",
         "--db",
         dbPath,
@@ -2201,7 +2120,7 @@ export default {
     );
 
     try {
-      const bundledCliEntry = await getBundledCliEntry();
+      const cliCommand = await getCliCommand();
       const driver = join(dir, "pty-driver.py");
       writeFileSync(
         driver,
@@ -2273,13 +2192,7 @@ print(json.dumps(results))
       );
 
       const py = Bun.spawn(
-        [
-          "python3",
-          "-u",
-          driver,
-          JSON.stringify([process.execPath, bundledCliEntry, "mcp"]),
-          dataDir,
-        ],
+        ["python3", "-u", driver, JSON.stringify([...cliCommand, "mcp"]), dataDir],
         { stdout: "pipe", stderr: "pipe" },
       );
       const [code, out, err] = await Promise.all([
@@ -2330,7 +2243,9 @@ print(json.dumps(results))
     }
   });
 
-  test("R6 P1 & P2 #1: real POSIX pipe bounds backpressure executions, drains slow early-EOF multi-frame streams intact on 4KiB pipes, and exits non-zero on mid-frame stall truncation", async () => {
+  // Independent pipe fixtures have separate processes, plugin directories and call logs.
+  // Only the immutable CLI bundle is shared. Keep the tests that mutate process.env serial.
+  test.concurrent("R6 P1 & P2 #1: real POSIX pipe bounds backpressure executions, drains slow early-EOF multi-frame streams intact on 4KiB pipes, and exits non-zero on mid-frame stall truncation", async () => {
     const dir = mkdtempSync(join(tmpdir(), "agentx-mcp-r6-flow-"));
     const dataDir = join(dir, "data");
     const pluginsDir = join(dataDir, "plugins");
@@ -2455,7 +2370,7 @@ export default {
     }
 
     try {
-      const bundledCliEntry = await getBundledCliEntry();
+      const cliCommand = await getCliCommand();
       const driver = join(dir, "flow-driver.py");
       writeFileSync(
         driver,
@@ -2570,7 +2485,7 @@ print(json.dumps(results))
           "python3",
           "-u",
           driver,
-          JSON.stringify([process.execPath, bundledCliEntry, "mcp"]),
+          JSON.stringify([...cliCommand, "mcp"]),
           dbPath,
           dataDir,
           join(dataDir, "empty-plugins"),
@@ -2616,7 +2531,7 @@ print(json.dumps(results))
     }
   }, 25_000);
 
-  test("R7 P1 #1/#2 & P2 #1/#2: real CLI POSIX pipe handles 255/256/270 full-queue cancel, full-queue EOF stall timeout, and strict JSON-RPC cancel envelope", async () => {
+  test.concurrent("R7 P1 #1/#2 & P2 #1/#2: real CLI POSIX pipe handles 255/256/270 full-queue cancel, full-queue EOF stall timeout, and strict JSON-RPC cancel envelope", async () => {
     const dir = mkdtempSync(join(tmpdir(), "agentx-mcp-r7-pipe-"));
     const dataDir = join(dir, "data");
     const pluginsDir = join(dataDir, "plugins");
@@ -2661,7 +2576,7 @@ export default {
     );
 
     try {
-      const bundledCliEntry = await getBundledCliEntry();
+      const cliCommand = await getCliCommand();
       const driver = join(dir, "r7-driver.py");
       writeFileSync(
         driver,
@@ -2802,14 +2717,7 @@ print(json.dumps(results))
       );
 
       const py = Bun.spawn(
-        [
-          "python3",
-          "-u",
-          driver,
-          JSON.stringify([process.execPath, bundledCliEntry, "mcp"]),
-          dataDir,
-          callsLog,
-        ],
+        ["python3", "-u", driver, JSON.stringify([...cliCommand, "mcp"]), dataDir, callsLog],
         { stdout: "pipe", stderr: "pipe" },
       );
       const [code, out, err] = await Promise.all([
@@ -2879,7 +2787,7 @@ print(json.dumps(results))
     }
   }, 30_000);
 
-  test("R8 P1 & P2 #2: real CLI POSIX pipe aborts active tool after 39/40 control-buffer cancel pairs and emits -32700/-32600 under full 256 queue", async () => {
+  test.concurrent("R8 P1 & P2 #2: real CLI POSIX pipe aborts active tool after 39/40 control-buffer cancel pairs and emits -32700/-32600 under full 256 queue", async () => {
     const dir = mkdtempSync(join(tmpdir(), "agentx-mcp-r8-pipe-"));
     const dataDir = join(dir, "data");
     const pluginsDir = join(dataDir, "plugins");
@@ -2936,7 +2844,7 @@ export default {
     );
 
     try {
-      const bundledCliEntry = await getBundledCliEntry();
+      const cliCommand = await getCliCommand();
       const driver = join(dir, "r8-driver.py");
       writeFileSync(
         driver,
@@ -3042,14 +2950,7 @@ print(json.dumps(results))
       );
 
       const py = Bun.spawn(
-        [
-          "python3",
-          "-u",
-          driver,
-          JSON.stringify([process.execPath, bundledCliEntry, "mcp"]),
-          dataDir,
-          callsLog,
-        ],
+        ["python3", "-u", driver, JSON.stringify([...cliCommand, "mcp"]), dataDir, callsLog],
         { stdout: "pipe", stderr: "pipe" },
       );
       const [code, out, err] = await Promise.all([
@@ -3092,7 +2993,7 @@ print(json.dumps(results))
     }
   }, 30_000);
 
-  test("R9 P1 & P2 #1: real CLI POSIX pipe cancels active tool across 288/289/290 overload pings, terminates safely at 600-ping saturation, and streams 1500 pings in O(n)", async () => {
+  test.concurrent("R9 P1 & P2 #1: real CLI POSIX pipe cancels active tool across 288/289/290 overload pings, terminates safely at 600-ping saturation, and streams 1500 pings in O(n)", async () => {
     const dir = mkdtempSync(join(tmpdir(), "agentx-mcp-r9-pipe-"));
     const dataDir = join(dir, "data");
     const pluginsDir = join(dataDir, "plugins");
@@ -3149,7 +3050,7 @@ export default {
     );
 
     try {
-      const bundledCliEntry = await getBundledCliEntry();
+      const cliCommand = await getCliCommand();
       const driver = join(dir, "r9-driver.py");
       writeFileSync(
         driver,
@@ -3265,14 +3166,7 @@ print(json.dumps(results))
       );
 
       const py = Bun.spawn(
-        [
-          "python3",
-          "-u",
-          driver,
-          JSON.stringify([process.execPath, bundledCliEntry, "mcp"]),
-          dataDir,
-          callsLog,
-        ],
+        ["python3", "-u", driver, JSON.stringify([...cliCommand, "mcp"]), dataDir, callsLog],
         { stdout: "pipe", stderr: "pipe" },
       );
       const [code, out, err] = await Promise.all([
@@ -3355,7 +3249,7 @@ export default {
 `,
       );
 
-      const bundledCliEntry = await getBundledCliEntry();
+      const cliCommand = await getCliCommand();
       const driver = join(dir, "driver.py");
       writeFileSync(
         driver,
@@ -3411,13 +3305,7 @@ print(json.dumps({"notify": run_mode("notify"), "cancel": run_mode("cancel")}))
       );
 
       const py = Bun.spawn(
-        [
-          "python3",
-          "-u",
-          driver,
-          JSON.stringify([process.execPath, bundledCliEntry, "mcp"]),
-          dataDir,
-        ],
+        ["python3", "-u", driver, JSON.stringify([...cliCommand, "mcp"]), dataDir],
         { stdout: "pipe", stderr: "pipe" },
       );
       const [code, out, err] = await Promise.all([

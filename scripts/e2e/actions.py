@@ -29,6 +29,12 @@ def row(s, body):
     )
 
 
+def expect_saved_reply(s, text):
+    # The streaming preview can overlap the persisted message for one render.
+    expect(row(s, text)).to_be_visible()
+    expect(s.page.get_by_text(text, exact=True)).to_have_count(1)
+
+
 def solo(s):
     channel = s.new_channel("solo", [s.bot1])
     s.reload(wait_until="domcontentloaded")

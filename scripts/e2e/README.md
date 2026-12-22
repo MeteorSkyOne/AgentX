@@ -1,18 +1,47 @@
 # AgentX 浏览器端到端测试
 
-从仓库根目录运行。需要 Linux、Bun、Python 3.12 或更新版本、Git 和 Bash。首次使用或更新业务代码后，构建包含前端资源的单文件程序。
+从仓库根目录运行。需要 Linux、Bun、Python 3.12 或更新版本、Git 和 Bash。Vite 8 构建还需要 Node.js，支持的版本范围为 `^20.19.0 || >=22.12.0`。
+
+## 本地完整验证
 
 ```bash
 bun install --frozen-lockfile
-bun run build:bin
 python3 -m pip install -r scripts/e2e/requirements.txt
 python3 -m playwright install --with-deps chromium webkit
-bun run e2e
+bun run verify
 ```
 
-本地只跑 Chromium 时可省去 WebKit 安装。仅改 Python 场景时可以复用已有的 `dist/agentx`。每次运行前请确认它包含要测的改动。
+`bun run verify` 同时启动带覆盖率的 `bun run check`、Python 测试和 `bun run build:bin`。构建完成后，桌面和移动 Chromium 全量场景与移动 WebKit 重点场景并行执行。每轮在 `dist/verify-*/` 重新构建前后端，保留原有的 `dist/agentx`。命令输出各阶段耗时和实际总耗时。安装依赖只需在首次使用或更新依赖时执行。
+
+更新 Playwright 后需要一起安装匹配的浏览器。若需要隔离本机的 Python 依赖，可把上面的两条 Python 安装命令替换成以下步骤。未激活其他虚拟环境时，浏览器测试会自动使用这里的 Python。显式设置的 `PLAYWRIGHT_BROWSERS_PATH` 优先。
+
+```bash
+python3 -m venv .playwright-libs/venv
+.playwright-libs/venv/bin/python3 -m pip install -r scripts/e2e/requirements.txt
+PLAYWRIGHT_BROWSERS_PATH="$PWD/.playwright-libs" \
+  .playwright-libs/venv/bin/python3 -m playwright install --with-deps chromium webkit
+```
+
+每个 Bun 测试批次使用独立的临时目录。CLI 集成测试仅在本轮构建成功后复用新的可执行文件。独立运行或构建尚未完成时，测试会自行构建。批次超时会直接报告失败和文件清单，不自动重跑。
+
+Vite 构建时，同一 Monaco Worker 的多个入口共享编译结果。跨轮缓存默认保存在 `packages/cli/node_modules/.vite/agentx-monaco/`。Monaco 源码、依赖锁文件、Vite 配置或构建工具版本变化后会自动重建。日志里的 `Monaco: building` 表示编译，`cached` 表示读取磁盘缓存，`shared` 表示复用本轮结果。要测首次构建耗时，可在构建前删除这个缓存目录。
+
+默认比较 HEAD 与当前工作区，包含暂存、未暂存及未跟踪文件。新增生产文件会自动触发功能门禁。在已有文件中开发新功能时加 `--feature`，并为每个功能文件重复指定 `--enforce`。提交后用 `--base` 指定开发前的提交。覆盖率按下方 CI 规则复用本轮 LCOV，缺少指定文件的报告会失败。
+
+```bash
+bun run verify --feature --enforce packages/web-core/src/components/AuthGate.tsx
+bun run verify --base HEAD^
+```
+
+日志、LCOV 和浏览器报告在 `.agentx-e2e/verify-*/`。浏览器场景失败时，按输出的 `Retry` 命令用本轮二进制单独复现。排查后可以删除对应的 `dist/verify-*-failed` 文件。单独复现不会将失败的整轮验证标记为通过。
+
+`bun run verify` 默认按可用逻辑 CPU 数的四分之一分配 Bun 测试进程，向下取整，最少 1 个，最多 8 个。单独运行 `bun run test` 时，默认每个可用逻辑 CPU 一个进程，上限同样为 8。测试批次按其中最大文件的大小降序启动，让耗时较长的集成测试尽早运行。用 `bun run test --jobs 4` 可指定进程数，命令行优先于环境变量。
+
+可分别用 `AGENTX_TEST_JOBS`、`AGENTX_E2E_JOBS`、`AGENTX_WEBKIT_JOBS` 覆盖 Bun、Chromium 和 WebKit 的并发数。若存在可执行的 `.playwright-libs/run-webkit`，完整验证和单独运行 WebKit 都会使用它加载本地依赖。已激活 Python 虚拟环境或显式设置 `PLAYWRIGHT_BROWSERS_PATH` 时，使用指定环境。
 
 ## 选择场景
+
+单独调试 Chromium 场景时可省去 WebKit 安装。首次使用或更新业务代码后先执行 `bun run build:bin`。仅改 Python 场景时可以复用已有的 `dist/agentx`。每次运行前请确认它包含要测的改动。
 
 ```bash
 bun run e2e --list
@@ -55,6 +84,8 @@ python3 -B scripts/e2e/test_runner.py
 ## 隔离与边界
 
 每组使用独立的进程、回环随机端口、临时数据目录、SQLite 库、工作区和浏览器会话。浏览器只允许本地请求。登录和创建数据可由夹具准备，待验证的交互通过页面执行。部分场景还会核对数据库、HTTP、下载内容或磁盘字节。终端使用真实 PTY。请勿把真实密钥或生产数据加入夹具。
+
+流式回复落库后用 `expect_saved_reply(s, text)` 检查正式消息和文本唯一性。需要刷新时先确认业务操作已经完成，再调用 `s.reload()`。WebKit 会等脚本和接口请求完成，并检查后续渲染是否又触发了请求。页面异常、控制台错误和外部请求仍会令测试失败。
 
 Claude、Codex、Pi、Agy 使用本地协议替身，通过应用的运行时插件和进程通信验证交互，不调用付费模型。移动 Chromium 使用触摸模拟，主视口为 390×844，另含 360×740 窄屏。WebKit 仅跑标记为 `webkit=True` 的场景。真机系统键盘、系统权限弹窗、推送服务、外部模型返回质量和每一种浏览器版本仍需另外验证。
 

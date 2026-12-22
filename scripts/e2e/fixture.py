@@ -10,8 +10,40 @@ import urllib.parse
 from contextlib import contextmanager
 from pathlib import Path
 
-from playwright.sync_api import sync_playwright
 from ui import BINARY, api_req, wait_until
+
+
+class WebKitRequests:
+    """Prevent a reload from canceling a lazy import or a React query."""
+
+    def __init__(self, page):
+        self.page, self.pending, self.started = page, set(), 0
+        page.on("request", self.start)
+        page.on("requestfinished", self.finish)
+        page.on("requestfailed", self.finish)
+
+    def start(self, request):
+        if request.resource_type in ("script", "fetch", "xhr"):
+            self.pending.add(request)
+            self.started += 1
+
+    def finish(self, request):
+        self.pending.discard(request)
+
+    def wait(self):
+        # networkidle can already have fired before the latest React update.
+        # Allow one paint and its effects without assuming a fixed network delay.
+        deadline = time.monotonic() + 10
+        while (remaining := deadline - time.monotonic()) > 0:
+            count = self.started if not self.pending else None
+            self.page.wait_for_function(
+                "() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(() => done(true))))",
+                timeout=max(1, int(remaining * 1000)),
+            )
+            if not self.pending and self.started == count:
+                return
+        paths = sorted(urllib.parse.urlparse(r.url).path for r in self.pending)
+        raise AssertionError(f"Page still loading before navigation, pending requests: {paths}")
 
 
 @contextmanager
@@ -95,8 +127,10 @@ class Session:
         """)
         self.page = self.context.new_page()
         self.page.set_default_timeout(10000)
+        self.page.on("crash", lambda _: print(f"{engine} page crashed", flush=True))
         self.page.on("pageerror", lambda err: self.page_errors.append(str(err)))
         self.page.on("console", lambda msg: self.console_errors.append(msg.text) if msg.type == "error" else None)
+        self.requests = WebKitRequests(self.page) if engine == "webkit" else None
 
     def offline_route(self, route):
         url = route.request.url
@@ -154,13 +188,12 @@ class Session:
         self.page.goto(self.base_url, wait_until="domcontentloaded")
         self.page.get_by_label("Message", exact=True).wait_for()
         self.page.wait_for_function("() => window.__testSockets.some(s => s.readyState === 1)")
-        if self.engine == "webkit":
-            self.page.wait_for_load_state("networkidle")
+        if self.requests:
+            self.requests.wait()
 
     def reload(self, **options):
-        # WebKit reports aborted lazy imports as page errors when a navigation interrupts hydration.
-        if self.engine == "webkit":
-            self.page.wait_for_load_state("networkidle")
+        if self.requests:
+            self.requests.wait()
         self.page.reload(**options)
 
     def new_channel(self, name, agents=(), kind="text"):
@@ -226,6 +259,8 @@ class Session:
 
 def execute(case, device, engine, tmp_dir, artifacts):
     from importlib import import_module
+
+    from playwright.sync_api import sync_playwright
 
     scenario = import_module(case.module)
     data_dir = scenario.prepare(tmp_dir) if case.setup == "migrated" else tmp_dir

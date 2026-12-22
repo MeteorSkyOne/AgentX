@@ -9,6 +9,7 @@ Authoritative architecture specs:
 ## Commands
 
 ```bash
+bun run verify       # Full local verification with check, coverage, fresh build, Chromium and mobile WebKit
 bun run check        # Typecheck + Biome lint + architecture guardrails + bun test
 bun run typecheck    # Strict TypeScript check (tsc --noEmit)
 bun run lint         # Biome check across packages/, plugins/, scripts/
@@ -20,6 +21,8 @@ bun run e2e          # Run desktop and mobile Chromium scenarios in parallel
 ```
 
 ## Mandatory Testing
+
+For full local verification, use `bun run verify` once. It runs `bun run check` with coverage, `bun run build:bin` in an isolated directory and both browser suites. For new features use `bun run verify --feature --enforce <source-path>`, repeating `--enforce` for every feature file. The command checks the same per-file 90% thresholds using this run's LCOV data. It compares the working tree to HEAD by default. Pass `--base <commit>` to include committed changes. See [local verification](scripts/e2e/README.md#本地完整验证).
 
 1. **Every code change** must pass `bun run check` before completion. Run the tests that exercise the changed behavior, including any relevant suites outside `bun run check`.
 2. **Every new feature** must include unit or integration tests with **at least 90% line coverage and 90% function coverage** for each production source file added or modified to implement the feature. Run the coverage check for each affected package or plugin. Pass each feature file explicitly via `--enforce` so missing coverage fails the check.

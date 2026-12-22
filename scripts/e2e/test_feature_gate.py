@@ -126,6 +126,24 @@ class FeatureBranchTest(unittest.TestCase):
         self.git("add", ".")
         self.git("commit", "-qm", title)
 
+    def test_local_scope_includes_uncommitted_code_and_uses_current_scenario_lines(self):
+        scenario = Path("scripts/e2e/chat.py")
+        scenario.parent.mkdir(parents=True)
+        scenario.write_text("assert original()")
+        self.commit("test(web): initial scenario")
+        Path(FILE).write_text("export const value = 1;\n")
+        self.git("add", FILE)
+        other = Path("packages/example/src/new.ts")
+        other.write_text("export const extra = 1;\n")
+        scenario.write_text(MARK + "\n" + ASSERT)
+        self.assertEqual(scope("HEAD"), (set(), {}))
+        files, scenarios = scope("HEAD", worktree=True)
+        self.assertEqual(files, {FILE, str(other)})
+        self.assertEqual(scenarios["chat"], ("assert original()", scenario.read_text()))
+        other.unlink()
+        self.assertEqual(scope("HEAD", worktree=True), (set(), {}))
+        self.assertEqual(scope("HEAD", feature=True, worktree=True)[0], {FILE})
+
     def test_detection_across_push_and_pr(self):
         empty = event_base({"before": "0" * 40, "commits": [{"id": self.base}]})
         self.assertEqual(scope(empty)[0], {FILE})
@@ -191,6 +209,7 @@ class FeatureBranchTest(unittest.TestCase):
         def gate():
             return subprocess.run(
                 [sys.executable, "-B", str(GATE), "--base", self.base, "--coverage", ".", "--reports", "."],
+                check=False,
                 capture_output=True,
                 text=True,
             )

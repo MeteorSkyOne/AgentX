@@ -31,7 +31,7 @@ def run(s):
         navigate(s.page, "# " + handle)
         send(s, "timeline-test")
         live = s.page.locator(f'[data-agent-id="{agent["id"]}"]').filter(has_text="streaming...")
-        wait_until(lambda: blocks(live) == in_progress, desc=kind + " live timeline")
+        wait_until(lambda live=live: blocks(live) == in_progress, desc=kind + " live timeline")
         # covers: plugins/runtime-codex/src/notifications.ts plugins/runtime-codex/src/reply.ts plugins/runtime-claude/src/stream-parse.ts plugins/runtime-claude/src/session-helpers.ts plugins/runtime-claude/src/turn-state.ts plugins/runtime-pi/src/events.ts plugins/runtime-agy/src/updates.ts packages/web-core/src/components/chat/subagentGrouping.ts
         assert blocks(live) == in_progress
         Path(s.tmp_dir, "release-" + kind).touch()
@@ -64,13 +64,17 @@ def run(s):
     s.page.wait_for_function("() => window.__testSockets.some(s => s.readyState === WebSocket.OPEN)")
     s.page.evaluate("""() => {
         window.replyChunks = [];
+        window.replyComplete = false;
         for (const socket of window.__testSockets) socket.addEventListener("message", event => {
             const {type, payload} = JSON.parse(event.data);
             if (type === "run.delta") window.replyChunks.push(payload.text);
+            if (type === "run.completed") window.replyComplete = true;
         });
     }""")
     send(s, "第一段\n\n第二段")
     # covers: plugins/runtime-fake/src/index.ts
     expect(row(s, "Fake reply: 第一段")).to_be_visible()
+    # The first paragraph can render before the final delta and database write.
+    s.page.wait_for_function("() => window.replyComplete")
     # covers: plugins/runtime-fake/src/index.ts
     assert s.page.evaluate('window.replyChunks.join("")') == s.api(path)[-1]["body"] == "Fake reply: 第一段\n\n第二段"

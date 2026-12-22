@@ -48,21 +48,29 @@ def production(path):
     )
 
 
-def scope(base, feature=False):
+def scope(base, feature=False, *, worktree=False):
     # No rename detection: moving a file must never hide the destination from the gate.
-    diff = ["diff", "--no-renames", "--name-only", "-z", base, "HEAD"]
+    diff = ["diff", "--no-renames", "--name-only", "-z", base]
+    if not worktree:
+        diff.append("HEAD")
     changed = set(git(*diff, "--diff-filter=ACMT").split("\0")) - {""}
-    sources = {p for p in changed if production(p)}
     revision = "HEAD" if git("cat-file", "-t", base).strip() == "tree" else f"{base}..HEAD"
     subjects = git("log", "--format=%s", revision).splitlines()
     new = set(git(*diff, "--diff-filter=A").split("\0"))
+    if worktree:
+        # git diff includes staged and unstaged edits, but omits untracked sources and scenarios.
+        untracked = git("ls-files", "--others", "--exclude-standard", "-z", "--", "packages", "plugins", "scripts/e2e")
+        new.update(untracked.split("\0"))
+        changed.update(new - {""})
+    sources = {p for p in changed if production(p)}
     if not (feature or any(FEATURE.match(s) for s in subjects) or sources & new):
         return set(), {}
     scenarios = {}
     for path in sorted(changed):
         if re.fullmatch(r"scripts/e2e/\w+\.py", path):
             old = "" if path in new else git("show", f"{base}:{path}")
-            scenarios[Path(path).stem] = (old, git("show", f"HEAD:{path}"))
+            current = Path(path).read_text() if worktree else git("show", f"HEAD:{path}")
+            scenarios[Path(path).stem] = (old, current)
     return sources, scenarios
 
 
@@ -144,20 +152,22 @@ def assertions(source):
         yield node.lineno, ast.dump(expr)
 
 
-def evidence(directory):
-    expected = set(select_cases("both", "chromium", [], (1, 1)))
+def evidence(directory, browser="chromium"):
+    device = "mobile" if browser == "webkit" else "both"
+    expected = set(select_cases(device, browser, [], (1, 1)))
+    label = "WebKit" if browser == "webkit" else "Chromium"
     executed = {}
     for path in directory.rglob("report.json"):
         report = json.loads(path.read_text())
-        if report["browser"] != "chromium":
+        if report["browser"] != browser:
             continue
         for result in report["results"]:
             name = result["case"]
             if name not in expected or name in executed or not result["passed"] or not result["lines"]:
-                raise ValueError(f"Invalid, duplicate, failed or unrecorded Chromium result: {name}")
+                raise ValueError(f"Invalid, duplicate, failed or unrecorded {label} result: {name}")
             executed[name] = set(result["lines"])
     if missing := expected - executed.keys():
-        raise ValueError("Missing Chromium results: " + ", ".join(sorted(missing)))
+        raise ValueError(f"Missing {label} results: " + ", ".join(sorted(missing)))
     return executed
 
 
