@@ -17,36 +17,17 @@ export const SYSTEM_PROMPT_MODE_OPTIONS: ReadonlyArray<{
 ];
 
 export function agentProviderFromKind(kind: string): string {
-  if (kind.startsWith("claude")) return "claude";
-  if (kind.startsWith("codex")) return "codex";
+  if (kind === "claude-persistent") return "claude";
+  if (kind === "codex-persistent") return "codex";
   return kind;
 }
 
-export function agentPersistentFromKind(kind: string): boolean {
-  return kind.endsWith("-persistent");
-}
-
-export function agentProviderHasPersistentToggle(provider: string): boolean {
-  return provider === "claude" || provider === "codex";
-}
-
-export function agentKindFromProviderPersistent(provider: string, persistent: boolean): string {
-  if (persistent && agentProviderHasPersistentToggle(provider)) {
-    return `${provider}-persistent`;
-  }
-  return provider;
-}
-
 export function agentKindLabel(kind: string): string {
-  switch (kind) {
+  switch (agentProviderFromKind(kind)) {
     case "claude":
       return "Claude";
-    case "claude-persistent":
-      return "Claude (Persistent)";
     case "codex":
       return "Codex";
-    case "codex-persistent":
-      return "Codex (Persistent)";
     case "pi":
       return "Pi";
     case "agy":

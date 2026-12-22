@@ -130,9 +130,9 @@ describe("Agents & Members UI (M-FE4 TDD)", () => {
     const { useStreamStore } = await import("../src/stores/streamStore.ts");
 
     expect(utils.agentKindLabel("claude")).toBe("Claude");
-    expect(utils.agentKindLabel("claude-persistent")).toBe("Claude (Persistent)");
+    expect(utils.agentKindLabel("claude-persistent")).toBe("Claude");
     expect(utils.agentKindLabel("codex")).toBe("Codex");
-    expect(utils.agentKindLabel("codex-persistent")).toBe("Codex (Persistent)");
+    expect(utils.agentKindLabel("codex-persistent")).toBe("Codex");
     expect(utils.agentKindLabel("pi")).toBe("Pi");
     expect(utils.agentKindLabel("agy")).toBe("Antigravity");
     expect(utils.agentKindLabel("fake")).toBe("Fake");
@@ -142,8 +142,8 @@ describe("Agents & Members UI (M-FE4 TDD)", () => {
     expect(utils.agentKindBadgeTone("fake")).toContain("muted-foreground");
     expect(utils.agentEffortOptions("codex")).toContain("xhigh");
     expect(utils.agentEffortOptions("pi")).toEqual(["low", "medium", "high"]);
-    expect(utils.agentKindFromProviderPersistent("claude", true)).toBe("claude-persistent");
-    expect(utils.agentKindFromProviderPersistent("fake", true)).toBe("fake");
+    expect(utils.agentProviderFromKind("claude-persistent")).toBe("claude");
+    expect(utils.agentProviderFromKind("codex-persistent")).toBe("codex");
     expect(utils.isProviderLimitAgent(undefined)).toBe(false);
 
     const agents = [
@@ -468,22 +468,23 @@ describe("Agents & Members UI (M-FE4 TDD)", () => {
 
     const qc = trackQc();
     let open = true;
-    const { getByLabelText, getAllByRole, getByRole, getByText, rerender } = rtl.render(
-      <QueryClientProvider client={qc}>
-        <AgentManagerModal
-          open={open}
-          mode="create"
-          workspaces={sampleWorkspaces}
-          runtimes={[
-            { kind: "claude", displayName: "Claude" },
-            { kind: "codex", displayName: "Codex" },
-          ]}
-          onOpenChange={(v) => {
-            open = v;
-          }}
-        />
-      </QueryClientProvider>,
-    );
+    const { getByLabelText, queryByLabelText, getAllByRole, getByRole, getByText, rerender } =
+      rtl.render(
+        <QueryClientProvider client={qc}>
+          <AgentManagerModal
+            open={open}
+            mode="create"
+            workspaces={sampleWorkspaces}
+            runtimes={[
+              { kind: "claude", displayName: "Claude" },
+              { kind: "codex", displayName: "Codex" },
+            ]}
+            onOpenChange={(v) => {
+              open = v;
+            }}
+          />
+        </QueryClientProvider>,
+      );
 
     // Validation errors
     rtl.fireEvent.click(getByRole("button", { name: "Create agent" }));
@@ -494,8 +495,9 @@ describe("Agents & Members UI (M-FE4 TDD)", () => {
 
     rtl.fireEvent.change(getByLabelText("Agent handle"), { target: { value: "builder" } });
     rtl.fireEvent.change(getByLabelText("Agent description"), { target: { value: "Builds apps" } });
+    expect(queryByLabelText("Agent persistent process")).toBeNull();
     rtl.fireEvent.change(getByLabelText("Agent runtime"), { target: { value: "codex" } });
-    rtl.fireEvent.click(getByLabelText("Agent persistent process"));
+    expect(queryByLabelText("Agent persistent process")).toBeNull();
     rtl.fireEvent.change(getByLabelText("Agent model"), { target: { value: "gpt-5" } });
     rtl.fireEvent.change(getByLabelText("Agent effort"), { target: { value: "xhigh" } });
     rtl.fireEvent.change(getByLabelText("Default workspace"), { target: { value: "ws_2" } });
@@ -517,6 +519,10 @@ describe("Agents & Members UI (M-FE4 TDD)", () => {
         apiCalls.some((c) => c.method === "POST" && c.path === "/api/core/orgs/org_1/agents"),
       ).toBe(true),
     );
+    const createCall = apiCalls.find(
+      (c) => c.method === "POST" && c.path === "/api/core/orgs/org_1/agents",
+    );
+    expect((createCall?.body as { kind?: string } | undefined)?.kind).toBe("codex");
     expect(getAgentAvatar("ag_new")?.emoji).toBe("🦊");
     expect(open).toBe(false);
 
@@ -707,17 +713,18 @@ describe("Agents & Members UI (M-FE4 TDD)", () => {
     let selectedId = "";
 
     // Empty agents view
-    const { getByLabelText, getAllByRole, getByRole, getByText, rerender } = rtl.render(
-      <QueryClientProvider client={qc}>
-        <AgentDetailsPanel
-          agents={[]}
-          workspaces={sampleWorkspaces}
-          onOpenCreateAgent={() => {
-            createOpened += 1;
-          }}
-        />
-      </QueryClientProvider>,
-    );
+    const { getByLabelText, queryByLabelText, getAllByRole, getByRole, getByText, rerender } =
+      rtl.render(
+        <QueryClientProvider client={qc}>
+          <AgentDetailsPanel
+            agents={[]}
+            workspaces={sampleWorkspaces}
+            onOpenCreateAgent={() => {
+              createOpened += 1;
+            }}
+          />
+        </QueryClientProvider>,
+      );
     expect(getByText(/No agents configured/i)).toBeTruthy();
     rtl.fireEvent.click(getByRole("button", { name: "Create new agent" }));
     expect(createOpened).toBe(1);
@@ -743,8 +750,9 @@ describe("Agents & Members UI (M-FE4 TDD)", () => {
 
     rtl.fireEvent.change(getByLabelText("Agent name"), { target: { value: "Architect Pro" } });
     rtl.fireEvent.change(getByLabelText("Agent description"), { target: { value: "New desc" } });
+    expect(queryByLabelText("Agent persistent process")).toBeNull();
     rtl.fireEvent.change(getByLabelText("Agent runtime"), { target: { value: "codex" } });
-    rtl.fireEvent.click(getByLabelText("Agent persistent process"));
+    expect(queryByLabelText("Agent persistent process")).toBeNull();
     rtl.fireEvent.change(getByLabelText("Agent model"), { target: { value: "o3" } });
     rtl.fireEvent.change(getByLabelText("Agent effort"), { target: { value: "medium" } });
     rtl.fireEvent.click(getByLabelText("Agent enabled"));

@@ -9,11 +9,8 @@ import { AgentAvatar, AVATAR_COLORS } from "../AgentAvatar.tsx";
 import {
   AGENT_RUNTIME_OPTIONS,
   agentEffortOptions,
-  agentKindFromProviderPersistent,
   agentKindSupportsFastMode,
-  agentPersistentFromKind,
   agentProviderFromKind,
-  agentProviderHasPersistentToggle,
   formatWorkspaceLabel,
 } from "./agentUtils.ts";
 
@@ -51,7 +48,6 @@ export interface AgentBasicFormProps {
 
 export function AgentBasicForm(props: AgentBasicFormProps) {
   const provider = agentProviderFromKind(props.kind);
-  const persistent = agentPersistentFromKind(props.kind);
   const runtimeChoices =
     props.runtimes && props.runtimes.length > 0
       ? props.runtimes.map((rt) => ({ value: rt.kind, label: rt.displayName || rt.kind }))
@@ -112,9 +108,7 @@ export function AgentBasicForm(props: AgentBasicFormProps) {
             id="agent-basic-kind"
             aria-label="Agent runtime"
             value={provider}
-            onChange={(e) =>
-              props.onKindChange(agentKindFromProviderPersistent(e.target.value, persistent))
-            }
+            onChange={(e) => props.onKindChange(e.target.value)}
           >
             {runtimeChoices.map((opt) => (
               <option key={opt.value} value={opt.value}>
@@ -137,23 +131,6 @@ export function AgentBasicForm(props: AgentBasicFormProps) {
           />
         </div>
       </div>
-
-      {agentProviderHasPersistentToggle(provider) ? (
-        <label
-          htmlFor="agent-basic-persistent"
-          className="flex items-center justify-between rounded-xl border-2 border-border bg-muted/30 px-3 py-2 text-xs font-semibold"
-        >
-          <span>Persistent process</span>
-          <Switch
-            id="agent-basic-persistent"
-            checked={persistent}
-            aria-label="Agent persistent process"
-            onCheckedChange={(checked) =>
-              props.onKindChange(agentKindFromProviderPersistent(provider, checked))
-            }
-          />
-        </label>
-      ) : null}
 
       <div className="grid grid-cols-2 gap-2.5">
         <div className="grid gap-1.5">

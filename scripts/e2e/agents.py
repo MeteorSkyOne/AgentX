@@ -7,6 +7,10 @@ def run(s):
     path = f"orgs/{s.org_id}/agents"
     navigate(s.page, "Create agent")
     dialog = s.page.get_by_role("dialog", name="Create agent")
+    for runtime in ("codex", "claude"):
+        dialog.get_by_label("Agent runtime").select_option(runtime)
+        # covers: packages/web-core/src/components/agents/AgentBasicForm.tsx packages/web-core/src/components/agents/agentUtils.ts
+        expect(dialog.get_by_label("Agent persistent process")).to_have_count(0)
     dialog.get_by_label("Agent runtime").select_option("fake")
     dialog.get_by_label("Agent name").fill("Reviewer")
     dialog.get_by_label("Agent handle").fill("reviewer")

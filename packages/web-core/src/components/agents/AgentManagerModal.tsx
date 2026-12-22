@@ -16,6 +16,7 @@ import {
 import { AVATAR_COLORS, agentKindColor, getAgentAvatar, setAgentAvatar } from "../AgentAvatar.tsx";
 import { AgentBasicForm } from "./AgentBasicForm.tsx";
 import { AgentPromptSection } from "./AgentPromptSection.tsx";
+import { agentProviderFromKind } from "./agentUtils.ts";
 
 export interface AgentManagerModalProps {
   open: boolean;
@@ -80,7 +81,7 @@ export function AgentManagerModal({
         name: currentAgent.name,
         handle: currentAgent.handle,
         description: currentAgent.description,
-        kind: currentAgent.kind,
+        kind: agentProviderFromKind(currentAgent.kind),
         model: currentAgent.model,
         effort: currentAgent.effort,
         systemPrompt: currentAgent.systemPrompt,

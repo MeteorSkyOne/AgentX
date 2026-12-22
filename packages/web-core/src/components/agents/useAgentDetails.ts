@@ -4,7 +4,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { createApiClient } from "../../api/client.ts";
 import { useAuthStore } from "../../stores/authStore.ts";
 import { agentKindColor, getAgentAvatar, setAgentAvatar } from "../AgentAvatar.tsx";
-import { isProviderLimitAgent } from "./agentUtils.ts";
+import { agentProviderFromKind, isProviderLimitAgent } from "./agentUtils.ts";
 
 export interface AgentDraftState {
   name: string;
@@ -70,7 +70,7 @@ export function useAgentDetails(agents: Agent[], selectedAgentId?: string | null
       name: selected.name,
       handle: selected.handle,
       description: selected.description,
-      kind: selected.kind,
+      kind: agentProviderFromKind(selected.kind),
       model: selected.model,
       effort: selected.effort,
       systemPrompt: selected.systemPrompt,
