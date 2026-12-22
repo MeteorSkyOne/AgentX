@@ -5299,10 +5299,16 @@ module.exports = {
             existing +=
               "\nfunction prepare({ [rename(plugin.manifest)]: ok }) { void ok; }\nprepare({});\n";
           } else if (mode === "decorator") {
+            // Standard class decorators run before static fields initialize. Legacy
+            // decorators receive the initialized class without a context argument.
             existing = existing
               .replace(
                 "const plugin = { manifest:",
-                "function adjust(c) { rename(c.manifest); }\n@adjust class plugin { static manifest =",
+                `function adjust(c, context) {
+  if (context) context.addInitializer(() => rename(c.manifest));
+  else rename(c.manifest);
+}
+@adjust class plugin { static manifest =`,
               )
               .replace(", async setup(ctx)", "; static async setup(ctx)");
           } else if (mode === "fresh") {
@@ -5351,6 +5357,7 @@ module.exports = {
         const k = await assembleAgentX({ dbPath, dataDir, pluginsDir });
         try {
           expect((await k.start()).failed).toEqual([]);
+          if (mode === "decorator") expect(k.pluginManager.getPlugin("probe")?.enabled).toBe(true);
         } finally {
           await k.shutdown();
         }

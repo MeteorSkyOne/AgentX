@@ -1025,6 +1025,7 @@ describe("@agentx/plugin-workspace-files UI (TDD)", () => {
   });
 
   test("covers FileTabsBar actions, FileTreeContextMenu, FilesOverlayHost Escape filtering, hoisted options, and TextModel disposal", async () => {
+    const screen = rtl.within(document.body);
     const [
       { FileTabsBar },
       { EntryActionDialog, FileTreeContextMenu },
@@ -1100,17 +1101,17 @@ describe("@agentx/plugin-workspace-files UI (TDD)", () => {
       },
     });
     await user.pointer({ target: tabB, keys: "[MouseRight]" });
-    await rtl.waitFor(() => expect(rtl.screen.getByText("Close")).toBeDefined());
-    await user.click(rtl.screen.getByText("Close"));
+    await rtl.waitFor(() => expect(screen.getByText("Close")).toBeDefined());
+    await user.click(screen.getByText("Close"));
     await user.pointer({ target: tabB, keys: "[MouseRight]" });
-    await rtl.waitFor(() => expect(rtl.screen.getByText("Close Others")).toBeDefined());
-    await user.click(rtl.screen.getByText("Close Others"));
+    await rtl.waitFor(() => expect(screen.getByText("Close Others")).toBeDefined());
+    await user.click(screen.getByText("Close Others"));
     await user.pointer({ target: tabB, keys: "[MouseRight]" });
-    await rtl.waitFor(() => expect(rtl.screen.getByText("Close All")).toBeDefined());
-    await user.click(rtl.screen.getByText("Close All"));
+    await rtl.waitFor(() => expect(screen.getByText("Close All")).toBeDefined());
+    await user.click(screen.getByText("Close All"));
     await user.pointer({ target: tabB, keys: "[MouseRight]" });
-    await rtl.waitFor(() => expect(rtl.screen.getByText("Copy Path")).toBeDefined());
-    await user.click(rtl.screen.getByText("Copy Path"));
+    await rtl.waitFor(() => expect(screen.getByText("Copy Path")).toBeDefined());
+    await user.click(screen.getByText("Copy Path"));
 
     expect(tabEvents).toContain("select:src/b.ts");
     expect(tabEvents).toContain("close:src/b.ts");
@@ -1132,43 +1133,35 @@ describe("@agentx/plugin-workspace-files UI (TDD)", () => {
     );
     const targetRow = menuView.getByRole("button", { name: "TargetRow" });
     await user.pointer({ target: targetRow, keys: "[MouseRight]" });
-    await rtl.waitFor(() => expect(rtl.screen.getByText("New File")).toBeDefined());
-    await user.click(rtl.screen.getByText("New File"));
-    await rtl.waitFor(() =>
-      expect(rtl.screen.getByRole("button", { name: "Confirm" })).toBeDefined(),
-    );
-    await user.click(rtl.screen.getByRole("button", { name: "Confirm" }));
-    await rtl.waitFor(() => expect(rtl.screen.getByText("Boom create")).toBeDefined());
+    await rtl.waitFor(() => expect(screen.getByText("New File")).toBeDefined());
+    await user.click(screen.getByText("New File"));
+    await rtl.waitFor(() => expect(screen.getByRole("button", { name: "Confirm" })).toBeDefined());
+    await user.click(screen.getByRole("button", { name: "Confirm" }));
+    await rtl.waitFor(() => expect(screen.getByText("Boom create")).toBeDefined());
     dialogErrMode = false;
-    await user.click(rtl.screen.getByRole("button", { name: "Cancel" }));
+    await user.click(screen.getByRole("button", { name: "Cancel" }));
 
     await user.pointer({ target: targetRow, keys: "[MouseRight]" });
-    await rtl.waitFor(() => expect(rtl.screen.getByText("New Folder")).toBeDefined());
-    await user.click(rtl.screen.getByText("New Folder"));
-    await rtl.waitFor(() =>
-      expect(rtl.screen.getByRole("button", { name: "Confirm" })).toBeDefined(),
-    );
-    await user.click(rtl.screen.getByRole("button", { name: "Cancel" }));
+    await rtl.waitFor(() => expect(screen.getByText("New Folder")).toBeDefined());
+    await user.click(screen.getByText("New Folder"));
+    await rtl.waitFor(() => expect(screen.getByRole("button", { name: "Confirm" })).toBeDefined());
+    await user.click(screen.getByRole("button", { name: "Cancel" }));
 
     await user.pointer({ target: targetRow, keys: "[MouseRight]" });
-    await rtl.waitFor(() => expect(rtl.screen.getByText("Rename / Move")).toBeDefined());
-    await user.click(rtl.screen.getByText("Rename / Move"));
-    await rtl.waitFor(() =>
-      expect(rtl.screen.getByRole("button", { name: "Confirm" })).toBeDefined(),
-    );
-    await user.click(rtl.screen.getByRole("button", { name: "Confirm" }));
+    await rtl.waitFor(() => expect(screen.getByText("Rename / Move")).toBeDefined());
+    await user.click(screen.getByText("Rename / Move"));
+    await rtl.waitFor(() => expect(screen.getByRole("button", { name: "Confirm" })).toBeDefined());
+    await user.click(screen.getByRole("button", { name: "Confirm" }));
 
     await user.pointer({ target: targetRow, keys: "[MouseRight]" });
-    await rtl.waitFor(() => expect(rtl.screen.getByText("Download")).toBeDefined());
-    await user.click(rtl.screen.getByText("Download"));
+    await rtl.waitFor(() => expect(screen.getByText("Download")).toBeDefined());
+    await user.click(screen.getByText("Download"));
 
     await user.pointer({ target: targetRow, keys: "[MouseRight]" });
-    await rtl.waitFor(() => expect(rtl.screen.getByText("Delete")).toBeDefined());
-    await user.click(rtl.screen.getByText("Delete"));
-    await rtl.waitFor(() =>
-      expect(rtl.screen.getByRole("button", { name: "Delete" })).toBeDefined(),
-    );
-    await user.click(rtl.screen.getByRole("button", { name: "Delete" }));
+    await rtl.waitFor(() => expect(screen.getByText("Delete")).toBeDefined());
+    await user.click(screen.getByText("Delete"));
+    await rtl.waitFor(() => expect(screen.getByRole("button", { name: "Delete" })).toBeDefined());
+    await user.click(screen.getByRole("button", { name: "Delete" }));
 
     expect(ctxActions).toContain("create");
     expect(ctxActions).toContain("move:src/file.ts:src/file.ts");
@@ -1883,6 +1876,7 @@ describe("@agentx/plugin-workspace-files UI (TDD)", () => {
   });
 
   test("supports dragging & dropping files onto tree root and folders, toolbar/context-menu upload, conflict dialog (cancel & replace with tab reload), internal tree drag-move, and search/git sidebar interactions", async () => {
+    const screen = rtl.within(document.body);
     const { MonacoTestProvider } = await import("../src/web/monacoContext.tsx");
     const { WorkspaceFilesView } = await import("../src/web/WorkspaceFilesView.tsx");
     const { WorkspaceUploadConflictDialog } = await import("../src/web/WorkspaceUploadWidgets.tsx");
@@ -2188,19 +2182,19 @@ describe("@agentx/plugin-workspace-files UI (TDD)", () => {
       };
       rtl.fireEvent.drop(dropzone, { dataTransfer: dtConflict });
       await rtl.waitFor(() => {
-        expect(rtl.screen.getByText("Replace existing file?")).toBeDefined();
+        expect(screen.getByText("Replace existing file?")).toBeDefined();
       });
-      rtl.fireEvent.keyDown(rtl.screen.getByRole("dialog"), { key: "Escape" });
+      rtl.fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
       await rtl.waitFor(() => {
-        expect(rtl.screen.queryByText("Replace existing file?")).toBeNull();
+        expect(screen.queryByText("Replace existing file?")).toBeNull();
       });
       expect(disk.get("README.md")).toBe("# Initial\n");
 
       rtl.fireEvent.drop(dropzone, { dataTransfer: dtConflict });
       await rtl.waitFor(() => {
-        expect(rtl.screen.getByText("Replace existing file?")).toBeDefined();
+        expect(screen.getByText("Replace existing file?")).toBeDefined();
       });
-      rtl.fireEvent.click(rtl.screen.getByRole("button", { name: "Replace" }));
+      rtl.fireEvent.click(screen.getByRole("button", { name: "Replace" }));
       await rtl.waitFor(() => {
         expect(disk.get("README.md")).toBe("# Replaced via drag\n");
         expect((view.getByTestId("mock-monaco-editor") as HTMLTextAreaElement).value).toBe(
@@ -2235,7 +2229,7 @@ describe("@agentx/plugin-workspace-files UI (TDD)", () => {
       rtl.fireEvent.click(view.getByRole("button", { name: "Files" }));
       rtl.fireEvent.pointerDown(view.getByTestId("ws-entry-src"), { pointerType: "touch" });
       rtl.fireEvent.contextMenu(view.getByTestId("ws-entry-src"));
-      const uploadMenuItem = await rtl.waitFor(() => rtl.screen.getByText("Upload Files"));
+      const uploadMenuItem = await rtl.waitFor(() => screen.getByText("Upload Files"));
       rtl.fireEvent.click(uploadMenuItem);
       const ctxPicked = new File(["ctx"], "ctx-uploaded.ts");
       Object.defineProperty(uploadInput, "files", { configurable: true, value: [ctxPicked] });
@@ -2245,11 +2239,11 @@ describe("@agentx/plugin-workspace-files UI (TDD)", () => {
       });
 
       rtl.fireEvent.contextMenu(view.getByTestId("ws-entry-src"));
-      const newFolderItem = await rtl.waitFor(() => rtl.screen.getByText("New Folder"));
+      const newFolderItem = await rtl.waitFor(() => screen.getByText("New Folder"));
       rtl.fireEvent.click(newFolderItem);
-      const folderInput = await rtl.waitFor(() => rtl.screen.getByLabelText("Entry path"));
+      const folderInput = await rtl.waitFor(() => screen.getByLabelText("Entry path"));
       rtl.fireEvent.change(folderInput, { target: { value: "src/sub" } });
-      rtl.fireEvent.click(rtl.screen.getByRole("button", { name: "Confirm" }));
+      rtl.fireEvent.click(screen.getByRole("button", { name: "Confirm" }));
       await rtl.waitFor(() => expect(view.getByTestId("ws-entry-src/sub")).toBeDefined());
 
       const origCreateObjUrl = URL.createObjectURL;
@@ -2258,7 +2252,7 @@ describe("@agentx/plugin-workspace-files UI (TDD)", () => {
       URL.revokeObjectURL = () => {};
       try {
         rtl.fireEvent.contextMenu(view.getByTestId("ws-entry-README.md"));
-        const dlItem = await rtl.waitFor(() => rtl.screen.getByText("Download"));
+        const dlItem = await rtl.waitFor(() => screen.getByText("Download"));
         rtl.fireEvent.click(dlItem);
       } finally {
         URL.createObjectURL = origCreateObjUrl;
@@ -2322,8 +2316,8 @@ describe("@agentx/plugin-workspace-files UI (TDD)", () => {
         onCancel={() => {}}
       />,
     );
-    expect(rtl.screen.getByText("Replace existing files?")).toBeDefined();
-    expect(rtl.screen.getByText(/and 1 more/)).toBeDefined();
+    expect(screen.getByText("Replace existing files?")).toBeDefined();
+    expect(screen.getByText(/and 1 more/)).toBeDefined();
     dlg.unmount();
   });
 });

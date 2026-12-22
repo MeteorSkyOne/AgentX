@@ -544,6 +544,8 @@ describe("AppShell, RootApp & useReloadOnServerVersionChange (M-FE3 TDD)", () =>
     expect(getByTestId("app-right-panel")).toBeTruthy();
     expect(getByTestId("app-bottom-dock")).toBeTruthy();
 
+    // Initial project/channel selection resets the active view to chat.
+    await rtl.waitFor(() => expect(useNavStore.getState().channelId).toBeTruthy());
     // Plugin view rendering
     rtl.fireEvent.click(getByRole("button", { name: "Notes" }));
     expect(getByTestId("plugin-notes-view")).toBeTruthy();
