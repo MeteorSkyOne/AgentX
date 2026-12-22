@@ -35,8 +35,28 @@ for line in sys.stdin:
         resumed = req["params"].get("sessionId") == sid
         send(id=req["id"], result={"sessionId": sid})
     elif method == "session/prompt":
-        prompt_id = req["id"]
         prompt = req["params"]["prompt"][0]["text"]
+        if prompt == "hold for steer":
+            prompt_id = req["id"]
+            update("agent_message_chunk", text="Working")
+            continue
+        if prompt in ("reject steer", "first change", "second change", "lose steer"):
+            assert req["params"]["sessionId"] == sid and prompt_id is not None
+            if prompt == "reject steer":
+                send(id=req["id"], error={"code": -32602, "message": "Invalid steering message"})
+                continue
+            if prompt == "lose steer":
+                os.close(1)
+                continue
+            # Real AGY closes the old request first. The new request owns the remaining output.
+            send(id=prompt_id, result={"stopReason": "end_turn"})
+            prompt_id = req["id"]
+            update("agent_message_chunk", text=" / " + prompt)
+            if prompt == "second change":
+                send(id=prompt_id, result={"stopReason": "end_turn"})
+                prompt_id = None
+            continue
+        prompt_id = req["id"]
         if prompt.endswith("timeline-test"):
             for tid, text in [("a", "检查完毕"), ("b", "修复完成")]:
                 update("tool_call", toolCallId=tid, name="read_file", status="in_progress")

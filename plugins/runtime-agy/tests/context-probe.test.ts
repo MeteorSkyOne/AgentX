@@ -100,6 +100,20 @@ for await (const chunk of Bun.stdin.stream()) {
       expect(usage?.contextWindowTokens).toBe(1_000_000);
       await s1.close();
 
+      // Switching the ACP session for a usage probe must never expose a steering target.
+      const switched = await rt.startSession({
+        ...baseReq,
+        previousSessionId: encodeAgyProviderSessionId("agy_real_100", tmpdir()),
+      });
+      const probing = switched.getContextUsage?.(AbortSignal.timeout(2_000));
+      expect(switched.canSteer?.()).toBe(false);
+      await expect(switched.steer?.({ prompt: "not a turn", attachments: [] })).rejects.toThrow(
+        "No active Antigravity prompt",
+      );
+      expect((await probing)?.totalTokens).toBe(42_000);
+      expect(switched.canSteer?.()).toBe(false);
+      await switched.close();
+
       // Cold probe with stale/missing sessionId returns null cleanly
       const s2 = await rt.startSession({
         ...baseReq,

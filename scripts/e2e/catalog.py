@@ -59,6 +59,7 @@ CASES = [
     Case("mentions", webkit=True, weight=2),
     Case("agent_schedule", webkit=True),
     Case("steering", webkit=True),
+    Case("agy_steering", webkit=True),
     Case("failure_retry", webkit=True),
     Case("background", webkit=True),
     Case("agents", webkit=True),

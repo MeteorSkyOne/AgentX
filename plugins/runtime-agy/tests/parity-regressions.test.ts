@@ -484,6 +484,111 @@ printf '{"command":{"data":{"tierDisplayName":"Pro","groups":[{"name":"Flash","b
     }
   });
 
+  test("foreground steering keeps one event stream and cancels the latest prompt", async () => {
+    const dir = makeTempDir("agy-steer-");
+    const pool = new ProcessPool();
+    const script = join(dir, "steer.py");
+    writeFileSync(
+      script,
+      `
+import sys,json
+def send(**body):
+    print(json.dumps(dict(jsonrpc="2.0", **body)),flush=True)
+def chunk(text):
+    send(method="session/update",params={"sessionId":"raw","update":{"sessionUpdate":"agent_message_chunk","text":text}})
+active=None
+for line in sys.stdin:
+    req=json.loads(line)
+    method=req.get("method")
+    if method=="session/prompt":
+        assert req["params"]["sessionId"]=="raw"
+        text=req["params"]["prompt"][0]["text"]
+        if text=="hang":
+            continue
+        if active is not None:
+            send(id=active,result={"stopReason":"end_turn"})
+        active=req["id"]
+        chunk(text)
+        if text=="done":
+            send(id=active,result={"stopReason":"end_turn"})
+            active=None
+    elif method=="session/cancel":
+        send(id=active,result={"stopReason":"cancelled"})
+        active=None
+    elif method:
+        send(id=req["id"],result={"sessionId":"raw"})
+`,
+    );
+    try {
+      const managed = await pool.getOrCreate("stream", { cmd: ["python3", script], cwd: dir });
+      const rpc = getOrCreateAgyRpc(managed);
+      await rpc.ensureInitialized();
+      const create = () =>
+        new AgyPersistentSession(managed, rpc, {
+          req: makeReq(dir),
+          runtimeOptions: {},
+          providerSessionId: "",
+          desiredRawSessionId: "",
+          needsNewSession: true,
+          startupTimeoutMs: 1000,
+          interruptTimeoutMs: 1000,
+          closeSessionTimeoutMs: 1000,
+          onRecycle: () => pool.remove("stream", managed),
+        });
+      const first = create();
+      const input = (prompt: string) => ({ prompt, attachments: [] });
+      expect(first.canSteer()).toBe(false);
+      await expect(first.steer(input("before"))).rejects.toThrow("No active");
+      const sending = first.send(input("start"));
+      expect(first.canSteer()).toBe(false);
+      const events: RuntimeEvent[] = [];
+      for await (const ev of first.events()) {
+        events.push(ev);
+        if (ev.type === "steer_ready") {
+          expect(first.canSteer()).toBe(true);
+          await first.steer(input("middle"));
+          await first.steer(input("done"));
+        }
+      }
+      await sending;
+      expect(events.filter((e) => e.type === "completed")).toMatchObject([
+        { text: "startmiddledone" },
+      ]);
+      expect(first.canSteer()).toBe(false);
+      await first.close();
+
+      const second = create();
+      const active = second.send(input("again"));
+      for await (const ev of second.events()) {
+        if (ev.type === "steer_ready") {
+          await second.steer(input("stay open"));
+          await second.interrupt();
+          expect(second.canSteer()).toBe(false);
+        }
+      }
+      await active;
+      expect(second.isAlive()).toBe(true);
+      await second.close();
+
+      const third = create();
+      const sendAgain = third.send(input("pending"));
+      for await (const ev of third.events()) {
+        if (ev.type === "steer_ready") {
+          const abort = new AbortController();
+          const steer = third.steer(input("hang"), abort.signal);
+          abort.abort();
+          await expect(steer).rejects.toThrow("uncertain");
+        }
+      }
+      await sendAgain;
+      expect(third.canSteer()).toBe(false);
+      expect(third.isAlive()).toBe(false);
+      await third.close();
+    } finally {
+      await pool.shutdown();
+    }
+  });
+
   test("recycles a live ACP peer after stdout EOF, stops background offers and resumes once", async () => {
     const dir = makeTempDir("agy-eof-");
     const logs = join(dir, "brain", "session-1", ".system_generated", "logs");
@@ -551,8 +656,8 @@ for line in sys.stdin:
       const events = await Array.fromAsync(session.events());
       const previousSessionId = session.currentSessionId();
       await session.close();
-      expect(events.map((ev) => ev.type)).toEqual(["delta", "failed"]);
-      expect(events[0]).toMatchObject({ text: "partial" });
+      expect(events.map((ev) => ev.type)).toEqual(["steer_ready", "delta", "failed"]);
+      expect(events[1]).toMatchObject({ text: "partial" });
       appendFileSync(
         join(logs, "transcript_full.jsonl"),
         '{"step_index":1,"type":"SYSTEM_MESSAGE"}\n',

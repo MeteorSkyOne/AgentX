@@ -17,9 +17,9 @@ import {
   StaleAgySessionError,
   synchronizeAgyPromptCancel,
 } from "./prepare.ts";
+import { AgyPromptTurn } from "./prompt-turn.ts";
 import {
   type AgyRuntimeOptions,
-  buildAgyPromptBlocks,
   effectiveAgySkipPermissions,
   encodeAgyProviderSessionId,
 } from "./protocol.ts";
@@ -48,9 +48,7 @@ export interface AgySessionOptions {
 type AgyTurnPhase = "idle" | "preparing" | "running";
 
 export class AgyPersistentSession implements AgentSessionHandle {
-  private readonly managed: ManagedProcess;
-  private readonly rpc: AgyRpcClient;
-  private readonly opts: AgySessionOptions;
+  private promptTurn?: AgyPromptTurn;
   private readonly eventQueue: RuntimeEvent[] = [];
   private readonly closeAbort = new AbortController();
   private readonly permissions = new AgyPermissionTracker();
@@ -65,13 +63,14 @@ export class AgyPersistentSession implements AgentSessionHandle {
   private activeSendPromise: Promise<void> | null = null;
   private recycling?: Promise<void>;
 
-  constructor(managed: ManagedProcess, rpc: AgyRpcClient, options: AgySessionOptions) {
-    this.managed = managed;
-    this.rpc = rpc;
-    this.opts = options;
-    this.providerSessionId = options.providerSessionId;
-    this.activeRawSessionId = options.desiredRawSessionId;
-    this.needsNewSession = options.needsNewSession;
+  constructor(
+    private readonly managed: ManagedProcess,
+    private readonly rpc: AgyRpcClient,
+    private readonly opts: AgySessionOptions,
+  ) {
+    this.providerSessionId = opts.providerSessionId;
+    this.activeRawSessionId = opts.desiredRawSessionId;
+    this.needsNewSession = opts.needsNewSession;
   }
 
   private pushEvent(ev: RuntimeEvent): void {
@@ -89,6 +88,16 @@ export class AgyPersistentSession implements AgentSessionHandle {
   private recycle(): Promise<void> {
     this.recycling ??= this.opts.onRecycle().catch(() => {});
     return this.recycling;
+  }
+
+  canSteer(): boolean {
+    return this.promptTurn?.canSteer() ?? false;
+  }
+
+  async steer(input: RuntimeInput, signal?: AbortSignal): Promise<void> {
+    if (!this.promptTurn) throw new Error("No active Antigravity prompt");
+    assertAgyPermissionMode(this.rpc, this.opts.req, this.opts.runtimeOptions);
+    await this.promptTurn.steer(input, signal);
   }
 
   async interrupt(): Promise<void> {
@@ -280,6 +289,7 @@ export class AgyPersistentSession implements AgentSessionHandle {
       }
     } finally {
       signal.removeEventListener("abort", onSignalAbort);
+      this.promptTurn = undefined;
       this.phase = "idle";
       this.permissions.clear();
       this.opts.monitor?.endForegroundTurn();
@@ -296,12 +306,10 @@ export class AgyPersistentSession implements AgentSessionHandle {
     state.contextUsage = this.rpc.contextUsage();
     for (const ev of initialAgyTurnEvents(state)) this.pushEvent(ev);
 
-    const blocks = buildAgyPromptBlocks(input);
     this.phase = "running";
-    const promptPromise = this.rpc.callMap("session/prompt", {
-      sessionId: rawSid,
-      prompt: blocks,
-    });
+    this.promptTurn = new AgyPromptTurn(this.rpc, rawSid, input, signal, () => this.recycle());
+    const promptPromise = this.promptTurn.result;
+    this.pushEvent({ type: "steer_ready" });
 
     const waitRes = await awaitAgyRpcWithMessages({
       rpc: this.rpc,
