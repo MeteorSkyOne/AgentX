@@ -64,7 +64,7 @@ AgentX v2 已完成后端微内核、5 大持久化 Runtime、全部业务插件
 
 - **静态资源嵌入**由 `scripts/build-bin.ts` 逐文件比较原始字节与 Gzip Level 9 结果，在路径、长度和压缩标志索引后依次写入较小的一份。Bun 编译插件在内存中将 `embedded-web.json` 替换为指向内嵌资源的文件路径。源码中的空字符串让开发环境继续从磁盘读取资源。
 - **字体格式**要求浏览器支持 WOFF2。构建时仅去除 Nunito、Baloo 2 和 KaTeX 同路径同名字体的 WOFF、TTF 回退，保留全部字重、字符集和独立的 Codicon TTF。
-- **单二进制体积控制**：通过 `vite.config.ts` 的 `manualChunks` 避免重复打包、关闭生产 sourcemap、对 Monaco 仅打包核心 editor + 常用 language worker（TS/JS/JSON/CSS/HTML/default），确保离线可用且二进制体积可控。
+- **前端分包**使用 Vite 8 和 Rolldown 的 `output.codeSplitting`。共用的预加载代码放在 `vendor-react` 中，让 Mermaid、Monaco 等模块按需加载。生产构建关闭 sourcemap，内嵌 Monaco 编辑器和 TS/JS、JSON、CSS、HTML 及默认 Worker，支持离线使用。
 
 ---
 

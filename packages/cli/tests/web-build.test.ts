@@ -44,14 +44,21 @@ test("Vite keeps offline chunks and emits only the needed font files", async () 
         name === "@monaco-editor/loader"
           ? "https://cdn.jsdelivr.net/npm/monaco-editor@1/min/vs"
           : name;
-      writeFileSync(join(dir, "index.js"), `console.log("${value}");`);
+      // Both the entry and Mermaid lazy-load code through Vite's preload helper.
+      const lazy = name === "mermaid" ? 'globalThis.layout = () => import("./layout.js");' : "";
+      if (lazy) writeFileSync(join(dir, "layout.js"), 'console.log("layout");');
+      writeFileSync(join(dir, "index.js"), `console.log("${value}");${lazy}`);
     }
     writeFileSync(join(root, "index.html"), '<script type="module" src="/main.js"></script>');
     writeFileSync(
       join(root, "main.js"),
       [
         'import "./fonts.css";',
-        ...Object.keys(modules).map((name) => `import "./node_modules/${name}/index.js";`),
+        ...Object.keys(modules).map((name) =>
+          name === "mermaid"
+            ? 'globalThis.diagram = () => import("./node_modules/mermaid/index.js");'
+            : `import "./node_modules/${name}/index.js";`,
+        ),
       ].join("\n"),
     );
     writeFileSync(
@@ -76,6 +83,9 @@ test("Vite keeps offline chunks and emits only the needed font files", async () 
     for (const chunk of Object.values(modules)) {
       expect(files.some((f) => f.startsWith(`assets/${chunk}-`) && f.endsWith(".js"))).toBe(true);
     }
+    const html = result.output.find((item) => item.fileName === "index.html");
+    if (html?.type !== "asset") throw new Error("Missing HTML entry");
+    expect(String(html.source)).not.toContain("chunk-mermaid");
     expect(files.filter((f) => f.endsWith(".woff2"))).toHaveLength(1);
     expect(files.some((f) => f.endsWith(".woff"))).toBe(false);
     expect(files.some((f) => f.endsWith(".ttf"))).toBe(true);

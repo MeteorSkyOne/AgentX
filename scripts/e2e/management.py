@@ -101,6 +101,16 @@ def run(s):
     expect(browser.get_by_test_id("ws-selected-file-path")).to_have_text("agent-config.txt")
     ws_monaco_wait(page)
     assert "agent-config-content" in ws_monaco_text(page)
+    # A rendered editor alone won't catch a missing or empty language worker in the binary.
+    for label, name in (("plaintext", "editor"), ("typescript", "ts"), ("json", "json"), ("css", "css"), ("html", "html")):
+        with page.expect_worker(lambda worker: f"/assets/{name}.worker-" in worker.url) as started:
+            handle = page.evaluate_handle("label => MonacoEnvironment.getWorker('', label)", label)
+        try:
+            # covers: packages/cli/vite.config.ts packages/cli/monacoWorkerCache.ts
+            assert started.value.evaluate("typeof self.onmessage === 'function'"), started.value.url
+        finally:
+            handle.evaluate("worker => worker.terminate()")
+            handle.dispose()
     if s.mobile:
         browser.get_by_role("button", name="File tree", exact=True).click()
     expect(tree).to_be_visible()
