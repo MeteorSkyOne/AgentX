@@ -132,7 +132,7 @@ jobs:
         with:
           pattern: gate-*
           path: ${{ runner.temp }}/gate
-      - name: Require 90% lines and functions per feature file and executed E2E assertions
+      - name: Require incremental feature coverage (90% non-UI, 80% UI) and executed E2E assertions
         run: >-
           python3 -B scripts/e2e/feature_gate.py
           --coverage "${{ runner.temp }}/gate/gate-coverage"

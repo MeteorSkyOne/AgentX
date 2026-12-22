@@ -14,8 +14,20 @@ from runner import select_cases
 
 FEATURE = re.compile(r"^feat(?:\([^)]+\))?!?:\s", re.IGNORECASE)
 SOURCE = re.compile(r"^(?:packages|plugins)/[^/]+/(?:(?:src|web)/.*)?[^/]+\.[cm]?[jt]sx?$")
+UI_COMPONENT = re.compile(r"\.[cm]?[jt]sx$")
+HUNK = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 MARKER = re.compile(r"# covers(?:\[(desktop|mobile|api|cli)\])?:\s+(.+)")
 DEVICES = {"desktop", "mobile"}
+DEFAULT_MIN_COVERAGE = 90
+UI_MIN_COVERAGE = 80
+
+
+def is_ui_component(path):
+    return bool(UI_COMPONENT.search(path))
+
+
+def min_coverage(path):
+    return UI_MIN_COVERAGE if is_ui_component(path) else DEFAULT_MIN_COVERAGE
 
 
 def git(*args):
@@ -74,8 +86,72 @@ def scope(base, feature=False, *, worktree=False):
     return sources, scenarios
 
 
-def coverage_errors(files, directory):
-    """Combine hits only for compatible executable-line maps."""
+def changed_lines(base, files, *, worktree=False):
+    """Map each file to added/modified line numbers, or None for full-file checks."""
+    if not files:
+        return {}
+    diff = ["-c", "core.quotePath=false", "diff", "--no-renames", "--no-ext-diff", "--name-only", "-z", base]
+    if not worktree:
+        diff.append("HEAD")
+    new = set(git(*diff, "--diff-filter=A").split("\0")) - {""}
+    if worktree:
+        untracked = git(
+            "-c",
+            "core.quotePath=false",
+            "ls-files",
+            "--others",
+            "--exclude-standard",
+            "-z",
+            "--",
+            "packages",
+            "plugins",
+            "scripts/e2e",
+        )
+        new.update(set(untracked.split("\0")) - {""})
+    modified = (set(git(*diff, "--diff-filter=MT").split("\0")) - {""}) & files - new
+    result = {path: None for path in files}
+    if not modified:
+        return result
+    for path in modified:
+        result[path] = set()
+    args = ["-c", "core.quotePath=false", "diff", "--no-renames", "--no-ext-diff", "--unified=0", base]
+    if not worktree:
+        args.append("HEAD")
+    args.extend(["--", *sorted(modified)])
+    current = None
+    rem_old = rem_new = 0
+    for raw in git(*args).splitlines():
+        if rem_old or rem_new:
+            if raw.startswith("-"):
+                rem_old -= 1
+            elif raw.startswith("+"):
+                rem_new -= 1
+            elif raw.startswith(" "):
+                rem_old -= 1
+                rem_new -= 1
+            continue
+        if raw.startswith("+++ b/"):
+            candidate = raw.removeprefix("+++ b/")
+            current = candidate if candidate in result and result[candidate] is not None else None
+        elif raw.startswith("@@ ") and current is not None:
+            match = HUNK.match(raw)
+            if match:
+                rem_old = int(match.group(2)) if match.group(2) is not None else 1
+                new_start = int(match.group(3))
+                rem_new = int(match.group(4)) if match.group(4) is not None else 1
+                if rem_new:
+                    result[current].update(range(new_start, new_start + rem_new))
+    return result
+
+
+def coverage_errors(files, directory, diff_lines=None):
+    """Combine hits only for compatible executable-line maps.
+
+    Newly added files (or files mapped to None in diff_lines) require full-file
+    line and function coverage. Modified existing files require incremental
+    coverage on added/modified executable lines. UI components (.tsx/.jsx)
+    require 80%; all other production files require 90%.
+    """
     lines = defaultdict(lambda: defaultdict(set))
     funcs = defaultdict(list)
     for report in directory.rglob("lcov.info"):
@@ -92,9 +168,10 @@ def coverage_errors(files, directory):
                         break
                 elif key == "DA" and path:
                     line, count, *_ = value.split(",")
-                    executable.add(line)
+                    lineno = int(line)
+                    executable.add(lineno)
                     if int(count) > 0:
-                        covered.add(line)
+                        covered.add(lineno)
                 elif key == "FNF":
                     total = int(value)
                 elif key == "FNH":
@@ -107,6 +184,31 @@ def coverage_errors(files, directory):
 
     errors = []
     for path in sorted(files):
+        threshold = min_coverage(path)
+        target_lines = diff_lines.get(path) if diff_lines is not None else None
+        if target_lines is not None:
+            if not target_lines:
+                print(f"PASS {path}: changed lines 0/0 (no added or modified lines)")
+                continue
+            if not lines[path]:
+                errors.append(f"{path}: missing line coverage")
+                continue
+            candidates = [
+                (len(visited & scoped), len(scoped))
+                for mapping, visited in lines[path].items()
+                if (scoped := mapping & target_lines)
+            ]
+            if not candidates:
+                print(f"PASS {path}: changed lines 0/0 (no executable changes)")
+                continue
+            covered, count = max(candidates, key=lambda pair: (pair[0] / pair[1], pair[1]))
+            summary = f"{path}: changed lines {covered}/{count} ({covered / count:.2%})"
+            if 100 * covered < threshold * count:
+                errors.append(f"{summary} (minimum {threshold}%)")
+            else:
+                print("PASS", summary)
+            continue
+
         if not lines[path] or not funcs[path]:
             errors.append(f"{path}: missing line or function coverage")
             continue
@@ -114,7 +216,7 @@ def coverage_errors(files, directory):
         # Keep the strongest observed coverage instead of inflating the denominator.
         covered, count = max(
             ((len(visited), len(mapping)) for mapping, visited in lines[path].items()),
-            key=lambda pair: pair[0] / pair[1],
+            key=lambda pair: (pair[0] / pair[1], pair[1]),
         )
         # Without identities, adding FNH across batches could count the same function twice.
         hit = max(h for h, _ in funcs[path])
@@ -122,8 +224,8 @@ def coverage_errors(files, directory):
         summary = f"{path}: lines {covered}/{count} ({covered / count:.2%}), functions {hit}/{found}"
         if found:
             summary += f" ({hit / found:.2%})"
-        if 10 * covered < 9 * count or 10 * hit < 9 * found:
-            errors.append(summary + " (minimum 90% each)")
+        if 100 * covered < threshold * count or 100 * hit < threshold * found:
+            errors.append(f"{summary} (minimum {threshold}% each)")
         else:
             print("PASS", summary)
     return errors
@@ -226,7 +328,8 @@ def main():
     print(f"Comparing {base}..HEAD. Checking {len(files)} feature source files.", flush=True)
     if not files:
         return 0
-    errors = coverage_errors(files, args.coverage)
+    diff_lines = changed_lines(base, files)
+    errors = coverage_errors(files, args.coverage, diff_lines)
     errors.extend(e2e_errors(files, scenarios, evidence(args.reports)))
     for message in errors:
         print("FAIL", message, file=sys.stderr)

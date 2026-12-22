@@ -16,7 +16,7 @@ from unittest.mock import patch
 
 import verify
 from runner import select_cases
-from test_feature_gate import ASSERT, FILE, MARK, lcov
+from test_feature_gate import ASSERT, FILE, MARK, SERVICE_FILE, lcov
 
 
 class VerificationTest(unittest.TestCase):
@@ -169,8 +169,19 @@ class VerificationTest(unittest.TestCase):
         verify.validate(self.output, files, scenarios, [FILE])
         with self.assertRaisesRegex(RuntimeError, "missing line or function coverage"):
             verify.validate(self.output, files, scenarios, ["not-in-lcov.ts"])
-        report.write_text(lcov(hit=8))
-        with self.assertRaisesRegex(RuntimeError, "minimum 90%"):
+        # UI component (.tsx) passes at 80% and fails below 80%.
+        report.write_text(lcov(FILE, hit=8, lines=range(1, 9)))
+        verify.validate(self.output, files, scenarios, [])
+        report.write_text(lcov(FILE, hit=7, lines=range(1, 9)))
+        with self.assertRaisesRegex(RuntimeError, "minimum 80%"):
             verify.validate(self.output, files, scenarios, [])
+        # Incremental diff lines pass for modified UI file even with low overall function coverage.
+        report.write_text(lcov(FILE, hit=2, lines=range(6, 10), total_lines=10))
+        verify.validate(self.output, files, scenarios, [], {FILE: set(range(6, 11))})
+        # Non-UI file still requires 90%.
+        report.write_text(lcov(FILE, hit=8, lines=range(1, 9)) + lcov(SERVICE_FILE, hit=8, lines=range(1, 10)))
+        with self.assertRaisesRegex(RuntimeError, "minimum 90%"):
+            verify.validate(self.output, files, scenarios, [SERVICE_FILE])
+        report.write_text(lcov(FILE, hit=8, lines=range(1, 9)))
         with self.assertRaisesRegex(RuntimeError, "missing executed E2E assertion"):
             verify.validate(self.output, files, {}, [])

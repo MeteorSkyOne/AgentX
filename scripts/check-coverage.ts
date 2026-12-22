@@ -1,5 +1,6 @@
 import {
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
@@ -9,19 +10,19 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, relative, resolve } from "node:path";
+import {
+  type CoverageThresholds,
+  collectModifiedDiffLines,
+  evaluateFileCoverage,
+  type LcovFileCoverage,
+  mergeLcov,
+} from "./coverage-eval.ts";
 
-export interface CoverageRow {
-  file: string;
-  funcs: number;
-  lines: number;
-  uncovered: string;
-}
-
-interface CliOptions {
+interface CliOptions extends CoverageThresholds {
   targets: string[];
   enforcedPrefixes: string[];
-  minLines: number;
-  minFuncs: number;
+  base: string;
+  baseExplicit: boolean;
 }
 
 const TEST_FILE_RE = /\.(test|spec)\.(ts|tsx)$/;
@@ -101,7 +102,12 @@ export function parseArgs(argv: string[]): CliOptions {
   const explicitTargets: string[] = [];
   const enforcedPrefixes: string[] = [];
   let minLines = 90;
-  let minFuncs = 80;
+  let minFuncs = 90;
+  let minUiLines = 80;
+  let minUiFuncs = 80;
+  let base = "HEAD";
+  let baseExplicit = false;
+  let full = false;
   let all = false;
 
   for (let i = 0; i < argv.length; i++) {
@@ -119,7 +125,18 @@ export function parseArgs(argv: string[]): CliOptions {
     } else if (arg === "--min-funcs" || arg.startsWith("--min-funcs=")) {
       [val, i] = parseFlag("--min-funcs", argv, i);
       minFuncs = parseNumberOption(arg, val);
-    } else if (arg === "--all") all = true;
+    } else if (arg === "--min-ui-lines" || arg.startsWith("--min-ui-lines=")) {
+      [val, i] = parseFlag("--min-ui-lines", argv, i);
+      minUiLines = parseNumberOption(arg, val);
+    } else if (arg === "--min-ui-funcs" || arg.startsWith("--min-ui-funcs=")) {
+      [val, i] = parseFlag("--min-ui-funcs", argv, i);
+      minUiFuncs = parseNumberOption(arg, val);
+    } else if (arg === "--base" || arg.startsWith("--base=")) {
+      [val, i] = parseFlag("--base", argv, i);
+      base = val;
+      baseExplicit = true;
+    } else if (arg === "--full") full = true;
+    else if (arg === "--all") all = true;
     else if (arg.startsWith("-")) failArg(`Unknown flag: ${arg}`);
     else explicitTargets.push(normalizeTarget(arg));
   }
@@ -135,51 +152,59 @@ export function parseArgs(argv: string[]): CliOptions {
       : all || explicitTargets.length > 0
         ? targets.filter((t) => existsSync(join(t, "src"))).map((t) => `${t}/src/`)
         : DEFAULT_ENFORCED_PREFIXES;
-  return { targets, enforcedPrefixes: autoEnforced, minLines, minFuncs };
-}
-
-export function parseCoverageTable(output: string): CoverageRow[] {
-  const rows: CoverageRow[] = [];
-  for (const line of output.split(/\r?\n/)) {
-    const trimmed = line.trim();
-    if (!trimmed.includes("|") || /^(File |All files|---)/.test(trimmed)) continue;
-    const parts = line.split("|").map((part) => part.trim());
-    const file = parts[0] ?? "";
-    const funcs = Number.parseFloat(parts[1] ?? "");
-    const linesPct = Number.parseFloat(parts[2] ?? "");
-    if (parts.length < 3 || !file || Number.isNaN(funcs) || Number.isNaN(linesPct)) continue;
-    rows.push({ file, funcs, lines: linesPct, uncovered: parts[3] ?? "" });
-  }
-  return rows;
+  return {
+    targets,
+    enforcedPrefixes: autoEnforced,
+    minLines,
+    minFuncs,
+    minUiLines,
+    minUiFuncs,
+    base,
+    baseExplicit,
+    full,
+  };
 }
 
 async function spawnCoverage(
   files: string[],
   scratchDir: string,
-): Promise<{ exitCode: number; timedOut: boolean; combined: string }> {
+): Promise<{ exitCode: number; timedOut: boolean; combined: string; lcov: string }> {
   const id = ++nextTaskId;
   const stdoutPath = join(scratchDir, `stdout-${id}.log`);
   const stderrPath = join(scratchDir, `stderr-${id}.log`);
+  const lcovDir = join(scratchDir, `lcov-${id}`);
+  mkdirSync(lcovDir, { recursive: true });
   const paths = files.map((file) => resolve(file));
-  const proc = Bun.spawn(["bun", "test", "--coverage", "--timeout=20000", ...paths], {
-    cwd: process.cwd(),
-    env: { BUN_FEATURE_FLAG_DISABLE_ASYNC_TRANSPILER: "1", ...process.env },
-    stdin: "ignore",
-    stdout: Bun.file(stdoutPath),
-    stderr: Bun.file(stderrPath),
-  });
+  const proc = Bun.spawn(
+    [
+      "bun",
+      "test",
+      "--coverage",
+      "--coverage-reporter=lcov",
+      `--coverage-dir=${lcovDir}`,
+      "--timeout=20000",
+      ...paths,
+    ],
+    {
+      cwd: process.cwd(),
+      env: { BUN_FEATURE_FLAG_DISABLE_ASYNC_TRANSPILER: "1", ...process.env },
+      stdin: "ignore",
+      stdout: Bun.file(stdoutPath),
+      stderr: Bun.file(stderrPath),
+    },
+  );
   let timedOut = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let killTimer: ReturnType<typeof setTimeout> | undefined;
   const exitCode = await Promise.race([
     proc.exited,
-    new Promise<number>((resolve) => {
+    new Promise<number>((done) => {
       timer = setTimeout(() => {
         timedOut = true;
         proc.kill("SIGTERM");
         killTimer = setTimeout(() => {
           proc.kill("SIGKILL");
-          resolve(124);
+          done(124);
         }, 3_000);
       }, COVERAGE_TIMEOUT_MS);
     }),
@@ -188,58 +213,49 @@ async function spawnCoverage(
   if (killTimer) clearTimeout(killTimer);
   const stdout = existsSync(stdoutPath) ? readFileSync(stdoutPath, "utf8") : "";
   const stderr = existsSync(stderrPath) ? readFileSync(stderrPath, "utf8") : "";
+  const lcovPath = join(lcovDir, "lcov.info");
+  const lcov =
+    !timedOut && exitCode === 0 && existsSync(lcovPath) ? readFileSync(lcovPath, "utf8") : "";
   for (const p of [stdoutPath, stderrPath]) {
     try {
       if (existsSync(p)) unlinkSync(p);
     } catch {}
   }
-  return { exitCode, timedOut, combined: `${stdout}\n${stderr}` };
-}
-
-function mergeRows(collected: Map<string, CoverageRow>, rows: CoverageRow[]): void {
-  for (const row of rows) {
-    const prev = collected.get(row.file);
-    collected.set(
-      row.file,
-      !prev
-        ? row
-        : {
-            file: row.file,
-            funcs: Math.max(prev.funcs, row.funcs),
-            lines: Math.max(prev.lines, row.lines),
-            uncovered: prev.lines >= row.lines ? prev.uncovered : row.uncovered,
-          },
-    );
-  }
+  rmSync(lcovDir, { recursive: true, force: true });
+  return { exitCode, timedOut, combined: `${stdout}\n${stderr}`, lcov };
 }
 
 async function runCoverageBatch(
   files: string[],
   scratchDir: string,
-): Promise<{ exitCode: number; rows: CoverageRow[] }> {
+  collected: Map<string, LcovFileCoverage>,
+): Promise<number> {
   let res = await spawnCoverage(files, scratchDir);
   if (res.timedOut && files.length > 1) {
-    const merged = new Map<string, CoverageRow>();
     for (const file of files) {
       let one = await spawnCoverage([file], scratchDir);
       if (one.timedOut) one = await spawnCoverage([file], scratchDir);
       if (one.timedOut || one.exitCode !== 0) {
         process.stderr.write(one.combined);
-        return { exitCode: one.timedOut ? 124 : one.exitCode, rows: [] };
+        return one.timedOut ? 124 : one.exitCode;
       }
-      mergeRows(merged, parseCoverageTable(one.combined));
+      mergeLcov(collected, one.lcov);
     }
-    return { exitCode: 0, rows: Array.from(merged.values()) };
+    return 0;
   }
   if (res.timedOut) res = await spawnCoverage(files, scratchDir);
-  if (res.timedOut || res.exitCode !== 0) process.stderr.write(res.combined);
-  return { exitCode: res.timedOut ? 124 : res.exitCode, rows: parseCoverageTable(res.combined) };
+  if (res.timedOut || res.exitCode !== 0) {
+    process.stderr.write(res.combined);
+    return res.timedOut ? 124 : res.exitCode;
+  }
+  mergeLcov(collected, res.lcov);
+  return 0;
 }
 
 async function main(): Promise<void> {
   const opts = parseArgs(process.argv.slice(2));
   const scratchDir = mkdtempSync(join(tmpdir(), "agentx-coverage-"));
-  const collected = new Map<string, CoverageRow>();
+  const collected = new Map<string, LcovFileCoverage>();
   try {
     for (const target of opts.targets) {
       console.log(`Running scoped coverage for ${target}...`);
@@ -249,34 +265,33 @@ async function main(): Promise<void> {
         files.filter((f) => f.endsWith(".tsx")),
       ]) {
         if (batch.length === 0) continue;
-        const res = await runCoverageBatch(batch, scratchDir);
-        if (res.exitCode !== 0) {
+        const exitCode = await runCoverageBatch(batch, scratchDir, collected);
+        if (exitCode !== 0) {
           console.error(`Tests failed for coverage target: ${target}`);
-          process.exit(res.exitCode);
+          process.exit(exitCode);
         }
-        mergeRows(collected, res.rows);
       }
     }
   } finally {
     rmSync(scratchDir, { recursive: true, force: true });
   }
+
+  const diffMap = opts.full
+    ? new Map<string, Set<number>>()
+    : collectModifiedDiffLines(opts.base, opts.baseExplicit, failArg);
+  const allKnownFiles = new Set<string>([...collected.keys(), ...diffMap.keys()]);
   const failures: string[] = [];
   for (const prefix of opts.enforcedPrefixes) {
-    const matched = Array.from(collected.values()).filter((r) => r.file.startsWith(prefix));
+    const matched = Array.from(allKnownFiles)
+      .filter((file) => file.startsWith(prefix))
+      .sort();
     if (matched.length === 0) {
       failures.push(`No coverage entries matched enforced prefix: ${prefix}`);
       continue;
     }
-    for (const row of matched) {
-      const ok = row.lines >= opts.minLines && row.funcs >= opts.minFuncs;
-      console.log(
-        `  ${ok ? "PASS" : "FAIL"} ${row.file}: funcs=${row.funcs.toFixed(2)}% lines=${row.lines.toFixed(2)}%`,
-      );
-      if (!ok) {
-        failures.push(
-          `${row.file}: funcs=${row.funcs.toFixed(2)}% (min ${opts.minFuncs}%), lines=${row.lines.toFixed(2)}% (min ${opts.minLines}%)`,
-        );
-      }
+    for (const file of matched) {
+      const err = evaluateFileCoverage(file, collected.get(file), diffMap.get(file), opts);
+      if (err) failures.push(err);
     }
   }
   if (failures.length > 0) {

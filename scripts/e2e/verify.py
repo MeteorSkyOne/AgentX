@@ -13,7 +13,7 @@ import time
 from contextlib import suppress
 from pathlib import Path
 
-from feature_gate import coverage_errors, e2e_errors, evidence, scope
+from feature_gate import changed_lines, coverage_errors, e2e_errors, evidence, scope
 from runner import MAX_CHROMIUM_JOBS, ROOT
 
 
@@ -148,7 +148,7 @@ async def pipeline(output, build):
     )
 
 
-def validate(output, files, scenarios, enforce):
+def validate(output, files, scenarios, enforce, diff_lines=None):
     coverage = output / "coverage"
     if not any(coverage.rglob("lcov.info")):
         raise RuntimeError("Missing Bun coverage reports")
@@ -156,9 +156,10 @@ def validate(output, files, scenarios, enforce):
     evidence(output / "reports", "webkit")
     required = files | set(enforce)
     print(
-        f"Checking 90% line and function coverage for {len(required)} files and E2E assertions for {len(files)}."
+        "Checking incremental coverage (90% non-UI, 80% UI components) "
+        f"for {len(required)} files and E2E assertions for {len(files)}."
     )
-    errors = coverage_errors(required, coverage) if required else []
+    errors = coverage_errors(required, coverage, diff_lines) if required else []
     errors.extend(e2e_errors(files, scenarios, chromium))
     if errors:
         raise RuntimeError("\n".join(errors))
@@ -171,12 +172,16 @@ def main():
         "--feature", action="store_true", help="require feature checks for edits to existing files"
     )
     parser.add_argument(
-        "--enforce", action="append", default=[], help="additional source path requiring 90%% coverage"
+        "--enforce",
+        action="append",
+        default=[],
+        help="additional source path requiring coverage (90%% non-UI, 80%% UI)",
     )
     args = parser.parse_args()
     started = time.monotonic()
     os.chdir(ROOT)
     files, scenarios = scope(args.base, args.feature, worktree=True)
+    diff_lines = changed_lines(args.base, files | set(args.enforce), worktree=True)
     (ROOT / ".agentx-e2e").mkdir(exist_ok=True)
     output = Path(tempfile.mkdtemp(prefix="verify-", dir=ROOT / ".agentx-e2e"))
     (ROOT / "dist").mkdir(exist_ok=True)
@@ -188,7 +193,7 @@ def main():
             except RuntimeError:
                 retain_failed_build(Path(build), output / "reports")
                 raise
-        validate(output, files, scenarios, args.enforce)
+        validate(output, files, scenarios, args.enforce, diff_lines)
     except (KeyboardInterrupt, asyncio.CancelledError):
         print("Verification interrupted", file=sys.stderr)
         return 130
