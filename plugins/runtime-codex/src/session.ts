@@ -31,17 +31,23 @@ export interface CodexSessionOptions {
   interruptTimeoutMs: number;
   steerTimeoutMs?: number;
   goalContinuationGraceMs?: number;
-  onRecycle: () => Promise<void>;
+  onRecycle: (child: ManagedProcess) => Promise<void>;
+  recover: (
+    child: ManagedProcess,
+    rpc: CodexRpcClient,
+    signal: AbortSignal,
+  ) => Promise<{ managed: ManagedProcess; rpc: CodexRpcClient }>;
 }
 
 export class CodexPersistentSession implements AgentSessionHandle {
-  private readonly managed: ManagedProcess;
-  private readonly rpc: CodexRpcClient;
+  private managed: ManagedProcess;
+  private rpc: CodexRpcClient;
   private readonly req: StartSessionRequest;
   private readonly interruptTimeoutMs: number;
   private readonly steerTimeoutMs: number;
   private readonly goalContinuationGraceMs: number;
   private readonly onRecycle: () => Promise<void>;
+  private readonly recover: CodexSessionOptions["recover"];
   private readonly eventQueue: RuntimeEvent[] = [];
   private readonly closeAbort = new AbortController();
   private readonly pendingInputs = new PendingInputTracker();
@@ -63,7 +69,8 @@ export class CodexPersistentSession implements AgentSessionHandle {
     this.interruptTimeoutMs = options.interruptTimeoutMs;
     this.steerTimeoutMs = options.steerTimeoutMs ?? 10_000;
     this.goalContinuationGraceMs = options.goalContinuationGraceMs ?? 90_000;
-    this.onRecycle = options.onRecycle;
+    this.onRecycle = () => options.onRecycle(this.managed);
+    this.recover = options.recover;
     this.threadId = options.resumedThreadId ?? "";
     this.sessionId = options.resumedThreadId || options.fallbackSessionId;
   }
@@ -160,20 +167,6 @@ export class CodexPersistentSession implements AgentSessionHandle {
     }
 
     let releaseTurn: (() => void) | undefined;
-    try {
-      releaseTurn = await this.managed.acquireTurn(signal);
-    } catch (err) {
-      if (signal.aborted) {
-        this.pushEvent({ type: "canceled" });
-      } else {
-        this.pushEvent({
-          type: "failed",
-          error: err instanceof Error ? err.message : String(err),
-        });
-      }
-      return;
-    }
-
     this.turnDone = false;
     this.interruptRequested = false;
     this.interruptSent = false;
@@ -182,25 +175,43 @@ export class CodexPersistentSession implements AgentSessionHandle {
     let turnStartSent = false;
 
     try {
+      // Reconnect only while preparing the thread. A lost turn/start reply
+      // is ambiguous: the user command could already have executed.
+      while (true) {
+        try {
+          releaseTurn = await this.managed.acquireTurn(signal);
+          if (signal.aborted || this.interruptRequested) {
+            this.pushEvent({ type: "canceled" });
+            return;
+          }
+          this.rpc.drainNotifications();
+          const id = await ensureCodexThread({
+            rpc: this.rpc,
+            req: this.req,
+            threadId: this.threadId,
+            signal,
+            onRecycle: this.onRecycle,
+            pushEvent: (ev) => this.pushEvent(ev),
+          });
+          if (!id) return;
+          this.threadId = this.sessionId = id;
+          if (this.rpc.isClosed) throw this.rpc.transportError;
+          break;
+        } catch (err) {
+          if (signal.aborted || this.interruptRequested || !this.rpc.isClosed) throw err;
+          releaseTurn?.();
+          releaseTurn = undefined;
+          ({ managed: this.managed, rpc: this.rpc } = await this.recover(
+            this.managed,
+            this.rpc,
+            signal,
+          ));
+        }
+      }
       if (signal.aborted || this.interruptRequested) {
         this.pushEvent({ type: "canceled" });
         return;
       }
-
-      // Drop stale notifications from previous turns ONLY after holding the turn lock.
-      this.rpc.drainNotifications();
-
-      const ensuredThreadId = await ensureCodexThread({
-        rpc: this.rpc,
-        req: this.req,
-        threadId: this.threadId,
-        signal,
-        onRecycle: this.onRecycle,
-        pushEvent: (ev) => this.pushEvent(ev),
-      });
-      if (!ensuredThreadId) return;
-      this.threadId = ensuredThreadId;
-      this.sessionId = ensuredThreadId;
 
       const resolvedModel = this.req.model.trim() || this.rpc.getThreadModel(this.threadId);
       const parsedGoal = parseCodexGoalPrompt(input.prompt);
@@ -275,10 +286,7 @@ export class CodexPersistentSession implements AgentSessionHandle {
           if (signal.aborted || this.recycledForSteer || this.interruptRequested) {
             this.pushEvent({ type: "canceled" });
           } else {
-            const detail = this.rpc.stderrText
-              ? `codex app-server exited: ${this.rpc.stderrText}`
-              : "codex app-server exited before completing turn";
-            this.pushEvent({ type: "failed", error: detail });
+            this.pushEvent({ type: "failed", error: this.rpc.transportError.message });
           }
           return;
         }
@@ -345,7 +353,7 @@ export class CodexPersistentSession implements AgentSessionHandle {
     } finally {
       this.activeTurnId = "";
       this.pendingInputs.clear();
-      releaseTurn();
+      releaseTurn?.();
     }
   }
 

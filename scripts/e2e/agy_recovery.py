@@ -16,6 +16,22 @@ def run(s):
     send(s, "disconnect")
     # covers: plugins/runtime-agy/src/rpc.ts plugins/runtime-agy/src/session.ts packages/kernel/src/services/orchestrator-failure.ts
     expect(row(s, "Response before disconnection")).to_contain_text("agy acp stdout closed")
+    log = Path(s.tmp_dir, "kernel.log")
+
+    def process_events():
+        return [json.loads(line) for line in log.read_text().splitlines()
+                if line.startswith('{"source":"runtime-process"')]
+
+    wait_until(lambda: any(e["event"] == "exit" for e in process_events()), desc="ACP exit logged")
+    events = process_events()
+    names = [e["event"] for e in events]
+    # covers: packages/plugin-sdk/src/process.ts packages/plugin-sdk/src/process-kill.ts plugins/runtime-agy/src/rpc.ts
+    assert names.index("stdout closed") < names.index("retire") < names.index("signal") < names.index("exit")
+    closed = events[names.index("stdout closed")]
+    assert closed["busy"] and closed["alive"] and closed["stdoutBytes"] > 0
+    assert closed["method"] == "session/prompt" and closed["sessionKey"].split(":")[1] in path
+    assert events[names.index("retire")]["caller"] and events[names.index("signal")]["signal"] == "SIGTERM"
+    assert len({e["pid"] for e in events}) == 1 and "Response before disconnection" not in str(events)
     send(s, "resume")
     # covers: plugins/runtime-agy/src/rpc.ts plugins/runtime-agy/src/session.ts plugins/runtime-agy/src/updates.ts packages/kernel/src/services/orchestrator-attempt.ts
     expect(row(s, "Session restored")).to_be_visible()
@@ -66,6 +82,11 @@ def run(s):
     # covers: packages/web-core/src/components/chat/ProcessTimeline.tsx packages/web-core/src/stores/streamMerge.ts
     expect(clock).to_be_visible()
     restored = s.api(active)[0]
+    snapshots = [json.loads(line) for line in log.read_text().splitlines()
+                 if line.startswith('{"source":"runtime-run"')]
+    # covers: packages/kernel/src/services/orchestrator-helpers.ts
+    assert any(e["event"] == "active-runs read" and e["runId"] == initial["runId"]
+               and e["sessionKey"] == closed["sessionKey"] for e in snapshots)
     # covers: packages/kernel/src/services/orchestrator-helpers.ts packages/kernel/src/services/orchestrator-stream.ts
     assert restored["startedAt"] == initial["startedAt"] and restored["elapsedMs"] >= 2200
     seconds = float(clock.inner_text().removeprefix("Working ").removesuffix("s"))

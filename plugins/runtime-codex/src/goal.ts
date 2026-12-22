@@ -231,10 +231,7 @@ export async function runCodexGoalTurn(params: {
             goal: getLastGoal() ?? undefined,
           });
         } else {
-          const detail = rpc.stderrText
-            ? `codex app-server exited: ${rpc.stderrText}`
-            : "codex app-server exited before completing goal";
-          pushEvent({ type: "failed", error: detail });
+          pushEvent({ type: "failed", error: "Codex app-server transport closed during goal" });
         }
         return;
       }

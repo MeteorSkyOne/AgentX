@@ -45,6 +45,7 @@ export async function ensureCodexThread(params: {
         pushEvent({ type: "canceled" });
         return null;
       }
+      if (rpc.isClosed) throw err;
       const message = err instanceof Error ? err.message : String(err);
       const stale = isStaleCodexThreadError(message);
       if (stale) await onRecycle();

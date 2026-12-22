@@ -44,13 +44,8 @@ export function getOrCreateAgyRpc(managed: ManagedProcess): AgyRpcClient {
   return client;
 }
 
-/**
- * Bidirectional JSON-RPC 2.0 ACP client over a persistent `agy acp` stdio subprocess.
- * Preserves exact server request ID types (string or number) and caches process-level
- * ACP session/config/context state.
- */
+/** Persistent ACP client. Preserve string/number request IDs exactly when replying. */
 export class AgyRpcClient {
-  private readonly managed: ManagedProcess;
   private readonly pending = new Map<string, PendingCall>();
   private readonly inbox: AgyRpcMessage[] = [];
   private inboxWaiter: (() => void) | null = null;
@@ -66,8 +61,8 @@ export class AgyRpcClient {
   private currentModeId = "";
   private lastContextUsage: ContextUsage | undefined;
 
-  constructor(managed: ManagedProcess) {
-    this.managed = managed;
+  constructor(private readonly managed: ManagedProcess) {
+    managed.trace.attach("agy");
     this.pumpStdout();
     this.pumpStderr();
   }
@@ -288,9 +283,10 @@ export class AgyRpcClient {
 
   private async writeJson(payload: AgyRecord): Promise<void> {
     if (this.isClosed) throw this.transportError;
+    if (typeof payload.method === "string") this.managed.trace.request(payload.method);
     const line = `${JSON.stringify(payload)}\n`;
     try {
-      this.managed.proc.stdin.write(line);
+      await this.managed.proc.stdin.write(line);
       await this.managed.proc.stdin.flush();
     } catch (err) {
       this.markClosed("stdin write failed", err);
@@ -397,6 +393,7 @@ export class AgyRpcClient {
         while (true) {
           const { value, done } = await reader.read();
           if (done) break;
+          this.managed.trace.read(value.byteLength);
           buffer += decoder.decode(value, { stream: true });
           let nl = buffer.indexOf("\n");
           while (nl !== -1) {
@@ -428,8 +425,8 @@ export class AgyRpcClient {
             this.stderrBuf = this.stderrBuf.slice(-MAX_STDERR_BYTES);
           }
         }
-      } catch {
-        // ignore
+      } catch (err) {
+        this.managed.trace.log("stderr read failed", {}, err);
       } finally {
         reader.releaseLock();
       }
@@ -438,11 +435,11 @@ export class AgyRpcClient {
 
   private markClosed(reason: string, cause?: unknown): void {
     if (this.closed) return;
+    this.managed.trace.log(reason, { pending: this.pending.size, inbox: this.inbox.length }, cause);
     const detail = cause instanceof Error ? cause.message : this.stderrText;
     this.closed = new Error(`agy acp ${reason}${detail ? `: ${detail}` : ""}`);
-    // Pipe EOF can precede process exit indefinitely. Retire this exact pool entry
-    // synchronously so neither new prompts nor transcript wakeups can claim it.
-    if (this.managed.isAlive) void this.managed.kill();
+    // Retire the peer synchronously even if it outlives stdout.
+    if (this.managed.isAlive) void this.managed.kill(reason);
     for (const pending of this.pending.values()) pending.reject(this.closed);
     this.inboxWaiter?.();
   }

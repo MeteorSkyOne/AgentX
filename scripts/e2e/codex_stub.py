@@ -2,6 +2,7 @@
 """Minimal local app-server protocol. Hold the turn until the browser steers it."""
 
 import json
+import os
 import sys
 
 from reply_peer import wait_for_browser
@@ -35,6 +36,15 @@ for line in sys.stdin:
         event = {"threadId": thread, "turnId": turn["id"], "itemId": "assistant"}
         params = req["params"]
         prompt = params["input"][0]["text"]
+        if prompt.endswith("break transport"):
+            print("unrelated startup warning", file=sys.stderr, flush=True)
+            send(method="item/agentMessage/delta", params={**event, "delta": "Before EOF"})
+            os.close(1)  # Keep stdin and process alive until the runtime retires this peer.
+            continue
+        if prompt.endswith("recover transport"):
+            send(method="item/agentMessage/delta", params={**event, "delta": "**Reconnected**"})
+            send(method="turn/completed", params={"threadId": thread, "turn": {**turn, "status": "completed"}})
+            continue
         if prompt.endswith("timeline-test") or prompt.endswith("timeline-goal"):
             def item(method, **data):
                 send(method=method, params={"threadId": thread, "turnId": turn["id"], **data})

@@ -1343,4 +1343,146 @@ for await (const chunk of Bun.stdin.stream()) {
       }
     }
   });
+
+  test("startSession retries once on transient crash after initialize and surfaces stderr + exit code when startup keeps failing", async () => {
+    const mockScript = join(tmpdir(), `mock-codex-startup-resilience-${Date.now()}.ts`);
+    const counterFile = join(tmpdir(), `mock-codex-startup-count-${Date.now()}.txt`);
+    writeFileSync(counterFile, "0", "utf8");
+    writeFileSync(
+      mockScript,
+      `import { readFileSync, writeFileSync } from "node:fs";
+const counterPath = ${JSON.stringify(counterFile)};
+const mode = process.env.MOCK_CODEX_MODE || "transient-after-init";
+const spawnNum = Number(readFileSync(counterPath, "utf8").trim() || "0") + 1;
+writeFileSync(counterPath, String(spawnNum), "utf8");
+
+function send(obj: Record<string, unknown>) {
+  process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...obj }) + "\\n");
+}
+
+if (mode === "always-crash-before-init") {
+  process.stderr.write("fatal pre-init boot failure\\n");
+  process.exit(3);
+}
+
+const decoder = new TextDecoder();
+let buf = "";
+for await (const chunk of process.stdin) {
+  buf += decoder.decode(chunk, { stream: true });
+  let nl = buf.indexOf("\\n");
+  while (nl >= 0) {
+    const line = buf.slice(0, nl).trim();
+    buf = buf.slice(nl + 1);
+    if (line) {
+      const msg = JSON.parse(line);
+      if (msg.method === "initialize") {
+        send({ id: msg.id, result: { userAgent: "mock-codex/startup" } });
+        if (
+          (mode === "transient-after-init" && spawnNum === 1) ||
+          mode === "always-crash-after-init"
+        ) {
+          process.stderr.write("fatal post-init crash\\n");
+          process.exit(2);
+        }
+      } else if (msg.method === "thread/start" || msg.method === "thread/resume") {
+        if (mode === "transient-resume" && msg.method === "thread/resume" && spawnNum === 1) process.exit(4);
+        send({ id: msg.id, result: { thread: { id: "thr_recovered" }, model: "gpt-5.4" } });
+      } else if (msg.method === "turn/start") {
+        if (mode === "lost-turn-reply") process.exit(5);
+        const turnId = "turn_" + spawnNum;
+        send({ id: msg.id, result: { turn: { id: turnId, status: "inProgress" } } });
+        send({
+          method: "item/agentMessage/delta",
+          params: { threadId: "thr_recovered", turnId, itemId: "m1", delta: "RECOVERED:" + spawnNum },
+        });
+        send({
+          method: "turn/completed",
+          params: { threadId: "thr_recovered", turn: { id: turnId, status: "completed" } },
+        });
+      }
+    }
+    nl = buf.indexOf("\\n");
+  }
+}
+`,
+      "utf8",
+    );
+
+    const host = createTestHost();
+    const runtimes = new Map<string, AgentRuntimeProvider>();
+    host.engine.provideHostService("runtimes", {
+      register(provider: AgentRuntimeProvider) {
+        runtimes.set(provider.kind, provider);
+        return () => {
+          runtimes.delete(provider.kind);
+        };
+      },
+      get: (k: string) => runtimes.get(k),
+      list: () => [],
+    });
+
+    host.engine.register(
+      createCodexRuntimePlugin({
+        command: process.execPath,
+        prefixArgs: ["run", mockScript],
+      }),
+    );
+
+    try {
+      await host.start();
+      const provider = runtimes.get("codex");
+      if (!provider) throw new Error("codex provider not registered");
+
+      // A post-initialize crash may be observed either by startSession or by
+      // the first thread/start. Exercise both phases through one public call.
+      const run = async (mode: string, previousSessionId?: string) => {
+        writeFileSync(counterFile, "0", "utf8");
+        const session = await provider.startSession(
+          makeBaseReq({
+            sessionKey: mode,
+            previousSessionId,
+            env: { MOCK_CODEX_MODE: mode },
+          }),
+        );
+        const sent = session.send({ prompt: "hello", attachments: [] });
+        try {
+          let result = "";
+          for await (const ev of session.events()) {
+            if (ev.type === "completed") result = ev.text ?? "";
+            if (ev.type === "failed") throw new Error(ev.error);
+          }
+          await sent;
+          expect(session.currentSessionId()).toBe("thr_recovered");
+          expect(session.isAlive()).toBe(true);
+          return result;
+        } finally {
+          await sent;
+          expect(session.canSteer?.()).toBe(false);
+          if (mode === "lost-turn-reply") expect(session.isAlive()).toBe(false);
+          await session.close();
+        }
+      };
+      expect(await run("transient-after-init")).toBe("RECOVERED:2");
+      expect(await run("transient-resume", "thr_recovered")).toBe("RECOVERED:2");
+      await expect(run("always-crash-after-init")).rejects.toThrow(
+        /exit code 2[\s\S]*fatal post-init crash/,
+      );
+      expect(await Bun.file(counterFile).text()).toBe("2");
+      await expect(run("always-crash-before-init")).rejects.toThrow(
+        /exit code 3[\s\S]*fatal pre-init boot failure/,
+      );
+      expect(await Bun.file(counterFile).text()).toBe("2");
+      await expect(run("lost-turn-reply")).rejects.toThrow(/stdout closed/);
+      expect(await Bun.file(counterFile).text()).toBe("1");
+    } finally {
+      await host.close();
+      for (const p of [mockScript, counterFile]) {
+        try {
+          unlinkSync(p);
+        } catch {
+          // ignore
+        }
+      }
+    }
+  });
 });

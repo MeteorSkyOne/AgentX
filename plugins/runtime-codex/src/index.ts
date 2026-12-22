@@ -2,12 +2,13 @@ import {
   type AgentProviderLimits,
   type AgentRuntimeProvider,
   definePlugin,
+  type ManagedProcess,
   ProcessPool,
   type StartSessionRequest,
 } from "@agentx/plugin-sdk";
 import { inspectCodexLimits, inspectCodexSkills } from "./inspect.ts";
 import { buildCodexArgs, type CodexRuntimeOptions, computeCodexSignature } from "./protocol.ts";
-import { getOrCreateCodexRpc } from "./rpc.ts";
+import { type CodexRpcClient, CodexTransportClosedError, getOrCreateCodexRpc } from "./rpc.ts";
 import { CodexPersistentSession } from "./session.ts";
 
 const LIMITS_CACHE_TTL_MS = 45_000;
@@ -45,31 +46,46 @@ export function createCodexRuntimePlugin(options: CodexRuntimeOptions = {}) {
         kind: "codex",
         displayName: "Codex",
         async startSession(req: StartSessionRequest, signal?: AbortSignal) {
-          if (quiesced) {
-            throw new Error("Codex runtime plugin is draining; refusing new session");
-          }
-          if (signal?.aborted) {
-            throw signal.reason instanceof Error
-              ? signal.reason
-              : new Error("Codex startSession aborted");
-          }
-          const args = buildCodexArgs(req, options);
-          const signature = computeCodexSignature(req, options);
-          knownKeys.add(req.sessionKey);
-          const managed = await pool.getOrCreate(req.sessionKey, {
-            cmd: [command, ...args],
+          const config = {
+            cmd: [command, ...buildCodexArgs(req, options)],
             cwd: req.workspacePath,
             env: req.env,
-            signature,
-          });
-          const rpc = getOrCreateCodexRpc(managed);
-          try {
-            await rpc.ensureInitialized(signal, options.initializeTimeoutMs ?? 10_000);
-          } catch (err) {
-            await pool.remove(req.sessionKey);
-            throw err;
-          }
-
+            signature: computeCodexSignature(req, options),
+          };
+          const recycle = (child: ManagedProcess) => pool.remove(req.sessionKey, child);
+          // Share a single retry budget across initialize and thread/start or thread/resume.
+          let retried = false;
+          const connect = async (
+            abort?: AbortSignal,
+          ): Promise<{ managed: ManagedProcess; rpc: CodexRpcClient }> => {
+            if (quiesced) throw new Error("Codex runtime plugin is draining; refusing new session");
+            abort?.throwIfAborted();
+            knownKeys.add(req.sessionKey);
+            const managed = await pool.getOrCreate(req.sessionKey, config);
+            const rpc = getOrCreateCodexRpc(managed);
+            try {
+              await rpc.ensureInitialized(abort, options.initializeTimeoutMs ?? 10_000);
+              if (rpc.isClosed) throw rpc.transportError;
+              return { managed, rpc };
+            } catch (err) {
+              if (err instanceof CodexTransportClosedError) return recover(managed, rpc, abort);
+              await recycle(managed);
+              throw err;
+            }
+          };
+          const recover = async (
+            child: ManagedProcess,
+            client: CodexRpcClient,
+            abort?: AbortSignal,
+          ) => {
+            await recycle(child);
+            abort?.throwIfAborted();
+            if (retried || quiesced) throw await client.startupError();
+            retried = true;
+            child.trace.log("retry before turn");
+            return connect(abort);
+          };
+          const { managed, rpc } = await connect(signal);
           const prev = req.freshContext ? "" : req.previousSessionId?.trim();
           const resumedThreadId = prev && !prev.startsWith("codex:") ? prev : undefined;
           return new CodexPersistentSession(managed, rpc, {
@@ -79,7 +95,8 @@ export function createCodexRuntimePlugin(options: CodexRuntimeOptions = {}) {
             interruptTimeoutMs: options.interruptTimeoutMs ?? 1_500,
             steerTimeoutMs: options.steerTimeoutMs ?? 10_000,
             goalContinuationGraceMs: options.goalContinuationGraceMs ?? 90_000,
-            onRecycle: () => pool.remove(req.sessionKey),
+            onRecycle: recycle,
+            recover,
           });
         },
         async shutdown() {

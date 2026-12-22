@@ -1,4 +1,4 @@
-from actions import button, expect_saved_reply, press, provider_channel, send
+from actions import button, row, expect_saved_reply, press, provider_channel, send
 from playwright.sync_api import expect
 
 
@@ -19,3 +19,13 @@ def run(s):
     assert original["id"] == previous["id"] == recovered["replyToId"]
     assert recovered["id"] != failed["id"] and not recovered["metadata"].get("error")
     expect(s.page.get_by_text("partial answer", exact=True)).to_have_count(0)
+
+    send(s, "break transport")
+    broken = row(s, "Before EOF")
+    # covers: plugins/runtime-codex/src/rpc.ts plugins/runtime-codex/src/session.ts
+    expect(broken).to_contain_text("Codex app-server stdout closed")
+    expect(broken).not_to_contain_text("unrelated startup warning")
+    send(s, "recover transport")
+    bold = s.page.get_by_test_id("message-body").locator("strong").filter(has_text="Reconnected")
+    # covers: plugins/runtime-codex/src/index.ts plugins/runtime-codex/src/session-helpers.ts
+    expect(bold).to_be_visible()

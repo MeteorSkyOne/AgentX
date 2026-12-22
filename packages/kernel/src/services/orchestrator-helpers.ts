@@ -228,8 +228,27 @@ export function createActiveRun(
   };
 }
 
+// Correlate active-run reads (including navigation/reconnect) with runtime
+// process events without logging message content or tool arguments.
+function traceRun(run: ActiveRun, event: string) {
+  console.error(
+    JSON.stringify({
+      source: "runtime-run",
+      at: new Date().toISOString(),
+      hostPid: process.pid,
+      sessionKey: runKey(run.conversationType, run.conversationId, run.agentId),
+      runId: run.runId,
+      event,
+      phase: run.phase,
+      status: run.terminalStatus,
+      elapsedMs: Date.now() - run.startedAt,
+    }),
+  );
+}
+
 export function interruptActiveRun(run: ActiveRun, reason: string): Promise<void> | undefined {
   if (!run.abortController.signal.aborted) {
+    traceRun(run, "interrupt");
     run.abortController.abort(new Error(reason));
   }
   if (run.terminalEmitted || !run.session?.interrupt) return undefined;
@@ -270,6 +289,7 @@ export function buildActiveRunViews(
   for (const run of activeRuns.values()) {
     if (run.terminalEmitted || run.completedMessageId) continue;
     if (run.conversationType === conversationType && run.conversationId === conversationId) {
+      traceRun(run, "active-runs read");
       result.push({
         runId: run.runId,
         ...runTiming(run),
@@ -344,6 +364,7 @@ export async function runTrackedAgentExecution(params: {
   const activeRun = createActiveRun(message, member, options?.team);
   const { runId } = activeRun;
   activeRuns.set(key, activeRun);
+  traceRun(activeRun, "start");
   const onExternalAbort = () => {
     const reason =
       externalAbortSignal?.reason instanceof Error
@@ -392,6 +413,7 @@ export async function runTrackedAgentExecution(params: {
     if (!activeRun.runEndedAbort.signal.aborted) {
       activeRun.runEndedAbort.abort(new Error("Active run ended"));
     }
+    traceRun(activeRun, "end");
     activeRuns.delete(key);
     for (const [qId, pending] of Array.from(pendingQuestions.entries())) {
       if (pending.runId === runId) {

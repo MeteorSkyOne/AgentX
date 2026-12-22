@@ -72,6 +72,9 @@ for await (const chunk of Bun.stdin.stream()) {
           console.log(JSON.stringify({ jsonrpc: "2.0", method: "thread/goal/updated", params: { threadId: "thr_goal_1", goal: { objective: prompt, status: "complete" } } }));
           console.log(JSON.stringify({ jsonrpc: "2.0", method: "turn/completed", params: { threadId: "thr_goal_1", turn: { id: "turn_g2", status: "completed", tokenUsage: { last: { inputTokens: 150, outputTokens: 30, totalTokens: 180 } } } } }));
         }, 25);
+      } else if (prompt.includes("CANCEL_GOAL")) {
+        console.log(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { turn: { id: "goal_cancel" } } }));
+        console.log(JSON.stringify({ jsonrpc: "2.0", id: "approval", method: "item/commandExecution/requestApproval", params: { threadId: "thr_goal_1", turnId: "goal_cancel" } }));
       } else if (prompt.includes("SOFT_CANCEL_TURN")) {
         console.log(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { turn: { id: "turn_soft" } } }));
         console.log(JSON.stringify({ jsonrpc: "2.0", method: "item/agentMessage/delta", params: { threadId: "thr_goal_1", turnId: "turn_soft", itemId: "ms", delta: "working" } }));
@@ -79,6 +82,8 @@ for await (const chunk of Bun.stdin.stream()) {
           console.log(JSON.stringify({ jsonrpc: "2.0", method: "turn/completed", params: { threadId: "thr_goal_1", turn: { id: "turn_soft", status: "completed" } } }));
         }, 500);
       }
+    } else if (msg.id === "approval" && msg.result?.decision) {
+      console.log(JSON.stringify({ jsonrpc: "2.0", method: "item/agentMessage/delta", params: { threadId: "thr_goal_1", turnId: "goal_cancel", itemId: "approval_result", delta: "approval handled" } }));
     } else if (msg.method === "turn/interrupt") {
       if (slowTimer) {
         clearTimeout(slowTimer);
@@ -160,6 +165,23 @@ for await (const chunk of Bun.stdin.stream()) {
       await send3;
       expect(ev3.some((e) => e.type === "canceled")).toBe(true);
       expect(s3.isAlive()).toBe(true);
+
+      // A caller abort after a goal RPC response must not trigger a transport retry.
+      const s4 = await rt.startSession({ ...baseReq, previousSessionId: s3.currentSessionId() });
+      const abort = new AbortController();
+      const send4 = s4.send({ prompt: "/goal CANCEL_GOAL", attachments: [] }, abort.signal);
+      const events: RuntimeEvent[] = [];
+      for await (const ev of s4.events()) {
+        events.push(ev);
+        if (ev.type === "delta" && ev.text === "approval handled") {
+          expect(s4.canSteer?.()).toBe(true);
+          abort.abort();
+        }
+      }
+      await send4;
+      expect(events.at(-1)?.type).toBe("canceled");
+      expect(s4.isAlive()).toBe(true);
+      await s4.close();
     } finally {
       await host.close();
       try {

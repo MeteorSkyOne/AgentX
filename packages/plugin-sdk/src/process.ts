@@ -1,5 +1,5 @@
 import type { Subprocess } from "bun";
-import { isProcessGroupAlive, killProcessGroup } from "./process-kill.ts";
+import { isProcessGroupAlive, killProcessGroup, ProcessTrace } from "./process-kill.ts";
 
 export interface ManagedProcessConfig {
   cmd: string[];
@@ -38,6 +38,7 @@ export class ManagedProcess {
   private closed = false;
   private killPromise?: Promise<void>;
   private readonly gracefulKillTimeoutMs: number;
+  readonly trace = new ProcessTrace(this);
   readonly userData = new Map<string, unknown>();
 
   constructor(
@@ -52,7 +53,8 @@ export class ManagedProcess {
     this.gracefulKillTimeoutMs = gracefulKillTimeoutMs;
     this.lastActivityAt = Date.now();
 
-    void this.proc.exited.then(() => {
+    void this.proc.exited.then((status) => {
+      this.trace.log("exit", { status });
       this.clearPendingClaim(false);
       this.rejectAllWaiters(new Error(`ManagedProcess "${this.key}" exited unexpectedly`));
     });
@@ -63,7 +65,7 @@ export class ManagedProcess {
   }
 
   get isAlive(): boolean {
-    return !this.closed && this.proc.exitCode === null;
+    return !this.closed && this.proc.exitCode === null && !this.proc.signalCode;
   }
 
   get isBusy(): boolean {
@@ -238,8 +240,9 @@ export class ManagedProcess {
    * Kills the entire process group (parent + all descendant processes), including
    * descendants that trap/ignore SIGTERM after the parent exits.
    */
-  kill(): Promise<void> {
+  kill(reason = "requested"): Promise<void> {
     if (this.killPromise) return this.killPromise;
+    this.trace.log("retire", { reason, caller: new Error().stack?.split("\n").slice(2, 8) });
     this.closed = true;
     this.clearPendingClaim(false);
     this.rejectAllWaiters(new Error(`ManagedProcess "${this.key}" is closing`));
@@ -251,7 +254,7 @@ export class ManagedProcess {
     const pid = this.proc.pid;
     const deadline = Date.now() + this.gracefulKillTimeoutMs;
 
-    killProcessGroup(pid, "SIGTERM");
+    this.trace.log("signal", { signal: "SIGTERM", target: killProcessGroup(pid, "SIGTERM") });
 
     if (this.proc.exitCode === null) {
       const remaining = Math.max(0, deadline - Date.now());
@@ -263,8 +266,8 @@ export class ManagedProcess {
       await Bun.sleep(15);
     }
 
-    if (this.proc.exitCode === null || isProcessGroupAlive(pid)) {
-      killProcessGroup(pid, "SIGKILL");
+    if ((this.proc.exitCode === null && !this.proc.signalCode) || isProcessGroupAlive(pid)) {
+      this.trace.log("signal", { signal: "SIGKILL", target: killProcessGroup(pid, "SIGKILL") });
       if (this.proc.exitCode === null) {
         await this.proc.exited;
       }
@@ -330,7 +333,7 @@ export class ProcessPool {
         }
         // Idle process with outdated config signature: recycle atomically under key lock.
         this.processes.delete(key);
-        await existing.kill();
+        await existing.kill("configuration changed");
       }
 
       // Re-check draining after async kill before spawning a replacement.
@@ -358,12 +361,12 @@ export class ProcessPool {
     });
   }
 
-  remove(key: string, expected?: ManagedProcess): Promise<void> {
+  remove(key: string, expected?: ManagedProcess, reason = "pool removal"): Promise<void> {
     return this.withKeyLock(key, async () => {
       const proc = this.processes.get(key);
       if (!proc || (expected && proc !== expected)) return;
       this.processes.delete(key);
-      await proc.kill();
+      await proc.kill(reason);
     });
   }
 
@@ -377,7 +380,7 @@ export class ProcessPool {
         continue;
       }
       if (!proc.isBusy && proc.idleMs >= this.idleTimeoutMs) {
-        await this.remove(key);
+        await this.remove(key, proc, "idle timeout");
         reaped++;
       }
     }
@@ -412,7 +415,7 @@ export class ProcessPool {
     // Wait for any in-flight per-key creations/removals to finish before final cleanup.
     await Promise.allSettled(Array.from(this.keyLocks.values()));
     const all = Array.from(this.processes.keys());
-    await Promise.all(all.map((key) => this.remove(key)));
+    await Promise.all(all.map((key) => this.remove(key, undefined, "shutdown")));
   }
 
   private withKeyLock<T>(key: string, fn: () => Promise<T>): Promise<T> {

@@ -34,6 +34,8 @@ export class JsonRpcError extends Error {
   }
 }
 
+export class CodexTransportClosedError extends Error {}
+
 export type NotificationReadResult =
   | { kind: "message"; msg: JsonRpcMessage }
   | { kind: "eof" }
@@ -58,10 +60,11 @@ export class CodexRpcClient {
   private readonly pending = new Map<number, PendingCall>();
   private readonly inbox: JsonRpcMessage[] = [];
   private inboxWaiter: (() => void) | null = null;
-  private closed = false;
+  private closed?: CodexTransportClosedError;
   private initialized = false;
   private initPromise: Promise<void> | null = null;
   private stderrBuf = "";
+  private stderrDone: Promise<void> = Promise.resolve();
   readonly loadedThreads = new Set<string>();
   private readonly threadModels = new Map<string, string>();
   private readonly threadTokenTotals = new Map<string, TokenUsageBreakdown>();
@@ -69,15 +72,38 @@ export class CodexRpcClient {
 
   constructor(managed: ManagedProcess) {
     this.managed = managed;
+    managed.trace.attach("codex");
     this.startReadLoops();
   }
 
   get isClosed(): boolean {
-    return this.closed || !this.managed.isAlive;
+    return !!this.closed || !this.managed.isAlive;
   }
 
   get stderrText(): string {
     return this.stderrBuf.trim();
+  }
+
+  get transportError(): CodexTransportClosedError {
+    return this.closed ?? new CodexTransportClosedError("Codex app-server transport unavailable");
+  }
+
+  async startupError(): Promise<CodexTransportClosedError> {
+    await Promise.race([
+      Promise.allSettled([this.stderrDone, this.managed.proc.exited]),
+      Bun.sleep(100),
+    ]);
+    const { exitCode, signalCode } = this.managed.proc;
+    const status = signalCode
+      ? `signal ${signalCode}`
+      : exitCode !== null
+        ? `exit code ${exitCode}`
+        : "exit unknown";
+    // Startup diagnostics can include unrelated warnings. Never attach them to a mid-turn EOF.
+    const detail = exitCode && !signalCode ? Bun.stripANSI(this.stderrText) : "";
+    return new CodexTransportClosedError(
+      `${this.transportError.message} (${status})${detail ? `: ${detail}` : ""}`,
+    );
   }
 
   recordLoadedThread(threadId: string, model?: string, isFreshThread = false): void {
@@ -111,6 +137,7 @@ export class CodexRpcClient {
   }
 
   ensureInitialized(signal?: AbortSignal, timeoutMs = 10_000): Promise<void> {
+    if (this.isClosed) return Promise.reject(this.transportError);
     if (this.initialized) return Promise.resolve();
     if (this.initPromise) return this.initPromise;
     const p = (async () => {
@@ -141,7 +168,7 @@ export class CodexRpcClient {
     timeoutMs?: number,
   ): Promise<Record<string, unknown>> {
     if (this.isClosed) {
-      throw new Error("Codex app-server RPC transport is closed");
+      throw this.transportError;
     }
     if (signal?.aborted) {
       throw signal.reason instanceof Error ? signal.reason : new Error("RPC call aborted");
@@ -193,7 +220,7 @@ export class CodexRpcClient {
     });
 
     try {
-      await this.writeJson({ jsonrpc: "2.0", id, method, params });
+      await this.writeJson({ jsonrpc: "2.0", id, method, params }, method);
     } catch (err) {
       const pending = this.pending.get(id);
       pending?.reject(err instanceof Error ? err : new Error(String(err)));
@@ -202,11 +229,11 @@ export class CodexRpcClient {
   }
 
   async notify(method: string, params: Record<string, unknown>): Promise<void> {
-    await this.writeJson({ jsonrpc: "2.0", method, params });
+    await this.writeJson({ jsonrpc: "2.0", method, params }, method);
   }
 
   async respond(id: string | number, result: Record<string, unknown>): Promise<void> {
-    await this.writeJson({ jsonrpc: "2.0", id, result });
+    await this.writeJson({ jsonrpc: "2.0", id, result }, "response");
   }
 
   drainNotifications(): void {
@@ -255,12 +282,17 @@ export class CodexRpcClient {
     return msg ? { kind: "message", msg } : { kind: "eof" };
   }
 
-  private async writeJson(payload: Record<string, unknown>): Promise<void> {
-    if (this.isClosed) {
-      throw new Error("Codex app-server process is not alive");
+  private async writeJson(payload: Record<string, unknown>, context?: string): Promise<void> {
+    if (this.isClosed) throw this.transportError;
+    const line = `${JSON.stringify(payload)}\n`;
+    if (context && context !== "response") this.managed.trace.request(context);
+    try {
+      await this.managed.proc.stdin.write(line);
+      await this.managed.proc.stdin.flush();
+    } catch (err) {
+      this.markClosed("stdin write failed", err);
+      throw this.transportError;
     }
-    this.managed.proc.stdin.write(`${JSON.stringify(payload)}\n`);
-    await this.managed.proc.stdin.flush();
   }
 
   private dispatch(msg: JsonRpcMessage): void {
@@ -294,7 +326,7 @@ export class CodexRpcClient {
 
   private startReadLoops(): void {
     // Capture stderr tail for rich exit diagnostics.
-    void (async () => {
+    this.stderrDone = (async () => {
       const reader = this.managed.proc.stderr.getReader();
       const decoder = new TextDecoder();
       try {
@@ -306,8 +338,8 @@ export class CodexRpcClient {
             this.stderrBuf = this.stderrBuf.slice(-MAX_STDERR_BYTES);
           }
         }
-      } catch {
-        // ignore stream closure errors
+      } catch (err) {
+        this.managed.trace.log("stderr read failed", {}, err);
       } finally {
         reader.releaseLock();
       }
@@ -322,6 +354,7 @@ export class CodexRpcClient {
         while (true) {
           const { done, value } = await reader.read();
           if (done) break;
+          this.managed.trace.read(value.byteLength);
           buffer += decoder.decode(value, { stream: true });
           let nl = buffer.indexOf("\n");
           while (nl >= 0) {
@@ -333,11 +366,11 @@ export class CodexRpcClient {
         }
         const tail = buffer.trim();
         if (tail) this.parseAndDispatch(tail);
-      } catch {
-        // ignore read error on kill
+      } catch (err) {
+        this.markClosed("stdout read failed", err);
       } finally {
         reader.releaseLock();
-        this.markClosed();
+        this.markClosed("stdout closed");
       }
     })();
   }
@@ -353,16 +386,17 @@ export class CodexRpcClient {
     }
   }
 
-  private markClosed(): void {
+  private markClosed(reason: string, cause?: unknown): void {
     if (this.closed) return;
-    this.closed = true;
+    this.managed.trace.log(reason, { pending: this.pending.size, inbox: this.inbox.length }, cause);
+    this.closed = new CodexTransportClosedError(`Codex app-server ${reason}`);
+    // EOF can leave a working app-server running without a consumer. Invalidate it
+    // before waking callers so the pool cannot hand out the broken RPC again.
+    if (this.managed.isAlive) void this.managed.kill(reason);
     this.loadedThreads.clear();
     this.threadTokenTotals.clear();
-    const err = new Error(
-      this.stderrText ? `codex app-server exited: ${this.stderrText}` : "codex app-server exited",
-    );
     for (const pending of this.pending.values()) {
-      pending.reject(err);
+      pending.reject(this.closed);
     }
     this.pending.clear();
     const w = this.inboxWaiter;
