@@ -2,7 +2,7 @@ import { afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:te
 import { installDomTestEnvironment } from "../../../packages/web-core/tests/setup-dom.ts";
 import type { DiagramRecord } from "../src/schema.ts";
 
-installDomTestEnvironment();
+const { downloads } = installDomTestEnvironment();
 
 let rtl: typeof import("@testing-library/react/pure");
 let webCore: typeof import("@agentx/web-core");
@@ -223,18 +223,24 @@ describe("@agentx/plugin-diagrams UI (TDD)", () => {
     // Create new diagram with explicit format & description
     rtl.fireEvent.change(getByLabelText("New diagram title"), { target: { value: "New Seq" } });
     rtl.fireEvent.change(getByLabelText("New diagram format"), { target: { value: "d2" } });
-    rtl.fireEvent.change(getByLabelText("New diagram format"), { target: { value: "mermaid" } });
     rtl.fireEvent.change(getByLabelText("New diagram description"), {
       target: { value: "Seq desc" },
     });
     rtl.fireEvent.change(getByLabelText("New diagram source"), {
-      target: { value: "sequenceDiagram\n  A->>B: Hi" },
+      target: { value: "A -> B: Hi" },
     });
     rtl.fireEvent.click(getByRole("button", { name: "Create Diagram" }));
 
     await rtl.waitFor(() => {
       expect(getByTestId("diagrams-count").textContent).toContain("2 diagram(s)");
       expect(getByTestId("diagram-editor-heading").textContent).toBe("New Seq");
+    });
+
+    expect(records[0]).toMatchObject({
+      title: "New Seq",
+      format: "d2",
+      description: "Seq desc",
+      source: "A -> B: Hi",
     });
 
     // Conflict handling & Reload latest
@@ -247,6 +253,10 @@ describe("@agentx/plugin-diagrams UI (TDD)", () => {
     await rtl.waitFor(() => {
       expect(getByTestId("diagram-conflict-banner").textContent).toContain("Version conflict");
     });
+    expect(getByLabelText("Edit diagram description")).toHaveProperty(
+      "value",
+      "Local conflict edit",
+    );
     rtl.fireEvent.click(getByRole("button", { name: "Reload latest" }));
     expect((getByLabelText("Edit diagram description") as HTMLInputElement).value).toBe(
       "Remote edit",
@@ -422,7 +432,11 @@ describe("@agentx/plugin-diagrams UI (TDD)", () => {
 
     const modalImg = getByTestId("modal-test-modal-image");
     const panContainer = modalImg.parentElement?.parentElement as HTMLElement;
+    const scale = () => Number(modalImg.style.transform.match(/scale\(([\d.]+)\)/)?.[1]);
+    const initial = scale();
     rtl.fireEvent.wheel(panContainer, { deltaY: -120 });
+    const wheelZoom = scale();
+    expect(wheelZoom).toBeGreaterThan(initial);
     rtl.fireEvent.pointerDown(panContainer, {
       pointerId: 1,
       pointerType: "mouse",
@@ -431,16 +445,22 @@ describe("@agentx/plugin-diagrams UI (TDD)", () => {
       clientY: 10,
     });
     rtl.fireEvent.pointerMove(panContainer, { pointerId: 1, clientX: 35, clientY: 25 });
+    expect(modalImg.style.transform).toContain("translate(25px, 15px)");
     rtl.fireEvent.pointerUp(panContainer, { pointerId: 1 });
+    rtl.fireEvent.pointerMove(panContainer, { pointerId: 1, clientX: 70, clientY: 60 });
     expect(modalImg.style.transform).toContain("translate(25px, 15px)");
 
     rtl.fireEvent.click(getByRole("button", { name: "Zoom In" }));
+    expect(scale()).toBeGreaterThan(wheelZoom);
     rtl.fireEvent.click(getByRole("button", { name: "Zoom Out" }));
+    expect(scale()).toBeCloseTo(wheelZoom, 2);
     rtl.fireEvent.click(getByRole("button", { name: "100%" }));
     expect(modalImg.style.transform).toContain("translate(0px, 0px) scale(1)");
 
     rtl.fireEvent.click(getByRole("button", { name: "SVG" }));
+    expect(downloads).toEqual(["diagram-mermaid.svg"]);
     rtl.fireEvent.click(getByRole("button", { name: "Close" }));
+    expect(modal.isConnected).toBe(false);
   });
 
   test("DiagramsView handles format filter, load more, D2 format switch, and studio client mermaid fallback", async () => {
@@ -490,10 +510,22 @@ describe("@agentx/plugin-diagrams UI (TDD)", () => {
     ];
 
     let loadMoreCalls = 0;
+    const filtered: string[] = [];
+    const previews: unknown[] = [];
     globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
       const method = (init?.method ?? "GET").toUpperCase();
       if (method === "GET" && url.includes("/projects/prj_1/diagrams")) {
+        if (url.includes("format=mermaid")) {
+          filtered.push(url);
+          return jsonResponse({
+            projectId: "prj_1",
+            diagrams: records,
+            totalCount: 1,
+            offset: 0,
+            hasMore: false,
+          });
+        }
         if (url.includes("limit=200")) {
           loadMoreCalls += 1;
           return jsonResponse({
@@ -504,6 +536,8 @@ describe("@agentx/plugin-diagrams UI (TDD)", () => {
                 ...records[0],
                 id: "dgm_2",
                 title: "Beta",
+                format: "d2",
+                source: "C -> D",
               },
             ],
             totalCount: 2,
@@ -521,6 +555,7 @@ describe("@agentx/plugin-diagrams UI (TDD)", () => {
       }
       if (method === "POST" && url.endsWith("/render")) {
         const body = JSON.parse(String(init?.body ?? "{}")) as { source?: string };
+        previews.push(body);
         if (body.source?.includes("\u0007")) {
           return jsonResponse(
             {
@@ -554,15 +589,29 @@ describe("@agentx/plugin-diagrams UI (TDD)", () => {
       expect(getByTestId("diagram-item-dgm_2")).toBeDefined();
     });
 
-    rtl.fireEvent.click(getByLabelText("Filter diagram format"));
-    rtl.fireEvent.change(getByLabelText("Filter diagram format"), { target: { value: "d2" } });
+    rtl.fireEvent.change(getByLabelText("Filter diagram format"), { target: { value: "mermaid" } });
+    await rtl.waitFor(() => {
+      expect(filtered).toHaveLength(1);
+      expect(rtl.within(document.body).queryByTestId("diagram-item-dgm_2")).toBeNull();
+    });
     rtl.fireEvent.click(getByRole("button", { name: "Refresh" }));
-    rtl.fireEvent.change(getByLabelText("Edit diagram title"), { target: { value: "Alpha v2" } });
+    await rtl.waitFor(() => expect(filtered).toHaveLength(2));
+
     rtl.fireEvent.change(getByLabelText("Edit diagram format"), { target: { value: "d2" } });
     rtl.fireEvent.change(getByLabelText("Edit diagram source"), {
       target: { value: "A -> B" },
     });
+    // Wait for the debounced D2 render before testing the manual retry.
+    await rtl.waitFor(() =>
+      expect(getByTestId("diagram-studio-error").textContent).toContain("Unavailable"),
+    );
+    expect(previews.at(-1)).toMatchObject({ format: "d2", source: "A -> B" });
+    const attempts = previews.length;
     rtl.fireEvent.click(getByRole("button", { name: "Render Preview" }));
+    await rtl.waitFor(() => {
+      expect(previews).toHaveLength(attempts + 1);
+      expect(previews.at(-1)).toMatchObject({ format: "d2", source: "A -> B" });
+    });
 
     // Regression: HTTP 400 validation error in studio must surface verbatim without client mermaid fallback
     let clientFallbackInvoked = false;
@@ -577,10 +626,10 @@ describe("@agentx/plugin-diagrams UI (TDD)", () => {
     rtl.fireEvent.change(getByLabelText("Edit diagram source"), {
       target: { value: 'flowchart TD\n  A["bad\u0007ctrl"] --> B' },
     });
-    rtl.fireEvent.click(getByRole("button", { name: "Render Preview" }));
     await rtl.waitFor(() => {
       expect(getByTestId("diagram-studio-error").textContent).toContain("illegal XML");
     });
+    expect(previews.at(-1)).toMatchObject({ format: "mermaid" });
     expect(clientFallbackInvoked).toBe(false);
   });
 
@@ -622,6 +671,7 @@ describe("@agentx/plugin-diagrams UI (TDD)", () => {
     let failPatch409 = false;
     let failDelete = false;
     let failGetSingle404 = false;
+    const singleLoads: string[] = [];
     let listHasMore = false;
     let pageLimit = 1;
 
@@ -652,6 +702,7 @@ describe("@agentx/plugin-diagrams UI (TDD)", () => {
         return jsonResponse({ diagram: records[0] }, 201);
       }
       if (method === "GET" && url.includes("/diagrams/dgm_")) {
+        singleLoads.push(url);
         if (failGetSingle404) return jsonResponse({ error: "not_found", message: "Gone" }, 404);
         const id = url.split("/").at(-1) ?? "";
         const found = records.find((r) => r.id === id);
@@ -709,6 +760,7 @@ describe("@agentx/plugin-diagrams UI (TDD)", () => {
     const viewA = rtl.render(<DiagramsView token="tok_1" projectId="prj_1" />);
     const viewB = rtl.render(<DiagramsView token="tok_1" projectId="prj_1" />);
     const aScope = rtl.within(viewA.container);
+    const bScope = rtl.within(viewB.container);
 
     await rtl.waitFor(() => {
       expect(aScope.getByTestId("diagram-editor-heading").textContent).toBe("First");
@@ -723,6 +775,10 @@ describe("@agentx/plugin-diagrams UI (TDD)", () => {
       expect(aScope.getByTestId("diagrams-status-banner").textContent).toContain("First Saved");
     });
 
+    await rtl.waitFor(() =>
+      expect(bScope.getByTestId("diagram-editor-heading").textContent).toBe("First Saved"),
+    );
+
     // Change filter to mermaid & save format change to d2 -> membershipChanged branch
     rtl.fireEvent.change(aScope.getByLabelText("Filter diagram format"), {
       target: { value: "mermaid" },
@@ -731,6 +787,7 @@ describe("@agentx/plugin-diagrams UI (TDD)", () => {
     rtl.fireEvent.click(aScope.getByTestId("diagram-save-btn"));
     await rtl.waitFor(() => {
       expect(records[0]?.format).toBe("d2");
+      expect(aScope.queryByTestId("diagram-item-dgm_1")).toBeNull();
     });
 
     // Reset filter to All, trigger 409 conflict (cross-mount save_failed)
@@ -745,6 +802,7 @@ describe("@agentx/plugin-diagrams UI (TDD)", () => {
     rtl.fireEvent.click(aScope.getByTestId("diagram-save-btn"));
     await rtl.waitFor(() => {
       expect(aScope.getByTestId("diagram-conflict-banner")).toBeDefined();
+      expect(aScope.getByLabelText("Edit diagram description")).toHaveProperty("value", "Conflict");
     });
     rtl.fireEvent.click(aScope.getByRole("button", { name: "Reload latest" }));
     await rtl.waitFor(() => {
@@ -778,8 +836,11 @@ describe("@agentx/plugin-diagrams UI (TDD)", () => {
     });
     rtl.fireEvent.click(aScope.getByTestId("diagram-item-dgm_2"));
     pageLimit = 1;
+    const previousLoads = singleLoads.length;
     rtl.fireEvent.click(aScope.getByRole("button", { name: "Refresh" }));
     await rtl.waitFor(() => {
+      expect(singleLoads[previousLoads]).toEndWith("/diagrams/dgm_2");
+      expect(aScope.queryByTestId("diagram-item-dgm_2")).toBeNull();
       expect(aScope.getByTestId("diagram-editor-heading").textContent).toBe("Second");
     });
     failGetSingle404 = true;

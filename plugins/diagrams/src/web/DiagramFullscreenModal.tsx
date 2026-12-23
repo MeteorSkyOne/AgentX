@@ -7,7 +7,7 @@ import {
   DialogTitle,
 } from "@agentx/web-core/ui";
 import { Download, RotateCcw, ZoomIn, ZoomOut } from "lucide-react";
-import { type PointerEvent, useEffect, useRef, useState } from "react";
+import { type PointerEvent, useCallback, useRef, useState } from "react";
 import type { DiagramFormat } from "../schema.ts";
 
 export interface DiagramFullscreenModalProps {
@@ -42,7 +42,6 @@ export function DiagramFullscreenModal({
   onImageZeroWidth,
 }: DiagramFullscreenModalProps) {
   const [pan, setPan] = useState({ x: 0, y: 0 });
-  const viewportRef = useRef<HTMLDivElement | null>(null);
   const onWheelZoomRef = useRef(onWheelZoom);
   onWheelZoomRef.current = onWheelZoom;
   const dragRef = useRef<{
@@ -53,9 +52,9 @@ export function DiagramFullscreenModal({
     panY: number;
   } | null>(null);
 
-  useEffect(() => {
-    const el = viewportRef.current;
-    if (!open || !el) return;
+  // The dialog portal mounts its viewport after the modal's initial effects.
+  const attachViewport = useCallback((el: HTMLDivElement | null) => {
+    if (!el) return;
     const handleNativeWheel = (event: WheelEvent) => {
       event.preventDefault();
       onWheelZoomRef.current(event.deltaY);
@@ -64,7 +63,7 @@ export function DiagramFullscreenModal({
     return () => {
       el.removeEventListener("wheel", handleNativeWheel);
     };
-  }, [open]);
+  }, []);
 
   const handlePointerDown = (event: PointerEvent<HTMLDivElement>) => {
     if (event.pointerType === "mouse" && event.button !== 0) return;
@@ -160,7 +159,7 @@ export function DiagramFullscreenModal({
         </DialogHeader>
 
         <div
-          ref={viewportRef}
+          ref={attachViewport}
           className="relative flex-1 cursor-grab overflow-auto bg-background/80 p-4 select-none touch-none active:cursor-grabbing"
           onPointerDown={handlePointerDown}
           onPointerMove={handlePointerMove}

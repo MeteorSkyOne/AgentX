@@ -1,3 +1,4 @@
+from playwright.sync_api import expect
 from ui import api_req, navigate, open_view
 
 
@@ -32,7 +33,12 @@ def run(s):
     page.get_by_label("Zoom in diagram").click()
     assert page.get_by_test_id("diagram-studio-zoom-label").inner_text() == "125%"
     page.get_by_label("Expand diagram preview").click()
-    page.get_by_test_id("diagram-studio-modal").wait_for(timeout=5000)
+    modal = page.get_by_test_id("diagram-studio-modal")
+    modal_image = modal.get_by_test_id("diagram-studio-modal-image")
+    modal_image.hover()
+    page.mouse.wheel(0, -120)
+    # covers: plugins/diagrams/src/web/DiagramFullscreenModal.tsx
+    expect(modal).to_contain_text("Zoom 150%")
     page.get_by_role("button", name="Close", exact=True).click()
     page.get_by_test_id("diagram-studio-modal").wait_for(state="detached", timeout=5000)
     page.get_by_label("Reset diagram zoom").click()
