@@ -251,7 +251,7 @@ printf '%s\n' 'new-password' | agentx auth reset-admin --username admin --passwo
 ### Requirements
 
 - Go 1.25 or newer
-- Node.js 24 and pnpm 10 (`corepack enable` will install the pinned pnpm)
+- Use the latest Node.js 26.x for v2 builds. Run `nvm install` at the repository root to use the version in `.nvmrc`. See the [v2 verification guide](scripts/e2e/README.md) for Bun and Playwright setup.
 
 ### Run the full stack
 

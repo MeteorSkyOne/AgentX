@@ -1,10 +1,12 @@
 # AgentX 浏览器端到端测试
 
-从仓库根目录运行。需要 Linux、Bun、Python 3.12 或更新版本、Git 和 Bash。Vite 8 构建还需要 Node.js，支持的版本范围为 `^20.19.0 || >=22.12.0`。
+从仓库根目录运行。需要 Linux、Bun、Python 3.12 或更新版本、Git 和 Bash。本地和 CI 使用 `.nvmrc` 指定的 Node.js 26 系列。使用 nvm 时，下面的 `nvm install` 会安装并启用该系列最新的稳定版。
 
 ## 本地完整验证
 
 ```bash
+nvm install
+export PLAYWRIGHT_NODEJS_PATH="$(command -v node)"
 bun install --frozen-lockfile
 python3 -m pip install -r scripts/e2e/requirements.txt
 python3 -m playwright install --with-deps chromium webkit

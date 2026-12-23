@@ -21,7 +21,14 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
+
+      - &setup-node
+        name: Set up the latest Node.js 26
+        uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+          check-latest: true
 
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
@@ -47,7 +54,7 @@ jobs:
           AGENTX_COVERAGE_DIR: ${{ runner.temp }}/coverage
         run: bun run check
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: gate-coverage
           path: ${{ runner.temp }}/coverage
@@ -58,13 +65,14 @@ jobs:
     name: Build E2E binary
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
+      - *setup-node
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version-file: "package.json"
       - run: bun install --frozen-lockfile
       - run: bun run build:bin
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: agentx-e2e-binary
           path: dist/agentx
@@ -90,17 +98,20 @@ jobs:
             total: 1
 
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v7
+      - *setup-node
+      - uses: actions/download-artifact@v8
         with:
           name: agentx-e2e-binary
           path: dist
       - run: chmod +x dist/agentx
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
       - name: Install Playwright
         run: |
+          export PLAYWRIGHT_NODEJS_PATH="$(command -v node)"
+          echo "PLAYWRIGHT_NODEJS_PATH=$PLAYWRIGHT_NODEJS_PATH" >> "$GITHUB_ENV"
           python3 -m pip install -r scripts/e2e/requirements.txt
           python3 -m playwright install --with-deps ${{ matrix.browser }}
       - name: Run isolated browser scenarios
@@ -108,7 +119,7 @@ jobs:
           python3 -B scripts/e2e/runner.py
           --browser ${{ matrix.browser }} --device ${{ matrix.device }}
           --shard ${{ matrix.part }}/${{ matrix.total }} --jobs 2 --record-lines
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: matrix.browser == 'chromium'
         with:
           name: gate-e2e-${{ matrix.device }}-${{ matrix.part }}
@@ -116,7 +127,7 @@ jobs:
           include-hidden-files: true
           if-no-files-found: error
           retention-days: 1
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: failure()
         with:
           name: e2e-${{ matrix.browser }}-${{ matrix.device }}-${{ matrix.part }}
@@ -133,10 +144,11 @@ jobs:
       - name: Require all upstream checks and browser shards
         if: needs.check.result != 'success' || needs.binary.result != 'success' || needs.e2e.result != 'success'
         run: exit 1
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
-      - uses: actions/download-artifact@v4
+      - *setup-node
+      - uses: actions/download-artifact@v8
         with:
           pattern: gate-*
           path: ${{ runner.temp }}/gate
