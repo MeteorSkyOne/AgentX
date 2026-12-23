@@ -1,3 +1,4 @@
+import subprocess
 from pathlib import Path
 
 from actions import button, press
@@ -151,8 +152,13 @@ def run(s):
     expect(entry("picked.md")).to_be_visible()
     assert (root / "picked.md").read_text(encoding="utf-8") == "# Picked upload needle\n"
 
+    subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+    (root / ".gitignore").write_text("ignored.log\n")
+    (root / "ignored.log").write_text("Picked upload needle")
     page.get_by_label("Search workspace").fill("Picked upload needle")
     page.get_by_label("Search workspace").press("Enter")
     # covers: plugins/workspace-files/src/web/WorkspaceSidebarSearch.tsx
     expect(page.get_by_role("list", name="Search results").get_by_text("picked.md").first).to_be_visible()
+    # covers: plugins/workspace-files/src/server/search.ts
+    expect(page.get_by_role("list", name="Search results").get_by_text("ignored.log")).to_have_count(0)
     press(s, button(page, "Clear search"))

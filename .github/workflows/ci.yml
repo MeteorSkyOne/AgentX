@@ -31,6 +31,14 @@ jobs:
       - name: Install dependencies
         run: bun install --frozen-lockfile
 
+      - name: Install ripgrep for workspace search tests
+        run: |
+          if ! command -v rg >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y ripgrep
+          fi
+          rg --version
+
       - name: Verify E2E catalogue, shards and feature checks
         run: python3 -B -m unittest discover -s scripts/e2e
 

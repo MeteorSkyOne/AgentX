@@ -1035,7 +1035,7 @@ describe("@agentx/plugin-workspace-files (North Star #1 TDD)", () => {
 
       // 2. Fallback to walker when rg is unavailable (rgPath: null)
       const fallbackRes = await searchWorkspace(wsDir, "ws_d39", {
-        query: "RG_MARKER_FOUND",
+        query: "RG_MARKER",
         mode: "content",
         includeHidden: false,
         caseSensitive: true,
@@ -1044,6 +1044,24 @@ describe("@agentx/plugin-workspace-files (North Star #1 TDD)", () => {
         rgPath: null,
       });
       expect(fallbackRes.results.map((r) => r.path)).toEqual(["src/main.ts"]);
+
+      // Nested rules override a parent pattern only in their own directory.
+      writeFileSync(join(wsDir, "src", ".gitignore"), "!ignored.log\n/local.js\n");
+      writeFileSync(join(wsDir, "src", "ignored.log"), "RG_MARKER_ALLOWED\n");
+      writeFileSync(join(wsDir, "src", "local.js"), "RG_MARKER_LOCAL\n");
+      const files = {
+        query: ".",
+        mode: "files" as const,
+        includeHidden: false,
+        caseSensitive: true,
+        regex: false,
+        limit: 50,
+        rgPath: null,
+      };
+      const visible = await searchWorkspace(wsDir, "ws_d39", files);
+      expect(visible.results.map((r) => r.path).sort()).toEqual(["src/ignored.log", "src/main.ts"]);
+      const all = await searchWorkspace(wsDir, "ws_d39", { ...files, includeHidden: true });
+      expect(all.results.map((r) => r.path)).toContain("dist/bundle.js");
 
       // 3. Slow rg child process aborts cleanly on AbortSignal
       const slowRg = join(base, "slow-rg.sh");

@@ -1,5 +1,6 @@
 import { type Dirent, readdirSync } from "node:fs";
 import { join } from "node:path";
+import ignore from "ignore";
 import type { WorkspaceSearchResponse, WorkspaceSearchResult } from "../schema.ts";
 import { WorkspaceFilesError } from "./fs-guard.ts";
 import { readRegularFileSafely } from "./fs-io.ts";
@@ -16,6 +17,35 @@ const LINE_CHECK_STRIDE = 256;
 const PREVIEW_MAX_CHARS = 240;
 
 const DEFAULT_IGNORED_SEARCH_DIRS = new Set([".git", "node_modules"]);
+
+interface SearchDirectory {
+  absDir: string;
+  relDir: string;
+  // Undefined outside a Git tree. Nearest .gitignore takes precedence.
+  rules?: { offset: number; matcher: ignore.Ignore }[];
+}
+
+function directoryRules(dir: SearchDirectory, entries: Dirent[]) {
+  const inherited = dir.rules ?? (entries.some((e) => e.name === ".git") ? [] : undefined);
+  if (!inherited || !entries.some((e) => e.name === ".gitignore" && e.isFile())) return inherited;
+  try {
+    const file = readRegularFileSafely(join(dir.absDir, ".gitignore"), MAX_SEARCH_FILE_BYTES);
+    const matcher = ignore({ ignorecase: false }).add(new TextDecoder().decode(file.bytes));
+    const offset = dir.relDir ? dir.relDir.length + 1 : 0;
+    return [{ offset, matcher }, ...inherited];
+  } catch {
+    // An unreadable ignore file must not discard parent rules.
+    return inherited;
+  }
+}
+
+function isIgnored(rules: SearchDirectory["rules"], path: string): boolean {
+  for (const { offset, matcher } of rules ?? []) {
+    const result = matcher.test(path.slice(offset));
+    if (result.ignored || result.unignored) return result.ignored;
+  }
+  return false;
+}
 
 export interface SearchWorkspaceOptions {
   query: string;
@@ -132,7 +162,7 @@ export async function searchWorkspace(
       }
     }
   };
-  const queue: Array<{ absDir: string; relDir: string }> = [{ absDir: rootReal, relDir: "" }];
+  const queue: SearchDirectory[] = [{ absDir: rootReal, relDir: "" }];
 
   while (queue.length > 0 && !truncated) {
     await maybeYield();
@@ -150,6 +180,7 @@ export async function searchWorkspace(
       continue;
     }
 
+    const rules = options.includeHidden ? undefined : directoryRules(next, entries);
     entries.sort((a, b) => String(a.name).localeCompare(String(b.name)));
     for (const dirent of entries) {
       await maybeYield();
@@ -160,23 +191,21 @@ export async function searchWorkspace(
       }
 
       const name = String(dirent.name);
-      if (dirent.isSymbolicLink()) continue;
-      if (dirent.isDirectory()) {
-        if (name === ".git") continue;
-        if (
-          !options.includeHidden &&
-          (name.startsWith(".") || DEFAULT_IGNORED_SEARCH_DIRS.has(name))
-        ) {
-          continue;
-        }
-        const relPath = next.relDir ? `${next.relDir}/${name}` : name;
-        queue.push({ absDir: join(next.absDir, name), relDir: relPath });
+      const directory = dirent.isDirectory();
+      if (!directory && !dirent.isFile()) continue;
+      if (directory && name === ".git") continue;
+      if (
+        !options.includeHidden &&
+        (name.startsWith(".") || (directory && DEFAULT_IGNORED_SEARCH_DIRS.has(name)))
+      )
         continue;
-      }
-      if (!dirent.isFile()) continue;
-      if (!options.includeHidden && name.startsWith(".")) continue;
 
       const relPath = next.relDir ? `${next.relDir}/${name}` : name;
+      if (isIgnored(rules, directory ? `${relPath}/` : relPath)) continue;
+      if (directory) {
+        queue.push({ absDir: join(next.absDir, name), relDir: relPath, rules });
+        continue;
+      }
       if (options.mode === "files") {
         if (matcher(relPath) > 0) {
           results.push({ path: relPath, name });
