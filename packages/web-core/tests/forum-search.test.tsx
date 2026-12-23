@@ -1,7 +1,7 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import type { Agent, ProjectSearchHit, Thread } from "@agentx/protocol";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { installDomTestEnvironment } from "./setup-dom.ts";
+import { installDomTestEnvironment, resetChatTestStores } from "./setup-dom.ts";
 
 const { downloads } = installDomTestEnvironment();
 
@@ -81,12 +81,13 @@ describe("ThreadForum, PostShareActions & ProjectSearchDialog (M-FE3 TDD)", () =
     useNavStore.getState().selectChannel("prj_1", "ch_forum");
   });
 
-  afterEach(() => {
+  afterEach(async () => {
     rtl.cleanup();
     globalThis.fetch = origFetch;
     globalThis.confirm = origConfirm;
     URL.createObjectURL = origCreateObjectUrl;
     URL.revokeObjectURL = origRevokeObjectUrl;
+    await resetChatTestStores();
   });
 
   test("ThreadForum filters, toggles archived, edits/archives/creates with autocomplete & errors", async () => {

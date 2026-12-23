@@ -259,7 +259,9 @@ describe("@agentx/plugin-workspace-files UI (TDD)", () => {
   const originalFetch = globalThis.fetch;
 
   afterEach(() => {
+    rtl.cleanup();
     globalThis.fetch = originalFetch;
+    webCore.useAuthStore.getState().clearSession();
     webCore.useSlotStore.getState().clear();
     webCore.useLayoutStore.getState().reset();
     testSpies.editorDisposed = 0;

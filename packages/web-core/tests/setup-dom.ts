@@ -234,6 +234,21 @@ export function installDomTestEnvironment() {
   return { downloads };
 }
 
+// Stores survive a fresh Happy DOM window when Bun runs several suites in a single process.
+export async function resetChatTestStores() {
+  const { useAuthStore } = await import("../src/stores/authStore.ts");
+  const { useNavStore } = await import("../src/stores/navStore.ts");
+  const { useStreamStore } = await import("../src/stores/streamStore.ts");
+  const { useChatStore } = await import("../src/stores/chatStore.ts");
+  const { usePreferencesStore } = await import("../src/stores/preferencesStore.ts");
+
+  useAuthStore.getState().clearSession();
+  useNavStore.getState().reset();
+  useStreamStore.getState().reset();
+  useChatStore.getState().reset();
+  usePreferencesStore.getState().reset();
+}
+
 // Bun exposes preconnect on fetch. Test responses must never open a network connection.
 export function stubFetch(
   handler: (...args: Parameters<typeof fetch>) => ReturnType<typeof fetch>,

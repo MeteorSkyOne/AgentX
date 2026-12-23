@@ -1,7 +1,7 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import type { Agent, Message } from "@agentx/protocol";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { installDomTestEnvironment } from "./setup-dom.ts";
+import { installDomTestEnvironment, resetChatTestStores } from "./setup-dom.ts";
 
 installDomTestEnvironment();
 
@@ -65,26 +65,16 @@ describe("ChatView integration", () => {
     return qc;
   }
 
-  beforeEach(async () => {
-    const { useAuthStore } = await import("../src/stores/authStore.ts");
-    const { useNavStore } = await import("../src/stores/navStore.ts");
-    const { useStreamStore } = await import("../src/stores/streamStore.ts");
-    const { useChatStore } = await import("../src/stores/chatStore.ts");
-    const { usePreferencesStore } = await import("../src/stores/preferencesStore.ts");
+  beforeEach(resetChatTestStores);
 
-    useAuthStore.getState().clearSession();
-    useNavStore.getState().reset();
-    useStreamStore.getState().reset();
-    useChatStore.getState().reset();
-    usePreferencesStore.getState().reset();
-  });
-
-  afterEach(() => {
+  afterEach(async () => {
+    rtl.cleanup();
     while (queryClients.length > 0) {
       queryClients.pop()?.clear();
     }
     globalThis.fetch = origFetch;
     globalThis.confirm = origConfirm;
+    await resetChatTestStores();
   });
 
   test("renders empty prompt when no conversation is selected", async () => {
