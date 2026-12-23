@@ -228,7 +228,7 @@ bun run build:bin      # Embed the frontend and runtime in dist/agentx
 
 After all [CI jobs](https://github.com/MeteorSkyOne/AgentX/actions/workflows/ci.yml) pass for a push to `master`, the [release workflow](.github/workflows/release.yml) builds that commit and updates the `dev` pre-release if it is still the branch head. A pushed `v*` tag publishes a stable release. Use semantic tags such as `v2.1.0` for ordered update checks.
 
-Dev versions use the next patch above the CLI package version and reachable stable tags, followed by `-dev.<run number>+g<short SHA>`. Tagged binaries use the tag without its leading `v`. Each platform must install its archive, start the packaged server and verify the embedded UI, version and update channel before the six packages and `SHA256SUMS` are published.
+Dev versions use the next patch above the CLI package version and reachable stable tags, followed by `-dev.<run number>+g<short SHA>`. Tagged binaries use the tag without its leading `v`. Every archive goes through the self-update installer before publication. Linux, Windows and Intel Mac runners boot their packages and check the UI, version and update channel. An Intel Mac cross-compiles the Apple Silicon package and checks its ARM64 architecture, code signature, embedded UI and version. Publication requires all six checks and a complete `SHA256SUMS`.
 
 ## Architecture
 

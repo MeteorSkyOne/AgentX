@@ -58,7 +58,9 @@ jobs:
           - {target: linux-amd64, runner: ubuntu-24.04}
           - {target: linux-arm64, runner: ubuntu-24.04-arm}
           - {target: darwin-amd64, runner: macos-15-intel}
-          - {target: darwin-arm64, runner: macos-26}
+          # A lack of hosted Apple Silicon runners can cancel the entire release.
+          # Cross-compile on Intel macOS and verify the installed Mach-O with Apple tools.
+          - {target: darwin-arm64, runner: macos-15-intel}
           - {target: windows-amd64, runner: windows-2025}
           - {target: windows-arm64, runner: windows-11-arm}
     runs-on: ${{ matrix.runner }}

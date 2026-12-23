@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { copyFileSync, existsSync, mkdtempSync, rmSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { SelfUpdateSettingsSchema } from "../plugins/system-ops/schema.ts";
@@ -13,12 +14,20 @@ import {
   resolvePlatformAssetNames,
 } from "../plugins/system-ops/src/server/self-update-installer.ts";
 
+import { packWebAssets } from "./build-bin.ts";
+
 const { RELEASE_TAG: tag, RELEASE_VERSION: version, RELEASE_TARGET: target } = process.env;
 assert(tag && version && target, "Set RELEASE_TAG, RELEASE_VERSION and RELEASE_TARGET");
 const channel = tag === "dev" ? "dev" : "release";
 const name = executableBinaryName();
 const asset = `agentx-${target}.${process.platform === "win32" ? "zip" : "tar.gz"}`;
-assert(resolvePlatformAssetNames().includes(asset), `Wrong runner for ${target}`);
+const crossAppleSilicon =
+  target === "darwin-arm64" && process.platform === "darwin" && process.arch === "x64";
+const arch = crossAppleSilicon ? "arm64" : process.arch;
+assert(
+  resolvePlatformAssetNames(process.platform, arch).includes(asset),
+  `Wrong runner for ${target}`,
+);
 const archive = Bun.file(resolve("dist/release", asset));
 const hash = new Bun.CryptoHasher("sha256").update(await archive.arrayBuffer()).digest("hex");
 const temp = mkdtempSync(join(tmpdir(), "agentx-release-"));
@@ -99,19 +108,36 @@ async function startServer() {
 }
 
 try {
-  copyFileSync(resolve("dist/targets", target, name), binary);
+  writeFileSync(binary, "previous", { mode: 0o755 });
   const signal = AbortSignal.timeout(120_000);
-  const installer = createGitHubSelfUpdateInstaller({ fetchImpl, executablePath: () => binary });
+  const installer = createGitHubSelfUpdateInstaller({
+    fetchImpl,
+    arch,
+    executablePath: () => binary,
+  });
   const installed = await installer({
     signal,
     channel,
     targetVersion: channel === "dev" ? version : tag,
   });
-  assert(installed.updated && existsSync(`${binary}.old`));
-  const cli = Bun.spawnSync([binary, "--version"], { cwd: temp });
-  assert.equal(cli.exitCode, 0, cli.stderr.toString());
-  assert.equal(cli.stdout.toString().trim(), `agentx ${version}`);
-  await startServer();
+  assert(installed.updated);
+  assert.equal(readFileSync(`${binary}.old`, "utf8"), "previous");
+  if (crossAppleSilicon) {
+    // Intel cannot execute ARM instructions. Validate the actual installed binary and
+    // compare its complete embedded asset bundle with the one built by this workflow.
+    execFileSync("lipo", [binary, "-verify_arch", "arm64"]);
+    execFileSync("codesign", ["--verify", "--strict", "--verbose", binary]);
+    const bytes = readFileSync(binary);
+    assert(bytes.includes(version), "Missing embedded version");
+    assert(bytes.includes(packWebAssets(resolve("packages/cli/dist-web"))), "Embedded UI mismatch");
+    console.log("Verified ARM64 architecture, signature, embedded UI and version");
+  } else {
+    const cli = Bun.spawnSync([binary, "--version"], { cwd: temp });
+    assert.equal(cli.exitCode, 0, cli.stderr.toString());
+    assert.equal(cli.stdout.toString().trim(), `agentx ${version}`);
+    await startServer();
+    console.log(`Booted ${version} and checked the web UI, health and update settings`);
+  }
   const manager = new SelfUpdateManager({
     currentVersion: version,
     fetchImpl,
@@ -120,7 +146,7 @@ try {
   });
   const { status } = await manager.check(SelfUpdateSettingsSchema.parse({ channel }));
   assert.equal(status.state, "up_to_date", status.lastError);
-  console.log(`${target}: installed and booted ${version}, ${channel} channel up to date`);
+  console.log(`${target}: installed ${version}, ${channel} channel up to date`);
 } finally {
   rmSync(temp, { recursive: true, force: true });
 }
