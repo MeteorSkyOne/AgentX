@@ -1,6 +1,14 @@
 import type { Agent, ConversationSkill, ConversationType } from "@agentx/protocol";
 import { skipToken, useQuery } from "@tanstack/react-query";
-import { type KeyboardEvent, useEffect, useMemo, useState } from "react";
+import {
+  type KeyboardEvent,
+  type RefObject,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import {
   buildSlashCommandOptions,
   commandLookupKey,
@@ -21,7 +29,7 @@ export function useComposerAutocomplete({
   fetchSkills,
   setBody,
   setCaret,
-  focusAt,
+  textareaRef,
 }: {
   body: string;
   caret: number;
@@ -30,7 +38,7 @@ export function useComposerAutocomplete({
   fetchSkills?: (type: ConversationType, id: string) => Promise<ConversationSkill[]>;
   setBody: (value: string) => void;
   setCaret: (caret: number) => void;
-  focusAt: (caret: number) => void;
+  textareaRef: RefObject<HTMLTextAreaElement | null>;
 }) {
   const [commandIndex, setCommandIndex] = useState(0);
   const [mentionIndex, setMentionIndex] = useState(0);
@@ -116,15 +124,28 @@ export function useComposerAutocomplete({
     if (!mentionToken) setDismissedMentionKey(null);
   }, [mentionToken]);
 
+  // Restore once after React writes the new value, before another keystroke can arrive.
+  const pendingCaret = useRef<number | null>(null);
+  useLayoutEffect(() => {
+    const pos = pendingCaret.current;
+    if (pos === null) return;
+    pendingCaret.current = null;
+    textareaRef.current?.focus();
+    textareaRef.current?.setSelectionRange(pos, pos);
+  });
+
+  function applyCompletion(next: string, pos: number) {
+    pendingCaret.current = pos;
+    setBody(next);
+    setCaret(pos);
+  }
+
   function insertMention(agent: Pick<Agent, "name" | "handle">) {
     if (!mentionToken) return;
     const label = mentionDisplayName(agent);
     const next = `${body.slice(0, mentionToken.start)}@${label} ${body.slice(mentionToken.end)}`;
-    const nextCaret = mentionToken.start + label.length + 2;
-    setBody(next);
-    setCaret(nextCaret);
+    applyCompletion(next, mentionToken.start + label.length + 2);
     setDismissedMentionKey(null);
-    focusAt(nextCaret);
   }
 
   function insertCommand(command: SlashCommandDefinition) {
@@ -137,10 +158,8 @@ export function useComposerAutocomplete({
         ? `/${command.name} @${command.agentName?.trim() || command.agentHandle}`
         : `/${command.name}`;
     const next = args ? `${prefix} ${args}` : `${prefix} `;
-    setBody(next);
-    setCaret(next.length);
+    applyCompletion(next, next.length);
     setDismissedCommandKey(null);
-    focusAt(next.length);
   }
 
   function handleAutocompleteKeyDown(event: KeyboardEvent<HTMLTextAreaElement>): boolean {

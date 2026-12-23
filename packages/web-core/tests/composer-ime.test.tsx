@@ -641,6 +641,43 @@ describe("Composer, IME Guard, Autocomplete & Slots", () => {
     }
   });
 
+  test("autocomplete places the caret before the next keystroke in chat and forum posts", async () => {
+    const { Composer } = await import("../src/components/chat/Composer.tsx");
+    const { ThreadForumComposer } = await import("../src/components/shell/ThreadForumComposer.tsx");
+    const agents = [makeAgent({ name: "Bot2", handle: "bot2" })];
+    const unexpectedSubmit = async (): Promise<never> => {
+      throw new Error("Autocomplete must not submit");
+    };
+    const view = rtl.render(
+      <QueryClientProvider client={makeQueryClient()}>
+        <Composer
+          conversation={{ type: "channel", id: "ch_1", label: "#chat" }}
+          mentionAgents={agents}
+          onSend={unexpectedSubmit}
+        />
+        <ThreadForumComposer
+          channelId="ch_1"
+          mentionAgents={agents}
+          onCreateThread={unexpectedSubmit}
+          onCreated={() => {}}
+          onError={() => {}}
+        />
+      </QueryClientProvider>,
+    );
+    for (const label of ["Message", "Post body"]) {
+      const box = view.getByLabelText(label) as HTMLTextAreaElement;
+      rtl.fireEvent.change(box, { target: { value: "@bot suffix", selectionStart: 4 } });
+      rtl.fireEvent.mouseDown(view.getByText("Bot2"));
+      expect(box.value).toBe("@Bot2  suffix");
+      expect(document.activeElement).toBe(box);
+      expect(box.selectionStart).toBe(6);
+      expect(box.selectionEnd).toBe(6);
+      rtl.fireEvent.change(box, { target: { value: "@Bot2 only suffix", selectionStart: 10 } });
+      await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+      expect(box.selectionStart).toBe(10);
+    }
+  });
+
   test("renders all @ mention (>6) and / command (>8) candidates in scrollable menus", async () => {
     const { Composer } = await import("../src/components/chat/Composer.tsx");
     const manyAgents = Array.from({ length: 10 }, (_, idx) => ({

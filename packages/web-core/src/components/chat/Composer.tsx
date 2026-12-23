@@ -98,13 +98,6 @@ export function Composer({
     openFilePicker,
   } = useDraftAttachments(setError, draftKey);
 
-  const focusAt = useCallback((pos: number) => {
-    requestAnimationFrame(() => {
-      textareaRef.current?.focus();
-      textareaRef.current?.setSelectionRange(pos, pos);
-    });
-  }, []);
-
   const ac = useComposerAutocomplete({
     body,
     caret,
@@ -113,7 +106,7 @@ export function Composer({
     fetchSkills,
     setBody,
     setCaret,
-    focusAt,
+    textareaRef,
   });
 
   const trimmed = body.trim();

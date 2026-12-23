@@ -1,6 +1,6 @@
 import type { Agent, ConversationSkill, ConversationType, Thread } from "@agentx/protocol";
 import { Paperclip } from "lucide-react";
-import { type KeyboardEvent, useCallback, useRef, useState } from "react";
+import { type KeyboardEvent, useRef, useState } from "react";
 import type { CreateThreadOptions, UploadProgress } from "../../api/types.ts";
 import { Button } from "../../ui/button.tsx";
 import { cn } from "../../ui/cn.ts";
@@ -53,13 +53,6 @@ export function ThreadForumComposer({
     openFilePicker,
   } = useDraftAttachments(onError);
 
-  const focusAt = useCallback((pos: number) => {
-    requestAnimationFrame(() => {
-      textareaRef.current?.focus();
-      textareaRef.current?.setSelectionRange(pos, pos);
-    });
-  }, []);
-
   const ac = useComposerAutocomplete({
     body,
     caret,
@@ -68,7 +61,7 @@ export function ThreadForumComposer({
     fetchSkills,
     setBody,
     setCaret,
-    focusAt,
+    textareaRef,
   });
 
   async function submit() {

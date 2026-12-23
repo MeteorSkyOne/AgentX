@@ -13,6 +13,8 @@ def run(s):
     press(s, menu.get_by_role("button").filter(has_text="Bot2"))
     expect(box).to_have_value("@Bot2 ")
     box.press_sequentially("only this agent")
+    # covers: packages/web-core/src/components/chat/Composer.tsx packages/web-core/src/components/chat/useComposerAutocomplete.ts
+    expect(box).to_have_value("@Bot2 only this agent")
     press(s, button(s.page, "Send"))
     path = f"conversations/channel/{s.dual_ch['id']}/messages"
     wait_until(lambda: len(s.api(path)) >= 2, desc="mention dispatch")

@@ -9,7 +9,13 @@ def run(s):
     s.reload()
     navigate(s.page, "Forum: team")
     s.page.get_by_label("Post title").fill("Team post")
-    s.page.get_by_label("Post body").fill("@bot1 scope this post")
+    body = s.page.get_by_label("Post body")
+    body.fill("@bot")
+    menu = s.page.get_by_test_id("composer-mention-menu")
+    press(s, menu.get_by_role("button").filter(has_text="Bot1"))
+    body.press_sequentially("scope this post")
+    # covers: packages/web-core/src/components/shell/ThreadForumComposer.tsx packages/web-core/src/components/chat/useComposerAutocomplete.ts
+    expect(body).to_have_value("@Bot1 scope this post")
     press(s, button(s.page, "Create post"))
     expect(button(s.page, "Back to posts")).to_be_visible()
     post = s.api(path + "/threads")[0]
