@@ -205,7 +205,7 @@ export function SystemOpsView({ token = null, orgId = null }: SystemOpsViewProps
     try {
       const next = await client.runSelfUpdate(orgId);
       setSelfUpdate(next);
-      setSelfStatus("Self-update finished");
+      setSelfStatus(next.status.message ?? "Self-update finished");
     } catch (err) {
       setSelfError(err instanceof Error ? err.message : "Failed to run self-update");
     } finally {

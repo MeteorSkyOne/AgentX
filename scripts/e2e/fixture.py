@@ -68,11 +68,12 @@ class BrowserRequests:
 
 
 @contextmanager
-def server(tmp_dir, data_dir, *, environment=None, self_update=False):
+def server(tmp_dir, data_dir, *, environment=None, self_update=None):
     """Start the kernel now and yield a readiness check so the browser can start in parallel."""
     # Port 0 lets the OS allocate the port atomically, including during simultaneous CI runs.
     log = Path(tmp_dir, "kernel.log")
-    # A successful self-update replaces its own executable and requests a supervisor restart.
+    # Never replace the shared binary used concurrently by other scenarios.
+    command = ["dev", "--no-watch"] if self_update == "dev" else ["start"]
     binary = shutil.copy2(BINARY, Path(tmp_dir, "agentx")) if self_update else BINARY
     # Use local protocol peers even when real CLIs and credentials exist on the host.
     bin_dir = Path(tmp_dir, "bin")
@@ -86,7 +87,7 @@ def server(tmp_dir, data_dir, *, environment=None, self_update=False):
     env = environment(bin_dir) if environment else nullcontext({})
     with env as overrides, log.open("w") as out:
         proc = subprocess.Popen(
-            [binary, "start", "--port", "0", "--host", "127.0.0.1", "--data-dir", data_dir],
+            [binary, *command, "--port", "0", "--host", "127.0.0.1", "--data-dir", data_dir],
             cwd=tmp_dir,
             env={
                 **os.environ,
@@ -124,7 +125,7 @@ def server(tmp_dir, data_dir, *, environment=None, self_update=False):
                 proc.kill()
                 proc.wait()
                 raise
-        assert code == (75 if self_update else 0), f"AgentX exited with {code}"
+        assert code == 0, f"AgentX exited with {code}"
 
 
 class Session:
@@ -303,7 +304,10 @@ def execute(case, device, engine, tmp_dir, artifacts):
 
         install(tmp_dir)
     environment = getattr(scenario, "server_environment", None)
-    with server(tmp_dir, data_dir, environment=environment, self_update=case.module == "self_update") as wait_ready:
+    update_mode = None
+    if case.module == "self_update":
+        update_mode = "dev" if device == "mobile" else "start"
+    with server(tmp_dir, data_dir, environment=environment, self_update=update_mode) as wait_ready:
         from playwright.sync_api import sync_playwright
 
         with sync_playwright() as p, getattr(p, engine).launch(headless=True) as browser:

@@ -160,7 +160,8 @@ export async function runDevCommand(
       if (outerController.signal.aborted) {
         return 0;
       }
-      if (reloadRequested || exitCode === 75) {
+      // Watch edits can reuse this runtime. A requested restart must load the new executable.
+      if (reloadRequested && exitCode === 0) {
         continue;
       }
       return exitCode;

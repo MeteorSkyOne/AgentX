@@ -28,6 +28,7 @@ export class SelfUpdateManager {
   private readonly installer?: SelfUpdateInstallerFn;
   private readonly now: () => number;
   private state: Partial<SelfUpdateState>;
+  private restarting = false;
   private inFlight: Promise<SelfUpdateOverview> | null = null;
 
   constructor(options: {
@@ -69,6 +70,7 @@ export class SelfUpdateManager {
   }
 
   async check(settings: SelfUpdateSettings, reqSignal?: AbortSignal): Promise<SelfUpdateOverview> {
+    if (this.restarting) return this.getOverview(settings);
     const checkedAt = new Date(this.now()).toISOString();
     const signal = combineAbortSignals([this.lifecycleSignal, reqSignal], DEFAULT_FETCH_TIMEOUT_MS);
     const endpoint =
@@ -123,6 +125,9 @@ export class SelfUpdateManager {
   }
 
   async run(settings: SelfUpdateSettings, reqSignal?: AbortSignal): Promise<SelfUpdateOverview> {
+    // The old process still reports its previous version while it drains. A second
+    // install during that window would overwrite the backup with the new binary.
+    if (this.restarting) return this.getOverview(settings);
     if (this.inFlight) {
       return this.inFlight;
     }
@@ -163,18 +168,21 @@ export class SelfUpdateManager {
           proxyUrl: settings.proxyUrl,
           proxyCaFile: settings.proxyCaFile,
         });
+        this.restarting = installed.updated && installed.restarting === true;
         const updatedAt = new Date(this.now()).toISOString();
         this.state = {
           ...this.state,
           state: installed.updated ? "updated" : "up_to_date",
           updateAvailable: false,
           ...(installed.updated ? { lastUpdatedAt: updatedAt } : {}),
-          restartRequired: installed.updated,
+          restartRequired: installed.updated && !this.restarting,
           message:
             installed.message ??
-            (installed.updated
-              ? "Updated; restart AgentX to apply"
-              : "AgentX is already up to date"),
+            (this.restarting
+              ? "AgentX is restarting automatically."
+              : installed.updated
+                ? "Updated. Restart AgentX to apply."
+                : "AgentX is already up to date"),
           lastError: undefined,
         };
       } catch (err) {

@@ -3,7 +3,7 @@ import { join, resolve } from "node:path";
 import { compileWithWebAssets } from "./build-bin.ts";
 
 const root = resolve(import.meta.dir, "..");
-const targets = {
+export const targets = {
   "linux-amd64": "bun-linux-x64",
   "linux-arm64": "bun-linux-arm64",
   "darwin-amd64": "bun-darwin-x64",

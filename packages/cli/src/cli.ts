@@ -199,16 +199,17 @@ async function runStart(
     controller.abort();
     resolveWait?.();
   };
-  const onExternalAbort = () => triggerStop();
-  const onSigInt = () => triggerStop();
-  const onSigTerm = () => triggerStop();
+  const onExternalAbort = () => {
+    restartRequested = false;
+    triggerStop();
+  };
 
   if (externalSignal) {
     if (externalSignal.aborted) controller.abort();
     else externalSignal.addEventListener("abort", onExternalAbort, { once: true });
   }
-  process.on("SIGINT", onSigInt);
-  process.on("SIGTERM", onSigTerm);
+  process.on("SIGINT", onExternalAbort);
+  process.on("SIGTERM", onExternalAbort);
 
   let kernel: AgentXKernel | null = null;
   const processTracker = new BridgeProcessTracker();
@@ -224,8 +225,12 @@ async function runStart(
       maxConcurrentRuns: savedBoot.maxConcurrentRuns,
       startupBind,
       onRestartRequested: () => {
-        restartRequested = true;
-        setTimeout(() => triggerStop(), 50);
+        if (controller.signal.aborted) return false;
+        if (!restartRequested) {
+          restartRequested = true;
+          // Let the HTTP response reach the client before shutting down the listener.
+          setTimeout(triggerStop, 50);
+        }
         return true;
       },
     });
@@ -256,19 +261,20 @@ async function runStart(
         if (controller.signal.aborted) resolve();
       });
     }
-    return restartRequested ? RESTART_EXIT_CODE : 0;
   } catch (err) {
-    if (controller.signal.aborted) return restartRequested ? RESTART_EXIT_CODE : 0;
-    writeErr(`AgentX start failed: ${err instanceof Error ? err.message : String(err)}\n`);
-    return 1;
+    if (!controller.signal.aborted) {
+      writeErr(`AgentX start failed: ${err instanceof Error ? err.message : String(err)}\n`);
+      return 1;
+    }
   } finally {
     try {
       if (kernel) await kernel.shutdown();
     } finally {
       await processTracker.reapRemaining();
-      process.off("SIGINT", onSigInt);
-      process.off("SIGTERM", onSigTerm);
+      process.off("SIGINT", onExternalAbort);
+      process.off("SIGTERM", onExternalAbort);
       externalSignal?.removeEventListener("abort", onExternalAbort);
     }
   }
+  return restartRequested ? RESTART_EXIT_CODE : 0;
 }

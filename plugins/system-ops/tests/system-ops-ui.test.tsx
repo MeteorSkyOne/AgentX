@@ -240,7 +240,13 @@ describe("@agentx/plugin-system-ops UI (TDD)", () => {
       if (pathname.endsWith("/self-update/update") && method === "POST") {
         state.selfUpdate = {
           ...state.selfUpdate,
-          status: { ...state.selfUpdate.status, restartRequired: true, state: "idle" as const },
+          status: {
+            ...state.selfUpdate.status,
+            updateAvailable: false,
+            restartRequired: false,
+            state: "updated",
+            message: "Installed v2.0.1. AgentX is restarting automatically.",
+          },
         };
         return Response.json(state.selfUpdate);
       }
@@ -385,6 +391,12 @@ describe("@agentx/plugin-system-ops UI (TDD)", () => {
     await user.click(view.getByTestId("system-ops-self-check-btn"));
     await user.click(view.getByTestId("system-ops-self-update-btn"));
     await rtl.waitFor(() => {
+      expect(view.getByTestId("system-ops-self-card").textContent).toContain(
+        "Installed v2.0.1. AgentX is restarting automatically.",
+      );
+      expect(view.getByTestId("system-ops-self-card").textContent).not.toContain(
+        "restart required",
+      );
       expect(saved("/self-update/settings")).toMatchObject({
         autoEnabled: true,
         timeOfDay: "06:15",

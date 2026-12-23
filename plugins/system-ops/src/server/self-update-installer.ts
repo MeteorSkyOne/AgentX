@@ -41,7 +41,7 @@ export type SelfUpdateInstallerFn = (opts: {
   signal: AbortSignal;
   proxyUrl?: string;
   proxyCaFile?: string;
-}) => Promise<{ updated: boolean; version?: string; message?: string }>;
+}) => Promise<{ updated: boolean; version?: string; message?: string; restarting?: boolean }>;
 
 export function buildFetchInit(
   signal: AbortSignal,
@@ -169,7 +169,7 @@ export function createGitHubSelfUpdateInstaller(options: {
   strictProxyCa?: boolean;
   repo?: string;
   executablePath?: () => string;
-  onUpdated?: () => Promise<unknown> | unknown;
+  onUpdated?: () => boolean | Promise<boolean> | void | Promise<void>;
   platform?: string;
   arch?: string;
 }): SelfUpdateInstallerFn {
@@ -264,11 +264,14 @@ export function createGitHubSelfUpdateInstaller(options: {
       rmSync(tempDir, { recursive: true, force: true });
     }
 
-    await options.onUpdated?.();
+    const restarting = (await options.onUpdated?.()) === true;
     return {
       updated: true,
       version: targetVersion,
-      message: `Installed ${targetVersion}; restart AgentX to apply`,
+      restarting,
+      message: restarting
+        ? `Installed ${targetVersion}. AgentX is restarting automatically.`
+        : `Installed ${targetVersion}. Restart AgentX to apply.`,
     };
   };
 }
