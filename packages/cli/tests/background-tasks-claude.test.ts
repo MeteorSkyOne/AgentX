@@ -36,6 +36,7 @@ const outsideSecretFile = ${JSON.stringify(outsideSecretFile)};
 const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
 const sid = "claude-task-sess-" + process.pid;
 let refusedAttempts = 0;
+let delayedStopAck = null;
 
 function emit(obj) {
   process.stdout.write(JSON.stringify(obj) + "\\n");
@@ -64,6 +65,12 @@ rl.on("line", (raw) => {
 
   if (msg.type === "control_request" && msg.request?.subtype === "stop_task") {
     const taskId = msg.request.task_id;
+    // The next stop arrives only after the test has checked the previous HTTP result.
+    // stdout ordering guarantees this ack is consumed before the new stop completes.
+    if (delayedStopAck) {
+      emit({ type: "control_response", response: { subtype: "success", request_id: delayedStopAck } });
+      delayedStopAck = null;
+    }
     log({ kind: "stop_task", request_id: msg.request_id, task_id: taskId });
     if (taskId === "refused_task") {
       refusedAttempts++;
@@ -99,26 +106,12 @@ rl.on("line", (raw) => {
       // Intentionally do NOT send control_response so caller times out (504)!
       return;
     }
-    if (taskId === "late_confirm_task") {
-      // Reply AFTER the caller's short timeout so late confirmation reconciles cleanly!
-      setTimeout(() => {
-        emit({
-          type: "control_response",
-          response: { subtype: "success", request_id: msg.request_id },
-        });
-      }, 240);
-      return;
-    }
-    if (taskId === "notify_first_task") {
-      // Emit task_updated + task_notification BEFORE control_response (matches real Claude CLI!)
-      emit({ type: "system", subtype: "task_updated", task_id: taskId, patch: { status: "killed" } });
-      emit({ type: "system", subtype: "task_notification", task_id: taskId, status: "stopped", summary: "Killed" });
-      setTimeout(() => {
-        emit({
-          type: "control_response",
-          response: { subtype: "success", request_id: msg.request_id },
-        });
-      }, 25);
+    if (taskId === "late_confirm_task" || taskId === "notify_first_task") {
+      delayedStopAck = msg.request_id;
+      if (taskId === "notify_first_task") {
+        emit({ type: "system", subtype: "task_updated", task_id: taskId, patch: { status: "killed" } });
+        emit({ type: "system", subtype: "task_notification", task_id: taskId, status: "stopped", summary: "Killed" });
+      }
       return;
     }
     emit({
@@ -440,7 +433,6 @@ describe("M2 Batch 3d: Kernel + Claude persistent Background Tasks integration (
         ).status,
       ).toBe(404);
 
-      await Bun.sleep(30);
       const logAfterStop = readFileSync(logFile, "utf8")
         .trim()
         .split("\n")
@@ -452,8 +444,13 @@ describe("M2 Batch 3d: Kernel + Claude persistent Background Tasks integration (
       // 5. Idle terminal cleanup via background_tasks_changed + task_notification clears ALL remaining tasks!
       await sendMsg("IDLE_FINISH_MON");
       expect(await kernel.orchestrator.waitForIdle(2_000)).toBe(true);
-      await Bun.sleep(80);
-      expect(await getTasks()).toEqual([]);
+      const deadline = performance.now() + 2_000;
+      let idleTasks = await getTasks();
+      while (idleTasks.length && performance.now() < deadline) {
+        await Bun.sleep(10);
+        idleTasks = await getTasks();
+      }
+      expect(idleTasks).toEqual([]);
 
       // 6. Process recycle consistency: start task -> trigger unresponsive cancel recycle -> task IMMEDIATELY cleared!
       await sendMsg("START_TASK_FOR_RECYCLE");
@@ -509,7 +506,6 @@ describe("M2 Batch 3d: Kernel + Claude persistent Background Tasks integration (
 
       await sendMsg("START_TASK_FOR_RECYCLE");
       expect(await kernel.orchestrator.waitForIdle(2_000)).toBe(true);
-      await Bun.sleep(60);
       const ws2Tasks = await getTasks();
       expect(ws2Tasks).toHaveLength(1);
       expect(ws2Tasks[0]?.id).not.toBe(prevTaskId);
@@ -686,18 +682,15 @@ describe("M2 Batch 3d: Kernel + Claude persistent Background Tasks integration (
       );
       expect(lateRes.status).toBe(504);
       expect((await getTasks()).some((t) => t.id === "late_confirm_task")).toBe(true);
-      await Bun.sleep(220);
-      expect((await getTasks()).some((t) => t.id === "late_confirm_task")).toBe(false);
 
-      // 4. Terminal notification arriving BEFORE control_response -> HTTP 200 and idempotent!
+      // 4. This stop flushes the delayed success for late_confirm_task, then only emits
+      // a terminal notification for notify_first_task. Both tasks must now be gone.
       const notifyFirstRes = await kernel.httpApp.request(
         `/api/core/conversations/channel/${ch.id}/background-tasks/${agent.id}/notify_first_task/stop`,
         { method: "POST", headers },
       );
       expect(notifyFirstRes.status).toBe(200);
-      expect((await getTasks()).some((t) => t.id === "notify_first_task")).toBe(false);
-      await Bun.sleep(50);
-      // Late control_response(success) for notify_first_task causes no errors; remaining tasks untouched!
+      // Check the full list so a late response cannot remove an unrelated task.
       expect((await getTasks()).map((t) => t.id).sort()).toEqual([
         "deny_subtype_task",
         "malformed_ack_task",
@@ -705,7 +698,8 @@ describe("M2 Batch 3d: Kernel + Claude persistent Background Tasks integration (
         "silent_task",
       ]);
 
-      // 5. Retrying stop on previously-rejected task succeeds cleanly (200) and removes it!
+      // 5. Flush the duplicate ack for notify_first_task before the successful retry.
+      // Only refused_task should disappear from the remaining list.
       const retryRefusedRes = await kernel.httpApp.request(
         `/api/core/conversations/channel/${ch.id}/background-tasks/${agent.id}/refused_task/stop`,
         { method: "POST", headers },
