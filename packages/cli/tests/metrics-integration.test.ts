@@ -8,15 +8,22 @@ import { type AgentRuntimeProvider, hc, type RuntimeEvent } from "@agentx/plugin
 import { applyPiEvent, createPiTurnState } from "../../../plugins/runtime-pi/src/events.ts";
 import { getBuiltinPlugins } from "../src/builtins.ts";
 
-function createUsageTestRuntime(): AgentRuntimeProvider {
-  let failNext = false;
-  let blockNext = false;
+function createUsageTestRuntime(): AgentRuntimeProvider & {
+  blocked: Promise<void>;
+  startBackground(): boolean;
+} {
+  const blocked = Promise.withResolvers<void>();
   let bgHandler: ((sessionKey: string) => boolean) | null = null;
   const bgPayloads = new Map<string, { text: string; tokens: number }>();
 
   return {
     kind: "metrics-pro",
     displayName: "Metrics Pro Test Runtime",
+    blocked: blocked.promise,
+    startBackground() {
+      const key = bgPayloads.keys().next().value;
+      return key !== undefined && Boolean(bgHandler?.(key));
+    },
     onBackgroundTurn(handler) {
       bgHandler = handler;
       return () => {
@@ -38,14 +45,12 @@ function createUsageTestRuntime(): AgentRuntimeProvider {
 
       const session = {
         async send(input: { prompt: string }, sendSignal?: AbortSignal) {
-          if (input.prompt.includes("[FAIL]") || failNext) {
-            failNext = false;
-            await Bun.sleep(15);
+          if (input.prompt.includes("[FAIL]")) {
             push({ type: "failed", error: "simulated provider failure" });
             return;
           }
-          if (input.prompt.includes("[BLOCK]") || blockNext) {
-            blockNext = false;
+          if (input.prompt.includes("[BLOCK]")) {
+            blocked.resolve();
             await new Promise<void>((resolve) => {
               const sig = sendSignal ?? signal;
               if (sig?.aborted) {
@@ -58,9 +63,7 @@ function createUsageTestRuntime(): AgentRuntimeProvider {
             return;
           }
 
-          await Bun.sleep(20);
           push({ type: "delta", text: "Hello " });
-          await Bun.sleep(30);
           push({ type: "delta", text: input.prompt });
           push({
             type: "completed",
@@ -79,30 +82,25 @@ function createUsageTestRuntime(): AgentRuntimeProvider {
           });
 
           if (input.prompt.includes("[TRIGGER_BG]")) {
-            setTimeout(() => {
-              bgPayloads.set(req.sessionKey, { text: "Background insight", tokens: 40 });
-              bgHandler?.(req.sessionKey);
-            }, 25);
+            bgPayloads.set(req.sessionKey, { text: "Background insight", tokens: 40 });
           }
         },
         async adoptBackgroundTurn() {
           const payload = bgPayloads.get(req.sessionKey);
           if (!payload) throw new Error("No background turn queued");
           bgPayloads.delete(req.sessionKey);
-          setTimeout(() => {
-            push({ type: "delta", text: payload.text });
-            push({
-              type: "completed",
-              text: payload.text,
-              usage: {
-                model: "pro-model-v2",
-                inputTokens: 100,
-                outputTokens: payload.tokens,
-                totalCostUsd: 0.002,
-                durationApiMs: 200,
-              },
-            });
-          }, 15);
+          push({ type: "delta", text: payload.text });
+          push({
+            type: "completed",
+            text: payload.text,
+            usage: {
+              model: "pro-model-v2",
+              inputTokens: 100,
+              outputTokens: payload.tokens,
+              totalCostUsd: 0.002,
+              durationApiMs: 200,
+            },
+          });
         },
         async *events() {
           while (!done || queue.length > 0) {
@@ -139,7 +137,8 @@ describe("@agentx/plugin-metrics full Kernel + SQLite integration (M3 Batch 3)",
     for (const plugin of getBuiltinPlugins()) {
       kernel.engine.register(plugin);
     }
-    kernel.runtimes.register(createUsageTestRuntime());
+    const runtime = createUsageTestRuntime();
+    kernel.runtimes.register(runtime);
     await kernel.start();
     let server = kernel.listen(0, "127.0.0.1");
 
@@ -235,10 +234,9 @@ describe("@agentx/plugin-metrics full Kernel + SQLite integration (M3 Batch 3)",
         senderId: alice.user.id,
         body: "@pro analyze [TRIGGER_BG]",
       });
-      await kernel.orchestrator.waitForIdle();
-      // Wait for background turn to fire and finish
-      await Bun.sleep(120);
-      await kernel.orchestrator.waitForIdle();
+      expect(await kernel.orchestrator.waitForIdle()).toBe(true);
+      expect(runtime.startBackground()).toBe(true);
+      expect(await kernel.orchestrator.waitForIdle()).toBe(true);
 
       // 2. Successful fake run in text channel
       await kernel.orchestrator.sendMessage({
@@ -248,7 +246,7 @@ describe("@agentx/plugin-metrics full Kernel + SQLite integration (M3 Batch 3)",
         senderId: alice.user.id,
         body: "@fakebot hello metrics",
       });
-      await kernel.orchestrator.waitForIdle();
+      expect(await kernel.orchestrator.waitForIdle()).toBe(true);
 
       // 3. Failed pro run in forum thread
       await kernel.orchestrator.sendMessage({
@@ -258,7 +256,7 @@ describe("@agentx/plugin-metrics full Kernel + SQLite integration (M3 Batch 3)",
         senderId: alice.user.id,
         body: "@pro [FAIL]",
       });
-      await kernel.orchestrator.waitForIdle();
+      expect(await kernel.orchestrator.waitForIdle()).toBe(true);
 
       // 4. Canceled pro run in forum thread
       const cancelHandle = await kernel.orchestrator.dispatchMessage({
@@ -268,10 +266,10 @@ describe("@agentx/plugin-metrics full Kernel + SQLite integration (M3 Batch 3)",
         senderId: alice.user.id,
         body: "@pro [BLOCK]",
       });
-      await Bun.sleep(25);
+      await runtime.blocked;
       await cancelHandle.cancel("user canceled");
       await cancelHandle.completion;
-      await kernel.orchestrator.waitForIdle();
+      expect(await kernel.orchestrator.waitForIdle()).toBe(true);
 
       const serverPort = server.port ?? 0;
       const aliceClient = makeClient(serverPort, alice.token);
@@ -389,7 +387,7 @@ describe("@agentx/plugin-metrics full Kernel + SQLite integration (M3 Batch 3)",
         senderId: alice.user.id,
         body: "@fakebot after reload",
       });
-      await kernel.orchestrator.waitForIdle();
+      expect(await kernel.orchestrator.waitForIdle()).toBe(true);
 
       const afterReloadRes = await aliceClient.projects[":projectId"].$get({
         param: { projectId: project.id },
@@ -494,7 +492,7 @@ describe("@agentx/plugin-metrics full Kernel + SQLite integration (M3 Batch 3)",
         senderId: alice.user.id,
         body: "@pro first reload window",
       });
-      await kernel.orchestrator.waitForIdle();
+      expect(await kernel.orchestrator.waitForIdle()).toBe(true);
 
       // Run 2: now the reloaded metrics listener is registered AFTER the reload listener!
       const msg2 = await kernel.orchestrator.sendMessage({
@@ -504,7 +502,7 @@ describe("@agentx/plugin-metrics full Kernel + SQLite integration (M3 Batch 3)",
         senderId: alice.user.id,
         body: "@pro second reload window",
       });
-      await kernel.orchestrator.waitForIdle();
+      expect(await kernel.orchestrator.waitForIdle()).toBe(true);
       disposeListener();
 
       expect(reloadsTriggered).toBe(2);
@@ -543,192 +541,99 @@ describe("@agentx/plugin-metrics full Kernel + SQLite integration (M3 Batch 3)",
     }
   });
 
-  test("P1 #2 & R2 P1 #1: excludes tool execution, input waits, retry failures, and slow listeners while preserving post-answer short-burst and reply-only timing (bounded TPS)", async () => {
+  test("P1 #2 & R2 P1 #1: excludes tool execution, input waits, retry failures, and slow listeners while preserving post-answer short-burst and reply-only timing", async () => {
     const dir = mkdtempSync(join(tmpdir(), "agentx-metrics-timing-"));
     const dbPath = join(dir, "agentx.db");
 
+    let clock = 1_000_000;
     const kernel = createKernel({ dbPath, setupToken: "metrics-timing" });
     for (const plugin of getBuiltinPlugins()) {
-      kernel.engine.register(plugin);
+      kernel.engine.register(
+        plugin.manifest.id === "metrics" ? createMetricsPlugin({ now: () => clock }) : plugin,
+      );
     }
 
-    // Custom runtime emitting NO durationApiMs/generationDurationMs so TurnTimer drives TPS
+    // Advance only when the kernel asks for the next event. This keeps each event's
+    // timestamp stable until the real collector and all other listeners have handled it.
+    const answers: string[] = [];
     kernel.runtimes.register({
       kind: "timing-probe",
       displayName: "Timing Probe",
       async startSession(req) {
-        const queue: RuntimeEvent[] = [];
-        let waiter: (() => void) | null = null;
-        let done = false;
-        let answerResolve: ((ans: string) => void) | null = null;
-        let failFirstAnswer = false;
-        const push = (ev: RuntimeEvent) => {
-          queue.push(ev);
-          if (ev.type === "completed" || ev.type === "failed" || ev.type === "canceled") {
-            done = true;
-          }
-          waiter?.();
-          waiter = null;
-        };
-
+        let prompt = "";
+        let failFirstAnswer = true;
         return {
-          async send(input: { prompt: string }) {
-            if (input.prompt.includes("[SHORT_AFTER_INPUT]")) {
-              // Step 1: stream ~280ms
-              await Bun.sleep(20);
-              push({ type: "delta", text: "Step 1 " });
-              await Bun.sleep(280);
-              // Pause for a 500ms local tool call
-              push({
+          async send(input) {
+            prompt = input.prompt;
+          },
+          async *events(): AsyncGenerator<RuntimeEvent> {
+            const usage = { inputTokens: 100, outputTokens: 100 };
+            clock += 20;
+            yield { type: "delta", text: "Step 1 " };
+            clock += 280;
+
+            const short = prompt.includes("[SHORT_AFTER_INPUT]");
+            const toolPermission = prompt.includes("[TOOL_PERM_CONTINUED]");
+            const retry = prompt.includes("[RETRY_FAILED_ANSWER]");
+            const replyOnly = prompt.includes("[REPLY_ONLY_AFTER_INPUT]");
+            if (!short && !toolPermission && !retry && !replyOnly) {
+              yield { type: "completed", text: "Quick reply", usage };
+              return;
+            }
+
+            const toolResult: RuntimeEvent = {
+              type: "delta",
+              text: "",
+              process: [{ type: "tool_result", toolCallId: "tool_1" }],
+            };
+            if (short || toolPermission) {
+              yield {
                 type: "delta",
                 text: "",
                 process: [{ type: "tool_call", toolCallId: "tool_1", status: "running" }],
-              });
-              await Bun.sleep(500);
-              push({
-                type: "delta",
-                text: "",
-                process: [{ type: "tool_result", toolCallId: "tool_1" }],
-              });
-              // Pause for a 450ms user input wait
-              push({
-                type: "input_request",
-                request: { questionId: "q1", question: "Continue?", options: [{ label: "yes" }] },
-              });
-              await new Promise<string>((resolve) => {
-                answerResolve = resolve;
-              });
-              // 600ms post-answer prefill + 50ms short stream (<250ms fallback -> full 650ms step)
-              await Bun.sleep(600);
-              push({ type: "delta", text: "Step 2 short" });
-              await Bun.sleep(50);
-              push({
-                type: "completed",
-                text: "Step 1 Step 2 short",
-                usage: { inputTokens: 100, outputTokens: 100 },
-              });
-              return;
-            }
-
-            if (input.prompt.includes("[REPLY_ONLY_AFTER_INPUT]")) {
-              // Step 1: stream ~280ms
-              await Bun.sleep(20);
-              push({ type: "delta", text: "Asking... " });
-              await Bun.sleep(280);
-              push({
-                type: "input_request",
-                request: { questionId: "q2", question: "Confirm?", options: [{ label: "yes" }] },
-              });
-              await new Promise<string>((resolve) => {
-                answerResolve = resolve;
-              });
-              // 500ms post-answer prefill and NO text delta before completed
-              await Bun.sleep(500);
-              push({
-                type: "completed",
-                text: "Confirmed without streaming deltas",
-                usage: { inputTokens: 100, outputTokens: 100 },
-              });
-              return;
-            }
-
-            if (input.prompt.includes("[RETRY_FAILED_ANSWER]")) {
-              failFirstAnswer = true;
-              // Step 1: stream ~280ms
-              await Bun.sleep(20);
-              push({ type: "delta", text: "Retry flow " });
-              await Bun.sleep(280);
-              push({
-                type: "input_request",
-                request: { questionId: "q3", question: "Approve?", options: [{ label: "yes" }] },
-              });
-              await new Promise<string>((resolve) => {
-                answerResolve = resolve;
-              });
-              // 500ms post-answer prefill + 50ms short stream
-              await Bun.sleep(500);
-              push({ type: "delta", text: "Approved!" });
-              await Bun.sleep(50);
-              push({
-                type: "completed",
-                text: "Retry flow Approved!",
-                usage: { inputTokens: 100, outputTokens: 100 },
-              });
-              return;
-            }
-
-            if (input.prompt.includes("[TOOL_PERM_CONTINUED]")) {
-              // Step 1: stream ~280ms
-              await Bun.sleep(20);
-              push({ type: "delta", text: "Running tool " });
-              await Bun.sleep(280);
-              push({
-                type: "delta",
-                text: "",
-                process: [{ type: "tool_call", toolCallId: "tool_perm", status: "running" }],
-              });
-              // Permission prompt while tool is open
-              push({
-                type: "input_request",
-                request: { questionId: "q4", question: "Allow bash?", options: [{ label: "yes" }] },
-              });
-              await new Promise<string>((resolve) => {
-                answerResolve = resolve;
-              });
-              // Tool continues running for 450ms AFTER permission resolved (must stay paused!)
-              await Bun.sleep(450);
-              push({
-                type: "delta",
-                text: "",
-                process: [{ type: "tool_result", toolCallId: "tool_perm" }],
-              });
-              // Step 2: stream ~280ms
-              await Bun.sleep(20);
-              push({ type: "delta", text: "Tool done" });
-              await Bun.sleep(280);
-              push({
-                type: "completed",
-                text: "Running tool Tool done",
-                usage: { inputTokens: 100, outputTokens: 100 },
-              });
-              return;
-            }
-
-            // Simple fast generation (~280ms) to verify 500ms message.created listener does not skew TPS
-            await Bun.sleep(20);
-            push({ type: "delta", text: "Quick " });
-            await Bun.sleep(280);
-            push({
-              type: "completed",
-              text: "Quick reply",
-              usage: { inputTokens: 50, outputTokens: 100 },
-            });
-          },
-          async *events() {
-            while (!done || queue.length > 0) {
-              if (queue.length === 0) {
-                await new Promise<void>((resolve) => {
-                  waiter = resolve;
-                });
-              }
-              while (queue.length > 0) {
-                const ev = queue.shift();
-                if (ev) yield ev;
+              };
+              if (short) {
+                clock += 500;
+                yield toolResult;
               }
             }
+
+            const question = short
+              ? "Continue?"
+              : replyOnly
+                ? "Confirm?"
+                : retry
+                  ? "Approve?"
+                  : "Allow bash?";
+            yield {
+              type: "input_request",
+              request: { questionId: question, question, options: [{ label: "yes" }] },
+            };
+            if (toolPermission) {
+              // The tool remains open after the user has answered.
+              clock += 450;
+              yield toolResult;
+              clock += 20;
+              yield { type: "delta", text: "Tool done" };
+              clock += 280;
+            } else {
+              clock += short ? 600 : 500;
+              if (!replyOnly) {
+                yield { type: "delta", text: "Step 2" };
+                clock += 50;
+              }
+            }
+            yield { type: "completed", text: "Finished", usage };
           },
           currentSessionId: () => `timing:${req.sessionKey}`,
           isAlive: () => true,
-          async close() {
-            done = true;
-            waiter?.();
-          },
-          async respondToInputRequest(_qid: string, ans: string) {
-            if (failFirstAnswer) {
+          async close() {},
+          async respondToInputRequest(questionId, answer) {
+            answers.push(`${questionId} ${answer}`);
+            if (questionId === "Approve?" && failFirstAnswer) {
               failFirstAnswer = false;
               throw new Error("transient answer delivery failure");
             }
-            answerResolve?.(ans);
           },
         };
       },
@@ -773,96 +678,75 @@ describe("@agentx/plugin-metrics full Kernel + SQLite integration (M3 Batch 3)",
       });
       kernel.chat.setConversationMembers("channel", channel.id, [{ agentId: agent.id }]);
 
-      // Handle input_request with realistic user wait + failed-answer retry
+      const answerFailures: string[] = [];
       const disposeInput = kernel.engine.events.subscribe(
         "run.input_request",
         "roadmap",
-        (payload) => {
-          const rec = payload as { questionId?: string; question?: string };
-          if (!rec.questionId) return;
-          const qid = rec.questionId;
-          if (rec.question === "Approve?") {
-            setTimeout(() => {
-              void kernel.orchestrator
-                .respondToInputRequest("channel", channel.id, qid, "yes")
-                .catch(() => {
-                  setTimeout(() => {
-                    void kernel.orchestrator.respondToInputRequest(
-                      "channel",
-                      channel.id,
-                      qid,
-                      "yes",
-                    );
-                  }, 350);
-                });
-            }, 200);
-            return;
+        async (payload) => {
+          const { questionId, question } = payload as { questionId: string; question: string };
+          const answer = () =>
+            kernel.orchestrator.respondToInputRequest("channel", channel.id, questionId, "yes");
+          if (question === "Approve?") {
+            clock += 200;
+            try {
+              await answer();
+            } catch (err) {
+              answerFailures.push(String(err));
+            }
+            clock += 350;
+          } else {
+            clock += question === "Allow bash?" ? 300 : 450;
           }
-          const delayMs = rec.question === "Allow bash?" ? 300 : 450;
-          setTimeout(() => {
-            void kernel.orchestrator.respondToInputRequest("channel", channel.id, qid, "yes");
-          }, delayMs);
+          await answer();
         },
       );
-
-      // Slow 500ms message.created listener on the simple reply must NOT distort TPS
+      let slowReplies = 0;
       const disposeSlow = kernel.engine.events.subscribe(
         "message.created",
         "roadmap",
-        async (payload) => {
+        (payload) => {
           const rec = payload as { message?: { senderType?: string; body?: string } };
           if (rec.message?.senderType === "agent" && rec.message.body === "Quick reply") {
-            await Bun.sleep(500);
+            slowReplies++;
+            clock += 500;
           }
         },
       );
 
-      const mShort = await kernel.orchestrator.sendMessage({
-        orgId: alice.org.id,
-        conversationType: "channel",
-        conversationId: channel.id,
-        senderId: alice.user.id,
-        body: "@timer [SHORT_AFTER_INPUT]",
-      });
-      await kernel.orchestrator.waitForIdle();
-
-      const mReplyOnly = await kernel.orchestrator.sendMessage({
-        orgId: alice.org.id,
-        conversationType: "channel",
-        conversationId: channel.id,
-        senderId: alice.user.id,
-        body: "@timer [REPLY_ONLY_AFTER_INPUT]",
-      });
-      await kernel.orchestrator.waitForIdle();
-
-      const mRetry = await kernel.orchestrator.sendMessage({
-        orgId: alice.org.id,
-        conversationType: "channel",
-        conversationId: channel.id,
-        senderId: alice.user.id,
-        body: "@timer [RETRY_FAILED_ANSWER]",
-      });
-      await kernel.orchestrator.waitForIdle();
-
-      const mToolPerm = await kernel.orchestrator.sendMessage({
-        orgId: alice.org.id,
-        conversationType: "channel",
-        conversationId: channel.id,
-        senderId: alice.user.id,
-        body: "@timer [TOOL_PERM_CONTINUED]",
-      });
-      await kernel.orchestrator.waitForIdle();
-
-      const mFast = await kernel.orchestrator.sendMessage({
-        orgId: alice.org.id,
-        conversationType: "channel",
-        conversationId: channel.id,
-        senderId: alice.user.id,
-        body: "@timer simple",
-      });
-      await kernel.orchestrator.waitForIdle();
-      disposeInput();
-      disposeSlow();
+      // Each row specifies active generation time and total time including pauses.
+      const cases = [
+        ["[SHORT_AFTER_INPUT]", 280 + 650, 1900],
+        ["[REPLY_ONLY_AFTER_INPUT]", 280 + 500, 1250],
+        ["[RETRY_FAILED_ANSWER]", 280 + 550, 1400],
+        ["[TOOL_PERM_CONTINUED]", 280 + 280, 1350],
+        ["simple", 280, 300],
+      ] as const;
+      const expected = new Map<string, { activeMs: number; elapsedMs: number }>();
+      try {
+        for (const [prompt, activeMs, elapsedMs] of cases) {
+          const message = await kernel.orchestrator.sendMessage({
+            orgId: alice.org.id,
+            conversationType: "channel",
+            conversationId: channel.id,
+            senderId: alice.user.id,
+            body: `@timer ${prompt}`,
+          });
+          expect(await kernel.orchestrator.waitForIdle()).toBe(true);
+          expected.set(message.id, { activeMs, elapsedMs });
+        }
+      } finally {
+        disposeInput();
+        disposeSlow();
+      }
+      expect(answers).toEqual([
+        "Continue? yes",
+        "Confirm? yes",
+        "Approve? yes",
+        "Approve? yes",
+        "Allow bash? yes",
+      ]);
+      expect(answerFailures).toEqual(["Error: transient answer delivery failure"]);
+      expect(slowReplies).toBe(1);
 
       const client = hc<MetricsRoutes>(`http://127.0.0.1:${server.port ?? 0}/api/plugins/metrics`, {
         headers: { authorization: `Bearer ${alice.token}` },
@@ -877,30 +761,12 @@ describe("@agentx/plugin-metrics full Kernel + SQLite integration (M3 Batch 3)",
 
       const byMsg = new Map(metrics.map((m) => [m.messageId, m]));
 
-      // 1. Short stream after answer: 280ms + 650ms = ~930ms (~107.5 tok/s; NOT ~300 tok/s!)
-      const shortTps = byMsg.get(mShort.id)?.tps ?? 0;
-      expect(shortTps).toBeGreaterThan(85);
-      expect(shortTps).toBeLessThan(130);
-
-      // 2. Final reply only (0 text deltas after answer): 280ms + 500ms = ~780ms (~128 tok/s)
-      const replyOnlyTps = byMsg.get(mReplyOnly.id)?.tps ?? 0;
-      expect(replyOnlyTps).toBeGreaterThan(95);
-      expect(replyOnlyTps).toBeLessThan(160);
-
-      // 3. Failed answer retry: 280ms + 550ms = ~830ms (~120 tok/s; excludes 200ms + 350ms retry wait!)
-      const retryTps = byMsg.get(mRetry.id)?.tps ?? 0;
-      expect(retryTps).toBeGreaterThan(90);
-      expect(retryTps).toBeLessThan(150);
-
-      // 4. Permission prompt during open tool: 280ms + 280ms = ~560ms (~178 tok/s; excludes 300ms user + 450ms tool!)
-      const toolPermTps = byMsg.get(mToolPerm.id)?.tps ?? 0;
-      expect(toolPermTps).toBeGreaterThan(135);
-      expect(toolPermTps).toBeLessThan(225);
-
-      // 5. Simple run with 500ms message.created listener: ~280ms (~357 tok/s; excludes 500ms listener!)
-      const fastTps = byMsg.get(mFast.id)?.tps ?? 0;
-      expect(fastTps).toBeGreaterThan(240);
-      expect(fastTps).toBeLessThan(480);
+      for (const [messageId, { activeMs, elapsedMs }] of expected) {
+        const row = byMsg.get(messageId);
+        expect(row?.ttftMs).toBe(20);
+        expect(row?.durationMs).toBe(elapsedMs);
+        expect(row?.tps ?? 0).toBeCloseTo(100_000 / activeMs, 5);
+      }
     } finally {
       server.stop(true);
       await kernel.shutdown();
@@ -925,163 +791,103 @@ describe("@agentx/plugin-metrics full Kernel + SQLite integration (M3 Batch 3)",
       kind: "pi-plan-probe",
       displayName: "Pi Plan Probe",
       async startSession(req) {
-        const queue: RuntimeEvent[] = [];
-        let waiter: (() => void) | null = null;
-        let done = false;
-        const push = (ev: RuntimeEvent) => {
-          queue.push(ev);
-          if (ev.type === "completed" || ev.type === "failed" || ev.type === "canceled") {
-            done = true;
-          }
-          waiter?.();
-          waiter = null;
-        };
-        const emitPi = async (
-          rec: Record<string, unknown>,
-          state: ReturnType<typeof createPiTurnState>,
-        ) => {
-          const applied = applyPiEvent(rec, state);
-          for (const ev of applied.events) {
-            push(ev);
-          }
-          // Let orchestrator-runner consume & emit run.delta + run.progress before advancing fake clock
-          await Bun.sleep(5);
-        };
-
+        let mode = "";
         return {
-          async send(input: { prompt: string }) {
+          async send(input) {
+            mode = input.prompt.trim();
+          },
+          async *events(): AsyncGenerator<RuntimeEvent> {
             const state = createPiTurnState();
-            const mode = input.prompt.trim();
+            const convert = (event: Record<string, unknown>) => applyPiEvent(event, state).events;
 
             if (mode.includes("[STANDALONE_PLAN]")) {
               clock += 200;
-              push({
+              yield {
                 type: "delta",
                 text: "",
                 plan: { steps: [{ step: "Draft RFC", status: "in_progress" }] },
-              });
-              await Bun.sleep(5);
+              };
               clock += 300;
-              push({
+              yield {
                 type: "completed",
                 text: "Plan ready",
                 usage: { inputTokens: 10, outputTokens: 50 },
-              });
+              };
               return;
             }
 
             // Step 1: 100ms prefill + 500ms stream
             clock += 100;
-            await emitPi(
-              {
-                type: "message_update",
-                assistantMessageEvent: { type: "text_delta", delta: "Planning..." },
-              },
-              state,
-            );
+            yield* convert({
+              type: "message_update",
+              assistantMessageEvent: { type: "text_delta", delta: "Planning..." },
+            });
             clock += 500;
 
             if (mode.includes("[PARALLEL_BASH_AND_PLAN]")) {
               // Start bash (9000ms) and update_plan (0ms) in parallel
-              await emitPi(
-                {
-                  type: "tool_execution_start",
-                  toolCallId: "bash_1",
-                  toolName: "bash",
-                  args: { command: "sleep 9" },
-                },
-                state,
-              );
-              await emitPi(
-                {
-                  type: "tool_execution_start",
-                  toolCallId: "plan_1",
-                  toolName: "update_plan",
-                  args: { plan: [{ step: "Run command", status: "in_progress" }] },
-                },
-                state,
-              );
+              yield* convert({
+                type: "tool_execution_start",
+                toolCallId: "bash_1",
+                toolName: "bash",
+                args: { command: "sleep 9" },
+              });
+              yield* convert({
+                type: "tool_execution_start",
+                toolCallId: "plan_1",
+                toolName: "update_plan",
+                args: { plan: [{ step: "Run command", status: "in_progress" }] },
+              });
               // update_plan finishes immediately while bash still runs for 9000ms
-              await emitPi(
-                {
-                  type: "tool_execution_end",
-                  toolCallId: "plan_1",
-                  toolName: "update_plan",
-                  isError: false,
-                },
-                state,
-              );
+              yield* convert({
+                type: "tool_execution_end",
+                toolCallId: "plan_1",
+                toolName: "update_plan",
+                isError: false,
+              });
               clock += 9000;
-              await emitPi(
-                {
-                  type: "tool_execution_end",
-                  toolCallId: "bash_1",
-                  toolName: "bash",
-                  isError: false,
-                },
-                state,
-              );
+              yield* convert({
+                type: "tool_execution_end",
+                toolCallId: "bash_1",
+                toolName: "bash",
+                isError: false,
+              });
             } else {
               const isPlan = mode.includes("[UPDATE_PLAN]");
               const toolDurationMs = mode.includes("9000") ? 9000 : 0;
-              await emitPi(
-                {
-                  type: "tool_execution_start",
-                  toolCallId: "t_1",
-                  toolName: isPlan ? "update_plan" : "read",
-                  args: isPlan
-                    ? { plan: [{ step: "Check repo", status: "in_progress" }] }
-                    : { path: "README.md" },
-                },
-                state,
-              );
+              yield* convert({
+                type: "tool_execution_start",
+                toolCallId: "t_1",
+                toolName: isPlan ? "update_plan" : "read",
+                args: isPlan
+                  ? { plan: [{ step: "Check repo", status: "in_progress" }] }
+                  : { path: "README.md" },
+              });
               clock += toolDurationMs;
-              await emitPi(
-                {
-                  type: "tool_execution_end",
-                  toolCallId: "t_1",
-                  toolName: isPlan ? "update_plan" : "read",
-                  isError: false,
-                },
-                state,
-              );
+              yield* convert({
+                type: "tool_execution_end",
+                toolCallId: "t_1",
+                toolName: isPlan ? "update_plan" : "read",
+                isError: false,
+              });
             }
 
             // Step 2: 100ms prefill + 500ms stream => total active generation = 1000ms
             clock += 100;
-            await emitPi(
-              {
-                type: "message_update",
-                assistantMessageEvent: { type: "text_delta", delta: "Finished." },
-              },
-              state,
-            );
+            yield* convert({
+              type: "message_update",
+              assistantMessageEvent: { type: "text_delta", delta: "Finished." },
+            });
             clock += 500;
-            push({
+            yield {
               type: "completed",
               text: "Planning...Finished.",
               usage: { inputTokens: 100, outputTokens: 100 },
-            });
-          },
-          async *events() {
-            while (!done || queue.length > 0) {
-              if (queue.length === 0) {
-                await new Promise<void>((resolve) => {
-                  waiter = resolve;
-                });
-              }
-              while (queue.length > 0) {
-                const ev = queue.shift();
-                if (ev) yield ev;
-              }
-            }
+            };
           },
           currentSessionId: () => `piplan:${req.sessionKey}`,
           isAlive: () => true,
-          async close() {
-            done = true;
-            waiter?.();
-          },
+          async close() {},
           async respondToInputRequest() {},
         };
       },
@@ -1145,7 +951,7 @@ describe("@agentx/plugin-metrics full Kernel + SQLite integration (M3 Batch 3)",
           senderId: alice.user.id,
           body: `@pibot ${body}`,
         });
-        await kernel.orchestrator.waitForIdle();
+        expect(await kernel.orchestrator.waitForIdle()).toBe(true);
         sentIds.set(body, msg.id);
       }
 
