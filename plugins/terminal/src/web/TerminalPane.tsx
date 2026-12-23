@@ -362,7 +362,11 @@ export function TerminalPane({
         data-testid="terminal-output"
         aria-label={`Terminal ${session.title}`}
         style={{ backgroundColor: terminalTheme(theme).background }}
-        className={cn("min-h-0 flex-1 overflow-hidden", compact ? "p-1" : "p-1.5")}
+        // FitAddon reads the computed height. Exclude padding so the last row fits.
+        className={cn(
+          "min-h-0 flex-1 overflow-hidden max-md:box-content",
+          compact ? "p-1" : "p-1.5",
+        )}
       />
     </div>
   );

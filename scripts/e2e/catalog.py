@@ -45,7 +45,7 @@ CASES = [
     Case("thread", "mobile", "dense"),
     Case("sheets", "mobile", "dense", webkit=True),
     Case("editor", "mobile", "dense", weight=2),
-    Case("dock", "mobile", "dense"),
+    Case("dock", "mobile", "dense", webkit=True),
     Case("layouts", "mobile", "dense", weight=2),
     Case("narrow", "mobile", "dense", webkit=True, weight=0),
     Case("resize", "mobile", "dense", weight=0),

@@ -39,6 +39,7 @@ import { TerminalPaneHost } from "./TerminalPaneHost.tsx";
 import { TerminalRenameDialog } from "./TerminalRenameDialog.tsx";
 import { TerminalTabsBar } from "./TerminalTabsBar.tsx";
 import { TerminalToolbar } from "./TerminalToolbar.tsx";
+import { observeTerminalViewport } from "./terminalViewport.ts";
 import { useTerminalSplitDrag } from "./useTerminalSplitDrag.ts";
 import type { TerminalConnState } from "./wsClient.ts";
 
@@ -292,6 +293,7 @@ export function TerminalView({ token, projectId, compact = false, onClose }: Ter
 
   return (
     <div
+      ref={observeTerminalViewport}
       data-testid={compact ? "terminal-dock-body" : "terminal-view"}
       className="flex h-full min-h-0 flex-col bg-background"
     >
