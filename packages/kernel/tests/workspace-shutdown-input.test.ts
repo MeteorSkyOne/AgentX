@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { definePlugin } from "@agentx/plugin-sdk";
 import type { AgentRuntimeProvider, RuntimeEvent, StartSessionRequest } from "@agentx/protocol";
+import { expectDeadline } from "../../../scripts/test-deadline.ts";
 import { createKernel } from "../src/kernel.ts";
 import type { RuntimeRegistry } from "../src/services/registries.ts";
 
@@ -395,9 +396,9 @@ describe("Kernel Workspace Resolution, Graceful Shutdown, and InputRequest Isola
     await gotAsk;
 
     // 1. waitForIdle(60) MUST return promptly even while the run is waiting on InputRequest!
-    const t0 = Date.now();
-    await kernel.orchestrator.waitForIdle(60);
-    expect(Date.now() - t0).toBeLessThan(200);
+    await expectDeadline(60, async () => {
+      expect(await kernel.orchestrator.waitForIdle(60)).toBe(false);
+    });
 
     // 2. Start graceful shutdown (with 250ms drain window); HTTP must STILL accept answering the pending InputRequest
     const shutdown1 = kernel.shutdown();
@@ -711,11 +712,8 @@ describe("Kernel Workspace Resolution, Graceful Shutdown, and InputRequest Isola
     });
     await started.promise;
     try {
-      const t0 = performance.now();
-      await kernel.shutdown();
-      const elapsed = performance.now() - t0;
+      await expectDeadline(800, () => kernel.shutdown(), "before");
       expect(interrupted).toBe(true);
-      expect(elapsed).toBeLessThan(800);
     } finally {
       // Neither send nor interrupt may resolve before shutdown returns.
       release.resolve();
@@ -729,10 +727,8 @@ describe("Kernel Workspace Resolution, Graceful Shutdown, and InputRequest Isola
       shutdownPluginTimeoutMs: 80,
     });
     let lateError: unknown;
-    let resolveLateAttempt!: () => void;
-    const lateAttemptDone = new Promise<void>((r) => {
-      resolveLateAttempt = r;
-    });
+    const resume = Promise.withResolvers<void>();
+    const lateAttempt = Promise.withResolvers<void>();
 
     kernel.engine.register(
       definePlugin({
@@ -746,13 +742,13 @@ describe("Kernel Workspace Resolution, Graceful Shutdown, and InputRequest Isola
         async setup(ctx) {
           const storage = ctx.service("storage") as typeof kernel.storage;
           await ctx.effect(() => async () => {
-            await Bun.sleep(160);
+            await resume.promise;
             try {
               storage.setKv(ctx.pluginId, "global", "late", true);
             } catch (err) {
               lateError = err;
             } finally {
-              resolveLateAttempt();
+              lateAttempt.resolve();
             }
           });
         },
@@ -760,16 +756,12 @@ describe("Kernel Workspace Resolution, Graceful Shutdown, and InputRequest Isola
     );
 
     await kernel.start();
-    const t0 = Date.now();
-    await kernel.shutdown();
-    const elapsed = Date.now() - t0;
-
-    // Shutdown completed bounded by shutdownPluginTimeoutMs instead of waiting forever
-    expect(elapsed).toBeLessThan(400);
+    await expectDeadline(80, () => kernel.shutdown());
     expect(kernel.storage.isClosed()).toBe(true);
 
     // When runaway disposer wakes up later, storage explicitly rejects with controlled error (not raw SQLite crash)
-    await lateAttemptDone;
+    resume.resolve();
+    await lateAttempt.promise;
     expect(lateError).toBeInstanceOf(Error);
     expect((lateError as Error).message).toContain("Plugin storage is closed");
   });
@@ -818,12 +810,7 @@ describe("Kernel Workspace Resolution, Graceful Shutdown, and InputRequest Isola
     );
 
     await kernel.start();
-    const t0 = Date.now();
-    await kernel.shutdown();
-    const elapsed = Date.now() - t0;
-
-    // Must finish within the single 100ms total budget (+ small scheduling slack), NEVER hang or wait 4x100ms
-    expect(elapsed).toBeLessThan(250);
+    await expectDeadline(100, () => kernel.shutdown());
     expect(syncDisposerRan).toBe(true);
     expect(kernel.storage.isClosed()).toBe(true);
   });

@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { expectDeadline } from "../../../scripts/test-deadline.ts";
 import type { Logger, PluginDefinition } from "../src/index.ts";
 import {
   attachLazyPluginMetadata,
@@ -383,12 +384,9 @@ describe("PluginEngine lifecycle & topology", () => {
     );
 
     await engine.startAll();
-    const t0 = Date.now();
-    await engine.shutdownAll({ totalTimeoutMs: 100, drainTimeoutMs: 250, disposeTimeoutMs: 100 });
-    const elapsed = Date.now() - t0;
-
-    // Must complete near the single 100ms total budget (NOT hang forever on onQuiesce and NOT wait 4x100ms!)
-    expect(elapsed).toBeLessThan(250);
+    await expectDeadline(100, () =>
+      engine.shutdownAll({ totalTimeoutMs: 100, drainTimeoutMs: 250, disposeTimeoutMs: 100 }),
+    );
     expect(syncCleaned).toBe(true);
     expect(secondPluginCleaned).toBe(true);
     expect(engine.getSnapshot("hanging-quiesce-and-disposers").state).toBe("stopped");
@@ -428,11 +426,7 @@ describe("PluginEngine lifecycle & topology", () => {
     );
 
     await engine.startAll();
-    const t0 = Date.now();
-    await engine.shutdownAll({ totalTimeoutMs: 100 });
-    const elapsed = Date.now() - t0;
-
-    expect(elapsed).toBeLessThan(250);
+    await expectDeadline(100, () => engine.shutdownAll({ totalTimeoutMs: 100 }));
     expect(syncCleaned).toBe(true);
     expect(engine.getSnapshot("state-listener-deadlock").state).toBe("stopped");
     expect(warnings.some((m) => m.includes("state_changed"))).toBe(true);
@@ -440,17 +434,13 @@ describe("PluginEngine lifecycle & topology", () => {
 
   test("P1 #1 (R6): mid-start cancel rollback AND already-active stopPlugin both honor tighter shutdown deadline", async () => {
     const engine = new PluginEngine({ logger: silentLogger });
-    let startEntered!: () => void;
-    const startedP = new Promise<void>((r) => {
-      startEntered = r;
-    });
+    const started = Promise.withResolvers<void>();
+    const disposing = Promise.withResolvers<void>();
 
     engine.register(
       makePlugin({ id: "mid-start-slow-dispose" }, async (ctx) => {
-        await ctx.effect(() => async () => {
-          await Bun.sleep(350);
-        });
-        startEntered();
+        await ctx.effect(() => () => new Promise<void>(() => {}));
+        started.resolve();
         await new Promise<void>((resolve) => {
           if (ctx.signal.aborted) {
             resolve();
@@ -464,28 +454,30 @@ describe("PluginEngine lifecycle & topology", () => {
     engine.register(
       makePlugin({ id: "already-stopping" }, async (ctx) => {
         await ctx.effect(() => async () => {
-          await Bun.sleep(350);
+          disposing.resolve();
+          await new Promise<void>(() => {});
         });
       }),
     );
 
-    // 1. Mid-start cancel with 100ms budget -> rollback disposer (350ms) MUST be cut at 100ms!
+    // Cancel while setup is pending, then bound its rollback.
     const startPromise = engine.startPlugin("mid-start-slow-dispose");
-    await startedP;
-    const t0 = Date.now();
-    await engine.stopPlugin("mid-start-slow-dispose", { totalTimeoutMs: 100 });
-    await startPromise;
-    expect(Date.now() - t0).toBeLessThan(250);
+    await started.promise;
+    await expectDeadline(100, () =>
+      Promise.all([
+        engine.stopPlugin("mid-start-slow-dispose", { totalTimeoutMs: 100 }),
+        startPromise,
+      ]),
+    );
     expect(engine.getSnapshot("mid-start-slow-dispose").state).toBe("stopped");
 
     // 2. Existing stopPlugin (default 5000ms budget) tightened by shutdownAll({ totalTimeoutMs: 100 })!
     await engine.startPlugin("already-stopping");
-    const firstStop = engine.stopPlugin("already-stopping");
-    await Bun.sleep(15);
-    const t1 = Date.now();
-    await engine.shutdownAll({ totalTimeoutMs: 100 });
-    await firstStop;
-    expect(Date.now() - t1).toBeLessThan(250);
+    await expectDeadline(100, async () => {
+      const firstStop = engine.stopPlugin("already-stopping");
+      await disposing.promise;
+      await Promise.all([engine.shutdownAll({ totalTimeoutMs: 100 }), firstStop]);
+    });
     expect(engine.getSnapshot("already-stopping").state).toBe("stopped");
   });
 
@@ -517,13 +509,8 @@ describe("PluginEngine lifecycle & topology", () => {
     await Bun.sleep(40);
 
     // Subsequent clean shutdown with 500ms budget must allow provider's 50ms async cleanup to succeed!
-    const t0 = Date.now();
-    await engine.shutdownAll({ totalTimeoutMs: 500 });
-    const elapsed = Date.now() - t0;
-
+    await expectDeadline(50, () => engine.shutdownAll({ totalTimeoutMs: 500 }));
     expect(providerCleanupFinished).toBe(true);
-    expect(elapsed).toBeGreaterThanOrEqual(40);
-    expect(elapsed).toBeLessThan(300);
   });
 
   test("reportFault unwinds active plugin effects in LIFO order, transitions to failed, ignores stale scopes, and allows reload recovery", async () => {
@@ -591,29 +578,23 @@ describe("PluginEngine lifecycle & topology", () => {
     const listenerGate = new Promise<void>((resolve) => {
       releaseListener = resolve;
     });
-    let listenerEntered = false;
+    const listenerEntered = Promise.withResolvers<void>();
     engine.events.subscribe("plugin.state_changed", "observer", async (raw) => {
       const payload = raw as { pluginId?: string; state?: string };
       if (payload.pluginId === "probe" && payload.state === "failed") {
-        listenerEntered = true;
+        listenerEntered.resolve();
         await listenerGate;
       }
     });
 
-    const faultJob = reportFault("child crashed");
-    for (let i = 0; i < 40 && !listenerEntered; i++) await Bun.sleep(5);
-    expect(listenerEntered).toBe(true);
-
-    // Tightening via shutdownAll({ totalTimeoutMs: 100 }) must interrupt the in-flight failed listener
-    // well below the 1000ms default bound instead of hanging forever.
-    const t0 = Date.now();
-    await engine.shutdownAll({ totalTimeoutMs: 100 });
-    const elapsed = Date.now() - t0;
-    expect(elapsed).toBeLessThan(400);
+    await expectDeadline(100, async () => {
+      const faultJob = reportFault("child crashed");
+      await listenerEntered.promise;
+      await Promise.all([engine.shutdownAll({ totalTimeoutMs: 100 }), faultJob]);
+    });
     expect(warnings.some((m) => m.includes("state_changed (failed)"))).toBe(true);
 
     releaseListener();
-    await faultJob;
 
     // Also verify reloadPlugin(..., { totalTimeoutMs: 100 }) tightens an in-flight fault listener.
     await engine.startPlugin("probe");
@@ -621,24 +602,25 @@ describe("PluginEngine lifecycle & topology", () => {
     const reloadGate = new Promise<void>((resolve) => {
       releaseReloadListener = resolve;
     });
-    let reloadEntered = false;
+    const reloadEntered = Promise.withResolvers<void>();
     const offReload = engine.events.subscribe("plugin.state_changed", "observer2", async (raw) => {
       const p = raw as { pluginId?: string; state?: string };
       if (p.pluginId === "probe" && p.state === "failed") {
-        reloadEntered = true;
+        reloadEntered.resolve();
         await reloadGate;
       }
     });
-    const faultJob2 = reportFault("second crash");
-    for (let i = 0; i < 40 && !reloadEntered; i++) await Bun.sleep(5);
-    expect(reloadEntered).toBe(true);
-    const t1 = Date.now();
-    await engine.reloadPlugin("probe", undefined, { totalTimeoutMs: 100 });
-    expect(Date.now() - t1).toBeLessThan(400);
+    await expectDeadline(100, async () => {
+      const faultJob = reportFault("second crash");
+      await reloadEntered.promise;
+      await Promise.all([
+        engine.reloadPlugin("probe", undefined, { totalTimeoutMs: 100 }),
+        faultJob,
+      ]);
+    });
     expect(engine.getSnapshot("probe").state).toBe("active");
     releaseReloadListener();
     offReload();
-    await faultJob2;
     await engine.shutdownAll();
   });
 
@@ -1490,28 +1472,24 @@ describe("PluginEngine lifecycle & topology", () => {
         await started.promise;
         if (phase !== "rollback") await p;
 
-        const ops: Promise<unknown>[] = [p];
-        if (phase === "fault") ops.push(reportFault("test"));
-        if (kind !== "direct") {
-          ops.push(engine.stopPlugin("p", { totalTimeoutMs: 2_500 }));
-          await disposing.promise;
-        }
-
-        const t0 = Date.now();
-        const finalOp =
-          kind === "global"
-            ? engine.shutdownAll({ totalTimeoutMs: 100 })
-            : engine.stopPlugin("p", { totalTimeoutMs: 100, force: kind === "upgrade" });
-        const remaining = (getDeadline() ?? Number.POSITIVE_INFINITY) - t0;
-        await finalOp;
-        const elapsed = Date.now() - t0;
-
-        if (phase !== "active" || kind !== "direct") {
-          expect(remaining).toBeLessThanOrEqual(150);
-        }
-        expect(elapsed).toBeLessThan(280);
+        await expectDeadline(100, async (now) => {
+          const ops: Promise<unknown>[] = [p];
+          if (phase === "fault") ops.push(reportFault("test"));
+          if (kind !== "direct") {
+            ops.push(engine.stopPlugin("p", { totalTimeoutMs: 2_500 }));
+            await disposing.promise;
+          }
+          const finalOp =
+            kind === "global"
+              ? engine.shutdownAll({ totalTimeoutMs: 100 })
+              : engine.stopPlugin("p", { totalTimeoutMs: 100, force: kind === "upgrade" });
+          if (phase !== "active" || kind !== "direct") {
+            expect(getDeadline()).toBe(now + 100);
+          }
+          await finalOp;
+          await Promise.allSettled(ops);
+        });
         expect(engine.getSnapshot("p").state).toBe("stopped");
-        await Promise.allSettled(ops);
       }
     }
   });
@@ -1861,35 +1839,27 @@ describe("PluginEngine lifecycle & topology", () => {
         );
 
         await engine.startAll();
-        const root =
-          action === "cascade"
-            ? engine.stopPlugin("src", { cascade: true, totalTimeoutMs: 2_500 })
-            : reportFault("src fault");
-        await enteredDispose.promise;
-
-        const startedAt = Date.now();
-        let follow: Promise<void>;
-        if (mode === "source") {
-          follow = engine.stopPlugin("src", { totalTimeoutMs: 100 });
-        } else if (mode === "global") {
-          follow = engine.shutdownAll({ totalTimeoutMs: 100 });
-        } else if (mode === "coalesce") {
-          const firstFollow = engine.stopPlugin("p", { totalTimeoutMs: 300 });
-          follow = engine.stopPlugin("p", { totalTimeoutMs: 100 });
-          expect(follow).toBe(firstFollow);
-        } else {
-          follow = engine.stopPlugin("p", { force: mode === "force", totalTimeoutMs: 100 });
-        }
-
-        const remaining =
-          (probeCtx.getShutdownDeadlineAt?.() ?? Number.POSITIVE_INFINITY) - startedAt;
-        await follow;
-        const elapsed = Date.now() - startedAt;
-        await root;
-
-        expect(remaining).toBeGreaterThanOrEqual(0);
-        expect(remaining).toBeLessThanOrEqual(150);
-        expect(elapsed).toBeLessThan(280);
+        await expectDeadline(100, async (now) => {
+          const root =
+            action === "cascade"
+              ? engine.stopPlugin("src", { cascade: true, totalTimeoutMs: 2_500 })
+              : reportFault("src fault");
+          await enteredDispose.promise;
+          let follow: Promise<void>;
+          if (mode === "source") {
+            follow = engine.stopPlugin("src", { totalTimeoutMs: 100 });
+          } else if (mode === "global") {
+            follow = engine.shutdownAll({ totalTimeoutMs: 100 });
+          } else if (mode === "coalesce") {
+            const firstFollow = engine.stopPlugin("p", { totalTimeoutMs: 300 });
+            follow = engine.stopPlugin("p", { totalTimeoutMs: 100 });
+            expect(follow).toBe(firstFollow);
+          } else {
+            follow = engine.stopPlugin("p", { force: mode === "force", totalTimeoutMs: 100 });
+          }
+          expect(probeCtx.getShutdownDeadlineAt?.()).toBe(now + 100);
+          await Promise.all([root, follow]);
+        });
         expect(engine.getSnapshot("p").state).toBe("stopped");
         await engine.shutdownAll({ force: true });
       }
@@ -2135,12 +2105,9 @@ describe("PluginEngine lifecycle & topology", () => {
         }
       });
 
-      const start = engine.startPlugin("p");
-      const t0 = Date.now();
-      await Promise.all([start, engine.shutdownAll({ totalTimeoutMs: 100 })]);
-      const elapsed = Date.now() - t0;
-
-      expect(elapsed).toBeLessThan(250);
+      await expectDeadline(100, () =>
+        Promise.all([engine.startPlugin("p"), engine.shutdownAll({ totalTimeoutMs: 100 })]),
+      );
       expect(engine.getSnapshot("p").state).toBe("stopped");
     }
   });
@@ -2187,20 +2154,14 @@ describe("PluginEngine lifecycle & topology", () => {
         }),
       );
 
-      const t0 = Date.now();
-      const root =
-        action === "cascade"
-          ? engine.stopPlugin("src", { cascade: true, totalTimeoutMs: 100 })
-          : reportFault("src fault");
-
-      const outcome = await Promise.race([
-        root.then(() => "done"),
-        Bun.sleep(350).then(() => "timeout"),
-      ]);
-      const upstreamMs = Date.now() - t0;
-
-      expect(outcome).toBe("done");
-      expect(upstreamMs).toBeLessThan(250);
+      await expectDeadline(
+        250,
+        () =>
+          action === "cascade"
+            ? engine.stopPlugin("src", { cascade: true, totalTimeoutMs: 100 })
+            : reportFault("src fault"),
+        "before",
+      );
       expect(v1Signal.aborted).toBe(true);
       await enteredV2.promise;
       expect(v2Signal?.aborted).toBe(false);
@@ -2208,8 +2169,7 @@ describe("PluginEngine lifecycle & topology", () => {
       expect(engine.getSnapshot("src").state).toBe(action === "cascade" ? "stopped" : "failed");
 
       releaseV2.resolve();
-      const settled = await Promise.allSettled([first, replace, root]);
-      expect(settled.every((r) => r.status === "fulfilled")).toBe(true);
+      await Promise.all([first, replace]);
       expect(engine.getSnapshot("p").version).toBe("2.0.0");
       expect(engine.getSnapshot("p").state).toBe("active");
       await engine.shutdownAll({ force: true });
@@ -2369,40 +2329,33 @@ describe("PluginEngine lifecycle & topology", () => {
         }
       });
 
-      const starting = engine.startPlugin("p");
-      await activeEntered.promise;
-
-      if (mode === "rejected-stop") {
-        // Start dependent c while p is already active (service provided) but active listener is still paused.
-        await engine.startPlugin("c");
-        const t0 = Date.now();
-        await expect(engine.stopPlugin("p", { totalTimeoutMs: 50 })).rejects.toThrow(/dependents/i);
-        expect(Date.now() - t0).toBeLessThan(200);
-        await starting;
-        // Later normal stop after dependent stops must still get full cleanup budget (no polluted 50ms deadline).
-        await engine.stopPlugin("c");
-        await engine.stopPlugin("p");
-        expect(cleaned).toBe(true);
-        expect(engine.getSnapshot("p").state).toBe("stopped");
-      } else {
-        const t0 = Date.now();
-        const stopping =
-          mode === "shutdown"
-            ? engine.shutdownAll({ totalTimeoutMs: 200 })
-            : engine.stopPlugin("p", { totalTimeoutMs: 200 });
-        const outcome = await Promise.race([
-          stopping.then(() => "done"),
-          Bun.sleep(300).then(() => "timeout"),
-        ]);
-        const elapsed = Date.now() - t0;
-        releaseActive.resolve();
-        await Promise.allSettled([starting, stopping]);
-
-        expect(outcome).toBe("done");
-        expect(elapsed).toBeLessThan(250);
-        expect(cleaned).toBe(true);
-        expect(engine.getSnapshot("p").state).toBe("stopped");
-      }
+      await expectDeadline(
+        mode === "rejected-stop" ? 200 : 250,
+        async () => {
+          const starting = engine.startPlugin("p");
+          await activeEntered.promise;
+          if (mode === "rejected-stop") {
+            await engine.startPlugin("c");
+            await expect(engine.stopPlugin("p", { totalTimeoutMs: 50 })).rejects.toThrow(
+              /dependents/i,
+            );
+            await starting;
+            // Cross the rejected deadline before testing the subsequent cleanup budget.
+            await Bun.sleep(51);
+            await engine.stopPlugin("c");
+            await engine.stopPlugin("p");
+          } else {
+            const stopping =
+              mode === "shutdown"
+                ? engine.shutdownAll({ totalTimeoutMs: 200 })
+                : engine.stopPlugin("p", { totalTimeoutMs: 200 });
+            await Promise.all([starting, stopping]);
+          }
+        },
+        "before",
+      );
+      expect(cleaned).toBe(true);
+      expect(engine.getSnapshot("p").state).toBe("stopped");
       releaseActive.resolve();
       await engine.shutdownAll({ force: true });
     }
@@ -2439,11 +2392,7 @@ describe("PluginEngine lifecycle & topology", () => {
 
       try {
         await engine.startPlugin("p");
-        const t0 = Date.now();
-        await engine.shutdownAll({ totalTimeoutMs: 200 });
-        const elapsed = Date.now() - t0;
-
-        expect(elapsed).toBeLessThan(170);
+        await expectDeadline(60, () => engine.shutdownAll({ totalTimeoutMs: 200 }));
         expect(disposed).toBe(true);
         expect(existsSync(lockFile)).toBe(false);
         expect(engine.getSnapshot("p").state).toBe("stopped");
@@ -2461,22 +2410,17 @@ describe("PluginEngine lifecycle & topology", () => {
       engine.register(
         makePlugin({ id: "p" }, (ctx) => {
           starts++;
-          ctx.effect(() => async () => {
-            await Bun.sleep(2_000);
-          });
+          ctx.effect(() => () => new Promise<void>(() => {}));
         }),
       );
 
       await engine.startPlugin("p");
-      const queuedHead = mode === "queued" ? engine.startPlugin("p") : undefined;
-
-      const reloading = engine.reloadPlugin("p", undefined, { totalTimeoutMs: 2_000 });
-      const t0 = Date.now();
-      const shuttingDown = engine.shutdownAll({ totalTimeoutMs: 100 });
-      await Promise.allSettled([queuedHead, reloading, shuttingDown].filter(Boolean));
-      const elapsed = Date.now() - t0;
-
-      expect(elapsed).toBeLessThan(300);
+      await expectDeadline(100, () => {
+        const queuedHead = mode === "queued" ? engine.startPlugin("p") : undefined;
+        const reloading = engine.reloadPlugin("p", undefined, { totalTimeoutMs: 2_000 });
+        const shuttingDown = engine.shutdownAll({ totalTimeoutMs: 100 });
+        return Promise.all([queuedHead, reloading, shuttingDown]);
+      });
       expect(starts).toBe(1);
       expect(engine.getSnapshot("p").state).toBe("stopped");
     }
@@ -2516,19 +2460,11 @@ describe("PluginEngine lifecycle & topology", () => {
       await activeEntered.promise;
       await engine.startPlugin("dep");
 
-      const t0 = Date.now();
       expect(faultV1).toBeDefined();
-      const faultPromise = faultV1 ? faultV1("fatal") : Promise.resolve();
-      const outcome = await Promise.race([
-        faultPromise.then(() => "done"),
-        Bun.sleep(250).then(() => "timeout"),
-      ]);
-      const elapsed = Date.now() - t0;
+      await expectDeadline(150, () => faultV1?.("fatal") ?? Promise.resolve(), "before");
       releaseActive.resolve();
-      await Promise.allSettled([starting, faultPromise]);
+      await starting;
 
-      expect(outcome).toBe("done");
-      expect(elapsed).toBeLessThan(150);
       expect(depCleaned).toBe(true);
       expect(engine.getSnapshot("src").state).toBe("failed");
       expect(engine.getSnapshot("dep").state).toBe("stopped");
@@ -2910,7 +2846,6 @@ describe("R15 global shutdown of queued stops", () => {
   ] as const) {
     test(`applies the earliest deadline to a queued stop across ${mode}`, async () => {
       const engine = new PluginEngine({ logger: silentLogger });
-      const release = Promise.withResolvers<void>();
       let observed: number | undefined;
       let fault!: (error: string) => Promise<void>;
       let starts = 0;
@@ -2920,32 +2855,27 @@ describe("R15 global shutdown of queued stops", () => {
           fault = ctx.reportFault;
           await ctx.effect(() => async () => {
             observed = ctx.getShutdownDeadlineAt?.();
-            await release.promise;
+            await new Promise<void>(() => {});
           });
         }),
       );
       await engine.startPlugin("p");
-      const now = Date.now();
-      const stopAt = now + (mode === "shorter-stop" ? 60 : 2000);
-      const shutdownAt = now + 100;
-      const operations: Promise<void>[] = [];
-      if (mode === "duplicate-restart-fault") operations.push(engine.startPlugin("p"));
-      operations.push(engine.stopPlugin("p", { deadlineAt: stopAt }), engine.startPlugin("p"));
-      if (mode !== "restart") operations.push(fault("fatal"));
-      operations.push(engine.shutdownAll({ deadlineAt: shutdownAt }));
-      const all = Promise.all(operations);
-      const timer = setTimeout(() => release.resolve(), 450);
-      try {
-        await all;
-        expect(observed).toBe(Math.min(stopAt, shutdownAt));
-        expect(Date.now() - now).toBeLessThan(300);
-        expect(starts).toBe(1);
-        expect(engine.getSnapshot("p").state).toBe("stopped");
-      } finally {
-        clearTimeout(timer);
-        release.resolve();
-        await Promise.allSettled(operations);
-      }
+      const stopMs = mode === "shorter-stop" ? 60 : 2000;
+      const earliestMs = Math.min(stopMs, 100);
+      const expected = await expectDeadline(earliestMs, (now) => {
+        const operations: Promise<void>[] = [];
+        if (mode === "duplicate-restart-fault") operations.push(engine.startPlugin("p"));
+        operations.push(
+          engine.stopPlugin("p", { deadlineAt: now + stopMs }),
+          engine.startPlugin("p"),
+        );
+        if (mode !== "restart") operations.push(fault("fatal"));
+        operations.push(engine.shutdownAll({ deadlineAt: now + 100 }));
+        return Promise.all(operations);
+      });
+      expect(observed).toBe(expected);
+      expect(starts).toBe(1);
+      expect(engine.getSnapshot("p").state).toBe("stopped");
     });
   }
 
