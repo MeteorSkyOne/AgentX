@@ -26,7 +26,9 @@ def run(s):
     expect(broken).to_contain_text("Codex app-server stdout closed")
     expect(broken).not_to_contain_text("unrelated startup warning")
     send(s, "recover transport")
-    bold = s.page.get_by_test_id("message-body").locator("strong").filter(has_text="Reconnected")
+    expect_saved_reply(s, "Reconnected")
+    assert sum(message["body"] == "**Reconnected**" for message in s.api(path)) == 1
+    bold = row(s, "Reconnected").locator("strong").filter(has_text="Reconnected")
     # covers: plugins/runtime-codex/src/index.ts plugins/runtime-codex/src/session-helpers.ts
     expect(bold).to_be_visible()
     s.page.evaluate("document.documentElement.classList.remove('dark')")
