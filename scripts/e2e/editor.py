@@ -5,6 +5,7 @@ from actions import button, press
 from playwright.sync_api import expect
 from ui import (
     expect_no_horizontal_overflow,
+    hold_workspace_save,
     wait_until,
     ws_monaco_fill,
     ws_monaco_text,
@@ -39,6 +40,16 @@ def run(s):
     press(s, button(files_view, "File tree"))
     press(s, page.get_by_test_id("ws-entry-win.txt"))
     ws_monaco_wait(page)
+    # A late response must not acknowledge a draft edited while the request was pending.
+    dirty = files_view.get_by_test_id("ws-file-tab-win.txt").get_by_role("status", name="Unsaved changes")
+    ws_monaco_fill(page, "first")
+    with hold_workspace_save(page, "win.txt", "first"):
+        ws_monaco_fill(page, "hello\nworld\n")
+        expect(dirty).to_have_count(0)
+    expect(dirty).to_have_count(1)
+    # covers: plugins/workspace-files/src/web/useWorkspaceTabsState.ts
+    expect(page.get_by_text("Saved win.txt", exact=True)).to_have_count(0)
+    assert crlf.read_bytes() == b"\xef\xbb\xbffirst"
     ws_monaco_fill(page, "changed\nworld\n")
     press(s, button(files_view, "Save"))
     wait_until(lambda: crlf.read_bytes() == b"\xef\xbb\xbfchanged\r\nworld\r\n", desc="preserved BOM and CRLF")

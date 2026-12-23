@@ -22,6 +22,9 @@ export function useWorkspaceTabsState(
     [tabs, activeFilePath],
   );
 
+  const activeTabRef = useRef(activeTab);
+  activeTabRef.current = activeTab;
+
   const openFile = useCallback(
     async (
       wsId: string,
@@ -237,8 +240,10 @@ export function useWorkspaceTabsState(
     const saveWsId = workspaceId;
     const savePath = activeTab.path;
     const saveContent = activeTab.draftContent;
-    const res = await enqueueFileWrite(`${saveWsId}\0${savePath}`, () =>
-      client.workspaces[":workspaceId"].files.$put({
+    const generation = resetGenRef.current;
+    onStatus(null);
+    const result = await enqueueFileWrite(`${saveWsId}\0${savePath}`, async () => {
+      const res = await client.workspaces[":workspaceId"].files.$put({
         param: { workspaceId: saveWsId },
         json: {
           path: savePath,
@@ -246,13 +251,17 @@ export function useWorkspaceTabsState(
           hasBom: activeTab.file?.hasBom,
           lineEnding: activeTab.file?.lineEnding,
         },
-      }),
-    );
-    if (!res.ok) {
-      onError(`Save failed (${res.status})`);
+      });
+      // Keep response parsing in the queue so a later save cannot commit its metadata first.
+      if (!res.ok) return { ok: false as const, status: res.status };
+      return { ok: true as const, updated: await res.json() };
+    });
+    if (resetGenRef.current !== generation || workspaceIdRef.current !== saveWsId) return;
+    if (!result.ok) {
+      onError(`Save failed (${result.status})`);
       return;
     }
-    const updated = await res.json();
+    const { updated } = result;
     setTabs((prev) =>
       prev.map((t) =>
         t.path === savePath
@@ -274,7 +283,11 @@ export function useWorkspaceTabsState(
           : t,
       ),
     );
-    onStatus(`Saved ${updated.path}`);
+    const current = activeTabRef.current;
+    if (current?.path === savePath && current.draftContent === saveContent) {
+      onError(null);
+      onStatus(`Saved ${updated.path}`);
+    }
   }, [client, workspaceId, activeTab, onError, onStatus]);
 
   const resetTabs = useCallback(() => {

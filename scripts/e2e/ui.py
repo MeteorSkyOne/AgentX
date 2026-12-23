@@ -2,6 +2,7 @@ import json
 import os
 import time
 import urllib.request
+from contextlib import contextmanager
 from pathlib import Path
 
 DEFAULT_BINARY = Path(__file__).resolve().parents[2] / "dist" / "agentx"
@@ -24,6 +25,49 @@ def answer_question_option(page, option_label: str = "proceed", index: int = 0) 
     card.wait_for(timeout=5000)
     card.get_by_role("button", name=option_label).click()
     card.get_by_role("button", name="Send", exact=True).click()
+
+
+@contextmanager
+def hold_workspace_save(page, name, *versions):
+    """Hold the first PUT before it reaches the server and check the exact write order."""
+    events = []
+    held = []
+
+    def matches(request):
+        return (
+            request.method == "PUT"
+            and "/api/plugins/workspace-files/workspaces/" in request.url
+            and request.url.endswith("/files")
+            and request.post_data_json["path"] == name
+        )
+
+    def on_request(request):
+        if matches(request):
+            events.append(("send", request.post_data_json["content"]))
+
+    def on_response(response):
+        if matches(response.request):
+            events.append((response.status, response.request.post_data_json["content"]))
+
+    page.on("request", on_request)
+    page.on("response", on_response)
+    try:
+        page.route("**/api/plugins/workspace-files/workspaces/*/files", held.append, times=1)
+        with page.expect_request(matches):
+            page.get_by_role("button", name="Save", exact=True).click()
+        yield
+        # No subsequent PUT may leave the browser before the first one has completed.
+        assert events == [("send", versions[0])], (name, events)
+        with page.expect_response(
+            lambda r: matches(r.request) and r.request.post_data_json["content"] == versions[-1]
+        ) as last:
+            held.pop().continue_()
+        last.value.finished()
+        expected = [event for version in versions for event in (("send", version), (200, version))]
+        assert events == expected, (name, events)
+    finally:
+        page.remove_listener("request", on_request)
+        page.remove_listener("response", on_response)
 
 
 def ws_monaco_wait(page, scope_selector: str = '[data-testid="workspace-files-view"]') -> None:

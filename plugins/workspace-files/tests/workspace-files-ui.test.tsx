@@ -1,5 +1,8 @@
 import { afterEach, beforeAll, describe, expect, spyOn, test } from "bun:test";
-import { installDomTestEnvironment } from "../../../packages/web-core/tests/setup-dom.ts";
+import {
+  installDomTestEnvironment,
+  stubFetch,
+} from "../../../packages/web-core/tests/setup-dom.ts";
 import type { MonacoDiffEditorProps, MonacoEditorProps } from "../src/web/monacoContext.tsx";
 
 installDomTestEnvironment();
@@ -247,7 +250,7 @@ function FakeDirectWsDiff() {
   return <div data-testid="fake-monaco-diff" />;
 }
 
-function FakeRaceEditor(props: { value?: string; path?: string }) {
+function FakeRaceEditor(props: MonacoEditorProps) {
   return (
     <div data-testid="race-editor" data-path={props.path}>
       {props.value}
@@ -619,6 +622,121 @@ describe("@agentx/plugin-workspace-files UI (TDD)", () => {
 
     await disposePlugin();
     expect(webCore.useSlotStore.getState().getSlot("nav.projectViews")).toEqual([]);
+  });
+
+  test("a completed save acknowledges only the current draft and workspace", async () => {
+    const { useWorkspaceTabsState } = await import("../src/web/useWorkspaceTabsState.ts");
+    const { createWorkspaceFilesClient } = await import("../src/web/client.ts");
+    const client = createWorkspaceFilesClient();
+    const path = "queued.txt";
+    const response = (content: string) =>
+      Response.json({
+        path,
+        content,
+        editable: true,
+        size: content.length,
+        modifiedAt: 1,
+        hasBom: false,
+        lineEnding: "lf",
+      });
+    const firstBody = Promise.withResolvers<void>();
+    const secondReply = Promise.withResolvers<Response>();
+    const lateReply = Promise.withResolvers<Response>();
+    const events: string[] = [];
+    const notices: string[] = [];
+    const errors: (string | null)[] = [];
+    // fetch can resolve with headers while the body is still in flight.
+    const firstReply = response("first");
+    const readFirst = firstReply.json.bind(firstReply);
+    firstReply.json = async () => {
+      await firstBody.promise;
+      const value = await readFirst();
+      events.push("read first");
+      return value;
+    };
+    const replies = [
+      firstReply,
+      secondReply.promise,
+      new Response(null, { status: 503 }),
+      lateReply.promise,
+    ];
+    globalThis.fetch = stubFetch(async (input, init) => {
+      if (init?.method === "PUT") {
+        const next = replies.shift();
+        if (!next) throw new Error("Unexpected extra save");
+        events.push(JSON.parse(String(init.body)).content);
+        return next;
+      }
+      return response(String(input).includes("/ws_other/") ? "other" : "initial");
+    });
+    const onStatus = (message: string | null) => {
+      if (message) notices.push(message);
+    };
+    const { result, rerender } = rtl.renderHook(
+      (id: string) =>
+        useWorkspaceTabsState(
+          client,
+          id,
+          () => {},
+          onStatus,
+          (message) => errors.push(message),
+        ),
+      { initialProps: "ws_1" },
+    );
+    await rtl.act(async () => {
+      await result.current.openFile("ws_1", path);
+    });
+    rtl.act(() => result.current.updateDraft(path, "first"));
+    const first = result.current.handleSave();
+    await rtl.waitFor(() => expect(events).toEqual(["first"]));
+    rtl.act(() => result.current.updateDraft(path, "second"));
+    const second = result.current.handleSave();
+    await rtl.act(async () => {
+      firstBody.resolve();
+      await first;
+    });
+    expect(events).toEqual(["first", "read first", "second"]);
+    expect(result.current.activeTab).toMatchObject({
+      dirty: true,
+      draftContent: "second",
+      file: { content: "first" },
+    });
+    expect(notices).toEqual([]);
+    await rtl.act(async () => {
+      secondReply.resolve(response("second"));
+      await second;
+    });
+    expect(result.current.activeTab).toMatchObject({ dirty: false, file: { content: "second" } });
+    expect(notices).toEqual(["Saved queued.txt"]);
+
+    rtl.act(() => result.current.updateDraft(path, "late"));
+    await rtl.act(async () => {
+      await result.current.handleSave();
+    });
+    expect(errors.at(-1)).toBe("Save failed (503)");
+    expect(result.current.activeTab).toMatchObject({
+      dirty: true,
+      draftContent: "late",
+      file: { content: "second" },
+    });
+    expect(notices).toEqual(["Saved queued.txt"]);
+
+    // A late retry from another workspace must not update a same-named tab here.
+    const late = result.current.handleSave();
+    await rtl.waitFor(() => expect(events.slice(-2)).toEqual(["late", "late"]));
+    rtl.act(() => result.current.resetTabs());
+    rerender("ws_other");
+    await rtl.act(async () => {
+      await result.current.openFile("ws_other", path);
+      lateReply.resolve(response("late"));
+      await late;
+    });
+    expect(result.current.activeTab).toMatchObject({
+      dirty: false,
+      draftContent: "other",
+      file: { content: "other" },
+    });
+    expect(notices).toEqual(["Saved queued.txt"]);
   });
 
   test("covers FilesOverlayHost, QuickOpen, image preview, tabs close, directory nav, search toggles, git scopes, and monaco helpers", async () => {
@@ -1751,7 +1869,7 @@ describe("@agentx/plugin-workspace-files UI (TDD)", () => {
     }) as unknown as typeof fetch;
 
     const view = rtl.render(
-      <MonacoTestProvider Editor={FakeRaceEditor as never}>
+      <MonacoTestProvider Editor={FakeRaceEditor}>
         <WorkspaceFilesView
           token="tok_1"
           workspaceId="ws_cfg_1"
@@ -1764,7 +1882,7 @@ describe("@agentx/plugin-workspace-files UI (TDD)", () => {
     await rtl.waitFor(() => expect(typeof resolveWs1File).toBe("function"));
 
     view.rerender(
-      <MonacoTestProvider Editor={FakeRaceEditor as never}>
+      <MonacoTestProvider Editor={FakeRaceEditor}>
         <WorkspaceFilesView
           token="tok_1"
           workspaceId="ws_cfg_2"
@@ -1778,32 +1896,33 @@ describe("@agentx/plugin-workspace-files UI (TDD)", () => {
       expect(view.getByTestId("race-editor").textContent).toBe("AGENT_2_CONTENT"),
     );
 
-    resolveWs1File(
-      new Response(
-        JSON.stringify({
-          path: "CLAUDE.md",
-          name: "CLAUDE.md",
-          contentType: "text/markdown",
-          encoding: "utf8",
-          content: "STALE_AGENT_1_CONTENT",
-          size: 21,
-          modifiedAt: 1,
-          isBinary: false,
-          editable: true,
-          hasBom: false,
-          lineEnding: "lf",
-        }),
-        { status: 200, headers: { "content-type": "application/json" } },
-      ),
-    );
-    await Bun.sleep(30);
+    await rtl.act(async () => {
+      resolveWs1File(
+        new Response(
+          JSON.stringify({
+            path: "CLAUDE.md",
+            name: "CLAUDE.md",
+            contentType: "text/markdown",
+            encoding: "utf8",
+            content: "STALE_AGENT_1_CONTENT",
+            size: 21,
+            modifiedAt: 1,
+            isBinary: false,
+            editable: true,
+            hasBom: false,
+            lineEnding: "lf",
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      );
+    });
 
     expect(view.getByTestId("race-editor").textContent).toBe("AGENT_2_CONTENT");
     view.unmount();
 
     // Compact mode with initialPath switches to editor pane instead of hiding behind tree
     const compactView = rtl.render(
-      <MonacoTestProvider Editor={FakeRaceEditor as never}>
+      <MonacoTestProvider Editor={FakeRaceEditor}>
         <WorkspaceFilesView
           token="tok_1"
           workspaceId="ws_cfg_2"

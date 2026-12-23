@@ -1,11 +1,13 @@
 import os
 import shutil
 import subprocess
+from pathlib import Path
 
 from playwright.sync_api import expect
 
 from ui import (
     api_req,
+    hold_workspace_save,
     navigate,
     open_view,
     ws_monaco_fill,
@@ -28,10 +30,8 @@ def run(s):
     bom_file = os.path.join(alice_ws_path, "bom.txt")
     latin1_file = os.path.join(alice_ws_path, "latin1.txt")
     crlf_file = os.path.join(alice_ws_path, "crlf.txt")
-    twice_file = os.path.join(alice_ws_path, "twice.txt")
-    reopen_file = os.path.join(alice_ws_path, "reopen.txt")
-    remount_file = os.path.join(alice_ws_path, "remount.txt")
-    draft_file = os.path.join(alice_ws_path, "draft.txt")
+    queued_files = ("twice.txt", "reopen.txt", "remount.txt")
+    draft_file = Path(alice_ws_path, "draft.txt")
     mixed_file = os.path.join(alice_ws_path, "mixed.txt")
     double_bom_file = os.path.join(alice_ws_path, "double-bom.txt")
     with open(sample_file, "w", encoding="utf-8") as fh:
@@ -46,14 +46,9 @@ def run(s):
         fh.write(b"caf\xe9\n")
     with open(crlf_file, "wb") as fh:
         fh.write(b"line1\r\nline2\r\n")
-    with open(twice_file, "wb") as fh:
-        fh.write(b"0")
-    with open(reopen_file, "wb") as fh:
-        fh.write(b"0")
-    with open(remount_file, "wb") as fh:
-        fh.write(b"0")
-    with open(draft_file, "wb") as fh:
-        fh.write(b"0")
+    for name in queued_files:
+        Path(alice_ws_path, name).write_bytes(b"0")
+    draft_file.write_bytes(b"0")
     with open(mixed_file, "wb") as fh:
         fh.write(b"a\r\nb\nc\r\n")
     with open(double_bom_file, "wb") as fh:
@@ -72,84 +67,53 @@ def run(s):
     with open(sample_file, "r", encoding="utf-8") as fh:
         assert fh.read() == "edited-in-chromium-e2e\n"
 
-    # Batch 4a R1 P1 #1: Delayed PUT for a.txt arrives after switching to & editing b.txt
-    page.evaluate(
-        """
-        () => {
-          const origFetch = window.fetch.bind(window);
-          window.__holdPutResolve = null;
-          window.__holdPutStarted = false;
-          window.__holdGetResolve = null;
-          window.__holdGetStarted = false;
-          window.__restoreWsFetch = () => { window.fetch = origFetch; };
-          window.fetch = async (input, init) => {
-            const url = typeof input === 'string' ? input : input.url;
-            const method = (init?.method || (typeof input !== 'string' ? input.method : 'GET') || 'GET').toUpperCase();
-            if (method === 'PUT' && url.includes('/api/plugins/workspace-files/workspaces/') && url.endsWith('/files')) {
-              const bodyText = typeof init?.body === 'string' ? init.body : '';
-              if (bodyText.includes('"path":"a.txt"') && !window.__holdPutStarted) {
-                window.__holdPutStarted = true;
-                const res = await origFetch(input, init);
-                await new Promise((resolve) => { window.__holdPutResolve = resolve; });
-                return res;
-              }
-            }
-            if (method === 'GET' && url.includes('/api/plugins/workspace-files/workspaces/') && url.includes('/files?path=a.txt')) {
-              if (window.__armHoldGetA && !window.__holdGetStarted) {
-                window.__holdGetStarted = true;
-                const res = await origFetch(input, init);
-                await new Promise((resolve) => { window.__holdGetResolve = resolve; });
-                return res;
-              }
-            }
-            return origFetch(input, init);
-          };
-        }
-        """
-    )
-    page.get_by_test_id("ws-entry-a.txt").click()
-    page.get_by_test_id("ws-selected-file-path").wait_for(timeout=5000)
-    assert page.get_by_test_id("ws-selected-file-path").inner_text() == "a.txt"
-    ws_monaco_wait(page)
+    def select_file(name):
+        page.get_by_test_id("ws-entry-" + name).click()
+        expect(page.get_by_test_id("ws-selected-file-path")).to_have_text(name)
+        ws_monaco_wait(page)
+
+    # Hold the response after the server has written a.txt. Deliver it while b.txt is dirty.
+    select_file("a.txt")
     assert ws_monaco_text(page) == "A0"
     ws_monaco_fill(page, "A1")
-    page.get_by_role("button", name="Save", exact=True).click()
-    page.wait_for_function("() => window.__holdPutResolve !== null", timeout=5000)
-
-    # Switch to b.txt while a.txt PUT is still in-flight, edit b.txt, then release a.txt PUT
-    page.get_by_test_id("ws-entry-b.txt").click()
-    page.wait_for_function(
-        "() => document.querySelector('[data-testid=\"ws-selected-file-path\"]')?.textContent === 'b.txt'",
-        timeout=5000,
-    )
-    ws_monaco_wait(page)
+    write_url = "**/api/plugins/workspace-files/workspaces/*/files"
+    pending = []
+    page.route(write_url, pending.append, times=1)
+    with page.expect_request(write_url) as write:
+        page.get_by_role("button", name="Save", exact=True).click()
+    assert write.value.post_data_json["path"] == "a.txt"
+    dirty_a = page.get_by_test_id("ws-file-tab-a.txt").get_by_role("status", name="Unsaved changes")
+    expect(dirty_a).to_have_count(1)
+    save = pending.pop()
+    saved_a = save.fetch()
+    assert saved_a.ok and Path(a_file).read_bytes() == b"A1"
+    select_file("b.txt")
     assert ws_monaco_text(page) == "B0"
     ws_monaco_fill(page, "B1")
-    page.evaluate("() => { window.__holdPutResolve(); }")
-    page.wait_for_timeout(150)
-    assert page.get_by_test_id("ws-selected-file-path").inner_text() == "b.txt", (
-        "Delayed PUT for a.txt overwrote selectedFile while editing b.txt!"
-    )
+    save.fulfill(response=saved_a)
+    expect(dirty_a).to_have_count(0)
+    expect(page.get_by_text("Saved a.txt", exact=True)).to_have_count(0)
+    expect(page.get_by_test_id("ws-selected-file-path")).to_have_text("b.txt")
     assert ws_monaco_text(page) == "B1"
     page.get_by_role("button", name="Save", exact=True).click()
-    page.get_by_text("Saved b.txt", exact=True).wait_for(timeout=5000)
-    with open(a_file, "rb") as fh:
-        assert fh.read() == b"A1", "a.txt was corrupted by b.txt save!"
-    with open(b_file, "rb") as fh:
-        assert fh.read() == b"B1", "b.txt was not saved cleanly!"
+    expect(page.get_by_text("Saved b.txt", exact=True)).to_be_visible()
+    assert Path(a_file).read_bytes() == b"A1"
+    assert Path(b_file).read_bytes() == b"B1"
 
-    # Out-of-order GET: click a.txt (delayed GET) -> immediately click b.txt -> release a.txt GET
-    page.evaluate("() => { window.__armHoldGetA = true; }")
-    page.get_by_test_id("ws-entry-a.txt").click()
-    page.wait_for_function("() => window.__holdGetResolve !== null", timeout=5000)
-    page.get_by_test_id("ws-entry-b.txt").click()
-    page.wait_for_function(
-        "() => document.querySelector('[data-testid=\"ws-selected-file-path\"]')?.textContent === 'b.txt'",
-        timeout=5000,
-    )
-    page.evaluate("() => { window.__holdGetResolve(); window.__restoreWsFetch(); }")
-    page.wait_for_timeout(150)
-    assert page.get_by_test_id("ws-selected-file-path").inner_text() == "b.txt"
+    # The GET for a.txt must finish after the GET for b.txt.
+    read_a, read_b = write_url + "?path=a.txt", write_url + "?path=b.txt"
+    page.route(read_a, pending.append, times=1)
+    with page.expect_request(read_a):
+        page.get_by_test_id("ws-entry-a.txt").click()
+    with page.expect_response(read_b) as selected:
+        select_file("b.txt")
+    selected.value.finished()
+    assert selected.value.ok
+    with page.expect_response(read_a) as stale:
+        pending.pop().continue_()
+    stale.value.finished()
+    assert stale.value.ok
+    expect(page.get_by_test_id("ws-selected-file-path")).to_have_text("b.txt")
     assert ws_monaco_text(page) == "B1"
 
     # Batch 4a R1 P1 #3: UTF-8 BOM preserved, Latin-1 read-only, CRLF preserved across browser save
@@ -190,171 +154,41 @@ def run(s):
     with open(crlf_file, "rb") as fh:
         assert fh.read() == b"line1X\r\nline2\r\n", "CRLF line endings were converted to LF on Save!"
 
-    # Batch 4a R2 P1: Pre-send delayed PUT serialization for same-file consecutive saves, reopen-save, and stale Saved guard
-    page.evaluate(
-        """
-        () => {
-          const origFetch = window.fetch.bind(window);
-          window.__preHoldTarget = null;
-          window.__preHoldResolve = null;
-          window.__preHoldDone = false;
-          window.__restoreR2Fetch = () => { window.fetch = origFetch; };
-          window.fetch = async (input, init) => {
-            const url = typeof input === 'string' ? input : input.url;
-            const method = (init?.method || (typeof input !== 'string' ? input.method : 'GET') || 'GET').toUpperCase();
-            if (method === 'PUT' && url.includes('/api/plugins/workspace-files/workspaces/') && url.endsWith('/files')) {
-              const bodyText = typeof init?.body === 'string' ? init.body : '';
-              if (window.__preHoldTarget && bodyText.includes(`"path":"${window.__preHoldTarget}"`)) {
-                window.__preHoldTarget = null;
-                await new Promise((resolve) => { window.__preHoldResolve = resolve; });
-                const res = await origFetch(input, init);
-                window.__preHoldDone = true;
-                return res;
-              }
-            }
-            return origFetch(input, init);
-          };
-        }
-        """
-    )
+    # Both PUTs have the same status label. Check the requests and persisted bytes independently.
+    for name in queued_files:
+        select_file(name)
+        ws_monaco_fill(page, "v1")
+        with hold_workspace_save(page, name, "v1", "v2"):
+            if name == "reopen.txt":
+                select_file("b.txt")
+                select_file(name)
+            elif name == "remount.txt":
+                navigate(page, "# alice-secret")
+                expect(page.get_by_test_id("workspace-files-view")).to_have_count(0)
+                open_view(page, "Files")
+                select_file(name)
+            ws_monaco_fill(page, "v2")
+            page.get_by_role("button", name="Save", exact=True).click()
+            assert Path(alice_ws_path, name).read_bytes() == b"0", name
+        assert Path(alice_ws_path, name).read_bytes() == b"v2", name
+        expect(page.get_by_text(f"Saved {name}", exact=True)).to_be_visible()
+        expect(page.get_by_test_id("ws-file-tab-" + name).get_by_role("status", name="Unsaved changes")).to_have_count(0)
+        select_file("b.txt")
+        select_file(name)
+        assert ws_monaco_text(page) == "v2", name
 
-    # R2 Scenario 1: twice.txt -> edit v1 & Save (paused pre-send) -> edit v2 & Save -> release v1 -> disk & reopen MUST be v2
-    page.evaluate("() => { window.__preHoldTarget = 'twice.txt'; window.__preHoldResolve = null; window.__preHoldDone = false; }")
-    page.get_by_test_id("ws-entry-twice.txt").click()
-    page.wait_for_function(
-        "() => document.querySelector('[data-testid=\"ws-selected-file-path\"]')?.textContent === 'twice.txt'",
-        timeout=5000,
-    )
-    ws_monaco_wait(page)
+    # Restoring the original draft makes it clean until v1 becomes the saved content.
+    select_file("draft.txt")
+    dirty = page.get_by_test_id("ws-file-tab-draft.txt").get_by_role("status", name="Unsaved changes")
     ws_monaco_fill(page, "v1")
-    page.get_by_role("button", name="Save", exact=True).click()
-    page.wait_for_function("() => window.__preHoldResolve !== null", timeout=5000)
-    ws_monaco_fill(page, "v2")
-    page.get_by_role("button", name="Save", exact=True).click()
-    page.wait_for_timeout(120)
-    with open(twice_file, "rb") as fh:
-        assert fh.read() == b"0", "Second PUT jumped ahead of queued first PUT!"
-    page.evaluate("() => { window.__preHoldResolve(); }")
-    page.get_by_text("Saved twice.txt", exact=True).wait_for(timeout=5000)
-    with open(twice_file, "rb") as fh:
-        assert fh.read() == b"v2", "Earlier PUT overwrote newer v2 on twice.txt!"
-    page.get_by_test_id("ws-entry-b.txt").click()
-    page.wait_for_function(
-        "() => document.querySelector('[data-testid=\"ws-selected-file-path\"]')?.textContent === 'b.txt'",
-        timeout=5000,
-    )
-    page.get_by_test_id("ws-entry-twice.txt").click()
-    page.wait_for_function(
-        "() => document.querySelector('[data-testid=\"ws-selected-file-path\"]')?.textContent === 'twice.txt'",
-        timeout=5000,
-    )
-    ws_monaco_wait(page)
-    assert ws_monaco_text(page) == "v2"
-
-    # R2 Scenario 2: reopen.txt -> Save v1 (paused pre-send) -> switch to b.txt -> reopen -> Save v2 -> release v1 -> disk & reopen MUST be v2
-    page.evaluate("() => { window.__preHoldTarget = 'reopen.txt'; window.__preHoldResolve = null; window.__preHoldDone = false; }")
-    page.get_by_test_id("ws-entry-reopen.txt").click()
-    page.wait_for_function(
-        "() => document.querySelector('[data-testid=\"ws-selected-file-path\"]')?.textContent === 'reopen.txt'",
-        timeout=5000,
-    )
-    ws_monaco_wait(page)
-    ws_monaco_fill(page, "v1")
-    page.get_by_role("button", name="Save", exact=True).click()
-    page.wait_for_function("() => window.__preHoldResolve !== null", timeout=5000)
-    page.get_by_test_id("ws-entry-b.txt").click()
-    page.wait_for_function(
-        "() => document.querySelector('[data-testid=\"ws-selected-file-path\"]')?.textContent === 'b.txt'",
-        timeout=5000,
-    )
-    page.get_by_test_id("ws-entry-reopen.txt").click()
-    page.wait_for_function(
-        "() => document.querySelector('[data-testid=\"ws-selected-file-path\"]')?.textContent === 'reopen.txt'",
-        timeout=5000,
-    )
-    ws_monaco_wait(page)
-    ws_monaco_fill(page, "v2")
-    page.get_by_role("button", name="Save", exact=True).click()
-    page.evaluate("() => { window.__preHoldResolve(); }")
-    page.get_by_text("Saved reopen.txt", exact=True).wait_for(timeout=5000)
-    with open(reopen_file, "rb") as fh:
-        assert fh.read() == b"v2", "Switch+reopen earlier PUT overwrote newer v2!"
-    page.get_by_test_id("ws-entry-b.txt").click()
-    page.wait_for_function(
-        "() => document.querySelector('[data-testid=\"ws-selected-file-path\"]')?.textContent === 'b.txt'",
-        timeout=5000,
-    )
-    page.get_by_test_id("ws-entry-reopen.txt").click()
-    page.wait_for_function(
-        "() => document.querySelector('[data-testid=\"ws-selected-file-path\"]')?.textContent === 'reopen.txt'",
-        timeout=5000,
-    )
-    ws_monaco_wait(page)
-    assert ws_monaco_text(page) == "v2"
-
-    # R2 Scenario 3: draft.txt -> Save v1 (paused) -> edit to v2 without saving -> release v1 -> MUST NOT display stale Saved & stays dirty!
-    page.evaluate("() => { window.__preHoldTarget = 'draft.txt'; window.__preHoldResolve = null; window.__preHoldDone = false; }")
-    page.get_by_test_id("ws-entry-draft.txt").click()
-    page.wait_for_function(
-        "() => document.querySelector('[data-testid=\"ws-selected-file-path\"]')?.textContent === 'draft.txt'",
-        timeout=5000,
-    )
-    ws_monaco_wait(page)
-    ws_monaco_fill(page, "v1")
-    page.get_by_role("button", name="Save", exact=True).click()
-    page.wait_for_function("() => window.__preHoldResolve !== null", timeout=5000)
-    ws_monaco_fill(page, "v2")
-    page.evaluate("() => { window.__preHoldResolve(); }")
-    page.wait_for_function("() => window.__preHoldDone === true", timeout=5000)
-    page.wait_for_timeout(150)
-    assert ws_monaco_text(page) == "v2"
-    assert page.get_by_test_id("ws-file-tab-draft.txt").get_by_role("status", name="Unsaved changes").count() == 1
-
-    # R3 P1: remount.txt -> Save v1 (paused pre-send) -> unmount Files via # alice-secret -> remount Files -> Save v2 -> release v1 -> disk & reopen MUST be v2!
-    page.evaluate("() => { window.__preHoldTarget = 'remount.txt'; window.__preHoldResolve = null; window.__preHoldDone = false; }")
-    page.get_by_test_id("ws-entry-remount.txt").click()
-    page.wait_for_function(
-        "() => document.querySelector('[data-testid=\"ws-selected-file-path\"]')?.textContent === 'remount.txt'",
-        timeout=5000,
-    )
-    ws_monaco_wait(page)
-    ws_monaco_fill(page, "v1")
-    page.get_by_role("button", name="Save", exact=True).click()
-    page.wait_for_function("() => window.__preHoldResolve !== null", timeout=5000)
-    # Navigate to Chat so AppShell unmounts WorkspaceFilesView completely
-    navigate(page, "# alice-secret")
-    page.get_by_test_id("workspace-files-view").wait_for(state="detached", timeout=5000)
-    # Remount Files view and save v2 to remount.txt while v1 is still paused pre-send
-    open_view(page, "Files")
-    page.get_by_test_id("workspace-files-view").wait_for(timeout=5000)
-    page.get_by_test_id("ws-entry-remount.txt").wait_for(timeout=5000)
-    page.get_by_test_id("ws-entry-remount.txt").click()
-    page.wait_for_function(
-        "() => document.querySelector('[data-testid=\"ws-selected-file-path\"]')?.textContent === 'remount.txt'",
-        timeout=5000,
-    )
-    ws_monaco_wait(page)
-    ws_monaco_fill(page, "v2")
-    page.get_by_role("button", name="Save", exact=True).click()
-    page.wait_for_timeout(120)
-    with open(remount_file, "rb") as fh:
-        assert fh.read() == b"0", "Remounted Files view sent v2 before queued v1!"
-    page.evaluate("() => { window.__preHoldResolve(); window.__restoreR2Fetch(); }")
-    page.get_by_text("Saved remount.txt", exact=True).wait_for(timeout=5000)
-    with open(remount_file, "rb") as fh:
-        assert fh.read() == b"v2", "An old Files view overwrote the newer save after remount!"
-    page.get_by_test_id("ws-entry-b.txt").click()
-    page.wait_for_function(
-        "() => document.querySelector('[data-testid=\"ws-selected-file-path\"]')?.textContent === 'b.txt'",
-        timeout=5000,
-    )
-    page.get_by_test_id("ws-entry-remount.txt").click()
-    page.wait_for_function(
-        "() => document.querySelector('[data-testid=\"ws-selected-file-path\"]')?.textContent === 'remount.txt'",
-        timeout=5000,
-    )
-    ws_monaco_wait(page)
-    assert ws_monaco_text(page) == "v2"
+    with hold_workspace_save(page, "draft.txt", "v1"):
+        ws_monaco_fill(page, "0")
+        expect(dirty).to_have_count(0)
+    expect(dirty).to_have_count(1)
+    # covers: plugins/workspace-files/src/web/useWorkspaceTabsState.ts
+    expect(page.get_by_text("Saved draft.txt", exact=True)).to_have_count(0)
+    assert ws_monaco_text(page) == "0"
+    assert draft_file.read_bytes() == b"v1"
 
     # R2 P2: Mixed CRLF/LF read-only & BOM followed by leading U+FEFF lossless double-save
     page.get_by_test_id("ws-entry-mixed.txt").click()
@@ -378,8 +212,12 @@ def run(s):
     page.get_by_text("Saved double-bom.txt", exact=True).wait_for(timeout=5000)
     with open(double_bom_file, "rb") as fh:
         assert fh.read() == b"\xef\xbb\xbf\xef\xbb\xbfa\n", "Leading U+FEFF body char lost on first Save!"
-    page.get_by_role("button", name="Save", exact=True).click()
-    page.wait_for_timeout(150)
+    with page.expect_response(
+        lambda r: r.request.method == "PUT" and r.url.endswith("/files")
+        and r.request.post_data_json["path"] == "double-bom.txt"
+    ) as saved:
+        page.get_by_role("button", name="Save", exact=True).click()
+    assert saved.value.ok
     with open(double_bom_file, "rb") as fh:
         assert fh.read() == b"\xef\xbb\xbf\xef\xbb\xbfa\n", "Leading U+FEFF body char lost on second Save!"
 
