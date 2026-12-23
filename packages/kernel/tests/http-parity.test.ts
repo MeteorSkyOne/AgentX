@@ -873,6 +873,44 @@ describe("Kernel HTTP Parity (M-FE1)", () => {
     ).toBe(400);
   });
 
+  test("opening a disk DB waits for another process to release SQLite before enabling WAL", async () => {
+    const path = join(makeTempDir("agentx-db-lock-"), "test.db");
+    // Use an independent process: the synchronous SQLite busy handler blocks this event loop.
+    const owner = Bun.spawn(
+      [
+        process.execPath,
+        "-e",
+        `import { Database } from "bun:sqlite";
+         const db = new Database(process.argv.at(-1));
+         db.exec("BEGIN EXCLUSIVE; CREATE TABLE previous_owner(id INTEGER);");
+         console.log("locked");
+         await Bun.stdin.text();
+         await Bun.sleep(100);
+         db.exec("COMMIT");
+         db.close();`,
+        path,
+      ],
+      { stdin: "pipe", stdout: "pipe", stderr: "inherit" },
+    );
+    try {
+      const ready = await owner.stdout.getReader().read();
+      expect(new TextDecoder().decode(ready.value).trim()).toBe("locked");
+      owner.stdin.end();
+      const db = openKernelDatabase(path);
+      try {
+        expect(db.sqlite.query("SELECT * FROM previous_owner").all()).toEqual([]);
+        expect(db.sqlite.query("PRAGMA journal_mode").get()).toEqual({ journal_mode: "wal" });
+        expect(db.sqlite.query("PRAGMA busy_timeout").get()).toEqual({ timeout: 5000 });
+      } finally {
+        db.close();
+      }
+      expect(await owner.exited).toBe(0);
+    } finally {
+      if (owner.exitCode === null) owner.kill();
+      await owner.exited;
+    }
+  });
+
   test("creates secondary SQLite indexes and configures WAL + synchronous=NORMAL on disk DB", () => {
     const dir = makeTempDir("agentx-db-pragma-");
     const kdb = openKernelDatabase(join(dir, "test.db"));

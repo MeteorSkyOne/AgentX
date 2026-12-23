@@ -253,20 +253,20 @@ export function openKernelDatabase(
     ? new Database(filePath, { readonly: true })
     : new Database(filePath, { create: true });
 
+  // The last connection may still be checkpointing and removing the WAL.
+  // Even PRAGMA journal_mode needs a lock, so install the busy handler first.
+  if (filePath !== ":memory:") sqlite.exec("PRAGMA busy_timeout = 5000;");
   if (!readonlyMode) {
     sqlite.exec("PRAGMA foreign_keys = ON;");
     if (filePath !== ":memory:") {
       sqlite.exec("PRAGMA journal_mode = WAL;");
       sqlite.exec("PRAGMA synchronous = NORMAL;");
-      sqlite.exec("PRAGMA busy_timeout = 5000;");
     }
     sqlite.exec(CORE_DDL);
     const agentCols = sqlite.query<{ name: string }, []>("PRAGMA table_info(agents)").all();
     if (!agentCols.some((c) => c.name === "deleted_at")) {
       sqlite.exec("ALTER TABLE agents ADD COLUMN deleted_at INTEGER;");
     }
-  } else if (filePath !== ":memory:") {
-    sqlite.exec("PRAGMA busy_timeout = 5000;");
   }
 
   const db = drizzle(sqlite, { schema });

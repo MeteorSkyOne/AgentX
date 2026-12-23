@@ -2375,7 +2375,7 @@ export default {
       writeFileSync(
         driver,
         `
-import base64, fcntl, json, os, select, subprocess, sys, time
+import base64, fcntl, json, os, select, subprocess, sys, tempfile, time
 from pathlib import Path
 
 base_cmd = json.loads(sys.argv[1])
@@ -2398,6 +2398,7 @@ try:
     for i in range(1, 49):
         p1.stdin.write((json.dumps({"jsonrpc": "2.0", "id": i, "method": "tools/call", "params": {"name": "big_payload", "arguments": {}}}) + "\\n").encode())
     p1.stdin.flush()
+    assert select.select([p1.stdout], [], [], 5)[0], "no response to the first large request"
     time.sleep(0.35)
     executed_while_paused = Path(calls_log).stat().st_size
     ids = set()
@@ -2418,11 +2419,13 @@ finally:
         p1.wait()
 
 # 2. Early EOF + continuous slow reading on 4KiB pipe -> ALL 12 frames (~1.7MB) complete with exit 0!
+diagnostics = tempfile.TemporaryFile()
+buf = bytearray()
 p2 = subprocess.Popen(
     [*base_cmd, "--db", db_path, "--data-dir", data_dir, "--plugins-dir", empty_plugins, "--org", org_id, "--project", proj_id],
     stdin=subprocess.PIPE,
     stdout=subprocess.PIPE,
-    stderr=subprocess.PIPE,
+    stderr=diagnostics,
 )
 try:
     fcntl.fcntl(p2.stdout, 1031, 4096)
@@ -2431,25 +2434,35 @@ try:
     p2.stdin.write(payload)
     p2.stdin.flush()
     p2.stdin.close()
-    buf = bytearray()
-    while buf.count(b"\\n") < 12:
+    while True:
+        # Allow the database's 5s lock wait to report its own error before timing out here.
+        if not select.select([p2.stdout], [], [], 10)[0]:
+            raise TimeoutError("no MCP output or EOF for 10s")
         chunk = os.read(p2.stdout.fileno(), 4096)
         if not chunk:
             break
         buf.extend(chunk)
         time.sleep(0.004)
-    valid = 0
+    rc2 = p2.wait(timeout=5)
+    assert rc2 == 0, f"agentx mcp exited with {rc2}"
+    ids = []
     for frame in buf.splitlines():
         msg = json.loads(frame)
         img = next(c["data"] for c in msg["result"]["content"] if c.get("type") == "image")
         assert base64.b64decode(img) == png
-        valid += 1
-    rc2 = p2.wait(timeout=5)
-    results["slowEarlyEof"] = {"valid": valid, "rc": rc2}
+        ids.append(msg["id"])
+    assert sorted(ids) == list(range(12)), f"unexpected response IDs: {ids}"
+    results["slowEarlyEof"] = {"valid": len(ids), "rc": rc2}
+except Exception:
+    diagnostics.seek(max(0, diagnostics.tell() - 4096))
+    print("slowEarlyEof:", "exit", p2.poll(), "bytes", len(buf), "frames", buf.count(b"\\n"),
+          "stderr:", diagnostics.read().decode("utf-8", "replace"), file=sys.stderr)
+    raise
 finally:
     if p2.poll() is None:
         p2.kill()
         p2.wait()
+    diagnostics.close()
 
 # 3. Early EOF + permanently stalled reader (NO SIGTERM) -> MUST report truncated frame & exit non-zero (1)!
 p3 = subprocess.Popen(

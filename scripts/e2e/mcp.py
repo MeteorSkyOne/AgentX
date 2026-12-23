@@ -236,6 +236,9 @@ def run(s):
     mcp_lines = [ln for ln in mcp_cli_res.stdout.splitlines() if ln.strip()]
     assert len(mcp_lines) == 2, f"Expected 2 pure JSON-RPC responses on stdout, got: {mcp_lines!r}"
     cli_msgs = [json.loads(ln) for ln in mcp_lines]
+    # A second process must open the live kernel's database and drain both requests on EOF.
+    # covers[cli]: packages/kernel/src/db/database.ts
+    assert sorted(msg["id"] for msg in cli_msgs) == [1, 2], cli_msgs
     assert cli_msgs[0]["result"]["serverInfo"]["name"] == "agentx"
     cli_tool_names = [t["name"] for t in cli_msgs[1]["result"]["tools"]]
     assert {"get_post", "search_post", "get_attachment"}.issubset(set(cli_tool_names)), (
