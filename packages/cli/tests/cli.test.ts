@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite";
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import {
   chmodSync,
   existsSync,
@@ -69,6 +69,43 @@ describe("@agentx/cli (TDD)", () => {
       const healthBody = (await healthRes.json()) as { version: string; buildVersion: string };
       expect(healthBody.version).toBe(packageVersion);
       expect(healthBody.buildVersion).toBe(resolveAgentXBuildVersion());
+    } finally {
+      await kernel.shutdown();
+    }
+  });
+
+  test("only authorized update requests opt out of the socket idle timer", async () => {
+    const kernel = await assembleAgentX({ dbPath: ":memory:", setupToken: "update-test" });
+    try {
+      await kernel.start();
+      const { token, org } = await kernel.auth.setupAdmin({
+        username: "admin",
+        displayName: "Admin",
+        password: "test-password",
+        setupToken: "update-test",
+      });
+      const server = kernel.listen(0);
+      const url = `http://127.0.0.1:${server.port}/api/plugins/system-ops/orgs/${org.id}/self-update`;
+      const headers = { authorization: `Bearer ${token}`, "content-type": "application/json" };
+      const timeout = spyOn(server, "timeout");
+      try {
+        expect((await fetch(`${url}/update`, { method: "POST" })).status).toBe(401);
+        const settings = await fetch(`${url}/settings`, {
+          method: "PUT",
+          headers,
+          body: JSON.stringify({ proxyCaFile: join(tmpdir(), crypto.randomUUID(), "missing.pem") }),
+        });
+        expect(settings.status).toBe(200);
+        expect(timeout).not.toHaveBeenCalled();
+        for (const action of ["check", "update"]) {
+          const res = await fetch(`${url}/${action}`, { method: "POST", headers });
+          expect((await res.json()).status.lastError).toContain("Proxy CA file not found");
+          expect(timeout).toHaveBeenLastCalledWith(expect.any(Request), 0);
+          timeout.mockClear();
+        }
+      } finally {
+        timeout.mockRestore();
+      }
     } finally {
       await kernel.shutdown();
     }

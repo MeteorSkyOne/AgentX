@@ -1,4 +1,8 @@
-import type { AuthServiceContract, SystemRuntimeServiceContract } from "@agentx/plugin-sdk";
+import type {
+  AuthServiceContract,
+  PluginHttpBindings,
+  SystemRuntimeServiceContract,
+} from "@agentx/plugin-sdk";
 import type { User } from "@agentx/protocol";
 import { Hono } from "hono";
 import { type ServerSettingsService, SystemOpsValidationError } from "./settings.ts";
@@ -14,18 +18,14 @@ export class SystemOpsHttpError extends Error {
   }
 }
 
-function extractUser(c: { env: unknown }): User | undefined {
-  const envObj = c.env as { hostVars?: { user?: User } } | undefined;
-  return envObj?.hostVars?.user;
-}
-
 function requireInstanceAdmin(
   c: { env: unknown },
   auth: AuthServiceContract,
   orgId: string,
-): { user: User; orgId: string } {
-  const user = extractUser(c);
-  if (!user) {
+): { user: User; orgId: string; bindings: PluginHttpBindings } {
+  const bindings = c.env as PluginHttpBindings | undefined;
+  const user = bindings?.hostVars?.user;
+  if (!bindings || !user) {
     throw new SystemOpsHttpError(401, "unauthorized");
   }
   if (!auth.isOrgMember(user.id, orgId)) {
@@ -35,7 +35,7 @@ function requireInstanceAdmin(
   if (!isRoot) {
     throw new SystemOpsHttpError(403, "instance admin role required");
   }
-  return { user, orgId };
+  return { user, orgId, bindings };
 }
 
 async function readJsonBody(req: Request, allowEmpty = false): Promise<unknown> {
@@ -118,11 +118,15 @@ export function createSystemOpsRouter(deps: CreateSystemOpsRouterDeps) {
       return c.json(deps.updatesService.updateSelfUpdateSettings(body));
     })
     .post("/orgs/:orgId/self-update/check", async (c) => {
-      requireInstanceAdmin(c, deps.auth, c.req.param("orgId"));
+      const { bindings } = requireInstanceAdmin(c, deps.auth, c.req.param("orgId"));
+      // The manager bounds GitHub calls and honors client disconnects. Bun's shorter
+      // idle timer would close the HTTP response while a release is downloading.
+      bindings.setRequestIdleTimeout?.(0);
       return c.json(await deps.updatesService.checkSelfUpdate(c.req.raw.signal));
     })
     .post("/orgs/:orgId/self-update/update", async (c) => {
-      requireInstanceAdmin(c, deps.auth, c.req.param("orgId"));
+      const { bindings } = requireInstanceAdmin(c, deps.auth, c.req.param("orgId"));
+      bindings.setRequestIdleTimeout?.(0);
       return c.json(await deps.updatesService.runSelfUpdate(c.req.raw.signal));
     });
 

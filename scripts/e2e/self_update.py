@@ -85,6 +85,7 @@ def github(tmp, version):
 def run(s):
     tmp = Path(s.tmp_dir)
     binary, backup = tmp / "agentx", tmp / "agentx.old"
+    original = binary.stat()
     health = api_req(s.base_url, "/healthz", "")
     current = health["version"]
     # covers[cli]: packages/cli/src/cli.ts packages/kernel/src/http.ts packages/kernel/src/kernel.ts
@@ -118,5 +119,7 @@ def run(s):
         # covers[api]: plugins/system-ops/src/server/self-update.ts plugins/system-ops/src/server/self-update-installer.ts
         assert updated["state"] == "updated" and updated["restartRequired"], updated
         assert s.server_process.wait(timeout=10) == 75
-        assert backup.exists() and backup.stat().st_size > binary.stat().st_size
+        # covers[api]: packages/kernel/src/kernel.ts packages/plugin-sdk/src/http.ts plugins/system-ops/src/server/routes.ts
+        assert updated["latestVersion"] == version and updated["channel"] == "dev"
+        assert backup.stat().st_ino == original.st_ino and binary.stat().st_ino != original.st_ino
         assert subprocess.check_output([binary, "--version"], text=True).strip() == f"agentx {version}"

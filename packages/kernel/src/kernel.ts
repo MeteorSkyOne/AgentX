@@ -3,6 +3,7 @@ import { dirname, join } from "node:path";
 import { type Logger, PluginEngine } from "@agentx/core";
 import {
   normalizePluginRouteKey,
+  type PluginHttpBindings,
   PluginRouterRegistry,
   SqlitePluginDatabase,
   type SystemRuntimeServiceContract,
@@ -203,7 +204,10 @@ export function createKernel(options: CreateKernelOptions): AgentXKernel {
           if (res) return res;
           return undefined;
         }
-        return httpApp.fetch(req);
+        // Plugin dispatch rewrites the URL, so keep the original Bun request here.
+        return httpApp.fetch(req, {
+          setRequestIdleTimeout: (seconds) => srv.timeout(req, seconds),
+        } satisfies PluginHttpBindings);
       },
       websocket: {
         open: (ws) => wsHub.onOpen(ws),

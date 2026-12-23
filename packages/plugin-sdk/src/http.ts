@@ -3,6 +3,13 @@ import type { User } from "@agentx/protocol";
 import type { Context, MiddlewareHandler } from "hono";
 import { Hono } from "hono";
 
+/** Request-scoped bindings forwarded to in-process routes through Hono's c.env. */
+export interface PluginHttpBindings {
+  hostVars?: { user?: User };
+  /** Zero delegates time limits to the route's own deadline and disconnect signal. */
+  setRequestIdleTimeout?: (seconds: number) => void;
+}
+
 export interface PluginWsConnection {
   send(data: string | Uint8Array): void;
   close(code?: number, reason?: string): void;
