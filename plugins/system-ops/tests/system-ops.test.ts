@@ -70,6 +70,7 @@ function createMemoryStorage(): PluginStorageContract {
 }
 
 function createSandbox(options?: {
+  version?: string;
   restartSupported?: boolean;
   execCommand?: (
     cmd: string,
@@ -173,7 +174,7 @@ function createSandbox(options?: {
 
   let restartCalls = 0;
   const systemRuntime: SystemRuntimeServiceContract = {
-    version: "2.0.0",
+    version: options?.version ?? "2.0.0",
     buildVersion: "2.0.0-test",
     dataDir: "/tmp/agentx-sysops-test",
     attachmentsDir: "/tmp/agentx-sysops-test/attachments",
@@ -665,17 +666,53 @@ describe("@agentx/plugin-system-ops (TDD)", () => {
     }
   });
 
-  test("self-update manages settings, checks release channel, and handles update flow honestly", async () => {
+  test("dev binaries follow the moving tag until the admin saves a channel", async () => {
+    let latest = "2.0.1-dev.10+gba9876543210";
+    const urls: string[] = [];
     const { host, req } = createSandbox({
-      fetchImpl: async () =>
-        new Response(
-          JSON.stringify({
-            tag_name: "v2.1.0",
-            prerelease: false,
-            draft: false,
-          }),
-          { status: 200, headers: { "Content-Type": "application/json" } },
-        ),
+      version: "2.0.1-dev.9+g0123456789ab",
+      fetchImpl: async (input) => {
+        urls.push(String(input));
+        return Response.json(
+          String(input).endsWith("/latest")
+            ? { tag_name: "v2.0.1" }
+            : { tag_name: "dev", name: latest, prerelease: true },
+        );
+      },
+    });
+    const path = "/api/plugins/system-ops/orgs/org_primary/self-update";
+    const check = async () =>
+      (await (
+        await req(`${path}/check`, "tok_root", { method: "POST" })
+      ).json()) as SelfUpdateOverview;
+    try {
+      await host.start();
+      const available = await check();
+      expect(available.settings).toMatchObject({ channel: "dev", autoEnabled: false });
+      expect(available.status).toMatchObject({ latestVersion: latest, updateAvailable: true });
+      expect(urls[0]).toEndWith("/releases/tags/dev");
+      latest = "2.0.1-dev.8+g1234567890ab";
+      expect((await check()).status.updateAvailable).toBe(false);
+      const saved = await req(`${path}/settings`, "tok_root", {
+        method: "PUT",
+        body: JSON.stringify({ channel: "release" }),
+      });
+      expect(saved.status).toBe(200);
+      const stable = await check();
+      expect(stable.status).toMatchObject({
+        channel: "release",
+        latestVersion: "v2.0.1",
+        updateAvailable: true,
+      });
+      expect(urls.at(-1)).toEndWith("/releases/latest");
+    } finally {
+      await host.close();
+    }
+  });
+
+  test("self-update saves proxy settings and reports unsupported installs", async () => {
+    const { host, req } = createSandbox({
+      fetchImpl: async () => Response.json({ tag_name: "dev", name: "v2.1.0", prerelease: true }),
     });
 
     try {
@@ -728,14 +765,16 @@ describe("@agentx/plugin-system-ops (TDD)", () => {
     }
 
     // With selfUpdateInstaller, concurrent runSelfUpdate calls coalesce via in-flight lock and set updated + restartRequired=true
-    // Also test dev-channel release array + up_to_date runSelfUpdate
+    // Also test dev-channel release + up_to_date runSelfUpdate
     let installerCalls = 0;
     let returnSameVersion = false;
     const withInstaller = createSandbox({
       fetchImpl: async () =>
         new Response(
           JSON.stringify(
-            returnSameVersion ? [{ tag_name: "v2.0.0", draft: false }] : { tag_name: "v2.1.0" },
+            returnSameVersion
+              ? { tag_name: "dev", name: "v2.0.0", prerelease: true }
+              : { tag_name: "v2.1.0" },
           ),
           {
             status: 200,
@@ -774,7 +813,7 @@ describe("@agentx/plugin-system-ops (TDD)", () => {
       expect(updated.status.lastUpdatedAt).toBeTruthy();
       expect(updated.status.restartRequired).toBe(true);
 
-      // Switch to dev channel returning array at current version -> runSelfUpdate reports up_to_date without calling installer
+      // Switch to dev channel at current version -> runSelfUpdate reports up_to_date without calling installer
       returnSameVersion = true;
       await withInstaller.req(
         "/api/plugins/system-ops/orgs/org_primary/self-update/settings",
@@ -1116,17 +1155,14 @@ describe("@agentx/plugin-system-ops (TDD)", () => {
         fetchImpl: async (input, init) => {
           const url = String(input);
           fetchSeenInit = init as Record<string, unknown> | undefined;
-          if (url.includes("/releases?per_page=100")) {
-            return Response.json([
-              { tag_name: "v9.9.9", draft: false, prerelease: false },
-              {
-                tag_name: "dev",
-                name: "v2.5.0",
-                draft: false,
-                prerelease: true,
-                target_commitish: "abcdef1234567890",
-              },
-            ]);
+          if (url.endsWith("/releases/tags/dev")) {
+            return Response.json({
+              tag_name: "dev",
+              name: "v2.5.0",
+              draft: false,
+              prerelease: true,
+              target_commitish: "abcdef1234567890",
+            });
           }
           return new Response("registry down", { status: 503 });
         },
@@ -1203,7 +1239,7 @@ describe("@agentx/plugin-system-ops (TDD)", () => {
       expect(claudeIdle?.runtimeResetPending).toBe(false);
       expect(resetCalls).toEqual(["claude"]);
 
-      // 3. Self-update dev channel picks tag_name === "dev" (NOT v9.9.9) and wires proxyUrl + proxyCaFile
+      // 3. Self-update uses the dev release title and wires proxyUrl + proxyCaFile
       const caPath = join(tmp, "proxy-ca.pem");
       writeFileSync(caPath, "-----BEGIN CERTIFICATE-----\nPROXYCA\n-----END CERTIFICATE-----\n");
       await bindApp.request("/api/plugins/system-ops/orgs/org_p/self-update/settings", {

@@ -14,6 +14,7 @@ import { join } from "node:path";
 import { createKernel } from "@agentx/kernel";
 import { registerExampleNotesWebPlugin } from "@agentx/plugin-example-notes/web";
 import { createApiClient, useSlotStore } from "@agentx/web-core";
+import { version as packageVersion } from "../package.json";
 import {
   assembleAgentX,
   RESTART_EXIT_CODE,
@@ -65,7 +66,8 @@ describe("@agentx/cli (TDD)", () => {
       expect(sysOpsBody.listenPort).toBe(3000);
 
       const healthRes = await kernel.httpApp.request("/healthz");
-      const healthBody = (await healthRes.json()) as { buildVersion: string };
+      const healthBody = (await healthRes.json()) as { version: string; buildVersion: string };
+      expect(healthBody.version).toBe(packageVersion);
       expect(healthBody.buildVersion).toBe(resolveAgentXBuildVersion());
     } finally {
       await kernel.shutdown();
@@ -186,7 +188,7 @@ describe("@agentx/cli (TDD)", () => {
     const out: string[] = [];
     const codeVer = await runCli(["--version"], { writeOut: (s) => out.push(s) });
     expect(codeVer).toBe(0);
-    expect(out.join("")).toContain("2.0.0");
+    expect(out.join("")).toBe(`agentx ${packageVersion}\n`);
 
     const v1Path = join(tmpdir(), `cli-v1-${Date.now()}.db`);
     const v2Path = join(tmpdir(), `cli-v2-${Date.now()}.db`);

@@ -3,6 +3,7 @@ import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { type AgentXKernel, type CreateKernelOptions, createKernel } from "@agentx/kernel";
 import { BridgeProcessTracker } from "@agentx/plugin-sdk";
+import { version as packageVersion } from "../package.json";
 import { runAuthCommand } from "./auth-cmd.ts";
 import { getBuiltinPlugins, loadLocalDirectoryPluginEntries } from "./builtins.ts";
 import { loadSystemOpsBootConfig } from "./cli-settings.ts";
@@ -12,7 +13,10 @@ import { runMigrateV1Command } from "./migrate-v1-cmd.ts";
 import { runPluginCommand } from "./plugin-cmd.ts";
 import { createStaticWebHandler, resolveWebBuildFingerprint } from "./web-assets.ts";
 
-export const AGENTX_VERSION = "2.0.0";
+// Set by the release compiler. A deployed binary must not get its identity from the environment.
+declare const __AGENTX_RELEASE_VERSION__: string;
+export const AGENTX_VERSION =
+  typeof __AGENTX_RELEASE_VERSION__ === "string" ? __AGENTX_RELEASE_VERSION__ : packageVersion;
 export const RESTART_EXIT_CODE = 75;
 
 export interface AssembleOptions {
@@ -44,6 +48,7 @@ export async function assembleAgentX(options: AssembleOptions): Promise<AgentXKe
   const kernel = createKernel({
     dbPath: options.dbPath,
     dataDir: options.dataDir,
+    version: AGENTX_VERSION,
     buildVersion: resolveAgentXBuildVersion(),
     setupToken,
     runtimeCommands,

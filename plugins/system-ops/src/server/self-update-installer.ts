@@ -3,13 +3,11 @@ import {
   chmodSync,
   copyFileSync,
   existsSync,
-  mkdirSync,
   mkdtempSync,
   readFileSync,
   renameSync,
   rmSync,
   statSync,
-  writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
@@ -18,6 +16,7 @@ import type { SelfUpdateChannel } from "../../schema.ts";
 export interface GitHubReleaseAsset {
   name: string;
   browser_download_url: string;
+  digest?: string | null;
 }
 
 export interface GitHubReleasePayload {
@@ -90,6 +89,7 @@ export function verifySha256Sums(
   archiveBytes: Uint8Array,
   checksumText: string,
   assetName: string,
+  assetDigest?: string | null,
 ): void {
   let expectedHash = "";
   for (const rawLine of checksumText.split(/\r?\n/)) {
@@ -105,22 +105,26 @@ export function verifySha256Sums(
     throw new Error(`Checksum for ${assetName} not found in SHA256SUMS`);
   }
   const actualHash = createHash("sha256").update(archiveBytes).digest("hex").toLowerCase();
-  if (actualHash !== expectedHash) {
+  // The moving dev URL may point to a newer upload than the metadata we just checked.
+  if (actualHash !== expectedHash || (assetDigest && assetDigest !== `sha256:${actualHash}`)) {
     throw new Error(`Checksum mismatch for ${assetName}`);
   }
 }
 
-function extractArchiveBinary(archivePath: string, extractDir: string, binName: string): string {
-  mkdirSync(extractDir, { recursive: true });
-  const res = archivePath.endsWith(".zip")
-    ? Bun.spawnSync(["unzip", "-oq", archivePath, "-d", extractDir])
-    : Bun.spawnSync(["tar", "-xzf", archivePath, "-C", extractDir]);
-  if (res.exitCode !== 0) {
-    throw new Error(`Failed to extract ${basename(archivePath)}: ${res.stderr.toString()}`);
+// The title identifies each build behind the moving dev tag.
+export function releaseVersion(release: GitHubReleasePayload, channel: SelfUpdateChannel): string {
+  const tag = release.tag_name?.trim();
+  if (release.draft || !tag) throw new Error("Missing published release");
+  if (channel === "release") {
+    if (release.prerelease || tag === "dev") throw new Error("Expected a stable release");
+    return tag;
   }
-  const direct = join(extractDir, binName);
-  if (existsSync(direct)) return direct;
-  throw new Error(`Archive ${basename(archivePath)} does not contain ${binName}`);
+  if (tag !== "dev") throw new Error("Expected the dev release");
+  const name = release.name?.trim() ?? "";
+  if (/^v?\d+\.\d+/i.test(name)) return name;
+  const commit = release.target_commitish?.trim();
+  if (commit) return `dev+${commit.slice(0, 12)}`;
+  throw new Error("Missing dev build version");
 }
 
 export function atomicReplaceExecutable(currentPath: string, extractedBinaryPath: string): void {
@@ -196,6 +200,9 @@ export function createGitHubSelfUpdateInstaller(options: {
       throw new Error(`Failed to fetch release metadata (HTTP ${releaseRes.status})`);
     }
     const release = (await releaseRes.json()) as GitHubReleasePayload;
+    if (releaseVersion(release, channel) !== targetVersion) {
+      throw new Error("Release changed while updating. Check for updates again.");
+    }
     const assets = release.assets ?? [];
     const wantedNames = resolvePlatformAssetNames(platform, arch);
     const archiveAsset = assets.find((a) => wantedNames.includes(a.name));
@@ -238,14 +245,19 @@ export function createGitHubSelfUpdateInstaller(options: {
 
     const archiveBytes = new Uint8Array(await archiveResp.arrayBuffer());
     const checksumText = await checksumResp.text();
-    verifySha256Sums(archiveBytes, checksumText, archiveAsset.name);
+    verifySha256Sums(archiveBytes, checksumText, archiveAsset.name, archiveAsset.digest);
 
     const tempDir = mkdtempSync(join(tmpdir(), "agentx-self-update-"));
     try {
-      const archivePath = join(tempDir, archiveAsset.name);
-      writeFileSync(archivePath, archiveBytes);
+      // Only materialize the expected root file. Windows installations need no external unzip.
       const binName = executableBinaryName(platform);
-      const extractedPath = extractArchiveBinary(archivePath, join(tempDir, "extract"), binName);
+      const entries = await new Bun.Archive(archiveBytes).files(binName);
+      const binary = entries.get(binName);
+      if (!binary?.size)
+        throw new Error(`Archive ${archiveAsset.name} does not contain ${binName}`);
+      const extractedPath = join(tempDir, binName);
+      await Bun.write(extractedPath, binary);
+      signal.throwIfAborted();
       const targetExe = options.executablePath ? options.executablePath() : process.execPath;
       atomicReplaceExecutable(targetExe, extractedPath);
     } finally {

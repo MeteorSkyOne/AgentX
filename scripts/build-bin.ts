@@ -32,13 +32,15 @@ export async function compileWithWebAssets(
   entrypoint: string,
   webDir: string,
   outfile: string,
+  release?: { version: string; target: Bun.Build.CompileTarget },
 ): Promise<void> {
   const contents = packWebAssets(webDir);
   mkdirSync(dirname(outfile), { recursive: true });
   await Bun.build({
     entrypoints: [entrypoint],
     target: "bun",
-    compile: { outfile },
+    compile: release ? { outfile, target: release.target } : { outfile },
+    define: release ? { __AGENTX_RELEASE_VERSION__: JSON.stringify(release.version) } : {},
     minify: { whitespace: true },
     plugins: [
       {

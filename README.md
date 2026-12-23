@@ -2,15 +2,15 @@
 
 [![Release](https://img.shields.io/github/v/release/MeteorSkyOne/AgentX?display_name=tag)](https://github.com/MeteorSkyOne/AgentX/releases/latest)
 [![Build](https://github.com/MeteorSkyOne/AgentX/actions/workflows/release.yml/badge.svg)](https://github.com/MeteorSkyOne/AgentX/actions/workflows/release.yml)
-[![Go](https://img.shields.io/github/go-mod/go-version/MeteorSkyOne/AgentX)](go.mod)
+[![CI](https://github.com/MeteorSkyOne/AgentX/actions/workflows/ci.yml/badge.svg)](https://github.com/MeteorSkyOne/AgentX/actions/workflows/ci.yml)
 
 **AgentX** is a self-hosted control plane for AI coding agents. It runs Claude Code and Codex CLI agents on your own machine, organizes their work into projects and channels, and streams everything to a single web UI in real time.
 
 Think of it as a chat workspace where every teammate is an agent: give each one a working directory, talk to them in channels, `@mention` them in forum posts, let them ask you questions, and watch their tool calls, subagents, and diffs as they happen.
 
-- **Single binary.** The Go server embeds the React frontend. Download, run, open a browser.
+- **Single binary.** The standalone v2 server embeds the React frontend and Bun runtime. Download, run, open a browser.
 - **Bring your own CLI.** AgentX drives the official `claude` and `codex` command-line tools, so it uses the subscriptions and credentials you already have.
-- **Local first.** SQLite storage under `~/.agentx`, no external services required.
+- **Local first.** SQLite storage under `~/.agentx-v2`, no external services required.
 
 ## Contents
 
@@ -92,15 +92,19 @@ You can start with the `fake` runtime and add real agents later.
 
 ### 1. Install
 
-Download the archive for your platform from the [latest release](https://github.com/MeteorSkyOne/AgentX/releases/latest) and put the binary on your `PATH`.
+Download the archive for your platform and `SHA256SUMS` from the same [stable release](https://github.com/MeteorSkyOne/AgentX/releases/latest) or [rolling dev build](https://github.com/MeteorSkyOne/AgentX/releases/tag/dev). The instructions below cover v2. Until the first v2 tag, use the dev build to try v2.
 
 ```sh
-# Linux amd64 example
-curl -fsSLO https://github.com/MeteorSkyOne/AgentX/releases/latest/download/agentx-linux-amd64.tar.gz
-curl -fsSLO https://github.com/MeteorSkyOne/AgentX/releases/latest/download/SHA256SUMS
-sha256sum --check --ignore-missing SHA256SUMS
+# Linux amd64, rolling dev. For stable builds use releases/latest/download.
+set -e
+base=https://github.com/MeteorSkyOne/AgentX/releases/download/dev
+curl -fsSLO "$base/agentx-linux-amd64.tar.gz"
+curl -fsSLO "$base/SHA256SUMS"
+grep '  agentx-linux-amd64[.]tar[.]gz$' SHA256SUMS | sha256sum --check -
 tar -xzf agentx-linux-amd64.tar.gz
-sudo install -m 0755 agentx /usr/local/bin/agentx
+install -Dm755 agentx "$HOME/.local/bin/agentx"
+export PATH="$HOME/.local/bin:$PATH"
+agentx --version
 ```
 
 Available archives: `agentx-linux-amd64.tar.gz`, `agentx-linux-arm64.tar.gz`, `agentx-darwin-amd64.tar.gz`, `agentx-darwin-arm64.tar.gz`, `agentx-windows-amd64.zip`, `agentx-windows-arm64.zip`.
@@ -110,20 +114,16 @@ To build from source instead, see [Development](#development).
 ### 2. Run the server
 
 ```sh
-AGENTX_DEFAULT_AGENT_KIND=claude-persistent agentx
+agentx start
 ```
 
-On first start AgentX creates `~/.agentx/` with the SQLite database and a `config.toml`, listens on `http://127.0.0.1:8080`, and prints a setup token:
+On first start AgentX creates `~/.agentx-v2/`, listens on `http://127.0.0.1:3000`, and prints an initial admin setup token. You can set `AGENTX_ADMIN_TOKEN` before setup. Use `--host` and `--port` to change the bind address.
 
-```text
-Setup token: 3f9a...
-```
-
-Set `AGENTX_ADMIN_TOKEN` if you want a stable token instead of a random one. Set `AGENTX_ADDR` (for example `0.0.0.0:8080`) to listen on another interface.
+If you used the older Go build, back up the old database first. Import into a separate database with `agentx migrate-v1 <v1.db> --to <new-v2.db>` before starting v2 with `agentx start --db <new-v2.db>`. See the [migration guide](docs/architecture/RFC-002-v1-migration.md).
 
 ### 3. Create the admin account
 
-Open `http://127.0.0.1:8080`, paste the setup token, and choose a username and password. The token is only accepted until the first admin exists.
+Open `http://127.0.0.1:3000`, paste the setup token, and choose a username and password. The token is only accepted until the first admin exists.
 
 ### 4. Add a project, a channel, and an agent
 
@@ -135,24 +135,23 @@ Open `http://127.0.0.1:8080`, paste the setup token, and choose a username and p
 
 ### 5. Optional: enable HTTPS
 
-Open **Settings → Server / SSL**, enable HTTPS, point it at a certificate and key file, and restart. The same settings live under `[server.tls]` in `config.toml`.
+Open **Account & Workspace Settings → System & Updates**, configure the HTTPS port and certificate, save the settings and restart.
 
 ## Configuration
 
-AgentX is configured through environment variables and a small `config.toml`. Environment variables take precedence at startup; settings that can be changed from the UI are persisted to `config.toml`.
+In v2, server and update settings are stored in the instance database. Use **System & Updates** to edit them.
 
 ### Environment variables
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `AGENTX_ADDR` | *(from config.toml)* | Listen address, e.g. `0.0.0.0:8080`. Overrides `[server]` in `config.toml` |
-| `AGENTX_DATA_DIR` | `~/.agentx` | Directory for the SQLite database and `config.toml` |
-| `AGENTX_SQLITE_PATH` | `$AGENTX_DATA_DIR/agentx.db` | SQLite database file |
+| `AGENTX_HOST` | `127.0.0.1` | Listen address |
+| `AGENTX_PORT` | `3000` | HTTP port |
+| `AGENTX_DATA_DIR` | `~/.agentx-v2` | Instance data directory |
+| `AGENTX_DB_PATH` | `$AGENTX_DATA_DIR/agentx.db` | SQLite database file |
 | `AGENTX_ADMIN_TOKEN` | random | One-time setup token used to create the first admin |
 | `AGENTX_DEFAULT_AGENT_KIND` | `fake` | Default runtime for new agents: `fake`, `claude`, `codex`, `claude-persistent`, `codex-persistent`, `pi`, `agy` |
 | `AGENTX_DEFAULT_AGENT_MODEL` | | Default model for new agents |
-| `AGENTX_GITHUB_REPO` | `MeteorSkyOne/AgentX` | Repository used for self-update checks |
-| `AGENTX_SELF_UPDATE_CHANNEL` | `release` | Self-update channel: `release` or `dev` |
 | `AGENTX_CLAUDE_COMMAND` | `claude` | Claude Code CLI binary |
 | `AGENTX_CLAUDE_PERMISSION_MODE` | `acceptEdits` | `acceptEdits`, `bypassPermissions`, or `plan` |
 | `AGENTX_CLAUDE_ALLOWED_TOOLS` | | Comma-separated allowed tool names |
@@ -188,53 +187,17 @@ AgentX is configured through environment variables and a small `config.toml`. En
 | `AGENTX_D2_CACHE_TTL_MINUTES` | `1440` | D2 SVG cache TTL |
 | `AGENTX_D2_CACHE_MAX_ENTRIES` | `256` | Maximum cached D2 renders |
 
-### config.toml
-
-Created on first run at `$AGENTX_DATA_DIR/config.toml`. All of these sections can also be edited from **Settings** in the UI.
-
-```toml
-[server]
-listen_ip = "127.0.0.1"
-listen_port = 8080
-
-[server.tls]
-enabled = false
-listen_port = 8443
-cert_file = ""
-key_file = ""
-
-[tool_updates]        # Claude Code / Codex CLI updates
-auto_enabled = false
-time_of_day = "04:00"
-timezone = "UTC"        # defaults to $TZ when set
-claude_enabled = true
-codex_enabled = true
-
-[self_update]         # AgentX binary updates
-auto_enabled = false
-time_of_day = "04:00"
-timezone = "UTC"
-channel = "release"   # "release" or "dev"
-```
-
-### Data and logs
-
-- Database and config: `~/.agentx/` (or `AGENTX_DATA_DIR`).
-- Logs: a timestamped file under `logs/` in the directory where `agentx` was started, mirrored to stderr.
-
 ## Keeping AgentX up to date
 
-**From the UI.** Open **Settings → AgentX self-update**, check for updates, then update. AgentX downloads the matching release archive, verifies its SHA-256 checksum, replaces its own binary, and restarts. Enable the daily schedule to automate this.
+Open **Account & Workspace Settings → System & Updates** as the instance admin. Check for an update, then install it. Daily updates are opt-in. Fresh dev builds follow the `dev` tag and stable builds follow `release`. A saved channel takes precedence.
 
-**Channels.** The `release` channel follows tagged releases. The `dev` channel follows the rolling pre-release built from every push to `master`.
-
-**Manually.** Download a new archive and replace the binary as in [Install](#1-install). The database is migrated automatically on start.
+The process needs write access to the installation directory. The updater verifies the matching archive against `SHA256SUMS`, keeps the previous binary as `agentx.old` or `agentx.exe.old`, and exits with code `75`. Configure your supervisor to restart on that exit code or run `agentx start` again. For a read-only installation, follow the [manual install steps](#1-install).
 
 ## CLI reference
 
 ```text
-agentx                     Start the server
-agentx version             Print version, commit, and build date
+agentx start               Start the server
+agentx --version           Print the installed version
 agentx auth reset-admin    Reset the admin password
     --username <name>      Admin username
     --password-stdin       Read the new password from stdin
@@ -250,44 +213,22 @@ printf '%s\n' 'new-password' | agentx auth reset-admin --username admin --passwo
 
 ### Requirements
 
-- Go 1.25 or newer
-- Use the latest Node.js 26.x for v2 builds. Run `nvm install` at the repository root to use the version in `.nvmrc`. See the [v2 verification guide](scripts/e2e/README.md) for Bun and Playwright setup.
+- Use Bun as pinned in `package.json` and the latest Node.js 26.x via `nvm install`. See the [v2 verification guide](scripts/e2e/README.md) for Playwright setup.
 
-### Run the full stack
-
-```sh
-make dev
-```
-
-This starts the Go API on `127.0.0.1:8080` and the Vite dev server on `127.0.0.1:5173` with setup token `dev-token` and data in `./.agentx`. Open `http://127.0.0.1:5173`.
-
-Pick a runtime for the session:
+### Build and verify the standalone binary
 
 ```sh
-AGENTX_DEFAULT_AGENT_KIND=claude-persistent make dev
+bun install --frozen-lockfile
+bun run verify         # Typecheck, lint, guardrails, tests, isolated build and browser suites
+bun run build:bin      # Embed the frontend and runtime in dist/agentx
+./dist/agentx start
 ```
 
-To work on several branches at once, `scripts/dev-worktree.sh <branch>` creates an isolated git worktree with its own data directory and ports.
+### Releases
 
-### Build a production binary
+After all [CI jobs](https://github.com/MeteorSkyOne/AgentX/actions/workflows/ci.yml) pass for a push to `master`, the [release workflow](.github/workflows/release.yml) builds that commit and updates the `dev` pre-release if it is still the branch head. A pushed `v*` tag publishes a stable release. Use semantic tags such as `v2.1.0` for ordered update checks.
 
-```sh
-make build        # builds web/, embeds it, writes ./agentx
-make prod         # builds and starts the server with a generated setup token
-```
-
-The build script stamps the binary with the version derived from `git describe`, the commit, and the build date.
-
-### Tests
-
-```sh
-make test                        # Go tests + shell script checks
-go test ./...                    # Go unit tests only
-go test ./internal/app/... -run TestName
-cd web && pnpm test              # Vitest unit tests
-cd web && pnpm run typecheck     # TypeScript
-cd web && pnpm run e2e           # Playwright E2E (first: pnpm exec playwright install chromium)
-```
+Dev versions use the next patch above the CLI package version and reachable stable tags, followed by `-dev.<run number>+g<short SHA>`. Tagged binaries use the tag without its leading `v`. Each platform must install its archive, start the packaged server and verify the embedded UI, version and update channel before the six packages and `SHA256SUMS` are published.
 
 ## Architecture
 
@@ -320,8 +261,6 @@ internal/webdist/         Embedded frontend assets
 
 Issues and pull requests are welcome.
 
-- Run `make test` and `cd web && pnpm test` before opening a pull request.
+- Run `bun run verify` before opening a pull request.
 - Use [Conventional Commits](https://www.conventionalcommits.org): `type(scope): summary`, with types `feat`, `fix`, `refactor`, `test`, `docs`, `chore`, `build`, or `ci` and scopes such as `api`, `web`, `runtime`, `store`, `config`, or `scripts`.
 - Keep unrelated changes in separate commits.
-
-Every push to `master` publishes a rolling `dev` pre-release with binaries for all platforms. Tagging `vX.Y.Z` publishes a versioned release.

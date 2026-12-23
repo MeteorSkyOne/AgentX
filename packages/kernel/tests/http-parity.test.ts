@@ -29,13 +29,14 @@ afterEach(async () => {
   }
 });
 
-async function setupBasicKernel(options?: { buildVersion?: string }) {
+async function setupBasicKernel(options?: { version?: string; buildVersion?: string }) {
   const dataDir = makeTempDir("agentx-http-parity-");
   const workspaceDir = makeTempDir("agentx-ws-parity-");
   const kernel = createKernel({
     dbPath: ":memory:",
     dataDir,
     setupToken: "setup-parity",
+    version: options?.version,
     buildVersion: options?.buildVersion,
   });
   kernels.push(kernel);
@@ -241,15 +242,16 @@ async function setupBasicKernel(options?: { buildVersion?: string }) {
 describe("Kernel HTTP Parity (M-FE1)", () => {
   test("/healthz returns buildVersion and /me/preferences gets & persists UserPreferences", async () => {
     const { kernel, authHeaders, jsonHeaders } = await setupBasicKernel({
-      buildVersion: "2.0.0-sha1",
+      version: "2.1.0-dev.10+g0123456789ab",
+      buildVersion: "2.1.0-dev.10+g0123456789ab-ui",
     });
 
     const health = await kernel.httpApp.request("/healthz");
     expect(health.status).toBe(200);
     expect(await health.json()).toEqual({
       status: "ok",
-      version: "2.0.0",
-      buildVersion: "2.0.0-sha1",
+      version: "2.1.0-dev.10+g0123456789ab",
+      buildVersion: "2.1.0-dev.10+g0123456789ab-ui",
     });
 
     const prefsGet = await kernel.httpApp.request("/api/core/me/preferences", {

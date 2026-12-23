@@ -7,6 +7,7 @@ import {
   SqlitePluginDatabase,
   type SystemRuntimeServiceContract,
 } from "@agentx/plugin-sdk";
+import { version as packageVersion } from "../package.json";
 import { type KernelDatabase, openKernelDatabase } from "./db/database.ts";
 import { createKernelHttpApp, type KernelApiRoutes } from "./http.ts";
 import { AttachmentStorageService } from "./services/attachment-storage.ts";
@@ -27,6 +28,7 @@ export interface CreateKernelOptions {
   dbPath: string;
   dataDir?: string;
   attachmentsDir?: string;
+  version?: string;
   buildVersion?: string;
   setupToken?: string;
   passwordHashCost?: number;
@@ -80,7 +82,8 @@ function resolveDefaultDataDir(dbPath: string): string {
 export function createKernel(options: CreateKernelOptions): AgentXKernel {
   const dataDir = options.dataDir ?? resolveDefaultDataDir(options.dbPath);
   const attachmentsDir = options.attachmentsDir ?? join(dataDir, "attachments");
-  const buildVersion = options.buildVersion ?? process.env.AGENTX_BUILD_VERSION ?? "2.0.0";
+  const version = options.version ?? packageVersion;
+  const buildVersion = options.buildVersion ?? process.env.AGENTX_BUILD_VERSION ?? version;
 
   const readonlyMode = Boolean(options.readonly);
   const db = openKernelDatabase(options.dbPath, { readonly: readonlyMode });
@@ -127,7 +130,7 @@ export function createKernel(options: CreateKernelOptions): AgentXKernel {
 
   let startupBindState = options.startupBind ? { ...options.startupBind } : undefined;
   const systemRuntime: SystemRuntimeServiceContract = {
-    version: "2.0.0",
+    version,
     buildVersion,
     dataDir,
     attachmentsDir,
@@ -171,6 +174,7 @@ export function createKernel(options: CreateKernelOptions): AgentXKernel {
     attachmentStorage,
     dataDir,
     dbPath: options.dbPath,
+    version,
     buildVersion,
     staticHandler: options.staticHandler,
   });

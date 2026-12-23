@@ -4,6 +4,7 @@ import {
   buildFetchInit,
   type FetchImpl,
   type GitHubReleasePayload,
+  releaseVersion,
   type SelfUpdateInstallerFn,
 } from "./self-update-installer.ts";
 import { isNewerVersion } from "./tool-versions.ts";
@@ -18,39 +19,6 @@ export {
 
 const DEFAULT_FETCH_TIMEOUT_MS = 15_000;
 const DEFAULT_GITHUB_REPO = "MeteorSkyOne/AgentX";
-
-function looksLikeSemverTag(v: string): boolean {
-  const clean = v.trim().replace(/^v/i, "");
-  return /^\d+\.\d+/.test(clean);
-}
-
-function selectReleaseForChannel(
-  payload: GitHubReleasePayload | GitHubReleasePayload[],
-  channel: SelfUpdateSettings["channel"],
-): GitHubReleasePayload | undefined {
-  if (!Array.isArray(payload)) {
-    return payload;
-  }
-  if (channel === "dev") {
-    return payload.find((r) => !r.draft && r.tag_name === "dev");
-  }
-  return payload.find((r) => !r.draft && !r.prerelease && Boolean(r.tag_name));
-}
-
-function resolveReleaseVersion(
-  release: GitHubReleasePayload | undefined,
-  channel: SelfUpdateSettings["channel"],
-): string {
-  if (!release) return "";
-  if (channel === "dev" && release.tag_name === "dev") {
-    const name = release.name?.trim() ?? "";
-    if (looksLikeSemverTag(name)) return name;
-    const commit = release.target_commitish?.trim() ?? "";
-    if (commit) return `dev+${commit.slice(0, 12)}`;
-    return "dev";
-  }
-  return release.tag_name?.trim() ?? "";
-}
 
 export class SelfUpdateManager {
   private readonly currentVersion: string;
@@ -106,7 +74,7 @@ export class SelfUpdateManager {
     const endpoint =
       settings.channel === "release"
         ? `https://api.github.com/repos/${DEFAULT_GITHUB_REPO}/releases/latest`
-        : `https://api.github.com/repos/${DEFAULT_GITHUB_REPO}/releases?per_page=100`;
+        : `https://api.github.com/repos/${DEFAULT_GITHUB_REPO}/releases/tags/dev`;
 
     try {
       const res = await this.fetchImpl(
@@ -130,14 +98,9 @@ export class SelfUpdateManager {
         };
         return this.getOverview(settings);
       }
-      const payload = (await res.json()) as GitHubReleasePayload | GitHubReleasePayload[];
-      const release = selectReleaseForChannel(payload, settings.channel);
-      const latestTag = resolveReleaseVersion(release, settings.channel);
-      const hasNewer =
-        Boolean(latestTag) &&
-        (looksLikeSemverTag(latestTag)
-          ? isNewerVersion(this.currentVersion, latestTag)
-          : latestTag !== this.currentVersion);
+      const release = (await res.json()) as GitHubReleasePayload;
+      const latestTag = releaseVersion(release, settings.channel);
+      const hasNewer = isNewerVersion(this.currentVersion, latestTag);
       this.state = {
         ...this.state,
         latestVersion: latestTag || undefined,
@@ -165,11 +128,11 @@ export class SelfUpdateManager {
     }
 
     const execute = async (): Promise<SelfUpdateOverview> => {
-      await this.check(settings, reqSignal);
-      if (this.state.state === "error") {
+      const { status } = await this.check(settings, reqSignal);
+      if (status.state === "error") {
         return this.getOverview(settings);
       }
-      if (!this.state.updateAvailable || !this.state.latestVersion) {
+      if (!status.updateAvailable || !status.latestVersion) {
         this.state = {
           ...this.state,
           state: "up_to_date",
@@ -192,9 +155,9 @@ export class SelfUpdateManager {
       }
 
       try {
-        const signal = combineAbortSignals([this.lifecycleSignal, reqSignal], 60_000);
+        const signal = combineAbortSignals([this.lifecycleSignal, reqSignal], 300_000);
         const installed = await this.installer({
-          targetVersion: this.state.latestVersion,
+          targetVersion: status.latestVersion,
           channel: settings.channel,
           signal,
           proxyUrl: settings.proxyUrl,

@@ -76,6 +76,7 @@ export class SystemUpdatesService {
   private readonly now: () => number;
   private readonly toolStates = new Map<ToolName, Partial<ToolUpdatesState>>();
   private readonly selfUpdates: SelfUpdateManager;
+  private readonly defaultSelfChannel: SelfUpdateSettings["channel"];
   private readonly toolCron: DailyCronScheduler;
   private readonly selfCron: DailyCronScheduler;
   private toolUpdateInFlight: Promise<ToolUpdatesOverview> | null = null;
@@ -93,6 +94,9 @@ export class SystemUpdatesService {
     this.now = options.now ?? (() => Date.now());
     this.toolCron = new DailyCronScheduler(this.now);
     this.selfCron = new DailyCronScheduler(this.now);
+    this.defaultSelfChannel = /-dev\.\d+\+g[0-9a-f]{12}$/.test(options.systemRuntime.version)
+      ? "dev"
+      : "release";
     this.selfUpdates = new SelfUpdateManager({
       currentVersion: options.systemRuntime.version,
       lifecycleSignal: options.lifecycleSignal,
@@ -157,8 +161,10 @@ export class SystemUpdatesService {
       SCOPE_INSTANCE,
       KEY_SELF_UPDATE_SETTINGS,
     );
-    const parsed = SelfUpdateSettingsSchema.safeParse(stored ?? {});
-    return parsed.success ? parsed.data : SelfUpdateSettingsSchema.parse({});
+    const parsed = SelfUpdateSettingsSchema.safeParse(stored);
+    return parsed.success
+      ? parsed.data
+      : SelfUpdateSettingsSchema.parse({ channel: this.defaultSelfChannel });
   }
 
   getToolUpdatesOverview(): ToolUpdatesOverview {

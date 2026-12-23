@@ -32,6 +32,7 @@ export interface KernelHttpDeps {
   attachmentStorage: AttachmentStorageService;
   dataDir: string;
   dbPath: string;
+  version: string;
   buildVersion: string;
   staticHandler?: (req: Request) => Promise<Response | null> | Response | null;
 }
@@ -49,6 +50,7 @@ export function createKernelHttpApp(deps: KernelHttpDeps) {
     attachmentStorage,
     dataDir,
     dbPath,
+    version,
     buildVersion,
     staticHandler,
   } = deps;
@@ -113,7 +115,7 @@ export function createKernelHttpApp(deps: KernelHttpDeps) {
     .route("/plugins", createPluginManagementRoutes({ auth, chat, pluginManager }));
 
   const app = new Hono()
-    .get("/healthz", (c) => c.json({ status: "ok", version: "2.0.0", buildVersion }))
+    .get("/healthz", (c) => c.json({ status: "ok", version, buildVersion }))
     .route("/api/core/auth", authRoutes)
     .route("/api/core", authed)
     .use(

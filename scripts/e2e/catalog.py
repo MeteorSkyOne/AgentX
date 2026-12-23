@@ -21,6 +21,7 @@ CASES = [
     Case("files", "desktop", weight=3),
     Case("terminal", "desktop", weight=4),
     Case("settings", weight=2),
+    Case("self_update", "desktop", "empty", weight=0),
     Case("management", weight=2),
     Case("chat", weight=3),
     Case("forum", weight=2),
