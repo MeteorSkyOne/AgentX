@@ -1,6 +1,6 @@
 import { Button, ResizableHandle, ResizablePanel, ResizablePanelGroup } from "@agentx/web-core/ui";
 import { ChevronLeft, ChevronRight, FolderOpen } from "lucide-react";
-import { lazy, Suspense, useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import { FileTabsBar } from "./FileTabsBar.tsx";
 import { useWorkspaceFilesController } from "./useWorkspaceFilesController.ts";
 import { WorkspaceSidebarPane } from "./WorkspaceSidebarPane.tsx";
@@ -48,14 +48,17 @@ export function WorkspaceFilesView({
   compact = false,
   onClose,
 }: WorkspaceFilesViewProps) {
+  const [mobilePane, setMobilePane] = useState<"tree" | "editor">("tree");
+  // Navigate on selection. A late diff response must not undo a return to the tree.
+  const showEditor = useCallback(() => setMobilePane("editor"), []);
   const c = useWorkspaceFilesController(
     token,
     projectId,
     workspaceId ? { workspaceId, workspacePath, initialPath } : undefined,
+    showEditor,
   );
   const [treeCollapsed, setTreeCollapsed] = useState(false);
   const isCompact = useIsCompactViewport() || compact;
-  const [mobilePane, setMobilePane] = useState<"tree" | "editor">("tree");
   const revealSeq = c.activeTab?.revealSeq ?? 0;
   const lastOpenedRef = useRef<{ path: string | null; revealSeq: number }>({
     path: null,
@@ -70,12 +73,6 @@ export function WorkspaceFilesView({
     }
     lastOpenedRef.current = { path: c.activeFilePath, revealSeq };
   }, [isCompact, c.activeFilePath, revealSeq]);
-
-  useEffect(() => {
-    if (isCompact && c.paneView === "changes" && c.gitDiff) {
-      setMobilePane("editor");
-    }
-  }, [isCompact, c.paneView, c.gitDiff]);
 
   if (!projectId && !workspaceId) {
     return (
@@ -190,8 +187,7 @@ export function WorkspaceFilesView({
           <WorkspaceSidebarPane
             controller={c}
             toolbarEnd={closeOverlayButton}
-            onFileSelected={() => setMobilePane("editor")}
-            onChangeSelected={() => setMobilePane("editor")}
+            onFileSelected={showEditor}
           />
         ) : (
           rightPane

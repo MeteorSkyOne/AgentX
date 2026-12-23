@@ -2,6 +2,8 @@ import os
 import shutil
 import subprocess
 
+from playwright.sync_api import expect
+
 from ui import (
     api_req,
     navigate,
@@ -418,6 +420,9 @@ def run(s):
     page.get_by_test_id("git-change-e2e-hello.txt").click()
     page.get_by_test_id("workspace-git-diff-viewer").wait_for(timeout=5000)
     page.locator('[data-testid="workspace-git-diff-viewer"] .monaco-diff-editor').wait_for(timeout=8000)
+    # Desktop keeps the list alongside the selected diff.
+    # covers: plugins/workspace-files/src/web/WorkspaceFilesView.tsx plugins/workspace-files/src/web/WorkspaceSidebarPane.tsx plugins/workspace-files/src/web/useWorkspaceFilesController.ts
+    expect(page.get_by_test_id("project-file-tree-pane").get_by_test_id("git-change-e2e-hello.txt")).to_be_visible()
     page.get_by_role("button", name="Raw patch", exact=True).click()
     page.get_by_text("+git-diff-added-line").wait_for(timeout=5000)
     subprocess.run(["git", "checkout", "--", "e2e-hello.txt"], cwd=alice_ws_path, check=True, capture_output=True)

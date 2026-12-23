@@ -285,6 +285,7 @@ describe("@agentx/plugin-workspace-files UI (TDD)", () => {
     const createdCalls: Array<{ path: string; type: string }> = [];
     const searchQueries: string[] = [];
     let treeRequests = 0;
+    let holdDiff: Promise<void> | undefined;
 
     globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       const urlStr =
@@ -418,6 +419,7 @@ describe("@agentx/plugin-workspace-files UI (TDD)", () => {
         });
       }
       if (p.endsWith("/workspaces/ws_1/git/diff")) {
+        if (holdDiff) await holdDiff;
         return Response.json({
           workspaceId: "ws_1",
           isGitRepo: true,
@@ -589,7 +591,27 @@ describe("@agentx/plugin-workspace-files UI (TDD)", () => {
     );
     rtl.fireEvent.click(compact.getByRole("button", { name: "File tree" }));
     rtl.fireEvent.click(compact.getByRole("button", { name: "Changes" }));
+    // Returning while the diff is in flight must win over its eventual response.
+    const pending = Promise.withResolvers<void>();
+    holdDiff = pending.promise;
     rtl.fireEvent.click(await compact.findByTestId("git-change-src/app.ts"));
+    await compact.findByText("Loading diff…");
+    rtl.fireEvent.click(compact.getByRole("button", { name: "Changes" }));
+    expect(compact.getByTestId("project-file-tree-pane")).toBeTruthy();
+    await rtl.act(async () => {
+      pending.resolve();
+      await pending.promise;
+    });
+    expect(compact.getByTestId("project-file-tree-pane")).toBeTruthy();
+
+    // An explicit request must still navigate to the editor, even for the same file.
+    await rtl.act(async () => {
+      webCore.emitWebAction("workspace:openDiff", {
+        workspaceId: "ws_1",
+        path: "src/app.ts",
+        scope: "working_tree",
+      });
+    });
     await compact.findByTestId("mock-monaco-diff");
     rtl.fireEvent.click(compact.getByRole("button", { name: "Changes" }));
     expect(await compact.findByTestId("project-file-tree-pane")).toBeTruthy();

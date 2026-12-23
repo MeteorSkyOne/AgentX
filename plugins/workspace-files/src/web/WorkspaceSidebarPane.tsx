@@ -19,7 +19,6 @@ export interface WorkspaceSidebarPaneProps {
   className?: string;
   toolbarEnd?: ReactNode;
   onFileSelected?: () => void;
-  onChangeSelected?: () => void;
 }
 
 export function WorkspaceSidebarPane({
@@ -28,7 +27,6 @@ export function WorkspaceSidebarPane({
   className,
   toolbarEnd,
   onFileSelected,
-  onChangeSelected,
 }: WorkspaceSidebarPaneProps) {
   const canUseWorkspace = Boolean(c.workspace);
   const trimmedSearch = c.searchQuery.trim();
@@ -251,11 +249,7 @@ export function WorkspaceSidebarPane({
                 void c.loadGitStatus(c.workspace.id);
                 if (c.gitScope === "commit") void c.loadGitHistory(c.workspace.id, 0, false);
               }}
-              onSelectChange={(opts) => {
-                if (!c.workspace) return;
-                void c.loadGitDiff(c.workspace.id, opts);
-                onChangeSelected?.();
-              }}
+              onSelectChange={c.openDiff}
             />
           ) : trimmedSearch ? (
             <WorkspaceSearchResultsList controller={c} onFileSelected={onFileSelected} />

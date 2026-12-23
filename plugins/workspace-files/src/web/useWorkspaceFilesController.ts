@@ -21,6 +21,7 @@ export function useWorkspaceFilesController(
   token?: string | null,
   projectId?: string | null,
   directWorkspace?: { workspaceId?: string | null; workspacePath?: string; initialPath?: string },
+  onOpenDiff?: () => void,
 ) {
   const client = useMemo(
     () => createWorkspaceFilesClient("/api/plugins/workspace-files", token),
@@ -355,6 +356,15 @@ export function useWorkspaceFilesController(
     });
   }, [workspace, pendingOpen, openFile]);
 
+  const openDiff = useCallback(
+    (options: Parameters<typeof loadGitDiff>[1]) => {
+      if (!workspace) return;
+      onOpenDiff?.();
+      void loadGitDiff(workspace.id, options);
+    },
+    [workspace, onOpenDiff, loadGitDiff],
+  );
+
   useEffect(() => {
     if (!workspace || !pendingDiff) return;
     if (pendingDiff.workspaceId && pendingDiff.workspaceId !== workspace.id) return;
@@ -363,8 +373,8 @@ export function useWorkspaceFilesController(
     setPaneView("changes");
     setGitScope(scope);
     void loadGitStatus(workspace.id, scope);
-    void loadGitDiff(workspace.id, { path: pendingDiff.path, scope });
-  }, [workspace, pendingDiff, setGitScope, loadGitStatus, loadGitDiff]);
+    openDiff({ path: pendingDiff.path, scope });
+  }, [workspace, pendingDiff, setGitScope, loadGitStatus, openDiff]);
 
   return {
     client,
@@ -393,6 +403,7 @@ export function useWorkspaceFilesController(
     runSearch,
     clearSearch,
     ...git,
+    openDiff,
     createEntry,
     moveEntry,
     deleteEntry,
