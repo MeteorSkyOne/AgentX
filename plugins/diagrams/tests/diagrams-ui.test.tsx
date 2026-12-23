@@ -26,11 +26,19 @@ describe("@agentx/plugin-diagrams UI (TDD)", () => {
 
   let createdUrls: string[] = [];
   let revokedUrls: string[] = [];
+  let urlCounter = 1;
+
+  async function expectSvgDownload(index: number) {
+    const url = createdUrls[index];
+    if (!url) throw new Error("Missing SVG download URL");
+    // The preview has its own URL. Wait for this download's deferred cleanup before restoring URL.
+    await rtl.waitFor(() => expect(revokedUrls).toContain(url));
+    expect(downloads).toEqual(["diagram-mermaid.svg"]);
+  }
 
   beforeEach(async () => {
     createdUrls = [];
     revokedUrls = [];
-    let urlCounter = 1;
     URL.createObjectURL = () => {
       const next = `blob:test-diagram-${urlCounter++}`;
       createdUrls.push(next);
@@ -212,7 +220,7 @@ describe("@agentx/plugin-diagrams UI (TDD)", () => {
     // SVG download creates a blob URL and cleans it up
     const beforeUrls = createdUrls.length;
     rtl.fireEvent.click(getByLabelText("Download SVG"));
-    expect(createdUrls.length).toBeGreaterThan(beforeUrls);
+    await expectSvgDownload(beforeUrls);
 
     // Fullscreen modal opens & has exact single Close button
     rtl.fireEvent.click(getByLabelText("Expand diagram preview"));
@@ -271,7 +279,6 @@ describe("@agentx/plugin-diagrams UI (TDD)", () => {
     await rtl.waitFor(() => {
       expect(getByTestId("diagrams-count").textContent).toContain("1 diagram(s)");
     });
-    expect(revokedUrls.length).toBeGreaterThan(0);
   });
 
   test("DiagramCodeBlock uses lazy client mermaid fallback on server unavailability and syncs dark/light theme", async () => {
@@ -457,8 +464,9 @@ describe("@agentx/plugin-diagrams UI (TDD)", () => {
     rtl.fireEvent.click(getByRole("button", { name: "100%" }));
     expect(modalImg.style.transform).toContain("translate(0px, 0px) scale(1)");
 
+    const beforeUrls = createdUrls.length;
     rtl.fireEvent.click(getByRole("button", { name: "SVG" }));
-    expect(downloads).toEqual(["diagram-mermaid.svg"]);
+    await expectSvgDownload(beforeUrls);
     rtl.fireEvent.click(getByRole("button", { name: "Close" }));
     expect(modal.isConnected).toBe(false);
   });
