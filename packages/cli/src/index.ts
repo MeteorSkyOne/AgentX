@@ -11,8 +11,15 @@ export function restartProcess(
     process.execve(executable, command, process.env);
   }
 
-  // Windows has no execve. Keep the original console and pass arguments without a shell.
-  const next = Bun.spawn(command, { stdin: "inherit", stdout: "inherit", stderr: "inherit" });
+  // On Windows unref alone leaves the child in Bun's kill-on-exit job. A detached
+  // replacement has no console, but it can still inherit redirected streams.
+  const windows = platform === "win32";
+  const next = Bun.spawn(command, {
+    detached: windows,
+    stdin: windows && process.stdin.isTTY ? "ignore" : "inherit",
+    stdout: windows && process.stdout.isTTY ? "ignore" : "inherit",
+    stderr: windows && process.stderr.isTTY ? "ignore" : "inherit",
+  });
   next.unref();
   return next.pid;
 }

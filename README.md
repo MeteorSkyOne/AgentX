@@ -191,7 +191,7 @@ In v2, server and update settings are stored in the instance database. Use **Sys
 
 Open **Account & Workspace Settings → System & Updates** as the instance admin. Check for an update, then install it. Daily updates are opt-in. Fresh dev builds follow the `dev` tag and stable builds follow `release`. A saved channel takes precedence.
 
-The process needs write access to the installation directory. The updater verifies the archive against `SHA256SUMS`, keeps the previous binary as `agentx.old` or `agentx.exe.old`, then restarts automatically. This works for both manual and scheduled updates. Linux and macOS retain the process ID. Windows starts a replacement process and exits the old one. The new server inherits the arguments, working directory and environment.
+The process needs write access to the installation directory. The updater verifies the archive against `SHA256SUMS`, keeps the previous binary as `agentx.old` or `agentx.exe.old`, then restarts automatically. This works for both manual and scheduled updates. Linux and macOS retain the process ID. Windows starts a background process and prints its new PID before exiting. Redirected logs continue in the same files. The original console no longer controls the server. The new server inherits the arguments, working directory and environment.
 
 If the running build predates automatic restart (including `2.0.1-dev.104`), start AgentX once after the first upgrade unless a supervisor does it for you. For a read-only installation, follow the [manual install steps](#1-install).
 

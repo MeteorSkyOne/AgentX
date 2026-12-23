@@ -88,7 +88,12 @@ def verify(tmp, binary, archive, tag, version):
             if os.name == "nt":
                 match = re.search(r"AgentX restarted with PID (\d+)", log.read_text(errors="replace"))
                 if match:
-                    os.kill(int(match[1]), signal.SIGTERM)
+                    try:
+                        os.kill(int(match[1]), signal.SIGTERM)
+                    except OSError as error:
+                        # An already-exited replacement should not mask the startup failure.
+                        if getattr(error, "winerror", None) != 87:
+                            raise
 
 
 if __name__ == "__main__":

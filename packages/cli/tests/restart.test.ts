@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { RESTART_EXIT_CODE } from "../src/cli.ts";
 import { restartProcess, runMain } from "../src/index.ts";
 
-test("the spawn fallback preserves arguments and the working directory without a shell", async () => {
+test("the Windows launch path preserves arguments and creates an independent process", async () => {
   const dir = mkdtempSync(join(tmpdir(), "agentx spawn 测试 "));
   try {
     const file = join(dir, "record.js");
@@ -14,16 +14,23 @@ test("the spawn fallback preserves arguments and the working directory without a
     writeFileSync(
       file,
       `
-      import {renameSync, writeFileSync} from "node:fs";
+      import {readFileSync, renameSync, writeFileSync} from "node:fs";
       const [output, ...args] = process.argv.slice(2);
-      writeFileSync(output + ".part", JSON.stringify({pid:process.pid,cwd:process.cwd(),args}));
+      const group = process.platform === "linux"
+        ? Number(readFileSync("/proc/self/stat","utf8").split(") ")[1].split(" ")[2])
+        : undefined;
+      writeFileSync(output + ".part", JSON.stringify({pid:process.pid,cwd:process.cwd(),args,group}));
       renameSync(output + ".part", output);
     `,
     );
     const pid = restartProcess(process.execPath, [file, output, ...args], "win32");
     const until = Date.now() + 5000;
     while (!existsSync(output) && Date.now() < until) await Bun.sleep(15);
-    expect(JSON.parse(readFileSync(output, "utf8"))).toEqual({ pid, cwd: process.cwd(), args });
+    const record = JSON.parse(readFileSync(output, "utf8"));
+    expect(record).toMatchObject({ pid, cwd: process.cwd(), args });
+    // On Linux detached creates a new process group. The release gate also checks
+    // that the actual Windows server survives the original process exiting.
+    if (process.platform === "linux") expect(record.group).toBe(pid);
     expect(() => restartProcess(join(dir, "absent"), ["start"], "linux")).toThrow();
   } finally {
     rmSync(dir, { recursive: true, force: true });
