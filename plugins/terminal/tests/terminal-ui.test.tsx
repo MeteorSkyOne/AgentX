@@ -102,16 +102,17 @@ describe("@agentx/plugin-terminal UI (TDD)", () => {
       private listeners = new Map<string, Set<(ev: unknown) => void>>();
       constructor(public readonly url: string) {
         lastWs.set(this);
+        const sessionId = new URL(url).pathname.split("/").at(-1);
         queueMicrotask(() => {
           this.emit("open", {});
           this.emit("message", {
             data: JSON.stringify({
               type: "replay",
               session: {
-                id: "trm_1",
+                id: sessionId,
                 orgId: "org_1",
                 workspaceId: "ws_1",
-                title: "Terminal 1",
+                title: sessionId === "trm_1" ? "Terminal 1" : "Terminal 2",
                 shell: "/bin/sh",
                 cwd: "/repo",
                 status: "running",
@@ -223,7 +224,7 @@ describe("@agentx/plugin-terminal UI (TDD)", () => {
             id: "trm_2",
             orgId: "org_1",
             workspaceId: "ws_1",
-            title: "Build Shell",
+            title: JSON.parse(String(init?.body)).title,
             shell: "/bin/sh",
             cwd: "/repo",
             status: "running",
@@ -337,8 +338,12 @@ describe("@agentx/plugin-terminal UI (TDD)", () => {
     await rtl.waitFor(() => {
       expect(view.getByTestId("terminal-tab-trm_2")).toBeDefined();
     });
+    const connected = () => new URL(lastWs.get().url).pathname;
+    await rtl.waitFor(() => expect(connected()).toEndWith("/sessions/trm_2"));
     rtl.fireEvent.click(view.getByTestId("terminal-tab-trm_1"));
+    await rtl.waitFor(() => expect(connected()).toEndWith("/sessions/trm_1"));
     rtl.fireEvent.click(view.getByTestId("terminal-tab-trm_2"));
+    await rtl.waitFor(() => expect(connected()).toEndWith("/sessions/trm_2"));
     rtl.fireEvent.click(view.getByRole("button", { name: "Rename Terminal 2" }));
     const renameInput = await rtl.waitFor(() => view.getByLabelText("Name"));
     rtl.fireEvent.change(renameInput, { target: { value: "Build Shell" } });
@@ -512,7 +517,7 @@ describe("@agentx/plugin-terminal UI (TDD)", () => {
             id: "trm_dock",
             orgId: "org_1",
             workspaceId: "ws_1",
-            title: "Renamed Dock",
+            title: JSON.parse(String(init?.body)).title,
             shell: "/bin/sh",
             cwd: "/repo",
             status: "running",
@@ -612,6 +617,7 @@ describe("@agentx/plugin-terminal UI (TDD)", () => {
     const dblRenameInput = await rtl.waitFor(() => dockView.getByLabelText("Name"));
     expect((dblRenameInput as HTMLInputElement).value).toBe("Renamed Dock");
     rtl.fireEvent.click(dockView.getByRole("button", { name: "Cancel" }));
+    await rtl.waitFor(() => expect(dockView.queryByLabelText("Name")).toBeNull());
 
     activeWs.get().emit("message", { data: JSON.stringify({ type: "exit", exitCode: 0 }) });
     await rtl.waitFor(() =>
@@ -733,7 +739,8 @@ describe("@agentx/plugin-terminal UI (TDD)", () => {
       emit: (type: string, ev: unknown) => void;
     }>("paneWs");
     let paneFitCount = 0;
-    let httpResizeCalled = 0;
+    const httpResizes: unknown[] = [];
+    const failedRenames: unknown[] = [];
     let createCalls = 0;
 
     class MockPaneXterm {
@@ -831,7 +838,7 @@ describe("@agentx/plugin-terminal UI (TDD)", () => {
         return new Response("boom", { status: 500 });
       }
       if (url.pathname.endsWith("/resize") && method === "POST") {
-        httpResizeCalled += 1;
+        httpResizes.push(JSON.parse(String(init?.body)));
         return Response.json({
           session: {
             id: "trm_pane",
@@ -851,6 +858,9 @@ describe("@agentx/plugin-terminal UI (TDD)", () => {
             latestSeq: 0,
           },
         });
+      }
+      if (method === "PATCH" && url.pathname.endsWith("/sessions/trm_pane")) {
+        failedRenames.push(JSON.parse(String(init?.body)));
       }
       return new Response("boom", { status: 500 });
     }) as typeof fetch;
@@ -942,7 +952,7 @@ describe("@agentx/plugin-terminal UI (TDD)", () => {
     rtl.fireEvent.change(view.getByLabelText("Terminal cols"), { target: { value: "111" } });
     rtl.fireEvent.change(view.getByLabelText("Terminal rows"), { target: { value: "33" } });
     rtl.fireEvent.click(view.getByRole("button", { name: "Resize" }));
-    await rtl.waitFor(() => expect(httpResizeCalled).toBe(1));
+    await rtl.waitFor(() => expect(httpResizes).toEqual([{ cols: 111, rows: 33 }]));
 
     // + New Terminal error branch & rename error/cancel branch
     webCore.emitWebAction("terminal:open", {
@@ -993,6 +1003,7 @@ describe("@agentx/plugin-terminal UI (TDD)", () => {
         "Failed to rename terminal (500)",
       ),
     );
+    expect(failedRenames).toEqual([{ title: "Bad Rename" }]);
     rtl.fireEvent.click(view.getByRole("button", { name: "Cancel" }));
     await rtl.waitFor(() =>
       expect(view.getByRole("alert").textContent).toContain("Failed to rename terminal (500)"),

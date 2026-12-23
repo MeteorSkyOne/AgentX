@@ -136,7 +136,10 @@ describe("@agentx/plugin-metrics UI (M-FE6c TDD)", () => {
             { id: "ch_1", name: "general", type: "text" },
             { id: "ch_2", name: "forum-1", type: "forum" },
           ],
-          threads: [{ id: "thr_1", channelId: "ch_2", title: "Thread Alpha" }],
+          threads: [
+            { id: "thr_1", channelId: "ch_2", title: "Thread Alpha" },
+            { id: "thr_2", channelId: "ch_2", title: "Thread Beta" },
+          ],
         });
       }
       const group = url.searchParams.get("group");
@@ -202,9 +205,10 @@ describe("@agentx/plugin-metrics UI (M-FE6c TDD)", () => {
     // Switch to Thread scope
     rtl.fireEvent.click(getByRole("button", { name: "Thread" }));
     const threadSelect = getByLabelText("Metrics thread") as HTMLSelectElement;
-    rtl.fireEvent.change(threadSelect, { target: { value: "thr_1" } });
+    await rtl.waitFor(() => expect(threadSelect.value).toBe("thr_1"));
+    rtl.fireEvent.change(threadSelect, { target: { value: "thr_2" } });
     await rtl.waitFor(() =>
-      expect(calls.some((c) => c.includes("/conversations/thread/thr_1"))).toBe(true),
+      expect(calls.some((c) => c.includes("/conversations/thread/thr_2"))).toBe(true),
     );
 
     // Filter by provider yielding empty state
@@ -215,8 +219,11 @@ describe("@agentx/plugin-metrics UI (M-FE6c TDD)", () => {
     // Restore provider & Refresh
     rtl.fireEvent.change(providerSelect, { target: { value: "" } });
     await rtl.waitFor(() => expect(getByTestId("metrics-table")).toBeTruthy());
+    const previous = calls.length;
+    const lastQuery = calls.at(-1);
+    if (!lastQuery) throw new Error("Expected a metrics request before refresh");
     rtl.fireEvent.click(getByRole("button", { name: "Refresh" }));
-    await rtl.waitFor(() => expect(getByTestId("metrics-table")).toBeTruthy());
+    await rtl.waitFor(() => expect(calls.slice(previous)).toEqual([lastQuery]));
   });
 
   test("MetricsView handles HTTP errors, network errors, and stale response race guards", async () => {

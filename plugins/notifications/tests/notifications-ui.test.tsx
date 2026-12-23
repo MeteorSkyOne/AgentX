@@ -253,7 +253,7 @@ describe("@agentx/plugin-notifications UI (M-FE6c TDD)", () => {
     // Uncheck Unread only -> Mark unread -> Mark all read
     rtl.fireEvent.click(unreadOnlyBox);
     await rtl.waitFor(() => expect(getByTestId("notification-item-ntf_2")).toBeTruthy());
-    const markUnreadBtns = rtl.screen.getAllByText("Mark unread");
+    const markUnreadBtns = rtl.within(document.body).getAllByText("Mark unread");
     rtl.fireEvent.click(markUnreadBtns[0] as HTMLElement);
     await rtl.waitFor(() =>
       expect(getByTestId("notifications-unread-count").textContent).toBe("Unread: 1"),
@@ -373,7 +373,7 @@ describe("@agentx/plugin-notifications UI (M-FE6c TDD)", () => {
 
     rtl.fireEvent.click(chRow.getByText("Delete"));
     await rtl.waitFor(() =>
-      expect(rtl.screen.queryByText("Ops Webhook (Disabled)") === null).toBe(true),
+      expect(rtl.within(document.body).queryByText("Ops Webhook (Disabled)") === null).toBe(true),
     );
   });
 
@@ -407,6 +407,8 @@ describe("@agentx/plugin-notifications UI (M-FE6c TDD)", () => {
   test("NotificationsView surfaces mutation errors, toggleUnreadOnly errors, channel load errors, and syncs across mounts", async () => {
     let mode: "ok" | "fail-channels" | "fail-mutation" | "fail-unread-toggle" = "fail-channels";
     let items = [makeItem({ id: "ntf_1", read: false })];
+    const inboxQueries: URLSearchParams[] = [];
+    const deliveryQueries: URLSearchParams[] = [];
     globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
       const url = new URL(
         typeof input === "string" ? input : input instanceof URL ? input.href : input.url,
@@ -414,6 +416,7 @@ describe("@agentx/plugin-notifications UI (M-FE6c TDD)", () => {
       );
       const method = (init?.method ?? "GET").toUpperCase();
       if (url.pathname.endsWith("/inbox") && method === "GET") {
+        inboxQueries.push(url.searchParams);
         if (mode === "fail-unread-toggle" && url.searchParams.get("unreadOnly") === "true") {
           return Response.json({ message: "Filter failed" }, { status: 500 });
         }
@@ -431,6 +434,7 @@ describe("@agentx/plugin-notifications UI (M-FE6c TDD)", () => {
         return Response.json({ channels: [] });
       }
       if (url.pathname.endsWith("/deliveries") && method === "GET") {
+        deliveryQueries.push(url.searchParams);
         return Response.json({ deliveries: [] });
       }
       if (url.pathname.endsWith("/read") && method === "POST") {
@@ -443,33 +447,35 @@ describe("@agentx/plugin-notifications UI (M-FE6c TDD)", () => {
       return new Response("not found", { status: 404 });
     }) as typeof fetch;
 
-    const view1 = rtl.render(<notificationsWeb.NotificationsView token="tok_1" orgId="org_1" />);
-    const view2 = rtl.render(<notificationsWeb.NotificationsView token="tok_1" orgId="org_1" />);
-
-    await rtl.waitFor(() =>
-      expect(view1.getAllByRole("alert")[0]?.textContent).toContain("Request failed (502)"),
+    const view1 = rtl.within(
+      rtl.render(<notificationsWeb.NotificationsView token="tok_1" orgId="org_1" />).container,
     );
-
+    const view2 = rtl.within(
+      rtl.render(<notificationsWeb.NotificationsView token="tok_1" orgId="org_1" />).container,
+    );
+    await rtl.waitFor(() => {
+      expect(view1.getByRole("alert").textContent).toContain("Request failed (502)");
+      expect(view2.getByRole("alert").textContent).toContain("Request failed (502)");
+    });
     mode = "fail-mutation";
-    rtl.fireEvent.click(view1.getAllByText("Mark read")[0] as HTMLElement);
+    rtl.fireEvent.click(view1.getByText("Mark read"));
     await rtl.waitFor(() =>
-      expect(view1.getAllByRole("alert")[0]?.textContent).toContain(
-        "Mark read failed: Write rejected",
-      ),
+      expect(view1.getByRole("alert").textContent).toContain("Mark read failed: Write rejected"),
     );
 
     mode = "fail-unread-toggle";
-    rtl.fireEvent.click(view1.getAllByLabelText("Unread only")[0] as HTMLElement);
+    rtl.fireEvent.click(view1.getByLabelText("Unread only"));
     await rtl.waitFor(() =>
-      expect(view1.getAllByRole("alert")[0]?.textContent).toContain("Filter failed"),
+      expect(view1.getByRole("alert").textContent).toContain("Filter failed"),
     );
 
-    // Succeeding mutation on view1 notifies view2 via subscribeNotificationsMutationSettled
     mode = "ok";
-    rtl.fireEvent.click(view1.getAllByLabelText("Unread only")[0] as HTMLElement);
-    rtl.fireEvent.click(view1.getAllByText("Mark read")[0] as HTMLElement);
+    const before = inboxQueries.length;
+    rtl.fireEvent.click(view1.getByLabelText("Unread only"));
+    await rtl.waitFor(() => expect(inboxQueries[before]?.get("unreadOnly")).toBe("false"));
+    rtl.fireEvent.click(view1.getByText("Mark read"));
     await rtl.waitFor(() =>
-      expect(view2.getAllByTestId("notifications-unread-count")[1]?.textContent).toBe("Unread: 0"),
+      expect(view2.getByTestId("notifications-unread-count").textContent).toBe("Unread: 0"),
     );
 
     // Exercise client query params directly
@@ -480,6 +486,16 @@ describe("@agentx/plugin-notifications UI (M-FE6c TDD)", () => {
       projectId: "prj_1",
       limit: 10,
     });
+    expect(Object.fromEntries(inboxQueries.at(-1) ?? [])).toMatchObject({
+      unreadOnly: "false",
+      eventType: "agent.message.created",
+      projectId: "prj_1",
+      limit: "10",
+    });
     await client.listDeliveries("org_1", { channelId: "nch_1", limit: 5 });
+    expect(Object.fromEntries(deliveryQueries.at(-1) ?? [])).toMatchObject({
+      channelId: "nch_1",
+      limit: "5",
+    });
   });
 });

@@ -405,14 +405,13 @@ describe("@agentx/plugin-system-ops UI (TDD)", () => {
   test("renders API error alerts for load failure and mutation failures", async () => {
     const user = userEventMod.default.setup({ document: globalThis.document });
     const state = createDefaultMockPayloads();
-    let failMutations = false;
 
     globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
       const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
       const pathname = new URL(url, "http://localhost").pathname;
       const method = (init?.method ?? "GET").toUpperCase();
-      if (failMutations && method !== "GET") {
-        return Response.json({ message: "simulated mutation error" }, { status: 500 });
+      if (method !== "GET") {
+        return Response.json({ message: `Rejected ${method} ${pathname}` }, { status: 500 });
       }
       if (pathname.endsWith("/server-settings")) return Response.json(state.serverSettings);
       if (pathname.endsWith("/tool-updates")) return Response.json(state.toolUpdates);
@@ -427,19 +426,25 @@ describe("@agentx/plugin-system-ops UI (TDD)", () => {
       expect(view.getByDisplayValue("127.0.0.1")).toBeTruthy();
     });
 
-    failMutations = true;
-    await user.click(view.getByTestId("system-ops-save-server-btn"));
-    await user.click(view.getByTestId("system-ops-restart-btn"));
-    await user.click(view.getByTestId("system-ops-tool-save-btn"));
-    await user.click(view.getByTestId("system-ops-tool-check-btn"));
-    await user.click(view.getByTestId("system-ops-tool-update-btn"));
-    await user.click(view.getByTestId("system-ops-self-save-btn"));
-    await user.click(view.getByTestId("system-ops-self-check-btn"));
-    await user.click(view.getByTestId("system-ops-self-update-btn"));
-
-    await rtl.waitFor(() => {
-      expect(view.getAllByRole("alert").length).toBeGreaterThanOrEqual(3);
-    });
+    const actions = [
+      ["server", "save-server", "PUT", "server-settings"],
+      ["server", "restart", "POST", "server-settings/restart"],
+      ["tools", "tool-save", "PUT", "tool-updates/settings"],
+      ["tools", "tool-check", "POST", "tool-updates/check"],
+      ["tools", "tool-update", "POST", "tool-updates/update"],
+      ["self", "self-save", "PUT", "self-update/settings"],
+      ["self", "self-check", "POST", "self-update/check"],
+      ["self", "self-update", "POST", "self-update/update"],
+    ] as const;
+    for (const [section, action, method, endpoint] of actions) {
+      const card = rtl.within(view.getByTestId(`system-ops-${section}-card`));
+      await user.click(card.getByTestId(`system-ops-${action}-btn`));
+      await rtl.waitFor(() =>
+        expect(card.getByRole("alert").textContent).toContain(
+          `Rejected ${method} /api/plugins/system-ops/orgs/org_1/${endpoint}`,
+        ),
+      );
+    }
     view.unmount();
 
     // Non-403 initial load failure

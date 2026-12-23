@@ -45,8 +45,6 @@ function createRoadmapMockFetch(
   data: StageEntry[],
   hooks?: {
     shouldFailNextTask?: () => boolean;
-    onStageReorder?: () => void;
-    onTaskReorder?: () => void;
   },
 ): typeof fetch {
   return (async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -76,7 +74,6 @@ function createRoadmapMockFetch(
       return jsonResponse({ stage: created.stage }, 201);
     }
     if (method === "PUT" && url.endsWith("/projects/prj_1/stages/reorder")) {
-      hooks?.onStageReorder?.();
       const body = JSON.parse(String(init?.body ?? "{}")) as { ids: string[] };
       data.sort((a, b) => body.ids.indexOf(a.stage.id) - body.ids.indexOf(b.stage.id));
       return jsonResponse({ stages: structuredClone(data) });
@@ -139,7 +136,6 @@ function createRoadmapMockFetch(
       return jsonResponse({ task: created }, 201);
     }
     if (method === "PUT" && url.includes("/stages/") && url.endsWith("/tasks/reorder")) {
-      hooks?.onTaskReorder?.();
       const stageId = url.split("/stages/")[1]?.split("/")[0] ?? "";
       const body = JSON.parse(String(init?.body ?? "{}")) as { ids: string[] };
       const entry = data.find((s) => s.stage.id === stageId);
@@ -403,16 +399,14 @@ describe("@agentx/plugin-roadmap UI (TDD)", () => {
       },
     ];
 
-    let stageReorderCalls = 0;
-    let taskReorderCalls = 0;
-    globalThis.fetch = createRoadmapMockFetch(data, {
-      onStageReorder: () => {
-        stageReorderCalls += 1;
-      },
-      onTaskReorder: () => {
-        taskReorderCalls += 1;
-      },
-    });
+    globalThis.fetch = createRoadmapMockFetch(data);
+    const order = (prefix: string) =>
+      Array.from(
+        document.querySelectorAll<HTMLElement>(`[data-testid^="roadmap-${prefix}"]`),
+        (entry) => entry.dataset.testid?.split("-").at(-1),
+      );
+    const stages = () => order("stage-stg_");
+    const tasks = () => order("task-tsk_");
 
     const { getByLabelText, getByTestId, getByText, queryByTestId } = rtl.render(
       <RoadmapView token="tok_1" projectId="prj_1" />,
@@ -426,20 +420,20 @@ describe("@agentx/plugin-roadmap UI (TDD)", () => {
     const card2 = getByTestId("roadmap-stage-stg_2");
     const card1 = getByTestId("roadmap-stage-stg_1");
     rtl.fireEvent.dragStart(card2, { dataTransfer: { setData: () => {}, effectAllowed: "move" } });
-    rtl.fireEvent.dragOver(card1, { preventDefault: () => {} });
+    expect(rtl.fireEvent.dragOver(card1)).toBe(false);
     rtl.fireEvent.drop(card1);
     await rtl.waitFor(() => {
-      expect(stageReorderCalls).toBe(1);
+      expect(stages()).toEqual(["stg_2", "stg_1"]);
     });
 
     // Drag and drop task reorder
     const tsk1 = getByTestId("roadmap-task-tsk_1");
     const tsk2 = getByTestId("roadmap-task-tsk_2");
     rtl.fireEvent.dragStart(tsk2, { dataTransfer: { setData: () => {}, effectAllowed: "move" } });
-    rtl.fireEvent.dragOver(tsk1, { preventDefault: () => {} });
+    expect(rtl.fireEvent.dragOver(tsk1)).toBe(false);
     rtl.fireEvent.drop(tsk1);
     await rtl.waitFor(() => {
-      expect(taskReorderCalls).toBe(1);
+      expect(tasks()).toEqual(["tsk_2", "tsk_1"]);
     });
 
     // Stage details dialog edit
@@ -455,14 +449,19 @@ describe("@agentx/plugin-roadmap UI (TDD)", () => {
       expect(queryByTestId("roadmap-stage-dialog") === null).toBe(true);
     });
 
-    // Move stage down & inline task rename/move
-    rtl.fireEvent.click(getByLabelText("Move stage Stage Two down"));
-    rtl.fireEvent.click(getByLabelText("Move task Task A down"));
     await rtl.waitFor(() => {
-      const taskEls = Array.from(document.querySelectorAll('[data-testid^="roadmap-task-"]'));
-      expect(taskEls[0]?.getAttribute("data-testid")).toBe("roadmap-task-tsk_2");
+      expect(getByTestId("roadmap-stage-name-stg_1").textContent).toBe("Stage One Plus");
+      expect(getByTestId("roadmap-stage-stg_1").textContent).toContain("Updated description");
+      expect(getByTestId("roadmap-stage-status-stg_1").textContent).toBe("completed");
     });
+
+    // Dragging B above A already put A last. Move up before moving down.
+    rtl.fireEvent.click(getByLabelText("Move stage Stage Two down"));
+    await rtl.waitFor(() => expect(stages()).toEqual(["stg_1", "stg_2"]));
     rtl.fireEvent.click(getByLabelText("Move task Task A up"));
+    await rtl.waitFor(() => expect(tasks()).toEqual(["tsk_1", "tsk_2"]));
+    rtl.fireEvent.click(getByLabelText("Move task Task A down"));
+    await rtl.waitFor(() => expect(tasks()).toEqual(["tsk_2", "tsk_1"]));
     rtl.fireEvent.click(getByLabelText("Rename task Task A"));
     rtl.fireEvent.change(getByLabelText("Edit task Task A"), { target: { value: "Task A2" } });
     rtl.fireEvent.click(getByText("Save"));
@@ -472,18 +471,13 @@ describe("@agentx/plugin-roadmap UI (TDD)", () => {
     // Cancel inline task edit
     rtl.fireEvent.click(getByLabelText("Rename task Task A2"));
     rtl.fireEvent.click(getByText("Cancel"));
+    expect(rtl.within(document.body).queryByLabelText("Edit task Task A2")).toBeNull();
+    expect(getByText("Task A2")).toBeTruthy();
 
     // Open & dismiss stage dialog via Escape
     rtl.fireEvent.click(getByLabelText("Stage details for Stage Two"));
     rtl.fireEvent.keyDown(getByTestId("roadmap-stage-dialog"), { key: "Escape" });
     expect(queryByTestId("roadmap-stage-dialog") === null).toBe(true);
-
-    // Drag task A onto task B (after B was moved up, B is index 0 and A is index 1)
-    const tskB = getByTestId("roadmap-task-tsk_2");
-    const tskA = getByTestId("roadmap-task-tsk_1");
-    rtl.fireEvent.dragStart(tskA, { dataTransfer: { setData: () => {}, effectAllowed: "move" } });
-    rtl.fireEvent.dragOver(tskB, { preventDefault: () => {} });
-    rtl.fireEvent.drop(tskB);
 
     // Collapse & expand
     rtl.fireEvent.click(getByLabelText("Collapse Stage Two"));
@@ -573,37 +567,44 @@ describe("@agentx/plugin-roadmap UI (TDD)", () => {
       expect(viewA.getAllByTestId("roadmap-stage-name-stg_1")[0]?.textContent).toBe("Stage Alpha");
     });
 
-    const inputA = viewA.getAllByLabelText("New stage name")[0];
-    const submitA = viewA.getAllByText("Add stage")[0];
-    if (inputA && submitA) {
-      postMode = "400";
-      rtl.fireEvent.change(inputA, { target: { value: "Bad Stage" } });
-      rtl.fireEvent.click(submitA);
-      await rtl.waitFor(() => {
-        expect(document.querySelector('[role="alert"]')?.textContent).toContain(
-          "Create stage failed (400)",
-        );
-      });
+    const first = rtl.within(viewA.container);
+    const second = rtl.within(viewB.container);
+    const inputA = first.getByLabelText("New stage name");
+    const submitA = first.getByText("Add stage");
+    postMode = "400";
+    rtl.fireEvent.change(inputA, { target: { value: "Bad Stage" } });
+    rtl.fireEvent.click(submitA);
+    await rtl.waitFor(() =>
+      expect(first.getByRole("alert").textContent).toContain("Create stage failed (400)"),
+    );
+    expect(data).toHaveLength(1);
 
-      postMode = "fail-refresh-500";
-      rtl.fireEvent.change(inputA, { target: { value: "Split 500" } });
-      rtl.fireEvent.click(submitA);
-      await rtl.waitFor(() => {
-        expect(document.querySelector('[role="alert"]')?.textContent).toContain(
-          "refreshing the roadmap failed (HTTP 500)",
-        );
-      });
+    postMode = "fail-refresh-500";
+    rtl.fireEvent.change(inputA, { target: { value: "Split 500" } });
+    rtl.fireEvent.click(submitA);
+    await rtl.waitFor(() =>
+      expect(first.getByRole("alert").textContent).toContain(
+        "refreshing the roadmap failed (HTTP 500)",
+      ),
+    );
+    expect(data.at(-1)?.stage.name).toBe("Split 500");
 
-      getMode = "ok";
-      postMode = "fail-refresh-throw";
-      rtl.fireEvent.change(inputA, { target: { value: "Split Throw" } });
-      rtl.fireEvent.click(submitA);
-      await rtl.waitFor(() => {
-        expect(document.querySelector('[role="alert"]')?.textContent).toContain(
-          "refreshing the roadmap failed (GET net fail)",
-        );
-      });
-    }
+    getMode = "ok";
+    postMode = "fail-refresh-throw";
+    rtl.fireEvent.change(inputA, { target: { value: "Split Throw" } });
+    rtl.fireEvent.click(submitA);
+    await rtl.waitFor(() =>
+      expect(first.getByRole("alert").textContent).toContain(
+        "refreshing the roadmap failed (GET net fail)",
+      ),
+    );
+    expect(data.at(-1)?.stage.name).toBe("Split Throw");
+
+    getMode = "ok";
+    postMode = "ok";
+    rtl.fireEvent.change(inputA, { target: { value: "Recovered" } });
+    rtl.fireEvent.click(submitA);
+    await rtl.waitFor(() => expect(second.getByText("Recovered")).toBeTruthy());
 
     viewB.unmount();
     viewA.unmount();

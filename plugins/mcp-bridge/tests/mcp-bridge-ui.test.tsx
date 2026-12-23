@@ -192,7 +192,7 @@ describe("@agentx/plugin-mcp-bridge UI (M-FE6c TDD)", () => {
       return new Response("not found", { status: 404 });
     }) as typeof fetch;
 
-    const { getByTestId, getByText } = rtl.render(
+    const { getByTestId, getByText, queryByTestId, getByLabelText } = rtl.render(
       <mcpWeb.McpBridgeView token="tok_1" projectId="prj_1" />,
     );
 
@@ -216,18 +216,20 @@ describe("@agentx/plugin-mcp-bridge UI (M-FE6c TDD)", () => {
       expect(getByTestId("mcp-agent-tool-toggle-search_post").textContent).toContain("blocked"),
     );
 
-    // Copy setup command twice (tests timer replacement) & filter setup tabs (Claude, Codex, Cursor, Generic, All)
-    rtl.fireEvent.click(rtl.screen.getByLabelText("Copy Stdio Bridge"));
-    rtl.fireEvent.click(rtl.screen.getByLabelText("Copy Claude Code"));
+    // Replace the copy timer and switch between Cursor and all connection instructions.
+    rtl.fireEvent.click(getByLabelText("Copy Stdio Bridge"));
+    rtl.fireEvent.click(getByLabelText("Copy Claude Code"));
     await rtl.waitFor(() => expect(copiedTexts.length).toBeGreaterThan(1));
 
     rtl.fireEvent.click(getByText("Cursor"));
+    expect(queryByTestId("mcp-setup-stdio")).toBeNull();
     expect(getByTestId("mcp-setup-cursor").textContent).toContain("mcpServers");
     rtl.fireEvent.click(getByText("All"));
     expect(getByTestId("mcp-setup-stdio")).toBeTruthy();
   });
 
   test("McpBridgeView creates, restarts, toggles, and deletes downstream servers", async () => {
+    const restarts: string[] = [];
     let state = makeOverview({
       externalServersEnabled: true,
       servers: [makeServer()],
@@ -263,6 +265,7 @@ describe("@agentx/plugin-mcp-bridge UI (M-FE6c TDD)", () => {
         return Response.json({ server: created }, { status: 201 });
       }
       if (url.pathname.endsWith("/restart") && method === "POST") {
+        restarts.push(url.pathname);
         return Response.json({ server: state.servers[0] });
       }
       if (url.pathname.includes("/servers/") && method === "PATCH") {
@@ -315,8 +318,16 @@ describe("@agentx/plugin-mcp-bridge UI (M-FE6c TDD)", () => {
     rtl.fireEvent.click(getByText("Add Downstream Server"));
     await rtl.waitFor(() => expect(getByText("Linear MCP")).toBeTruthy());
 
+    expect(state.servers.find((server) => server.slug === "linear")).toMatchObject({
+      command: "bunx",
+      args: ["linear-mcp"],
+    });
+
     const serverRow = rtl.within(getByTestId("mcp-server-row-msv_1"));
     rtl.fireEvent.click(serverRow.getByText("Restart"));
+    await rtl.waitFor(() =>
+      expect(restarts).toEqual(["/api/plugins/mcp-bridge/servers/msv_1/restart"]),
+    );
     await rtl.waitFor(() =>
       expect((serverRow.getByText("Disable") as HTMLButtonElement).disabled).toBe(false),
     );

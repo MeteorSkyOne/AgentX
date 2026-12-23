@@ -104,6 +104,10 @@ describe("@agentx/plugin-scheduled-tasks UI (TDD)", () => {
     const tasks: Task[] = [];
     const runsByTask = new Map<string, Run[]>();
     const createdBodies: Array<Record<string, unknown>> = [];
+    const edits = new Map<string, Partial<Task>>();
+    const historyRequests: string[] = [];
+    // biome-ignore lint/suspicious/noTemplateCurlyInString: scheduler placeholder
+    const postTitle = "Digest ${datetime}";
 
     globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
@@ -113,10 +117,17 @@ describe("@agentx/plugin-scheduled-tasks UI (TDD)", () => {
         return jsonResponse({
           channels: [
             { id: "ch_txt", name: "general", type: "text" },
+            { id: "ch_other", name: "announcements", type: "forum" },
             { id: "ch_frm", name: "updates", type: "forum" },
           ],
-          workspaces: [{ id: "ws_1", name: "Main", path: "/repo" }],
-          agents: [{ id: "agt_1", name: "Coder", handle: "coder", kind: "claude" }],
+          workspaces: [
+            { id: "ws_1", name: "Main", path: "/repo" },
+            { id: "ws_2", name: "Other", path: "/other" },
+          ],
+          agents: [
+            { id: "agt_1", name: "Coder", handle: "coder", kind: "claude" },
+            { id: "agt_2", name: "Reviewer", handle: "review", kind: "codex" },
+          ],
           canManageShellTasks: true,
           shellEnabled: true,
         });
@@ -162,6 +173,7 @@ describe("@agentx/plugin-scheduled-tasks UI (TDD)", () => {
         const id = url.split("/tasks/")[1] ?? "";
         const body = JSON.parse(String(init?.body ?? "{}")) as Partial<Task>;
         const target = tasks.find((t) => t.id === id);
+        edits.set(id, body);
         if (target) Object.assign(target, body);
         return jsonResponse({ task: target });
       }
@@ -197,6 +209,7 @@ describe("@agentx/plugin-scheduled-tasks UI (TDD)", () => {
       }
       if (method === "GET" && url.includes("/tasks/") && url.includes("/runs")) {
         const id = url.split("/tasks/")[1]?.split("/")[0] ?? "";
+        historyRequests.push(id);
         return jsonResponse({ runs: runsByTask.get(id) ?? [] });
       }
       if (method === "DELETE" && url.includes("/tasks/")) {
@@ -231,6 +244,7 @@ describe("@agentx/plugin-scheduled-tasks UI (TDD)", () => {
     });
     expect(createdBodies[0]).toMatchObject({
       name: "Agent Summary",
+      prompt: "Summarize PRs",
       kind: "agent_prompt",
       schedule: "0 * * * *",
       freshContext: true,
@@ -244,8 +258,7 @@ describe("@agentx/plugin-scheduled-tasks UI (TDD)", () => {
     rtl.fireEvent.change(getByLabelText("Workspace"), { target: { value: "ws_1" } });
     rtl.fireEvent.change(getByLabelText("Task name"), { target: { value: "Weekly Digest" } });
     rtl.fireEvent.change(getByLabelText("Post title template"), {
-      // biome-ignore lint/suspicious/noTemplateCurlyInString: literal template syntax
-      target: { value: "Digest ${datetime}" },
+      target: { value: postTitle },
     });
     rtl.fireEvent.change(getByLabelText("Task prompt"), { target: { value: "Post digest" } });
     rtl.fireEvent.click(getByRole("button", { name: "Add schedule" }));
@@ -253,13 +266,23 @@ describe("@agentx/plugin-scheduled-tasks UI (TDD)", () => {
       expect(getByTestId("schedules-summary").textContent).toBe("2 task(s) · 2 enabled");
     });
 
+    expect(createdBodies[1]).toMatchObject({
+      kind: "forum_post",
+      conversationType: "channel",
+      conversationId: "ch_frm",
+      agentId: "agt_1",
+      workspaceId: "ws_1",
+      postTitle,
+      prompt: "Post digest",
+    });
+
     // Edit forum_post task via ScheduleEditDialog
     rtl.fireEvent.click(getByRole("button", { name: "Edit Weekly Digest" }));
     rtl.fireEvent.change(getByLabelText("Edit cron schedule"), { target: { value: "0 10 * * *" } });
-    rtl.fireEvent.change(getByLabelText("Edit timezone"), { target: { value: "UTC" } });
-    rtl.fireEvent.change(getByLabelText("Edit target channel"), { target: { value: "ch_frm" } });
-    rtl.fireEvent.change(getByLabelText("Edit target agent"), { target: { value: "agt_1" } });
-    rtl.fireEvent.change(getByLabelText("Edit workspace"), { target: { value: "ws_1" } });
+    rtl.fireEvent.change(getByLabelText("Edit timezone"), { target: { value: "Asia/Tokyo" } });
+    rtl.fireEvent.change(getByLabelText("Edit target channel"), { target: { value: "ch_other" } });
+    rtl.fireEvent.change(getByLabelText("Edit target agent"), { target: { value: "agt_2" } });
+    rtl.fireEvent.change(getByLabelText("Edit workspace"), { target: { value: "ws_2" } });
     rtl.fireEvent.change(getByLabelText("Edit post title template"), {
       target: { value: "Weekly" },
     });
@@ -269,6 +292,18 @@ describe("@agentx/plugin-scheduled-tasks UI (TDD)", () => {
       expect(queryByTestId("schedule-edit-dialog") === null).toBe(true);
     });
 
+    await rtl.waitFor(() =>
+      expect(edits.get("tsk_2")).toMatchObject({
+        schedule: "0 10 * * *",
+        timezone: "Asia/Tokyo",
+        conversationId: "ch_other",
+        agentId: "agt_2",
+        workspaceId: "ws_2",
+        postTitle: "Weekly",
+        prompt: "Updated",
+      }),
+    );
+
     // Create shell_command task
     rtl.fireEvent.change(getByLabelText("Task kind"), { target: { value: "shell_command" } });
     rtl.fireEvent.change(getByLabelText("Task name"), { target: { value: "Health Check" } });
@@ -277,6 +312,12 @@ describe("@agentx/plugin-scheduled-tasks UI (TDD)", () => {
     rtl.fireEvent.click(getByRole("button", { name: "Add schedule" }));
     await rtl.waitFor(() => {
       expect(getByTestId("schedules-summary").textContent).toBe("3 task(s) · 3 enabled");
+    });
+
+    expect(createdBodies[2]).toMatchObject({
+      kind: "shell_command",
+      timezone: "America/New_York",
+      command: "echo ok",
     });
 
     // Edit shell_command modal
@@ -295,12 +336,16 @@ describe("@agentx/plugin-scheduled-tasks UI (TDD)", () => {
       expect(getByTestId("schedule-task-name-tsk_3").textContent).toBe("Health Check v2");
     });
 
+    expect(edits.get("tsk_3")).toMatchObject({ command: "echo ok2", schedule: "*/15 * * * *" });
+
     // Run now & view history + refresh runs + output modal + close history
     rtl.fireEvent.click(getByRole("button", { name: "Run Health Check v2 now" }));
     await rtl.waitFor(() => {
       expect(getByTestId("schedule-history-tsk_3").textContent).toContain("SCHED_UI_OUTPUT_OK");
     });
+    const beforeRefresh = historyRequests.length;
     rtl.fireEvent.click(getByRole("button", { name: "Refresh runs" }));
+    await rtl.waitFor(() => expect(historyRequests.slice(beforeRefresh)).toEqual(["tsk_3"]));
     rtl.fireEvent.click(getByRole("button", { name: "View output" }));
     expect(getByTestId("schedule-run-detail-dialog").textContent).toContain("SCHED_UI_OUTPUT_OK");
     expect(getByTestId("schedule-run-detail-dialog").textContent).toContain("warn: minor");
@@ -321,8 +366,12 @@ describe("@agentx/plugin-scheduled-tasks UI (TDD)", () => {
     // Dismiss edit modal via Escape & toggle switches inside dialog
     rtl.fireEvent.click(getByRole("button", { name: "Edit Health Check v2" }));
     const editDialog = getByTestId("schedule-edit-dialog");
-    const switches = editDialog.querySelectorAll('[role="switch"]');
-    for (const sw of switches) rtl.fireEvent.click(sw);
+    const switches = rtl.within(editDialog).getAllByRole("switch");
+    for (const sw of switches) {
+      const checked = sw.getAttribute("aria-checked");
+      rtl.fireEvent.click(sw);
+      expect(sw.getAttribute("aria-checked")).toBe(checked === "true" ? "false" : "true");
+    }
     rtl.fireEvent.keyDown(editDialog, { key: "Escape" });
     expect(queryByTestId("schedule-edit-dialog") === null).toBe(true);
 
@@ -483,54 +532,49 @@ describe("@agentx/plugin-scheduled-tasks UI (TDD)", () => {
       expect(viewA.getAllByTestId("schedule-task-name-tsk_1")[0]?.textContent).toBe("Poll Job");
     });
 
-    const nameInput = viewA.getAllByLabelText("Task name")[0] as HTMLInputElement | undefined;
-    const promptInput = viewA.getAllByLabelText("Task prompt")[0] as HTMLInputElement | undefined;
-    const submitBtn = viewA.getAllByRole("button", { name: "Add schedule" })[0];
-    if (nameInput && promptInput && submitBtn) {
-      postMode = "throw";
-      rtl.fireEvent.change(nameInput, { target: { value: "Recover Name" } });
-      rtl.fireEvent.change(promptInput, { target: { value: "Recover Prompt" } });
-      rtl.fireEvent.click(submitBtn);
-      await rtl.waitFor(() => {
-        expect(document.querySelector('[role="alert"]')?.textContent).toContain("POST net fail");
-      });
-      expect(nameInput.value).toBe("Recover Name");
-
-      postMode = "400";
-      rtl.fireEvent.click(submitBtn);
-      await rtl.waitFor(() => {
-        expect(document.querySelector('[role="alert"]')?.textContent).toContain(
-          "Create scheduled task failed (400)",
-        );
-      });
-
-      postMode = "fail-refresh-500";
-      rtl.fireEvent.click(submitBtn);
-      await rtl.waitFor(() => {
-        expect(document.querySelector('[role="alert"]')?.textContent).toContain(
-          "refreshing scheduled tasks failed (HTTP 500)",
-        );
-      });
-
-      getMode = "ok";
-      postMode = "fail-refresh-throw";
-      rtl.fireEvent.change(nameInput, { target: { value: "Split Throw" } });
-      rtl.fireEvent.click(submitBtn);
-      await rtl.waitFor(() => {
-        expect(document.querySelector('[role="alert"]')?.textContent).toContain(
-          "refreshing scheduled tasks failed (Tasks fetch down)",
-        );
-      });
-    }
-
-    // Active run polling: open history -> starts at running -> polls after 300ms -> completed
-    getMode = "ok";
-    const histBtn = viewA.getAllByRole("button", { name: "History for Poll Job" })[0];
-    if (histBtn) rtl.fireEvent.click(histBtn);
+    const first = rtl.within(viewA.container);
+    const nameInput = first.getByLabelText("Task name");
+    const promptInput = first.getByLabelText("Task prompt");
+    const submitBtn = first.getByRole("button", { name: "Add schedule" });
+    postMode = "throw";
+    rtl.fireEvent.change(nameInput, { target: { value: "Recover Name" } });
+    rtl.fireEvent.change(promptInput, { target: { value: "Recover Prompt" } });
+    rtl.fireEvent.click(submitBtn);
     await rtl.waitFor(() => {
-      expect(viewA.getAllByTestId("schedule-history-tsk_1")[0]?.textContent).toContain(
-        "POLL_COMPLETE",
+      expect(first.getByRole("alert").textContent).toContain("POST net fail");
+    });
+    expect(nameInput).toHaveProperty("value", "Recover Name");
+    expect(promptInput).toHaveProperty("value", "Recover Prompt");
+
+    postMode = "400";
+    rtl.fireEvent.click(submitBtn);
+    await rtl.waitFor(() => {
+      expect(first.getByRole("alert").textContent).toContain("Create scheduled task failed (400)");
+    });
+
+    postMode = "fail-refresh-500";
+    rtl.fireEvent.click(submitBtn);
+    await rtl.waitFor(() => {
+      expect(first.getByRole("alert").textContent).toContain(
+        "refreshing scheduled tasks failed (HTTP 500)",
       );
+    });
+
+    getMode = "ok";
+    postMode = "fail-refresh-throw";
+    rtl.fireEvent.change(nameInput, { target: { value: "Split Throw" } });
+    rtl.fireEvent.click(submitBtn);
+    await rtl.waitFor(() => {
+      expect(first.getByRole("alert").textContent).toContain(
+        "refreshing scheduled tasks failed (Tasks fetch down)",
+      );
+    });
+
+    // Active run polling must reach the completed response.
+    getMode = "ok";
+    rtl.fireEvent.click(first.getByRole("button", { name: "History for Poll Job" }));
+    await rtl.waitFor(() => {
+      expect(first.getByTestId("schedule-history-tsk_1").textContent).toContain("POLL_COMPLETE");
     });
 
     viewB.unmount();
@@ -706,6 +750,7 @@ describe("@agentx/plugin-scheduled-tasks UI (TDD)", () => {
     await rtl.waitFor(() => expect(postPayloads).toHaveLength(1));
     expect(postPayloads[0]).toMatchObject({
       name: "Thread Bot",
+      prompt: "Check post",
       enabled: false,
       conversationType: "thread",
       conversationId: "thr_99",

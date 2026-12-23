@@ -39,6 +39,7 @@ describe("@agentx/plugin-example-notes UI (M-FE6c TDD)", () => {
 
   test("NotesView lists, creates, and deletes notes and handles API errors", async () => {
     let notes = [{ id: "note_1", title: "Initial", body: "First note", createdAt: 1 }];
+    const writes: unknown[] = [];
     let failSave = false;
 
     globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
@@ -53,6 +54,7 @@ describe("@agentx/plugin-example-notes UI (M-FE6c TDD)", () => {
       if (url.pathname.endsWith("/notes") && method === "POST") {
         if (failSave) return new Response("err", { status: 500 });
         const body = JSON.parse(String(init?.body ?? "{}")) as { title: string; body: string };
+        writes.push(body);
         const created = {
           id: `note_${notes.length + 1}`,
           title: body.title,
@@ -80,9 +82,11 @@ describe("@agentx/plugin-example-notes UI (M-FE6c TDD)", () => {
     expect(getByText("Plugin Slot: Example Notes")).toBeTruthy();
     await rtl.waitFor(() => expect(getByText("Initial")).toBeTruthy());
 
-    // Submit empty title does nothing
-    rtl.fireEvent.click(getByRole("button", { name: "Add Note" }));
-    expect(notes).toHaveLength(1);
+    // The form must prevent navigation without posting an empty note.
+    const title = getByPlaceholderText("Note title");
+    const form = title.closest("form");
+    if (!form) throw new Error("Missing note form");
+    expect(rtl.fireEvent.submit(form)).toBe(false);
 
     // Create note
     rtl.fireEvent.change(getByPlaceholderText("Note title"), { target: { value: "Design Doc" } });
@@ -90,9 +94,13 @@ describe("@agentx/plugin-example-notes UI (M-FE6c TDD)", () => {
     rtl.fireEvent.click(getByRole("button", { name: "Add Note" }));
     await rtl.waitFor(() => expect(getByText("Design Doc")).toBeTruthy());
 
+    expect(writes).toEqual([{ title: "Design Doc", body: "OKLCH tokens" }]);
+    expect(getByText("OKLCH tokens")).toBeTruthy();
+
     // Delete note
-    const deleteBtns = rtl.screen.getAllByRole("button", { name: "Delete" });
-    rtl.fireEvent.click(deleteBtns[0] as HTMLElement);
+    const added = getByText("Design Doc").closest("li");
+    if (!added) throw new Error("Missing added note");
+    rtl.fireEvent.click(rtl.within(added).getByRole("button", { name: "Delete" }));
     await rtl.waitFor(() => expect(queryByText("Design Doc") === null).toBe(true));
 
     // Error state on create
