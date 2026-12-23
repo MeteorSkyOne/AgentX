@@ -573,8 +573,10 @@ describe("ProcessTimeline, RunProgress, QuestionPrompt & Subagent grouping", () 
           }}
         />
         <QuestionPrompt
-          question={{ runId: "r1", agentId: "a1", questionId: "q2", question: "IME?" }}
-          onSubmit={(ans) => qSubmitted.push(ans)}
+          question={{ runId: "r1", agentId: "a1", questionId: "q2", question: "IME?", options: [] }}
+          onSubmit={(ans) => {
+            qSubmitted.push(ans);
+          }}
         />
       </>,
     );
@@ -609,7 +611,7 @@ describe("ProcessTimeline, RunProgress, QuestionPrompt & Subagent grouping", () 
     // QuestionPrompt without options renders free-text prompt
     const { getByText: getQText } = rtl.render(
       <QuestionPrompt
-        question={{ runId: "r1", agentId: "a1", questionId: "q1", question: "First?" }}
+        question={{ runId: "r1", agentId: "a1", questionId: "q1", question: "First?", options: [] }}
         onSubmit={() => {}}
       />,
     );

@@ -1,6 +1,6 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { installDomTestEnvironment } from "./setup-dom.ts";
+import { installDomTestEnvironment, stubFetch } from "./setup-dom.ts";
 
 installDomTestEnvironment();
 
@@ -143,14 +143,14 @@ describe("AppShell, RootApp & useReloadOnServerVersionChange (M-FE3 TDD)", () =>
     expect(replacedUrls).toEqual(["http://localhost:3000/?_agentx_version=v9"]);
 
     expect(
-      await fetchServerBuildVersion(
-        (async () => new Response("err", { status: 500 })) as typeof fetch,
-      ),
+      await fetchServerBuildVersion(stubFetch(async () => new Response("err", { status: 500 }))),
     ).toBeUndefined();
     expect(
-      await fetchServerBuildVersion((async () => {
-        throw new Error("net");
-      }) as typeof fetch),
+      await fetchServerBuildVersion(
+        stubFetch(async () => {
+          throw new Error("net");
+        }),
+      ),
     ).toBeUndefined();
 
     const reloaded: string[] = [];
@@ -164,12 +164,13 @@ describe("AppShell, RootApp & useReloadOnServerVersionChange (M-FE3 TDD)", () =>
 
     let currentVer = "v1";
     const pollerReloads: string[] = [];
-    const pollerFetcher = (async () =>
+    const pollerFetcher = stubFetch(async () =>
       Response.json({
         status: "ok",
         version: "2.0.0",
         buildVersion: currentVer,
-      })) as typeof fetch;
+      }),
+    );
 
     const poller = rtl.render(
       <PollerProbe
@@ -714,7 +715,7 @@ describe("AppShell, RootApp & useReloadOnServerVersionChange (M-FE3 TDD)", () =>
     const { useLayoutStore } = await import("../src/stores/layoutStore.ts");
     const { useSlotStore } = await import("../src/stores/slotStore.ts");
 
-    globalThis.fetch = (async () => Response.json({ needsSetup: false })) as typeof fetch;
+    globalThis.fetch = stubFetch(async () => Response.json({ needsSetup: false }));
 
     let disposed = false;
     let eventCalled = false;

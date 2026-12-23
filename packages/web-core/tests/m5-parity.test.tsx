@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import type { Agent, Channel, Message, Project, Thread, Workspace } from "@agentx/protocol";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { installDomTestEnvironment } from "./setup-dom.ts";
+import { installDomTestEnvironment, stubFetch } from "./setup-dom.ts";
 
 installDomTestEnvironment();
 
@@ -44,11 +44,8 @@ const BASE_AGENT: Agent = {
   defaultWorkspaceId: null,
   flags: {
     enabled: true,
-    allowTools: true,
-    allowMcp: true,
-    allowNetwork: true,
-    allowFileWrite: true,
-    allowShell: true,
+    fastMode: false,
+    yoloMode: false,
   },
   env: {},
   mcpConfig: { disabledTools: [], disabledPlugins: [] },
@@ -63,11 +60,7 @@ const BASE_CHANNEL: Channel = {
   projectId: "prj_1",
   name: "general",
   type: "text",
-  description: "",
-  topic: "",
-  teamMode: false,
-  teamMaxBatches: 1,
-  teamMaxRuns: 1,
+  settings: { teamMaxBatches: 1, teamMaxRuns: 1 },
   archivedAt: null,
   createdAt: 1,
   updatedAt: 1,
@@ -224,7 +217,6 @@ describe("M5 parity regressions (D-43..D-49)", () => {
       JSON.stringify({ orgId: "org_1", projectId: "prj_1", channelId: "ch_stale", threadId: null }),
     );
     useNavStore.setState({
-      orgId: "org_1",
       projectId: "prj_1",
       channelId: "ch_stale",
       threadId: null,
@@ -244,8 +236,8 @@ describe("M5 parity regressions (D-43..D-49)", () => {
           id: "prj_1",
           orgId: "org_1",
           name: "Repo",
-          description: "",
-          workspaceId: null,
+          workspaceId: "ws_cfg",
+          createdBy: "usr_1",
           createdAt: 1,
           updatedAt: 1,
         };
@@ -295,12 +287,12 @@ describe("M5 parity regressions (D-43..D-49)", () => {
     const { AuthGate } = await import("../src/components/AuthGate.tsx");
 
     let mode: "setup" | "error" = "setup";
-    globalThis.fetch = (async () => {
+    globalThis.fetch = stubFetch(async () => {
       if (mode === "error") {
         return new Response("Server unavailable", { status: 503 });
       }
       return jsonRes({ needsSetup: true, allowRegistration: true });
-    }) as typeof fetch;
+    });
 
     const qc1 = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     const setupView = rtl.render(
@@ -343,10 +335,11 @@ describe("M5 parity regressions (D-43..D-49)", () => {
     const rail = rtl.render(
       <TooltipProvider>
         <ProjectRail
-          orgs={[]}
           projects={[]}
           activeProjectId={null}
-          onSelectOrg={() => {}}
+          theme="light"
+          onToggleTheme={() => {}}
+          onSignOut={() => {}}
           onSelectProject={() => {}}
           onCreateProject={async () => {
             throw new Error("unused");
@@ -465,7 +458,7 @@ describe("M5 parity regressions (D-43..D-49)", () => {
     const msgWithReply: Message = {
       id: "msg_child",
       orgId: "org_1",
-      projectId: "prj_1",
+      kind: "text",
       conversationType: "channel",
       conversationId: "ch_1",
       senderId: "usr_1",
@@ -481,11 +474,8 @@ describe("M5 parity regressions (D-43..D-49)", () => {
         body: "Earlier summary text",
         deleted: false,
       },
-      seq: 2,
       createdAt: 20,
       updatedAt: 20,
-      editedAt: null,
-      deletedAt: null,
       metadata: {},
     };
     const msgView = rtl.render(
@@ -505,9 +495,8 @@ describe("M5 parity regressions (D-43..D-49)", () => {
           ...msgWithReply,
           replyTo: {
             id: "msg_parent",
-            senderId: null,
-            senderType: null,
-            senderName: null,
+            senderId: "",
+            senderType: "system",
             body: "",
             deleted: true,
           },
@@ -682,6 +671,8 @@ describe("M5 parity regressions (D-43..D-49)", () => {
         name: "Agent Config",
         path: "/cfg",
         type: "config",
+        config: {},
+        createdBy: "usr_1",
         createdAt: 1,
         updatedAt: 1,
       },

@@ -220,7 +220,11 @@ describe("@agentx/plugin-metrics UI (M-FE6c TDD)", () => {
   });
 
   test("MetricsView handles HTTP errors, network errors, and stale response race guards", async () => {
-    let releaseSlow: (() => void) | null = null;
+    let slowStarted = false;
+    let releaseSlow!: () => void;
+    const slow = new Promise<void>((resolve) => {
+      releaseSlow = resolve;
+    });
     let mode: "ok" | "http-err" | "net-err" | "slow-then-fast" = "http-err";
 
     globalThis.fetch = (async (input: string | URL | Request) => {
@@ -238,9 +242,8 @@ describe("@agentx/plugin-metrics UI (M-FE6c TDD)", () => {
         throw new Error("Network offline");
       }
       if (mode === "slow-then-fast" && url.searchParams.get("group") === "agent") {
-        await new Promise<void>((resolve) => {
-          releaseSlow = resolve;
-        });
+        slowStarted = true;
+        await slow;
         return Response.json({ metrics: [makeRow({ agentName: "Stale Agent" })] });
       }
       return Response.json({
@@ -262,7 +265,7 @@ describe("@agentx/plugin-metrics UI (M-FE6c TDD)", () => {
 
     mode = "slow-then-fast";
     rtl.fireEvent.click(getByRole("button", { name: "Refresh" }));
-    await rtl.waitFor(() => expect(releaseSlow).not.toBeNull());
+    await rtl.waitFor(() => expect(slowStarted).toBe(true));
     // Switch to All Runs while By Agent is still pending
     rtl.fireEvent.click(getByRole("button", { name: "All Runs" }));
     await rtl.waitFor(() =>
@@ -270,8 +273,10 @@ describe("@agentx/plugin-metrics UI (M-FE6c TDD)", () => {
     );
     expect(queryByRole("alert")).toBeNull();
     // Release stale By Agent fetch -> must not overwrite All Runs
-    releaseSlow?.();
-    await new Promise((r) => setTimeout(r, 20));
+    await rtl.act(async () => {
+      releaseSlow();
+      await slow;
+    });
     expect(getByTestId("metrics-table").textContent).toContain("Fast Agent");
     expect(getByTestId("metrics-table").textContent).not.toContain("Stale Agent");
   });

@@ -11,7 +11,7 @@ beforeAll(async () => {
   rtl = await import("@testing-library/react/pure");
 });
 
-const threads: Thread[] = [
+const threads: [Thread, Thread] = [
   {
     id: "thr_1",
     orgId: "org_1",

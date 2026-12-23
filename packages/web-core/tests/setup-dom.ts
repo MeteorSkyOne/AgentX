@@ -215,3 +215,10 @@ export function installDomTestEnvironment(): void {
     savedDescriptors.clear();
   });
 }
+
+// Bun exposes preconnect on fetch. Test responses must never open a network connection.
+export function stubFetch(
+  handler: (...args: Parameters<typeof fetch>) => ReturnType<typeof fetch>,
+): typeof fetch {
+  return Object.assign(handler, { preconnect() {} });
+}

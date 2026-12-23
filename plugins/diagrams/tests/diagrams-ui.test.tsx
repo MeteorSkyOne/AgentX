@@ -1,5 +1,6 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { installDomTestEnvironment } from "../../../packages/web-core/tests/setup-dom.ts";
+import type { DiagramRecord } from "../src/schema.ts";
 
 installDomTestEnvironment();
 
@@ -73,7 +74,7 @@ describe("@agentx/plugin-diagrams UI (TDD)", () => {
 
   test("DiagramsView supports CRUD, preview zoom, source toggle, SVG download, fullscreen modal, and 409 conflict reload", async () => {
     const { DiagramsView } = await import("../src/web/DiagramsView.tsx");
-    const records = [
+    const records: DiagramRecord[] = [
       {
         id: "dgm_1",
         orgId: "org_1",
@@ -92,7 +93,7 @@ describe("@agentx/plugin-diagrams UI (TDD)", () => {
     let triggerConflictOnNextPatch = false;
 
     globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = typeof input === "string" ? input : input.url;
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
       const method = (init?.method ?? "GET").toUpperCase();
 
       if (method === "GET" && url.includes("/projects/prj_1/diagrams")) {
@@ -471,7 +472,7 @@ describe("@agentx/plugin-diagrams UI (TDD)", () => {
       }),
     }));
 
-    const records = [
+    const records: DiagramRecord[] = [
       {
         id: "dgm_1",
         orgId: "org_1",
@@ -490,7 +491,7 @@ describe("@agentx/plugin-diagrams UI (TDD)", () => {
 
     let loadMoreCalls = 0;
     globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = typeof input === "string" ? input : input.url;
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
       const method = (init?.method ?? "GET").toUpperCase();
       if (method === "GET" && url.includes("/projects/prj_1/diagrams")) {
         if (url.includes("limit=200")) {
@@ -585,7 +586,7 @@ describe("@agentx/plugin-diagrams UI (TDD)", () => {
 
   test("covers save success, filter membership change, cross-mount events, pagination reconcile, and error paths", async () => {
     const { DiagramsView } = await import("../src/web/DiagramsView.tsx");
-    const records = [
+    const records: DiagramRecord[] = [
       {
         id: "dgm_1",
         orgId: "org_1",
@@ -625,7 +626,7 @@ describe("@agentx/plugin-diagrams UI (TDD)", () => {
     let pageLimit = 1;
 
     globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = typeof input === "string" ? input : input.url;
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
       const method = (init?.method ?? "GET").toUpperCase();
 
       if (method === "GET" && url.includes("/projects/prj_1/diagrams")) {

@@ -1,6 +1,6 @@
 import { afterEach, beforeAll, describe, expect, test } from "bun:test";
 import type { Attachment } from "@agentx/protocol";
-import { installDomTestEnvironment } from "./setup-dom.ts";
+import { installDomTestEnvironment, stubFetch } from "./setup-dom.ts";
 
 installDomTestEnvironment();
 
@@ -110,8 +110,7 @@ describe("MessageAttachments & AttachmentLightbox", () => {
     expect(revokedUrls).toContain("blob:att-img-1");
 
     // Image fetch error renders error banner
-    const failImgFetch = (async () =>
-      new Response("nope", { status: 500 })) as unknown as typeof fetch;
+    const failImgFetch = stubFetch(async () => new Response("nope", { status: 500 }));
     const { getByText: getErrText } = rtl.render(
       <MessageAttachments
         attachments={[imageAtt]}
@@ -128,7 +127,7 @@ describe("MessageAttachments & AttachmentLightbox", () => {
     const { MessageAttachments } = await import("../src/components/chat/MessageAttachments.tsx");
 
     let failNext = false;
-    const customFetch = (async () => {
+    const customFetch = stubFetch(async () => {
       if (failNext) {
         return new Response("Forbidden", { status: 403 });
       }
@@ -136,7 +135,7 @@ describe("MessageAttachments & AttachmentLightbox", () => {
         status: 200,
         headers: { "Content-Type": "application/json" },
       });
-    }) as typeof fetch;
+    });
 
     const jsonAtt: Attachment = {
       id: "att_json_1",

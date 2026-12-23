@@ -4,9 +4,11 @@
     "packages/*/src/**/*.ts",
     "packages/*/src/**/*.tsx",
     "packages/*/tests/**/*.ts",
+    "packages/*/tests/**/*.tsx",
     "plugins/*/src/**/*.ts",
     "plugins/*/src/**/*.tsx",
     "plugins/*/tests/**/*.ts",
+    "plugins/*/tests/**/*.tsx",
     "scripts/**/*.ts"
   ],
   "exclude": [

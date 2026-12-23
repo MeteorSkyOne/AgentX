@@ -1,5 +1,8 @@
 import { afterEach, beforeAll, describe, expect, test } from "bun:test";
-import { installDomTestEnvironment } from "../../../packages/web-core/tests/setup-dom.ts";
+import {
+  installDomTestEnvironment,
+  stubFetch,
+} from "../../../packages/web-core/tests/setup-dom.ts";
 import type { DownstreamServerPublicView, McpBridgeOverviewResponse } from "../src/schema.ts";
 
 installDomTestEnvironment();
@@ -325,7 +328,7 @@ describe("@agentx/plugin-mcp-bridge UI (M-FE6c TDD)", () => {
 
   test("McpBridgeView renders readonly badge for non-admin and surfaces load/action errors", async () => {
     let mode: "err" | "readonly" = "err";
-    globalThis.fetch = (async () => {
+    globalThis.fetch = stubFetch(async () => {
       if (mode === "err") {
         return Response.json({ message: "Bridge unavailable" }, { status: 503 });
       }
@@ -336,7 +339,7 @@ describe("@agentx/plugin-mcp-bridge UI (M-FE6c TDD)", () => {
           tools: [],
         }),
       );
-    }) as typeof fetch;
+    });
 
     const { getByRole, getByTestId, queryByTestId } = rtl.render(
       <mcpWeb.McpBridgeView token="tok_m" projectId="prj_1" />,

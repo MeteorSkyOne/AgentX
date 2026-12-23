@@ -1,5 +1,6 @@
 import { afterEach, beforeAll, describe, expect, test } from "bun:test";
 import { installDomTestEnvironment } from "../../../packages/web-core/tests/setup-dom.ts";
+import type { MonacoDiffEditorProps, MonacoEditorProps } from "../src/web/monacoContext.tsx";
 
 installDomTestEnvironment();
 
@@ -20,11 +21,16 @@ const testSpies = {
     original: undefined as boolean | undefined,
     modified: undefined as boolean | undefined,
   },
-  editorOptionsRefs: [] as Array<Record<string, unknown> | undefined>,
-  diffOptionsRefs: [] as Array<Record<string, unknown> | undefined>,
+  editorOptionsRefs: [] as Array<MonacoEditorProps["options"]>,
+  diffOptionsRefs: [] as Array<MonacoDiffEditorProps["options"]>,
   lastSaveCommand: null as (() => void) | null,
   disposedModelUris: [] as string[],
 };
+
+function runSaveCommand() {
+  if (!testSpies.lastSaveCommand) throw new Error("Editor did not register its save command");
+  testSpies.lastSaveCommand();
+}
 
 const fakeModelRegistry = new Map<
   string,
@@ -49,14 +55,7 @@ function ensureFakeModel(uriStr: string) {
   return existing;
 }
 
-function FakeMonacoEditor(props: {
-  path?: string;
-  value?: string;
-  language?: string;
-  options?: Record<string, unknown>;
-  onChange?: (val: string | undefined) => void;
-  onMount?: (editor: unknown, monaco: unknown) => void;
-}) {
+function FakeMonacoEditor(props: MonacoEditorProps) {
   testSpies.editorOptionsRefs.push(props.options);
   if (props.path) ensureFakeModel(props.path);
   const onMountRef = ReactMod.useRef(props.onMount);
@@ -112,14 +111,7 @@ function FakeMonacoEditor(props: {
   );
 }
 
-function FakeMonacoDiffEditor(props: {
-  original?: string;
-  modified?: string;
-  options?: Record<string, unknown>;
-  keepCurrentOriginalModel?: boolean;
-  keepCurrentModifiedModel?: boolean;
-  onMount?: (diffEditor: unknown) => void;
-}) {
+function FakeMonacoDiffEditor(props: MonacoDiffEditorProps) {
   testSpies.diffOptionsRefs.push(props.options);
   testSpies.lastDiffOriginal = props.original ?? "";
   testSpies.lastDiffModified = props.modified ?? "";
@@ -162,7 +154,7 @@ function FakeMonacoDiffEditor(props: {
         testSpies.goToDiffCalls.push(dir);
       },
     };
-    onMountRef.current?.(instance);
+    onMountRef.current?.(instance, {});
     return () => {
       testSpies.diffDisposed += 1;
       testSpies.diffLifecycleEvents.push("diffEditor:dispose");
@@ -190,7 +182,7 @@ function MenuHarness(props: {
   return (
     <div>
       <FileTreeContextMenu
-        entry={{ name: "file.ts", path: "src/file.ts", type: "file", size: 10 }}
+        entry={{ name: "file.ts", path: "src/file.ts", type: "file", size: 10, modifiedAt: 1 }}
         onStartAction={(a) => {
           onAction(a.kind);
           setAction(a);
@@ -974,6 +966,11 @@ describe("@agentx/plugin-workspace-files UI (TDD)", () => {
       <MonacoTestProvider Editor={FakeMonacoEditor} DiffEditor={FakeMonacoDiffEditor}>
         <WorkspaceDiffView
           diff={{
+            workspaceId: "ws_1",
+            isGitRepo: true,
+            staged: false,
+            truncated: false,
+            commit: "",
             path: "src/app.ts",
             status: "M",
             scope: "working_tree",
@@ -1079,6 +1076,7 @@ describe("@agentx/plugin-workspace-files UI (TDD)", () => {
             path: "src/a.ts",
             name: "a.ts",
             file: null,
+            revealSeq: 0,
             draftContent: "",
             dirty: true,
             loading: false,
@@ -1088,6 +1086,7 @@ describe("@agentx/plugin-workspace-files UI (TDD)", () => {
             path: "src/b.ts",
             name: "b.ts",
             file: null,
+            revealSeq: 0,
             draftContent: "",
             dirty: false,
             loading: false,
@@ -1256,7 +1255,7 @@ describe("@agentx/plugin-workspace-files UI (TDD)", () => {
       </MonacoTestProvider>,
     );
     await rtl.waitFor(() => expect(editorView.getByTestId("mock-monaco-editor")).toBeDefined());
-    testSpies.lastSaveCommand?.();
+    runSaveCommand();
     rtl.fireEvent.click(editorView.getByRole("button", { name: "Download file" }));
     expect(saved).toBe(1);
     expect(downloaded).toBe("src/one.ts");
@@ -1597,8 +1596,7 @@ describe("@agentx/plugin-workspace-files UI (TDD)", () => {
       id: "usr_1",
       username: "alice",
       displayName: "Alice",
-      avatarUrl: null,
-      isAdmin: true,
+
       createdAt: 1,
       updatedAt: 1,
     });

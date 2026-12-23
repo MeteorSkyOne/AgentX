@@ -106,7 +106,7 @@ describe("@agentx/plugin-scheduled-tasks UI (TDD)", () => {
     const createdBodies: Array<Record<string, unknown>> = [];
 
     globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = typeof input === "string" ? input : input.url;
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
       const method = (init?.method ?? "GET").toUpperCase();
 
       if (method === "GET" && url.endsWith("/projects/prj_1/targets")) {
@@ -380,7 +380,7 @@ describe("@agentx/plugin-scheduled-tasks UI (TDD)", () => {
     ];
 
     globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = typeof input === "string" ? input : input.url;
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
       const method = (init?.method ?? "GET").toUpperCase();
 
       if (method === "GET" && url.endsWith("/projects/prj_1/targets")) {

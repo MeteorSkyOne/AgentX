@@ -1,7 +1,24 @@
 import { afterEach, beforeAll, describe, expect, test } from "bun:test";
-import { installDomTestEnvironment } from "../../../packages/web-core/tests/setup-dom.ts";
+import {
+  installDomTestEnvironment,
+  stubFetch,
+} from "../../../packages/web-core/tests/setup-dom.ts";
 
 installDomTestEnvironment();
+
+// Xterm and WebSocket install callbacks during render. Fail if the expected binding is missing.
+function capture<T>(name: string) {
+  let value: T | undefined;
+  return {
+    set(next: T) {
+      value = next;
+    },
+    get(): T {
+      if (value === undefined) throw new Error(`Missing terminal binding: ${name}`);
+      return value;
+    },
+  };
+}
 
 let rtl: typeof import("@testing-library/react/pure");
 let webCore: typeof import("@agentx/web-core");
@@ -29,9 +46,9 @@ describe("@agentx/plugin-terminal UI (TDD)", () => {
     const writtenText: string[] = [];
     const sentFrames: Array<Record<string, unknown>> = [];
     let closedWsCount = 0;
-    let activeOnData: ((d: string) => void) | null = null;
-    let activeOnBinary: ((d: string) => void) | null = null;
-    let activeKeyHandler: ((e: KeyboardEvent) => boolean) | null = null;
+    const activeOnData = capture<(d: string) => void>("activeOnData");
+    const activeOnBinary = capture<(d: string) => void>("activeOnBinary");
+    const activeKeyHandler = capture<(e: KeyboardEvent) => boolean>("activeKeyHandler");
     const currentSelection = "selected-output";
 
     class FakeXterm {
@@ -51,15 +68,15 @@ describe("@agentx/plugin-terminal UI (TDD)", () => {
         writtenText.push(`${line}\n`);
       }
       onData(cb: (d: string) => void) {
-        activeOnData = cb;
+        activeOnData.set(cb);
         return { dispose: () => {} };
       }
       onBinary(cb: (d: string) => void) {
-        activeOnBinary = cb;
+        activeOnBinary.set(cb);
         return { dispose: () => {} };
       }
       attachCustomKeyEventHandler(fn: (e: KeyboardEvent) => boolean) {
-        activeKeyHandler = fn;
+        activeKeyHandler.set(fn);
       }
       hasSelection() {
         return currentSelection.length > 0;
@@ -78,13 +95,13 @@ describe("@agentx/plugin-terminal UI (TDD)", () => {
       }
     }
 
-    let lastWs: FakeWs | null = null;
+    const lastWs = capture<FakeWs>("lastWs");
     class FakeWs {
       static OPEN = 1;
       readyState = 1;
       private listeners = new Map<string, Set<(ev: unknown) => void>>();
       constructor(public readonly url: string) {
-        lastWs = this;
+        lastWs.set(this);
         queueMicrotask(() => {
           this.emit("open", {});
           this.emit("message", {
@@ -286,8 +303,8 @@ describe("@agentx/plugin-terminal UI (TDD)", () => {
     expect(fitCalls).toBeGreaterThanOrEqual(1);
 
     // User input via xterm onData & onBinary -> WS input frame
-    activeOnData?.("ls -la\n");
-    activeOnBinary?.("\x01");
+    activeOnData.get()("ls -la\n");
+    activeOnBinary.get()("\x01");
     expect(sentFrames.some((f) => f.type === "input")).toBe(true);
 
     // Resize button -> WS resize frame
@@ -310,9 +327,9 @@ describe("@agentx/plugin-terminal UI (TDD)", () => {
       },
     });
     const ctrlC = new KeyboardEvent("keydown", { key: "c", ctrlKey: true });
-    expect(activeKeyHandler?.(ctrlC)).toBe(true);
+    expect(activeKeyHandler.get()(ctrlC)).toBe(true);
     const ctrlShiftC = new KeyboardEvent("keydown", { key: "C", ctrlKey: true, shiftKey: true });
-    expect(activeKeyHandler?.(ctrlShiftC)).toBe(false);
+    expect(activeKeyHandler.get()(ctrlShiftC)).toBe(false);
     await rtl.waitFor(() => expect(copiedText).toBe("selected-output"));
 
     // Create new tab, switch back to Terminal 1, switch to trm_2, rename trm_2, then close Terminal 1
@@ -336,7 +353,7 @@ describe("@agentx/plugin-terminal UI (TDD)", () => {
     });
 
     // Live WS output frame arrives
-    lastWs?.emit("message", {
+    lastWs.get().emit("message", {
       data: JSON.stringify({ type: "output", seq: 2, data: btoa("LIVE_WS") }),
     });
     expect(writtenText.join("")).toContain("LIVE_WS");
@@ -369,8 +386,8 @@ describe("@agentx/plugin-terminal UI (TDD)", () => {
 
     const sent: Array<Record<string, unknown>> = [];
     const written: string[] = [];
-    let keyHandler: ((e: KeyboardEvent) => boolean) | null = null;
-    let activeWs: MockDockWs | null = null;
+    const keyHandler = capture<(e: KeyboardEvent) => boolean>("keyHandler");
+    const activeWs = capture<MockDockWs>("activeWs");
 
     class MockDockXterm {
       cols = 80;
@@ -392,7 +409,7 @@ describe("@agentx/plugin-terminal UI (TDD)", () => {
         return { dispose: () => {} };
       }
       attachCustomKeyEventHandler(fn: (e: KeyboardEvent) => boolean) {
-        keyHandler = fn;
+        keyHandler.set(fn);
       }
       hasSelection() {
         return false;
@@ -407,7 +424,7 @@ describe("@agentx/plugin-terminal UI (TDD)", () => {
       readyState = 1;
       private listeners = new Map<string, Set<(ev: unknown) => void>>();
       constructor() {
-        activeWs = this;
+        activeWs.set(this);
         queueMicrotask(() => {
           this.emit("open", {});
           this.emit("message", {
@@ -563,7 +580,7 @@ describe("@agentx/plugin-terminal UI (TDD)", () => {
     });
 
     const pasteEvt = new KeyboardEvent("keydown", { key: "V", ctrlKey: true, shiftKey: true });
-    expect(keyHandler?.(pasteEvt)).toBe(false);
+    expect(keyHandler.get()(pasteEvt)).toBe(false);
     await rtl.waitFor(() =>
       expect(sent.some((f) => f.type === "input" && f.data === "pasted-line\n")).toBe(true),
     );
@@ -571,8 +588,10 @@ describe("@agentx/plugin-terminal UI (TDD)", () => {
     rtl.fireEvent.click(dockView.getByRole("button", { name: "Ctrl+C" }));
     expect(sent.some((f) => f.type === "input" && f.data === "\x03")).toBe(true);
 
-    activeWs?.emit("message", { data: JSON.stringify({ type: "resized", cols: 90, rows: 30 }) });
-    activeWs?.emit("message", {
+    activeWs
+      .get()
+      .emit("message", { data: JSON.stringify({ type: "resized", cols: 90, rows: 30 }) });
+    activeWs.get().emit("message", {
       data: JSON.stringify({ type: "error", code: "e", message: "boom" }),
     });
     await rtl.waitFor(() => expect(dockView.getByRole("alert").textContent).toBe("boom"));
@@ -594,7 +613,7 @@ describe("@agentx/plugin-terminal UI (TDD)", () => {
     expect((dblRenameInput as HTMLInputElement).value).toBe("Renamed Dock");
     rtl.fireEvent.click(dockView.getByRole("button", { name: "Cancel" }));
 
-    activeWs?.emit("message", { data: JSON.stringify({ type: "exit", exitCode: 0 }) });
+    activeWs.get().emit("message", { data: JSON.stringify({ type: "exit", exitCode: 0 }) });
     await rtl.waitFor(() =>
       expect(dockView.getByTestId("terminal-status").textContent).toBe("exited (0)"),
     );
@@ -608,12 +627,12 @@ describe("@agentx/plugin-terminal UI (TDD)", () => {
     const { connectTerminalWs } = await import("../src/web/wsClient.ts");
 
     // 1. wsClient branches: ready, malformed JSON, sendRename, close 1008 vs reconnect
-    let mockSock: {
+    const mockSock = capture<{
       readyState: number;
       sent: string[];
       closed: boolean;
       emit: (t: string, ev: unknown) => void;
-    } | null = null;
+    }>("mockSock");
     const wsEvents: string[] = [];
     const handle = connectTerminalWs({
       sessionId: "trm_ws",
@@ -644,7 +663,7 @@ describe("@agentx/plugin-terminal UI (TDD)", () => {
             for (const cb of listeners.get(t) ?? []) cb(ev);
           },
         };
-        mockSock = sock;
+        mockSock.set(sock);
         return sock as unknown as WebSocket;
       },
       onReplay: (s) => wsEvents.push(`replay:${s.id}`),
@@ -655,7 +674,7 @@ describe("@agentx/plugin-terminal UI (TDD)", () => {
       onConnectionState: (st) => wsEvents.push(`conn:${st}`),
     });
 
-    const s1 = mockSock as NonNullable<typeof mockSock>;
+    const s1 = mockSock.get();
     s1.emit("open", {});
     expect(handle.sendRename("New Title")).toBe(true);
     expect(JSON.parse(s1.sent[0] ?? "{}")).toEqual({ type: "rename", title: "New Title" });
@@ -708,11 +727,11 @@ describe("@agentx/plugin-terminal UI (TDD)", () => {
     });
 
     const paneSent: Array<Record<string, unknown>> = [];
-    let paneKeyHandler: ((e: KeyboardEvent) => boolean) | null = null;
-    let paneWs: {
+    const paneKeyHandler = capture<(e: KeyboardEvent) => boolean>("paneKeyHandler");
+    const paneWs = capture<{
       readyState: number;
       emit: (type: string, ev: unknown) => void;
-    } | null = null;
+    }>("paneWs");
     let paneFitCount = 0;
     let httpResizeCalled = 0;
     let createCalls = 0;
@@ -734,7 +753,7 @@ describe("@agentx/plugin-terminal UI (TDD)", () => {
         return { dispose: () => {} };
       }
       attachCustomKeyEventHandler(fn: (e: KeyboardEvent) => boolean) {
-        paneKeyHandler = fn;
+        paneKeyHandler.set(fn);
       }
       hasSelection() {
         return true;
@@ -866,7 +885,7 @@ describe("@agentx/plugin-terminal UI (TDD)", () => {
               for (const cb of listeners.get(t) ?? []) cb(ev);
             },
           };
-          paneWs = ws;
+          paneWs.set(ws);
           return ws as unknown as WebSocket;
         }}
       >
@@ -882,23 +901,25 @@ describe("@agentx/plugin-terminal UI (TDD)", () => {
     expect(outputEl.style.backgroundColor).toMatch(/(#f8fafc|rgb\(248,\s*250,\s*252\))/i);
 
     // WS opens -> fitAndSync runs automatically and delivers initial resize
-    if (paneWs) {
-      (paneWs as { readyState: number }).readyState = 1;
-      (paneWs as { emit: (t: string, ev: unknown) => void }).emit("open", {});
-    }
+    paneWs.get().readyState = 1;
+    paneWs.get().emit("open", {});
     await rtl.waitFor(() =>
       expect(paneSent).toContainEqual({ type: "resize", cols: 132, rows: 42 }),
     );
 
     // Ctrl+Shift+V only pastes on keydown (keypress and keyup are ignored)
     expect(
-      paneKeyHandler?.(new KeyboardEvent("keydown", { key: "V", ctrlKey: true, shiftKey: true })),
+      paneKeyHandler.get()(
+        new KeyboardEvent("keydown", { key: "V", ctrlKey: true, shiftKey: true }),
+      ),
     ).toBe(false);
     expect(
-      paneKeyHandler?.(new KeyboardEvent("keypress", { key: "V", ctrlKey: true, shiftKey: true })),
+      paneKeyHandler.get()(
+        new KeyboardEvent("keypress", { key: "V", ctrlKey: true, shiftKey: true }),
+      ),
     ).toBe(true);
     expect(
-      paneKeyHandler?.(new KeyboardEvent("keyup", { key: "V", ctrlKey: true, shiftKey: true })),
+      paneKeyHandler.get()(new KeyboardEvent("keyup", { key: "V", ctrlKey: true, shiftKey: true })),
     ).toBe(true);
     await rtl.waitFor(() => expect(clipboardReads).toBe(1));
     await Bun.sleep(20);
@@ -906,16 +927,18 @@ describe("@agentx/plugin-terminal UI (TDD)", () => {
 
     // Ctrl+Shift+C copies only on keydown
     expect(
-      paneKeyHandler?.(new KeyboardEvent("keyup", { key: "C", ctrlKey: true, shiftKey: true })),
+      paneKeyHandler.get()(new KeyboardEvent("keyup", { key: "C", ctrlKey: true, shiftKey: true })),
     ).toBe(true);
     expect(clipboardWrites).toEqual([]);
     expect(
-      paneKeyHandler?.(new KeyboardEvent("keydown", { key: "C", ctrlKey: true, shiftKey: true })),
+      paneKeyHandler.get()(
+        new KeyboardEvent("keydown", { key: "C", ctrlKey: true, shiftKey: true }),
+      ),
     ).toBe(false);
     expect(clipboardWrites).toEqual(["copied-text"]);
 
     // When WS is closed, Resize button falls back to HTTP resize
-    if (paneWs) (paneWs as { readyState: number }).readyState = 3;
+    paneWs.get().readyState = 3;
     rtl.fireEvent.change(view.getByLabelText("Terminal cols"), { target: { value: "111" } });
     rtl.fireEvent.change(view.getByLabelText("Terminal rows"), { target: { value: "33" } });
     rtl.fireEvent.click(view.getByRole("button", { name: "Resize" }));
@@ -928,33 +951,31 @@ describe("@agentx/plugin-terminal UI (TDD)", () => {
       title: "Cmd",
     });
     await rtl.waitFor(() => expect(view.getByTestId("terminal-tab-trm_cmd")).toBeDefined());
-    if (paneWs) {
-      (paneWs as { readyState: number }).readyState = 1;
-      (paneWs as { emit: (t: string, ev: unknown) => void }).emit("message", {
-        data: JSON.stringify({
-          type: "replay",
-          session: {
-            id: "trm_cmd",
-            orgId: "org_1",
-            workspaceId: "ws_1",
-            title: "Cmd",
-            shell: "/bin/sh",
-            cwd: "/repo",
-            status: "running",
-            cols: 80,
-            rows: 24,
-            exitCode: null,
-            createdAt: 1,
-            updatedAt: 1,
-            lastActiveAt: 1,
-            exitedAt: null,
-            latestSeq: 0,
-          },
-          historyTruncated: false,
-          history: [],
-        }),
-      });
-    }
+    paneWs.get().readyState = 1;
+    paneWs.get().emit("message", {
+      data: JSON.stringify({
+        type: "replay",
+        session: {
+          id: "trm_cmd",
+          orgId: "org_1",
+          workspaceId: "ws_1",
+          title: "Cmd",
+          shell: "/bin/sh",
+          cwd: "/repo",
+          status: "running",
+          cols: 80,
+          rows: 24,
+          exitCode: null,
+          createdAt: 1,
+          updatedAt: 1,
+          lastActiveAt: 1,
+          exitedAt: null,
+          latestSeq: 0,
+        },
+        historyTruncated: false,
+        history: [],
+      }),
+    });
     await rtl.waitFor(() =>
       expect(paneSent).toContainEqual({ type: "input", data: "echo hi\n", encoding: "utf8" }),
     );
@@ -980,7 +1001,7 @@ describe("@agentx/plugin-terminal UI (TDD)", () => {
     view.unmount();
 
     // Workspace resolve 500 error & sessions list 500 error branches
-    globalThis.fetch = (async () => new Response("fail", { status: 500 })) as typeof fetch;
+    globalThis.fetch = stubFetch(async () => new Response("fail", { status: 500 }));
     const wsErrView = rtl.render(<termMod.TerminalView token="tok_1" projectId="prj_err" />);
     await rtl.waitFor(() =>
       expect(wsErrView.getByRole("alert").textContent).toContain(

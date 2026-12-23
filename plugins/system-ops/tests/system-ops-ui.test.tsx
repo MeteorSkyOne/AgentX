@@ -1,5 +1,9 @@
 import { afterEach, beforeAll, describe, expect, test } from "bun:test";
-import { installDomTestEnvironment } from "../../../packages/web-core/tests/setup-dom.ts";
+import {
+  installDomTestEnvironment,
+  stubFetch,
+} from "../../../packages/web-core/tests/setup-dom.ts";
+import type { SelfUpdateOverview, ServerSettings, ToolUpdatesOverview } from "../schema.ts";
 
 installDomTestEnvironment();
 
@@ -18,7 +22,7 @@ beforeAll(async () => {
 });
 
 function createDefaultMockPayloads() {
-  const serverSettings = {
+  const serverSettings: ServerSettings = {
     organizationId: "org_1",
     listenIp: "127.0.0.1",
     listenPort: 3000,
@@ -42,7 +46,7 @@ function createDefaultMockPayloads() {
     },
   };
 
-  const toolUpdates = {
+  const toolUpdates: ToolUpdatesOverview = {
     settings: {
       autoEnabled: false,
       timeOfDay: "04:00",
@@ -91,7 +95,7 @@ function createDefaultMockPayloads() {
     ],
   };
 
-  const selfUpdate = {
+  const selfUpdate: SelfUpdateOverview = {
     settings: {
       proxyUrl: "",
       proxyCaFile: "",
@@ -140,8 +144,9 @@ describe("@agentx/plugin-system-ops UI (TDD)", () => {
     expect(empty.getByTestId("system-ops-view").textContent).toContain("Select an organization");
     empty.unmount();
 
-    globalThis.fetch = (async () =>
-      Response.json({ error: "instance admin required" }, { status: 403 })) as typeof fetch;
+    globalThis.fetch = stubFetch(async () =>
+      Response.json({ error: "instance admin required" }, { status: 403 }),
+    );
 
     const forbidden = rtl.render(
       ReactMod.createElement(sysOpsWeb.SystemOpsView, { token: "tok", orgId: "org_1" }),
@@ -438,8 +443,9 @@ describe("@agentx/plugin-system-ops UI (TDD)", () => {
     view.unmount();
 
     // Non-403 initial load failure
-    globalThis.fetch = (async () =>
-      Response.json({ error: "server exploded" }, { status: 500 })) as typeof fetch;
+    globalThis.fetch = stubFetch(async () =>
+      Response.json({ error: "server exploded" }, { status: 500 }),
+    );
     const failedLoad = rtl.render(
       ReactMod.createElement(sysOpsWeb.SystemOpsView, { token: "tok_admin", orgId: "org_1" }),
     );

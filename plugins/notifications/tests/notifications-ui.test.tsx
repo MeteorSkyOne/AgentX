@@ -1,5 +1,8 @@
 import { afterEach, beforeAll, describe, expect, test } from "bun:test";
-import { installDomTestEnvironment } from "../../../packages/web-core/tests/setup-dom.ts";
+import {
+  installDomTestEnvironment,
+  stubFetch,
+} from "../../../packages/web-core/tests/setup-dom.ts";
 import {
   NOTIFICATION_CREATED_CUSTOM_EVENT,
   NOTIFICATIONS_PLUGIN_ID,
@@ -100,11 +103,15 @@ describe("@agentx/plugin-notifications UI (M-FE6c TDD)", () => {
       registerSlot: (slotId, entry) => webCore.useSlotStore.getState().register(slotId, entry),
       onEvent(listener) {
         eventListeners.add(listener);
-        return () => eventListeners.delete(listener);
+        return () => {
+          eventListeners.delete(listener);
+        };
       },
       onSessionReset(listener) {
         resetListeners.add(listener);
-        return () => resetListeners.delete(listener);
+        return () => {
+          resetListeners.delete(listener);
+        };
       },
     });
 
@@ -372,7 +379,7 @@ describe("@agentx/plugin-notifications UI (M-FE6c TDD)", () => {
 
   test("NotificationsView hides Channels tab for non-admin members and shows error banner on failure", async () => {
     let failNext = true;
-    globalThis.fetch = (async () => {
+    globalThis.fetch = stubFetch(async () => {
       if (failNext) {
         return Response.json({ error: "Forbidden org" }, { status: 403 });
       }
@@ -382,7 +389,7 @@ describe("@agentx/plugin-notifications UI (M-FE6c TDD)", () => {
         totalCount: 1,
         canManageChannels: false,
       });
-    }) as typeof fetch;
+    });
 
     const { getByRole, queryByRole, queryByTestId, getByTestId } = rtl.render(
       <notificationsWeb.NotificationsView token="tok_m" orgId="org_1" />,

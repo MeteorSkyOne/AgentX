@@ -50,7 +50,7 @@ function createRoadmapMockFetch(
   },
 ): typeof fetch {
   return (async (input: RequestInfo | URL, init?: RequestInit) => {
-    const url = typeof input === "string" ? input : input.url;
+    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
     const method = (init?.method ?? "GET").toUpperCase();
 
     if (method === "GET" && url.endsWith("/projects/prj_1")) {
@@ -513,7 +513,7 @@ describe("@agentx/plugin-roadmap UI (TDD)", () => {
     let postMode: "ok" | "400" | "fail-refresh-500" | "fail-refresh-throw" = "ok";
 
     globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = typeof input === "string" ? input : input.url;
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
       const method = (init?.method ?? "GET").toUpperCase();
       if (method === "GET" && url.endsWith("/projects/prj_1")) {
         if (getMode === "500") return jsonResponse({ error: "err" }, 500);
