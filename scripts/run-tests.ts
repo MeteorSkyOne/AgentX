@@ -336,11 +336,11 @@ async function main(): Promise<void> {
   const summaries: PackageSummary[] = [];
   const totalStart = performance.now();
   let queueIndex = 0;
-  let failure: BatchFailureError | null = null;
+  const failures: BatchFailureError[] = [];
 
   async function worker(): Promise<void> {
     for (;;) {
-      if (failure) return;
+      if (failures.length) return;
       const idx = queueIndex++;
       const batch = queue[idx];
       if (!batch) return;
@@ -370,12 +370,12 @@ async function main(): Promise<void> {
           });
         }
       } catch (err) {
-        if (!failure) {
-          failure =
-            err instanceof BatchFailureError
-              ? err
-              : new BatchFailureError(err instanceof Error ? err.message : String(err), 1, "", "");
-        }
+        // Stop scheduling new work, but retain evidence from every in-flight batch.
+        failures.push(
+          err instanceof BatchFailureError
+            ? err
+            : new BatchFailureError(err instanceof Error ? err.message : String(err), 1, "", ""),
+        );
         return;
       }
     }
@@ -387,13 +387,12 @@ async function main(): Promise<void> {
     rmSync(scratchDir, { recursive: true, force: true });
   }
 
-  if (failure !== null) {
-    const err = failure as BatchFailureError;
+  for (const err of failures) {
     if (err.stdout) process.stdout.write(err.stdout);
     if (err.stderr) process.stderr.write(err.stderr);
-    console.error(err.message);
-    process.exit(err.exitCode);
   }
+  for (const err of failures) console.error(err.message);
+  if (failures[0]) process.exit(failures[0].exitCode);
 
   const totalPass = summaries.reduce((sum, s) => sum + s.pass, 0);
   const totalFail = summaries.reduce((sum, s) => sum + s.fail, 0);

@@ -127,6 +127,27 @@ class VerificationTest(unittest.TestCase):
         self.assertEqual(len(set(dirs)), 2)
         self.assertTrue(all(not Path(path).exists() for path in dirs))
 
+    def test_all_in_flight_bun_failures_are_reported_without_retries(self):
+        tests = self.output / "packages/cli/tests"
+        tests.mkdir(parents=True)
+        for name in ("one", "two"):
+            (tests / f"{name}.test.ts").write_text(
+                'import { test } from "bun:test"; import { appendFileSync } from "node:fs";\n'
+                f'test("{name}", () => {{ appendFileSync("attempts", "{name}\\n"); '
+                f'throw new Error("failure-{name}"); }});'
+            )
+        env = os.environ.copy()
+        env.pop("AGENTX_COVERAGE_DIR", None)
+        run = subprocess.run(
+            ["bun", Path(__file__).resolve().parents[1] / "run-tests.ts", "--jobs", "2"],
+            cwd=self.output, env=env, text=True, capture_output=True, timeout=15,
+        )
+        self.assertNotEqual(run.returncode, 0)
+        self.assertCountEqual((self.output / "attempts").read_text().splitlines(), ["one", "two"])
+        for name in ("one", "two"):
+            self.assertIn(f"failure-{name}", run.stderr)
+            self.assertIn(f"Files: packages/cli/tests/{name}.test.ts", run.stderr)
+
     def test_build_must_produce_binary_and_subprocess_errors_propagate(self):
         with patch("verify.stage") as stage:
             with self.assertRaisesRegex(RuntimeError, "did not produce"):

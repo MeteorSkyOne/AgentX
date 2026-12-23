@@ -73,6 +73,26 @@ python3 -B scripts/e2e/test_runner.py
 
 每次运行在 `.agentx-e2e/run-*/` 下写入 `report.json` 和各场景的 `output.log`。页面抛错后尽可能保存 `failure.png`。超时或失败返回非零退出码，输出末尾给出重跑失败场景的命令。CI 失败时上传该分片的测试输出，保留 7 天。
 
+## 排查间歇性失败
+
+先保留首次失败的提交号、浏览器、分片和日志。多个 Bun 批次并发出错时，测试运行器会停止分派新批次，并输出所有已启动批次的失败信息。浏览器断言失败时，`output.log` 会列出最近完成和仍未完成的请求、状态及耗时，省略查询参数、请求头和正文。CI 日志会保留长堆栈的开头和结尾。
+
+尽量构造会触发故障的执行顺序。以下检查可以单独运行，浏览器场景需要与被测提交一致的二进制。
+
+```bash
+# 另一进程持有 SQLite 锁时打开数据库
+bun test ./packages/kernel/tests/http-parity.test.ts -t 'opening a disk DB'
+# 关闭输入后，在 4 KiB 管道上慢读 12 帧。检查退出码、帧 ID、内容和 stderr
+bun test ./packages/cli/tests/mcp-bridge-integration.test.ts -t 'real POSIX pipe bounds'
+# 在正式消息到达后暂缓 run.completed，检查流式预览是否重复
+bun run e2e --case failure_retry
+bun run e2e:webkit --case mobile.failure_retry
+# 让更新服务离线，检查 npm 回退和错误提示
+bun run e2e --case settings
+```
+
+需要比较不同调度条件时，对同一提交分别用 `--jobs 1` 和 CI 的并发数执行并保留每次结果。用例只在特定事件顺序下失败时，应把该顺序写进回归测试。单次重跑通过无法排除竞态。
+
 ## 覆盖范围
 
 每个场景是可独立启动和复现的一组操作与断言。`catalog.py` 是两端共享的执行清单。下表列出主要功能和定位失败时可用的模块名。
