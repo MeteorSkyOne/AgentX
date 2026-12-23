@@ -2382,8 +2382,10 @@ describe("@agentx/plugin-workspace-files UI (TDD)", () => {
       rtl.fireEvent.dragStart(view.getByTestId("ws-entry-dragged.txt"), { dataTransfer: dtMove });
       expect(dtMove.getData("text/plain")).toBe("dragged.txt");
       // Testing Library copies DataTransfer into each event. Check the actual drop target's effect.
-      const sameDir = rtl.createEvent.dragOver(dropzone, { dataTransfer: dtMove });
-      expect(rtl.fireEvent(dropzone, sameDir)).toBe(true);
+      // Switching to Changes and back remounted the tree. The old dropzone is detached.
+      const currentRoot = view.getByTestId("ws-tree-dropzone");
+      const sameDir = rtl.createEvent.dragOver(currentRoot, { dataTransfer: dtMove });
+      expect(rtl.fireEvent(currentRoot, sameDir)).toBe(true);
       expect(sameDir).toHaveProperty("dataTransfer.dropEffect", "none");
       const dest = view.getByTestId("ws-entry-src");
       const moveOver = rtl.createEvent.dragOver(dest, { dataTransfer: dtMove });

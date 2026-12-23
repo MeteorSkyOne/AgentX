@@ -86,7 +86,11 @@ describe("@agentx/plugin-example-notes UI (M-FE6c TDD)", () => {
     const title = getByPlaceholderText("Note title");
     const form = title.closest("form");
     if (!form) throw new Error("Missing note form");
-    expect(rtl.fireEvent.submit(form)).toBe(false);
+    // Flush the submit before editing the title so a pending write cannot pick up the next draft.
+    await rtl.act(async () => {
+      expect(rtl.fireEvent.submit(form)).toBe(false);
+    });
+    expect(writes).toEqual([]);
 
     // Create note
     rtl.fireEvent.change(getByPlaceholderText("Note title"), { target: { value: "Design Doc" } });
