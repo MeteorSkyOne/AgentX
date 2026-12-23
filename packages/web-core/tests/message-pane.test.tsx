@@ -392,7 +392,8 @@ describe("MessagePane & MessageItems", () => {
         createdAt: 2100,
       });
 
-      const { getAllByRole, getByRole, getByText } = rtl.render(
+      const edits: string[] = [];
+      const { getAllByRole, getByRole, getByText, queryByRole } = rtl.render(
         <MessagePane
           conversationKey="channel:ch_cov"
           messages={[m1, m2, m3, answer]}
@@ -403,7 +404,8 @@ describe("MessagePane & MessageItems", () => {
           pendingQuestions={[]}
           agents={[makeAgent()]}
           onLoadOlder={() => false}
-          onUpdateMessage={async () => {
+          onUpdateMessage={async (_id, body) => {
+            edits.push(body);
             throw new Error("Save failed");
           }}
           onDeleteMessage={async () => {
@@ -437,7 +439,12 @@ describe("MessagePane & MessageItems", () => {
       });
       rtl.fireEvent.click(getByRole("button", { name: "Save" }));
       await rtl.waitFor(() => expect(getByText("Save failed")).toBeTruthy());
+      expect(edits).toEqual(["Updated"]);
       rtl.fireEvent.click(getByRole("button", { name: "Cancel" }));
+      expect(queryByRole("textbox", { name: "Message body" })).toBeNull();
+      expect(document.querySelector('[data-message-id="m_ref"]')?.textContent).toContain(
+        "Original text",
+      );
 
       // Delete & Retry errors
       rtl.fireEvent.click(getAllByRole("button", { name: "Delete message" })[0] as HTMLElement);

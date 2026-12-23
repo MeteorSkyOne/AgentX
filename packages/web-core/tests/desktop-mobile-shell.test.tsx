@@ -386,6 +386,7 @@ describe("DesktopShell, MobileShell & shellUtils (M-FE3 TDD)", () => {
     rtl.fireEvent.click(getByRole("button", { name: "Cancel" }));
     rtl.fireEvent.click(getByRole("button", { name: "Archive post" }));
     expect(threadArchived).toBe("thr_1");
+    rtl.act(() => useNavStore.getState().selectThread("thr_1"));
     rtl.fireEvent.click(getByRole("button", { name: "Back to posts" }));
     expect(useNavStore.getState().threadId).toBeNull();
 

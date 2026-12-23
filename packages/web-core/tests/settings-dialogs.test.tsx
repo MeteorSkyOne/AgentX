@@ -482,7 +482,6 @@ describe("Settings Dialogs, PreferencesTab & Upgraded PluginsSettingsView (M-FE4
       );
 
       await rtl.waitFor(() => expect(getByRole("button", { name: "# general" })).toBeTruthy());
-      rtl.fireEvent.click(getByRole("button", { name: "# general" }));
 
       rtl.fireEvent.click(getByRole("button", { name: "Toggle Members" }));
       expect(useLayoutStore.getState().rightPanelId).toBe("members");

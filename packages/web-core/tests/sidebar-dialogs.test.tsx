@@ -95,6 +95,7 @@ describe("ChannelList, ProjectDialog, ChannelDialog, ThreadDialog & SidebarPanel
     const { ChannelList } = await import("../src/components/shell/ChannelList.tsx");
     let selectedId = "";
     let createClicks = 0;
+    const updated: string[] = [];
     let failNext = true;
 
     const { getByRole, getByText, getByLabelText, getAllByRole, queryByLabelText } = rtl.render(
@@ -108,7 +109,8 @@ describe("ChannelList, ProjectDialog, ChannelDialog, ThreadDialog & SidebarPanel
         onCreate={() => {
           createClicks += 1;
         }}
-        onUpdate={async () => {
+        onUpdate={async (id, patch) => {
+          updated.push(`${id}:${patch.name}`);
           if (failNext) {
             failNext = false;
             throw new Error("Update failed");
@@ -147,6 +149,8 @@ describe("ChannelList, ProjectDialog, ChannelDialog, ThreadDialog & SidebarPanel
     rtl.fireEvent.click(getByRole("button", { name: "Save channel" }));
     await rtl.waitFor(() => expect(queryByLabelText("Channel name") === null).toBe(true));
 
+    expect(updated).toEqual(["ch_1:renamed", "ch_1:renamed"]);
+
     // Archive error & cancel & Escape close
     rtl.fireEvent.click(getAllByRole("button", { name: "Archive channel" })[0] as HTMLElement);
     rtl.fireEvent.click(getByRole("button", { name: "Cancel" }));
@@ -159,7 +163,9 @@ describe("ChannelList, ProjectDialog, ChannelDialog, ThreadDialog & SidebarPanel
 
   test("ProjectDialog covers create/edit/workspace/color/validation/delete/errors", async () => {
     const { ProjectDialog } = await import("../src/components/shell/ProjectDialog.tsx");
+    const { getProjectAvatar } = await import("../src/components/shell/shellUtils.ts");
     let closedCount = 0;
+    const creates: unknown[] = [];
     let failSave = true;
 
     const { getByLabelText, getByRole, getByText, rerender } = rtl.render(
@@ -170,7 +176,8 @@ describe("ChannelList, ProjectDialog, ChannelDialog, ThreadDialog & SidebarPanel
         onOpenChange={(open) => {
           if (!open) closedCount += 1;
         }}
-        onCreate={async () => {
+        onCreate={async (data) => {
+          creates.push(data);
           if (failSave) {
             failSave = false;
             throw new Error("Create error");
@@ -181,7 +188,6 @@ describe("ChannelList, ProjectDialog, ChannelDialog, ThreadDialog & SidebarPanel
       />,
     );
 
-    rtl.fireEvent.change(getByLabelText("Project name"), { target: { value: "   " } });
     rtl.fireEvent.submit(getByLabelText("Project name").closest("form") as HTMLFormElement);
     expect(getByText("Project name is required")).toBeTruthy();
 
@@ -189,6 +195,7 @@ describe("ChannelList, ProjectDialog, ChannelDialog, ThreadDialog & SidebarPanel
     rtl.fireEvent.change(getByLabelText("Workspace path"), { target: { value: "/tmp/beta" } });
     rtl.fireEvent.click(getByRole("button", { name: "Create project" }));
     await rtl.waitFor(() => expect(getByText("Create error")).toBeTruthy());
+    expect(creates).toEqual([{ name: "Beta", workspacePath: "/tmp/beta" }]);
 
     rtl.fireEvent.keyDown(getByRole("dialog"), { key: "Escape" });
     expect(closedCount).toBe(1);
@@ -239,11 +246,18 @@ describe("ChannelList, ProjectDialog, ChannelDialog, ThreadDialog & SidebarPanel
       />,
     );
 
+    // An existing nonempty name makes whitespace-only validation observable.
+    const projectName = getByLabelText("Project name") as HTMLInputElement;
+    rtl.fireEvent.change(projectName, { target: { value: "   " } });
+    rtl.fireEvent.submit(projectName.form as HTMLFormElement);
+    expect(getByText("Project name is required")).toBeTruthy();
+    rtl.fireEvent.change(projectName, { target: { value: "Core App" } });
     rtl.fireEvent.change(getByLabelText("Workspace"), { target: { value: "ws_2" } });
     rtl.fireEvent.change(getByLabelText("Avatar emoji"), { target: { value: "🔥" } });
     rtl.fireEvent.click(getByRole("button", { name: "Color bg-[oklch(0.55_0.2_250)]" }));
     rtl.fireEvent.click(getByRole("button", { name: "Save project" }));
     await rtl.waitFor(() => expect(updatedWs).toBe("ws_2"));
+    expect(getProjectAvatar("prj_1")).toEqual({ emoji: "🔥", color: "bg-[oklch(0.55_0.2_250)]" });
 
     rtl.fireEvent.click(getByRole("button", { name: "Delete project" }));
     rtl.fireEvent.click(getByRole("button", { name: "Keep" }));
@@ -259,6 +273,7 @@ describe("ChannelList, ProjectDialog, ChannelDialog, ThreadDialog & SidebarPanel
     const { ThreadDialog } = await import("../src/components/shell/ThreadDialog.tsx");
 
     let chUpdated = "";
+    const channelEdits: unknown[] = [];
     let chArchived = "";
     let chClosed = false;
 
@@ -277,6 +292,7 @@ describe("ChannelList, ProjectDialog, ChannelDialog, ThreadDialog & SidebarPanel
             throw new Error("Ch update failed");
           }
           chUpdated = `${id}:${patch.name}`;
+          channelEdits.push(patch);
         }}
         onArchive={async (id) => {
           chArchived = id;
@@ -306,9 +322,13 @@ describe("ChannelList, ProjectDialog, ChannelDialog, ThreadDialog & SidebarPanel
 
     rtl.fireEvent.click(chView.getByRole("button", { name: "Save channel" }));
     await rtl.waitFor(() => expect(chUpdated).toBe("ch_1:general"));
+    expect(channelEdits).toEqual([
+      { name: "general", settings: { teamMaxBatches: 6, teamMaxRuns: 12 } },
+    ]);
 
     rtl.fireEvent.click(chView.getByRole("button", { name: "Archive channel" }));
     await rtl.waitFor(() => expect(chArchived).toBe("ch_1"));
+    chClosed = false;
     rtl.fireEvent.keyDown(chView.getByRole("dialog"), { key: "Escape" });
     expect(chClosed).toBe(true);
     let archivedErr = false;
@@ -330,7 +350,9 @@ describe("ChannelList, ProjectDialog, ChannelDialog, ThreadDialog & SidebarPanel
     rtl.fireEvent.click(chView.getByRole("button", { name: "Archive channel" }));
     await rtl.waitFor(() => expect(chView.getByText("Archive ch err")).toBeTruthy());
     expect(archivedErr).toBe(true);
+    chClosed = false;
     rtl.fireEvent.click(chView.getByRole("button", { name: "Cancel" }));
+    expect(chClosed).toBe(true);
     chView.unmount();
 
     let thrCreated: { title: string; body?: string } | null = null;
@@ -368,6 +390,7 @@ describe("ChannelList, ProjectDialog, ChannelDialog, ThreadDialog & SidebarPanel
     await rtl.waitFor(() =>
       expect(thrCreated).toEqual({ title: "New Post", body: "Initial body" }),
     );
+    thrClosed = false;
     rtl.fireEvent.keyDown(thrView.getByRole("dialog"), { key: "Escape" });
     expect(thrClosed).toBe(true);
 
@@ -473,6 +496,7 @@ describe("ChannelList, ProjectDialog, ChannelDialog, ThreadDialog & SidebarPanel
     useSlotStore.getState().setBadge("notifications.unread", 7);
 
     const calls: string[] = [];
+    const bodies = new Map<string, unknown>();
     globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
       const path = new URL(
         typeof input === "string" ? input : input instanceof URL ? input.href : input.url,
@@ -480,6 +504,7 @@ describe("ChannelList, ProjectDialog, ChannelDialog, ThreadDialog & SidebarPanel
       ).pathname;
       const method = init?.method ?? "GET";
       calls.push(`${method} ${path}`);
+      if (typeof init?.body === "string") bodies.set(`${method} ${path}`, JSON.parse(init.body));
 
       if (path.endsWith("/orgs") && method === "GET") {
         return Response.json([
@@ -689,7 +714,9 @@ describe("ChannelList, ProjectDialog, ChannelDialog, ThreadDialog & SidebarPanel
     rtl.fireEvent.click(getAllByRole("button", { name: "Edit channel" })[0] as HTMLElement);
     rtl.fireEvent.change(getByLabelText("Channel name"), { target: { value: "general-2" } });
     rtl.fireEvent.click(getByRole("button", { name: "Save channel" }));
-    await rtl.waitFor(() => expect(calls.includes("PATCH /api/core/channels/ch_1")).toBe(true));
+    await rtl.waitFor(() =>
+      expect(bodies.get("PATCH /api/core/channels/ch_1")).toMatchObject({ name: "general-2" }),
+    );
 
     rtl.fireEvent.click(getAllByRole("button", { name: "Archive channel" })[0] as HTMLElement);
     rtl.fireEvent.click(getByRole("button", { name: "Archive" }));
@@ -705,7 +732,10 @@ describe("ChannelList, ProjectDialog, ChannelDialog, ThreadDialog & SidebarPanel
     });
     rtl.fireEvent.click(getAllByRole("button", { name: "Create channel" }).at(-1) as HTMLElement);
     await rtl.waitFor(() =>
-      expect(calls.includes("POST /api/core/projects/prj_1/channels")).toBe(true),
+      expect(bodies.get("POST /api/core/projects/prj_1/channels")).toMatchObject({
+        name: "modal-ch",
+        type: "forum",
+      }),
     );
 
     // Select forum channel -> shows forum posts + ThreadDialog create
@@ -721,6 +751,7 @@ describe("ChannelList, ProjectDialog, ChannelDialog, ThreadDialog & SidebarPanel
     expect(useNavStore.getState().threadId).toBe("thr_1");
 
     rtl.fireEvent.click(posts);
+    expect(posts.getAttribute("aria-expanded")).toBe("false");
     expect(useNavStore.getState().threadId).toBe("thr_1");
     rtl.fireEvent.click(getByRole("button", { name: "New post" }));
     rtl.fireEvent.change(getByLabelText("Thread title"), { target: { value: "Modal Post" } });
@@ -731,7 +762,9 @@ describe("ChannelList, ProjectDialog, ChannelDialog, ThreadDialog & SidebarPanel
     rtl.fireEvent.click(getByRole("button", { name: "Project settings" }));
     rtl.fireEvent.change(getByLabelText("Project name"), { target: { value: "Renamed" } });
     rtl.fireEvent.click(getByRole("button", { name: "Save project" }));
-    await rtl.waitFor(() => expect(calls.includes("PATCH /api/core/projects/prj_1")).toBe(true));
+    await rtl.waitFor(() =>
+      expect(bodies.get("PATCH /api/core/projects/prj_1")).toMatchObject({ name: "Renamed" }),
+    );
 
     rtl.fireEvent.click(getByRole("button", { name: "Project settings" }));
     rtl.fireEvent.click(getByRole("button", { name: "Delete project" }));

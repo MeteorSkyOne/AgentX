@@ -702,9 +702,8 @@ describe("M5 parity regressions (D-43..D-49)", () => {
 
     // Files tab renders registered workspaceBrowser with configWorkspaceId & CLAUDE.md
     const filesTab = panel.getByRole("tab", { name: /Files/i });
-    rtl.fireEvent.pointerDown(filesTab, { button: 0, pointerType: "mouse" });
-    rtl.fireEvent.mouseDown(filesTab, { button: 0 });
-    rtl.fireEvent.click(filesTab);
+    const user = (await import("@testing-library/user-event")).default.setup({ document });
+    await user.click(filesTab);
     await rtl.waitFor(() =>
       expect(panel.getByTestId("mock-agent-workspace-browser").textContent).toBe(
         "ws_cfg:CLAUDE.md",

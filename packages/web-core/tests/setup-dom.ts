@@ -109,7 +109,20 @@ function saveAndSet(saved: Map<string, SavedDescriptor>, key: string, value: unk
   });
 }
 
-export function installDomTestEnvironment(): void {
+export function installDomTestEnvironment() {
+  const downloads: string[] = [];
+  function captureDownload(event: MouseEvent) {
+    // Happy DOM otherwise navigates the shared window to the blob URL, changing its origin.
+    if (
+      event.target instanceof HTMLAnchorElement &&
+      event.target.hasAttribute("download") &&
+      !event.defaultPrevented
+    ) {
+      event.preventDefault();
+      downloads.push(event.target.download);
+    }
+  }
+
   let happyWindow: Window | null = null;
   let savedDescriptors = new Map<string, SavedDescriptor>();
   let cleanupRtl: (() => void) | null = null;
@@ -182,12 +195,14 @@ export function installDomTestEnvironment(): void {
       htmlProto.releasePointerCapture = () => {};
     }
 
+    document.addEventListener("click", captureDownload);
     const rtl = await import("@testing-library/react/pure");
     cleanupRtl = rtl.cleanup;
   });
 
   afterEach(() => {
     cleanupRtl?.();
+    downloads.length = 0;
     if (happyWindow) {
       happyWindow.localStorage.clear();
       happyWindow.sessionStorage.clear();
@@ -198,6 +213,7 @@ export function installDomTestEnvironment(): void {
   });
 
   afterAll(async () => {
+    document.removeEventListener("click", captureDownload);
     cleanupRtl?.();
     cleanupRtl = null;
     await new Promise((resolve) => setTimeout(resolve, 15));
@@ -214,6 +230,8 @@ export function installDomTestEnvironment(): void {
     }
     savedDescriptors.clear();
   });
+
+  return { downloads };
 }
 
 // Bun exposes preconnect on fetch. Test responses must never open a network connection.

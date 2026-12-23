@@ -112,6 +112,8 @@ describe("BackgroundTasksPanel", () => {
     });
     rtl.fireEvent.click(getByRole("button", { name: "Close" }));
     rtl.fireEvent.click(getByRole("button", { name: "Hide output" }));
+    expect(rtl.within(document.body).queryByText(/Listening on :3000/)).toBeNull();
+    expect(getByRole("button", { name: "Show output" })).toBeTruthy();
     rtl.fireEvent.click(getByText("Background tasks"));
     rtl.fireEvent.click(getByText("Background tasks"));
 

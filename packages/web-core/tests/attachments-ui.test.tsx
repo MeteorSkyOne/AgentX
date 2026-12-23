@@ -2,7 +2,7 @@ import { afterEach, beforeAll, describe, expect, test } from "bun:test";
 import type { Attachment } from "@agentx/protocol";
 import { installDomTestEnvironment, stubFetch } from "./setup-dom.ts";
 
-installDomTestEnvironment();
+const { downloads: saved } = installDomTestEnvironment();
 
 let rtl: typeof import("@testing-library/react/pure");
 
@@ -89,12 +89,15 @@ describe("MessageAttachments & AttachmentLightbox", () => {
     const canvas = getByTestId("image-preview-canvas");
     rtl.fireEvent.wheel(canvas, { deltaY: -200 });
     const zoomedImg = getByTestId("image-preview-image");
-    expect(zoomedImg.getAttribute("style")).toContain("scale(");
+    expect(Number(zoomedImg.style.transform.match(/scale\(([\d.]+)\)/)?.[1])).toBeGreaterThan(1);
 
     // Drag when zoomed in (button 0) and release
     rtl.fireEvent.pointerDown(canvas, { button: 0, pointerId: 1, clientX: 100, clientY: 100 });
     rtl.fireEvent.pointerMove(canvas, { pointerId: 1, clientX: 140, clientY: 120 });
+    expect(zoomedImg.style.transform).toContain("translate(40px, 20px)");
     rtl.fireEvent.pointerUp(canvas, { pointerId: 1 });
+    rtl.fireEvent.pointerMove(canvas, { pointerId: 1, clientX: 160, clientY: 140 });
+    expect(zoomedImg.style.transform).toContain("translate(40px, 20px)");
     // Wheel zoom back out to <= 1 resets pan
     rtl.fireEvent.wheel(canvas, { deltaY: 1000 });
     expect(zoomedImg.getAttribute("style")).toContain("translate(0px, 0px)");
@@ -102,9 +105,9 @@ describe("MessageAttachments & AttachmentLightbox", () => {
 
     // Image download triggers fetch
     rtl.fireEvent.click(getByRole("button", { name: "Download attachment" }));
-    await rtl.waitFor(() => {
-      expect(fetchedAuths.length).toBeGreaterThanOrEqual(2);
-    });
+    await rtl.waitFor(() => expect(saved).toEqual(["diagram.png"]));
+    expect(fetchedAuths).toEqual(["Bearer tok_secret", "Bearer tok_secret"]);
+    expect(window.location.origin).toBe("http://localhost");
 
     unmount();
     expect(revokedUrls).toContain("blob:att-img-1");
@@ -127,9 +130,15 @@ describe("MessageAttachments & AttachmentLightbox", () => {
     const { MessageAttachments } = await import("../src/components/chat/MessageAttachments.tsx");
 
     let failNext = false;
-    const customFetch = stubFetch(async () => {
+    const downloads: string[] = [];
+    const customFetch = stubFetch(async (input) => {
+      const url = new URL(input instanceof Request ? input.url : input, "http://localhost");
+      const download = url.searchParams.get("download") === "1";
+      if (download) downloads.push(url.pathname);
       if (failNext) {
-        return new Response("Forbidden", { status: 403 });
+        return download
+          ? new Response("Bad gateway", { status: 502 })
+          : new Response("Forbidden", { status: 403 });
       }
       return new Response('{"hello":"world"}', {
         status: 200,
@@ -181,11 +190,8 @@ describe("MessageAttachments & AttachmentLightbox", () => {
       rtl.fireEvent.click(
         getAllByRole("button", { name: "Download attachment" })[0] as HTMLElement,
       );
-      await rtl.waitFor(() => {
-        expect(
-          (getAllByRole("button", { name: "Preview attachment" })[0] as HTMLButtonElement).disabled,
-        ).toBe(false);
-      });
+      await rtl.waitFor(() => expect(saved).toEqual(["config.json"]));
+      expect(downloads).toEqual(["/api/core/attachments/att_json_1/content"]);
 
       // Error surfaces on failed preview/download
       failNext = true;
@@ -197,8 +203,10 @@ describe("MessageAttachments & AttachmentLightbox", () => {
         getAllByRole("button", { name: "Download attachment" })[0] as HTMLElement,
       );
       await rtl.waitFor(() => {
-        expect(getByText(/HTTP 403/)).toBeTruthy();
+        expect(getByText(/HTTP 502/)).toBeTruthy();
       });
+      expect(downloads).toHaveLength(2);
+      expect(saved).toEqual(["config.json"]);
     } finally {
       URL.createObjectURL = origCreate;
       URL.revokeObjectURL = origRevoke;

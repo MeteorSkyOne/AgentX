@@ -230,6 +230,7 @@ describe("AppShell, RootApp & useReloadOnServerVersionChange (M-FE3 TDD)", () =>
     });
 
     const apiCalls: string[] = [];
+    const threadWrites: Array<{ path: string; body: unknown }> = [];
     globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
       const path = new URL(
         typeof input === "string" ? input : input instanceof URL ? input.href : input.url,
@@ -237,6 +238,9 @@ describe("AppShell, RootApp & useReloadOnServerVersionChange (M-FE3 TDD)", () =>
       ).pathname;
       const method = init?.method ?? "GET";
       apiCalls.push(`${method} ${path}`);
+      if ((method === "POST" || method === "PATCH") && path.includes("/threads")) {
+        threadWrites.push({ path, body: JSON.parse(String(init?.body)) });
+      }
 
       if (path.endsWith("/healthz")) {
         return Response.json({ status: "ok", version: "2.0.0", buildVersion: "build-1" });
@@ -527,7 +531,7 @@ describe("AppShell, RootApp & useReloadOnServerVersionChange (M-FE3 TDD)", () =>
     const xtermInput = document.createElement("textarea");
     xtermHost.appendChild(xtermInput);
     document.body.appendChild(xtermHost);
-    rtl.fireEvent.keyDown(xtermInput, { key: "k", ctrlKey: true });
+    expect(rtl.fireEvent.keyDown(xtermInput, { key: "k", ctrlKey: true })).toBe(true);
     expect(queryByPlaceholderText("Type a command or search...")).toBeNull();
     rtl.fireEvent.keyDown(xtermInput, { key: "k", metaKey: true });
     expect(getByPlaceholderText("Type a command or search...")).toBeTruthy();
@@ -562,7 +566,12 @@ describe("AppShell, RootApp & useReloadOnServerVersionChange (M-FE3 TDD)", () =>
     rtl.fireEvent.click(getAllByRole("button", { name: "Edit post" })[0] as HTMLElement);
     rtl.fireEvent.change(getByLabelText("Edit post title"), { target: { value: "Edited Post" } });
     rtl.fireEvent.click(getByRole("button", { name: "Save post" }));
-    await rtl.waitFor(() => expect(apiCalls.includes("PATCH /api/core/threads/thr_1")).toBe(true));
+    await rtl.waitFor(() =>
+      expect(threadWrites[0]).toEqual({
+        path: "/api/core/threads/thr_1",
+        body: { title: "Edited Post" },
+      }),
+    );
 
     const origConfirm = globalThis.confirm;
     globalThis.confirm = () => true;
@@ -578,14 +587,16 @@ describe("AppShell, RootApp & useReloadOnServerVersionChange (M-FE3 TDD)", () =>
     const bodyInput = getByPlaceholderText("Body") as HTMLTextAreaElement;
     rtl.fireEvent.change(getByPlaceholderText("Title"), { target: { value: "Created Post" } });
     rtl.fireEvent.change(bodyInput, { target: { value: "/" } });
-    bodyInput.setSelectionRange(1, 1);
-    rtl.fireEvent.keyUp(bodyInput);
     await rtl.waitFor(() =>
       expect(apiCalls.includes("GET /api/core/conversations/channel/ch_forum/skills")).toBe(true),
     );
     rtl.fireEvent.change(bodyInput, { target: { value: "Body text" } });
     rtl.fireEvent.click(getByRole("button", { name: "Create post" }));
     await rtl.waitFor(() => expect(useNavStore.getState().threadId).toBe("thr_new"));
+    expect(threadWrites[1]).toEqual({
+      path: "/api/core/channels/ch_forum/threads",
+      body: { title: "Created Post", body: "Body text" },
+    });
     await rtl.waitFor(() => expect(getByRole("button", { name: "Edit post" })).toBeTruthy());
 
     // Header Edit post & Archive post inside AppShell
@@ -595,7 +606,10 @@ describe("AppShell, RootApp & useReloadOnServerVersionChange (M-FE3 TDD)", () =>
     });
     rtl.fireEvent.click(getByRole("button", { name: "Save post" }));
     await rtl.waitFor(() =>
-      expect(apiCalls.includes("PATCH /api/core/threads/thr_new")).toBe(true),
+      expect(threadWrites[2]).toMatchObject({
+        path: "/api/core/threads/thr_new",
+        body: { title: "Updated via Header" },
+      }),
     );
 
     rtl.fireEvent.click(getByRole("button", { name: "Archive post" }));
@@ -603,11 +617,7 @@ describe("AppShell, RootApp & useReloadOnServerVersionChange (M-FE3 TDD)", () =>
 
     // CommandPalette -> Search in Project callback inside AppShell
     rtl.fireEvent.keyDown(window, { key: "k", ctrlKey: true });
-    rtl.fireEvent.click(getByPlaceholderText("Type a command or search..."));
-    rtl.fireEvent.change(getByPlaceholderText("Type a command or search..."), {
-      target: { value: "Search in Project" },
-    });
-    rtl.fireEvent.keyDown(getByPlaceholderText("Type a command or search..."), { key: "Enter" });
+    rtl.fireEvent.click(getByRole("option", { name: /Search in Project/ }));
     const searchInput = getByPlaceholderText("Search threads and messages...");
     expect(searchInput).toBeTruthy();
     rtl.fireEvent.keyDown(searchInput, { key: "Escape" });
@@ -636,6 +646,7 @@ describe("AppShell, RootApp & useReloadOnServerVersionChange (M-FE3 TDD)", () =>
     rtl.fireEvent.click(getByRole("button", { name: "Create agent" }));
     await rtl.waitFor(() => expect(getByRole("dialog")).toBeTruthy());
     rtl.fireEvent.keyDown(getByRole("dialog"), { key: "Escape" });
+    await rtl.waitFor(() => expect(rtl.within(document.body).queryByRole("dialog")).toBeNull());
 
     await rtl.waitFor(() => {
       expect(apiCalls.some((c) => c.includes("/agents"))).toBe(true);

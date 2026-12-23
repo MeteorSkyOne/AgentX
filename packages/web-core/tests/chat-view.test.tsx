@@ -115,7 +115,7 @@ describe("ChatView integration", () => {
     useAuthStore.getState().setOrgId("org_1");
     useNavStore.getState().selectChannel("prj_1", "ch_1");
 
-    const calls: Array<{ method: string; path: string }> = [];
+    const calls: Array<{ method: string; path: string; body?: unknown }> = [];
     globalThis.confirm = () => true;
     globalThis.fetch = (async (input: string | Request | URL, init?: RequestInit) => {
       const url = new URL(
@@ -123,7 +123,8 @@ describe("ChatView integration", () => {
         "http://localhost",
       );
       const method = init?.method ?? (input instanceof Request ? input.method : "GET");
-      calls.push({ method, path: url.pathname });
+      const body = typeof init?.body === "string" ? JSON.parse(init.body) : undefined;
+      calls.push({ method, path: url.pathname, body });
 
       if (url.pathname.endsWith("/me/preferences")) {
         return Response.json({
@@ -191,11 +192,11 @@ describe("ChatView integration", () => {
         ]);
       }
       if (url.pathname.endsWith("/messages") && method === "POST") {
-        return Response.json(makeMessage("m3", "New message", "user"), { status: 201 });
+        return Response.json(makeMessage("m3", body.body, "user"), { status: 201 });
       }
       const msgIdMatch = url.pathname.match(/\/messages\/([^/]+)$/);
       if (msgIdMatch?.[1] && method === "PATCH") {
-        return Response.json(makeMessage(msgIdMatch[1], "Hi edited", "user"));
+        return Response.json(makeMessage(msgIdMatch[1], body.body, "user"));
       }
       if (msgIdMatch?.[1] && method === "DELETE") {
         return new Response(null, { status: 204 });
@@ -223,7 +224,7 @@ describe("ChatView integration", () => {
     }) as typeof fetch;
 
     const qc = makeQueryClient();
-    const { getByText, getAllByText, getByPlaceholderText, getByRole, getAllByRole } = rtl.render(
+    const { getByText, getByPlaceholderText, getByRole, getAllByRole } = rtl.render(
       <QueryClientProvider client={qc}>
         <ChatView />
       </QueryClientProvider>,
@@ -253,25 +254,45 @@ describe("ChatView integration", () => {
     // Send message (first trigger $ skills fetch in ChatView)
     const box = getByPlaceholderText(/Message/);
     rtl.fireEvent.change(box, { target: { value: "$", selectionStart: 1 } });
+    await rtl.waitFor(() =>
+      expect(calls).toContainEqual(
+        expect.objectContaining({
+          method: "GET",
+          path: "/api/core/conversations/channel/ch_1/skills",
+        }),
+      ),
+    );
     rtl.fireEvent.change(box, { target: { value: "New message", selectionStart: 11 } });
     rtl.fireEvent.click(getByRole("button", { name: "Send" }));
-    await rtl.waitFor(() => {
-      expect(getByText("New message")).toBeTruthy();
+    // A text-only lookup also matches the unsent draft inside the textarea.
+    const row = (id: string) => document.querySelector<HTMLElement>(`[data-message-id="${id}"]`);
+    await rtl.waitFor(() => expect(row("m3")?.textContent).toContain("New message"));
+    expect(calls).toContainEqual({
+      method: "POST",
+      path: "/api/core/conversations/channel/ch_1/messages",
+      body: { body: "New message", replyToId: "m1" },
     });
 
-    // Edit & Delete m1
-    const editBtn = getAllByRole("button", { name: "Edit message" })[0];
-    if (!editBtn) throw new Error("Missing edit button");
-    rtl.fireEvent.click(editBtn);
+    // The first row is an older message loaded during pagination.
+    const originalRow = row("m1");
+    if (!originalRow) throw new Error("Missing message m1");
+    rtl.fireEvent.click(rtl.within(originalRow).getByRole("button", { name: "Edit message" }));
     rtl.fireEvent.change(getByRole("textbox", { name: "Message body" }), {
       target: { value: "Hi edited" },
     });
     rtl.fireEvent.click(getByRole("button", { name: "Save" }));
     await rtl.waitFor(() => {
-      expect(getByText("Hi edited")).toBeTruthy();
+      expect(rtl.within(document.body).queryByRole("textbox", { name: "Message body" })).toBeNull();
+      expect(row("m1")?.textContent).toContain("Hi edited");
     });
 
-    // Steer queue (test error invalidation recovery + success)
+    expect(calls).toContainEqual({
+      method: "PATCH",
+      path: "/api/core/messages/m1",
+      body: { body: "Hi edited" },
+    });
+
+    // Steer the queued prompt
     const steerBtn = getByRole("button", { name: "Steer into current turn" });
     rtl.fireEvent.click(steerBtn);
     await rtl.waitFor(() => {
@@ -319,18 +340,14 @@ describe("ChatView integration", () => {
       );
     });
 
-    let stopSubBtn = document.querySelector('button[title="Stop subagent"]');
-    if (!stopSubBtn) {
-      const procBtns = getAllByText("Process");
-      const liveProcBtn = procBtns[procBtns.length - 1];
-      if (liveProcBtn) rtl.fireEvent.click(liveProcBtn);
-      stopSubBtn = document.querySelector('button[title="Stop subagent"]');
-    }
-    if (!stopSubBtn) throw new Error("Missing Stop subagent button");
-    rtl.fireEvent.click(stopSubBtn);
+    rtl.fireEvent.click(rtl.within(document.body).getByTitle("Stop subagent"));
     await rtl.waitFor(() => {
       expect(getByText("Claude is typing")).toBeTruthy();
-      expect(calls.some((c) => c.path.endsWith("/subagents/stop"))).toBe(true);
+      expect(calls).toContainEqual({
+        method: "POST",
+        path: "/api/core/conversations/channel/ch_1/subagents/stop",
+        body: { subagentId: "sa_live" },
+      });
     });
 
     const cancelBtn = getByRole("button", { name: "Cancel ag_1" });
@@ -345,7 +362,11 @@ describe("ChatView integration", () => {
     if (!questionSend) throw new Error("Missing question send");
     rtl.fireEvent.click(questionSend);
     await rtl.waitFor(() => {
-      expect(calls.some((c) => c.path.endsWith("/input-response"))).toBe(true);
+      expect(calls).toContainEqual({
+        method: "POST",
+        path: "/api/core/conversations/channel/ch_1/input-response",
+        body: { questionId: "q_live", answer: "yes" },
+      });
     });
 
     // Delete queued prompt & delete message
@@ -363,24 +384,13 @@ describe("ChatView integration", () => {
         expect(calls.some((c) => c.method === "DELETE" && c.path.endsWith("/queue/q1"))).toBe(true);
       });
 
-      const delBtns = getAllByRole("button", { name: "Delete message" });
-      rtl.fireEvent.click(delBtns[0] as HTMLElement);
-      await rtl.waitFor(() => {
-        expect(calls.some((c) => c.method === "DELETE" && c.path.includes("/messages/"))).toBe(
-          true,
-        );
-      });
+      rtl.fireEvent.click(rtl.within(originalRow).getByRole("button", { name: "Delete message" }));
+      await rtl.waitFor(() => expect(row("m1")).toBeNull());
+      expect(calls.some((c) => c.method === "DELETE" && c.path === "/api/core/messages/m1")).toBe(
+        true,
+      );
     } finally {
       window.confirm = origConfirm;
-    }
-
-    // Trigger handleReachedBottom via scroll near bottom
-    const scroller = document.querySelector('[data-testid="chat-scroll-container"]');
-    if (scroller) {
-      Object.defineProperty(scroller, "scrollHeight", { value: 400, configurable: true });
-      Object.defineProperty(scroller, "clientHeight", { value: 400, configurable: true });
-      Object.defineProperty(scroller, "scrollTop", { value: 0, configurable: true });
-      rtl.fireEvent.scroll(scroller);
     }
 
     // Empty conversation view + session reset event
@@ -446,5 +456,16 @@ describe("ChatView integration", () => {
       expect(getByText("Arrived while away")).toBeTruthy();
       expect(getByTestId("unread-divider")).toBeTruthy();
     });
+
+    const lastRead = () => useChatStore.getState().lastReadMessageIdByConv["usr_1:channel:ch_u"];
+    expect(lastRead()).toBe("m_seen");
+    const scroller = getByTestId("chat-scroll-container");
+    Object.defineProperties(scroller, {
+      scrollHeight: { value: 800, configurable: true },
+      clientHeight: { value: 400, configurable: true },
+      scrollTop: { value: 400, configurable: true },
+    });
+    rtl.fireEvent.scroll(scroller);
+    expect(lastRead()).toBe("m_unseen");
   });
 });

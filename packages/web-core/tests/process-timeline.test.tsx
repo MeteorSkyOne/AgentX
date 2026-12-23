@@ -1,4 +1,4 @@
-import { beforeAll, describe, expect, test } from "bun:test";
+import { beforeAll, describe, expect, spyOn, test } from "bun:test";
 import type { Message, ProcessItem } from "@agentx/protocol";
 import { installDomTestEnvironment } from "./setup-dom.ts";
 
@@ -564,11 +564,13 @@ describe("ProcessTimeline, RunProgress, QuestionPrompt & Subagent grouping", () 
     // StopSubagentButton error resets stopping state + QuestionPrompt IME guard
     const { StopSubagentButton } = await import("../src/components/chat/SubagentSection.tsx");
     const qSubmitted: string[] = [];
+    const attempts: string[] = [];
     const { getByTitle, getByPlaceholderText: getQPlaceholder } = rtl.render(
       <>
         <StopSubagentButton
           toolCallID="sa_err"
-          onStopSubagent={async () => {
+          onStopSubagent={async (id) => {
+            attempts.push(id);
             throw new Error("stop failed");
           }}
         />
@@ -581,16 +583,29 @@ describe("ProcessTimeline, RunProgress, QuestionPrompt & Subagent grouping", () 
       </>,
     );
     rtl.fireEvent.click(getByTitle("Stop subagent"));
+    expect(attempts).toEqual(["sa_err"]);
     await rtl.waitFor(() => {
       expect((getByTitle("Stop subagent") as HTMLButtonElement).disabled).toBe(false);
     });
     const qInput = getQPlaceholder("Type your response...");
     rtl.fireEvent.change(qInput, { target: { value: "hold" } });
-    rtl.fireEvent.compositionStart(qInput);
-    rtl.fireEvent.keyDown(qInput, { key: "Enter" });
-    rtl.fireEvent.compositionEnd(qInput);
-    rtl.fireEvent.keyDown(qInput, { key: "Enter", shiftKey: true });
-    expect(qSubmitted).toEqual([]);
+    const clock = spyOn(performance, "now").mockReturnValue(1000);
+    try {
+      rtl.fireEvent.compositionStart(qInput);
+      expect(rtl.fireEvent.keyDown(qInput, { key: "Enter" })).toBe(true);
+      rtl.fireEvent.compositionEnd(qInput);
+      clock.mockReturnValue(1039);
+      expect(rtl.fireEvent.keyDown(qInput, { key: "Enter" })).toBe(true);
+      clock.mockReturnValue(1040);
+      expect(rtl.fireEvent.keyDown(qInput, { key: "Enter", shiftKey: true })).toBe(true);
+      expect(qSubmitted).toEqual([]);
+      await rtl.act(async () => {
+        expect(rtl.fireEvent.keyDown(qInput, { key: "Enter" })).toBe(false);
+      });
+    } finally {
+      clock.mockRestore();
+    }
+    expect(qSubmitted).toEqual(["hold"]);
 
     // ProcessEntryRow raw toggle
     const { getByRole, getByText } = rtl.render(
@@ -605,7 +620,11 @@ describe("ProcessTimeline, RunProgress, QuestionPrompt & Subagent grouping", () 
       />,
     );
     rtl.fireEvent.click(getByRole("button", { name: /Tool bash/i }));
-    rtl.fireEvent.click(getByText("Details"));
+    const summary = getByText("Details").closest("summary");
+    if (!summary) throw new Error("Missing raw tool summary");
+    expect(summary.closest("details")?.open).toBe(false);
+    rtl.fireEvent.click(summary);
+    expect(summary.closest("details")?.open).toBe(true);
     expect(getByText(/command/)).toBeTruthy();
 
     // QuestionPrompt without options renders free-text prompt

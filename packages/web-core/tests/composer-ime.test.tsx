@@ -1,4 +1,4 @@
-import { afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeAll, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import type { Agent, ConversationSkill, Message } from "@agentx/protocol";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { installDomTestEnvironment } from "./setup-dom.ts";
@@ -33,6 +33,19 @@ function makeAgent(overrides: Partial<Agent> = {}): Agent {
     updatedAt: 1000,
     ...overrides,
   };
+}
+
+// Happy DOM has no layout. Observe which item the menu brings into view on each key.
+function trackSelection(menu: HTMLElement) {
+  const selected: number[] = [];
+  const items = menu.querySelectorAll("button");
+  expect(items.length).toBeGreaterThan(1);
+  items.forEach((item, index) => {
+    item.scrollIntoView = () => {
+      selected.push(index);
+    };
+  });
+  return selected;
 }
 
 describe("Composer, IME Guard, Autocomplete & Slots", () => {
@@ -128,23 +141,23 @@ describe("Composer, IME Guard, Autocomplete & Slots", () => {
     const textarea = getByPlaceholderText(/Message/) as HTMLTextAreaElement;
     rtl.fireEvent.change(textarea, { target: { value: "你好", selectionStart: 2 } });
 
-    // 1. compositionStart -> Enter must NOT submit
-    rtl.fireEvent.compositionStart(textarea);
-    rtl.fireEvent.keyDown(textarea, { key: "Enter", shiftKey: false });
-    expect(sentBodies).toEqual([]);
-
-    // 2. compositionEnd -> Enter within <40ms grace window must NOT submit
-    rtl.fireEvent.compositionEnd(textarea);
-    rtl.fireEvent.keyDown(textarea, { key: "Enter", shiftKey: false });
-    expect(sentBodies).toEqual([]);
-
-    // 3. keyCode === 229 -> must NOT submit even after grace window
-    await new Promise((r) => setTimeout(r, 50));
-    rtl.fireEvent.keyDown(textarea, { key: "Enter", keyCode: 229, which: 229, shiftKey: false });
-    expect(sentBodies).toEqual([]);
-
-    // 4. Normal Enter after grace window -> submits
-    rtl.fireEvent.keyDown(textarea, { key: "Enter", shiftKey: false });
+    const clock = spyOn(performance, "now").mockReturnValue(1000);
+    try {
+      // During composition and the 39 ms grace interval, Enter stays with the IME.
+      rtl.fireEvent.compositionStart(textarea);
+      expect(rtl.fireEvent.keyDown(textarea, { key: "Enter" })).toBe(true);
+      rtl.fireEvent.compositionEnd(textarea);
+      clock.mockReturnValue(1039);
+      expect(rtl.fireEvent.keyDown(textarea, { key: "Enter" })).toBe(true);
+      clock.mockReturnValue(1040);
+      expect(rtl.fireEvent.keyDown(textarea, { key: "Enter", keyCode: 229, which: 229 })).toBe(
+        true,
+      );
+      expect(sentBodies).toEqual([]);
+      expect(rtl.fireEvent.keyDown(textarea, { key: "Enter" })).toBe(false);
+    } finally {
+      clock.mockRestore();
+    }
     await rtl.waitFor(() => {
       expect(sentBodies).toEqual(["你好"]);
     });
@@ -177,6 +190,14 @@ describe("Composer, IME Guard, Autocomplete & Slots", () => {
         agentName: "Claude Assistant",
       },
     ];
+    skills.push({
+      name: "report",
+      description: "Show report",
+      source: "skill",
+      agentId: "ag_1",
+      agentHandle: "claude",
+      agentName: "Claude Assistant",
+    });
     const sent: string[] = [];
     const qc = makeQueryClient();
 
@@ -184,7 +205,7 @@ describe("Composer, IME Guard, Autocomplete & Slots", () => {
       <QueryClientProvider client={qc}>
         <Composer
           conversation={{ type: "channel", id: "ch_1", label: "#general" }}
-          mentionAgents={[makeAgent()]}
+          mentionAgents={[makeAgent(), makeAgent({ id: "ag_2", name: "Beta Bot", handle: "beta" })]}
           fetchSkills={async () => skills}
           replyToMessage={
             {
@@ -228,9 +249,12 @@ describe("Composer, IME Guard, Autocomplete & Slots", () => {
     await rtl.waitFor(() => {
       expect(getByText("Deploy safely")).toBeTruthy();
     });
+    const commandMoves = trackSelection(getByTestId("composer-command-menu"));
     rtl.fireEvent.keyDown(textarea, { key: "ArrowDown" });
     rtl.fireEvent.keyDown(textarea, { key: "ArrowUp" });
+    expect(commandMoves).toEqual([1, 0]);
     rtl.fireEvent.keyDown(textarea, { key: "Escape" });
+    expect(rtl.within(document.body).queryByTestId("composer-command-menu")).toBeNull();
     rtl.fireEvent.change(textarea, { target: { value: "$dep", selectionStart: 4 } });
     await rtl.waitFor(() => {
       expect(getByText("Deploy safely")).toBeTruthy();
@@ -239,13 +263,16 @@ describe("Composer, IME Guard, Autocomplete & Slots", () => {
     expect(textarea.value).toContain("/deploy-prod");
 
     // Trigger @ mention autocomplete + ArrowDown/ArrowUp/Escape + Tab
-    rtl.fireEvent.change(textarea, { target: { value: "Ask @Cla", selectionStart: 8 } });
+    rtl.fireEvent.change(textarea, { target: { value: "Ask @", selectionStart: 5 } });
     await rtl.waitFor(() => {
       expect(getByText("Claude Assistant")).toBeTruthy();
     });
+    const mentionMoves = trackSelection(getByTestId("composer-mention-menu"));
     rtl.fireEvent.keyDown(textarea, { key: "ArrowDown" });
     rtl.fireEvent.keyDown(textarea, { key: "ArrowUp" });
+    expect(mentionMoves).toEqual([1, 0]);
     rtl.fireEvent.keyDown(textarea, { key: "Escape" });
+    expect(rtl.within(document.body).queryByTestId("composer-mention-menu")).toBeNull();
     rtl.fireEvent.change(textarea, { target: { value: "Ask @Cl", selectionStart: 7 } });
     await rtl.waitFor(() => {
       expect(getByText("Claude Assistant")).toBeTruthy();
@@ -253,16 +280,26 @@ describe("Composer, IME Guard, Autocomplete & Slots", () => {
     rtl.fireEvent.keyDown(textarea, { key: "Tab" });
     expect(textarea.value).toBe("Ask @Claude Assistant ");
 
-    // Also test file picker & dragLeave
+    // Open the native picker, select a file, then remove it before sending.
     const attachBtn = getByRole("button", { name: "Attach files" });
+    const fileInput = document.querySelector<HTMLInputElement>('input[type="file"]');
+    if (!fileInput) throw new Error("Missing attachment picker");
+    let pickerOpened = false;
+    fileInput.addEventListener(
+      "click",
+      () => {
+        pickerOpened = true;
+      },
+      { once: true },
+    );
     rtl.fireEvent.click(attachBtn);
-    const fileInput = document.querySelector('input[type="file"]') as HTMLInputElement;
-    expect(fileInput).toBeTruthy();
+    expect(pickerOpened).toBe(true);
     const pickedFile = new File(["hello"], "picked.txt", { type: "text/plain" });
     Object.defineProperty(fileInput, "files", { value: [pickedFile], configurable: true });
     rtl.fireEvent.change(fileInput);
-    rtl.fireEvent.dragLeave(textarea, { relatedTarget: null });
+    expect(getByText("picked.txt")).toBeTruthy();
     rtl.fireEvent.click(getByRole("button", { name: "Remove attachment" }));
+    expect(rtl.within(document.body).queryByText("picked.txt")).toBeNull();
 
     // Send converts @Claude Assistant -> @claude
     rtl.fireEvent.click(getByRole("button", { name: "Send" }));
@@ -350,8 +387,8 @@ describe("Composer, IME Guard, Autocomplete & Slots", () => {
       expect(getByText("snippet.txt")).toBeTruthy();
     });
 
-    // Remove attachment, test drag-drop & >5 file rejection, UploadProgressBar, and composer:insertText
     rtl.fireEvent.click(getByRole("button", { name: "Remove attachment" }));
+    expect(rtl.within(document.body).queryByText("snippet.txt")).toBeNull();
     const { UploadProgressBar } = await import(
       "../src/components/chat/ComposerAutocompleteMenu.tsx"
     );
@@ -367,7 +404,11 @@ describe("Composer, IME Guard, Autocomplete & Slots", () => {
       { length: 6 },
       (_, i) => new File([`data-${i}`], `f-${i}.txt`, { type: "text/plain" }),
     );
+    const resting = textarea.parentElement?.className;
     rtl.fireEvent.dragOver(textarea, { dataTransfer: { types: ["Files"], files: sixFiles } });
+    expect(textarea.parentElement?.className).not.toBe(resting);
+    rtl.fireEvent.dragLeave(textarea, { relatedTarget: null });
+    expect(textarea.parentElement?.className).toBe(resting);
     rtl.fireEvent.drop(textarea, { dataTransfer: { types: ["Files"], files: sixFiles } });
     await rtl.waitFor(() => {
       expect(getByText("f-0.txt")).toBeTruthy();
@@ -389,6 +430,7 @@ describe("Composer, IME Guard, Autocomplete & Slots", () => {
   test("handles error rollback on failed send, typing banner, mouseDown autocomplete, and cancel reply", async () => {
     const { Composer } = await import("../src/components/chat/Composer.tsx");
     const qc = makeQueryClient();
+    let canceled = 0;
     let failSend = true;
     const {
       getByPlaceholderText: getErrPlaceholder,
@@ -425,7 +467,9 @@ describe("Composer, IME Guard, Autocomplete & Slots", () => {
             createdAt: 1,
             updatedAt: 1,
           }}
-          onCancelReplyTo={() => {}}
+          onCancelReplyTo={() => {
+            canceled += 1;
+          }}
           onSend={async () => {
             if (failSend) throw new Error("Send rejected");
             return {
@@ -449,6 +493,7 @@ describe("Composer, IME Guard, Autocomplete & Slots", () => {
     );
     expect(getErrText("Claude, Codex are typing")).toBeTruthy();
     rtl.fireEvent.click(getErrRole("button", { name: "Cancel reply" }));
+    expect(canceled).toBe(1);
     const { ComposerQueueAndTypingBar, ComposerReplyBanner } = await import(
       "../src/components/chat/ComposerQueueBar.tsx"
     );
@@ -485,24 +530,30 @@ describe("Composer, IME Guard, Autocomplete & Slots", () => {
     expect(getErrText("Replying to Claude Assistant")).toBeTruthy();
     unmountSingle();
     const errArea = getErrPlaceholder(/Message/) as HTMLTextAreaElement;
-    rtl.fireEvent.click(errArea);
-    rtl.fireEvent.keyUp(errArea);
     rtl.fireEvent.change(errArea, { target: { value: "@Cl", selectionStart: 3 } });
     await rtl.waitFor(() => expect(getErrText("Claude Assistant")).toBeTruthy());
+    errArea.setSelectionRange(0, 0);
+    rtl.fireEvent.click(errArea);
+    expect(rtl.within(document.body).queryByTestId("composer-mention-menu")).toBeNull();
+    errArea.setSelectionRange(3, 3);
+    rtl.fireEvent.keyUp(errArea, { key: "End" });
     rtl.fireEvent.mouseDown(getErrText("Claude Assistant"));
+    expect(errArea.value).toBe("@Claude Assistant ");
     rtl.fireEvent.change(errArea, { target: { value: "$de", selectionStart: 3 } });
     await rtl.waitFor(() => expect(getErrTestId("composer-command-menu")).toBeTruthy());
     const cmdBtn = getErrTestId("composer-command-menu").querySelector("button");
     if (!cmdBtn) throw new Error("Missing command option");
     rtl.fireEvent.mouseDown(cmdBtn);
+    expect(errArea.value).toBe("/deploy-s @claude ");
     rtl.fireEvent.change(errArea, { target: { value: "Draft keep", selectionStart: 10 } });
     rtl.fireEvent.click(getErrRole("button", { name: "Send" }));
     await rtl.waitFor(() => {
       expect(getErrText("Send rejected")).toBeTruthy();
       expect(errArea.value).toBe("Draft keep");
     });
-    await new Promise((r) => setTimeout(r, 25));
     failSend = false;
+    rtl.fireEvent.click(getErrRole("button", { name: "Send" }));
+    await rtl.waitFor(() => expect(errArea.value).toBe(""));
   });
 
   test("resets autocomplete index on narrowing, grows multiline height, and isolates per-conversation drafts & attachments", async () => {
@@ -546,8 +597,11 @@ describe("Composer, IME Guard, Autocomplete & Slots", () => {
 
     // 1. Autocomplete index reset on narrowing: move to Beta Bot (index 1), then narrow to @Alp -> resets to 0
     rtl.fireEvent.change(textarea, { target: { value: "@", selectionStart: 1 } });
-    await rtl.waitFor(() => expect(getByText("Beta Bot")).toBeTruthy());
+    const mentionSelection = trackSelection(
+      rtl.within(document.body).getByTestId("composer-mention-menu"),
+    );
     rtl.fireEvent.keyDown(textarea, { key: "ArrowDown" });
+    expect(mentionSelection).toEqual([1]);
     rtl.fireEvent.change(textarea, { target: { value: "@Alp", selectionStart: 4 } });
     await rtl.waitFor(() => expect(getByText("Alpha Bot")).toBeTruthy());
     rtl.fireEvent.keyDown(textarea, { key: "Enter" });
@@ -555,7 +609,11 @@ describe("Composer, IME Guard, Autocomplete & Slots", () => {
 
     // Command autocomplete narrowing resets index to 0
     rtl.fireEvent.change(textarea, { target: { value: "/", selectionStart: 1 } });
+    const commandSelection = trackSelection(
+      rtl.within(document.body).getByTestId("composer-command-menu"),
+    );
     rtl.fireEvent.keyDown(textarea, { key: "ArrowDown" });
+    expect(commandSelection).toEqual([1]);
     rtl.fireEvent.change(textarea, { target: { value: "/rev", selectionStart: 4 } });
     rtl.fireEvent.keyDown(textarea, { key: "Enter" });
     expect(textarea.value).toContain("/review");

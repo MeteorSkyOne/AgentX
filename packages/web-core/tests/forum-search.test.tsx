@@ -3,7 +3,7 @@ import type { Agent, ProjectSearchHit, Thread } from "@agentx/protocol";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { installDomTestEnvironment } from "./setup-dom.ts";
 
-installDomTestEnvironment();
+const { downloads } = installDomTestEnvironment();
 
 let rtl: typeof import("@testing-library/react/pure");
 
@@ -100,6 +100,8 @@ describe("ThreadForum, PostShareActions & ProjectSearchDialog (M-FE3 TDD)", () =
     let failCreate = true;
     let failUpdate = true;
     let failArchive = true;
+    const archived: string[] = [];
+    const updates: Array<{ id: string; title?: string }> = [];
 
     const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     const {
@@ -132,18 +134,20 @@ describe("ThreadForum, PostShareActions & ProjectSearchDialog (M-FE3 TDD)", () =
               title: opts.title,
             };
           }}
-          onUpdateThread={async (_id, patch) => {
+          onUpdateThread={async (id, patch) => {
             if (failUpdate) {
               failUpdate = false;
               throw new Error("Update post error");
             }
+            updates.push({ id, title: patch.title });
             return { ...threads[0], title: patch.title ?? threads[0].title };
           }}
-          onArchiveThread={async () => {
+          onArchiveThread={async (thread) => {
             if (failArchive) {
               failArchive = false;
               throw new Error("Archive post error");
             }
+            archived.push(thread.id);
           }}
         />
       </QueryClientProvider>,
@@ -179,21 +183,31 @@ describe("ThreadForum, PostShareActions & ProjectSearchDialog (M-FE3 TDD)", () =
     rtl.fireEvent.click(getByRole("button", { name: "Save post" }));
     await rtl.waitFor(() => expect(queryByLabelText("Edit post title") === null).toBe(true));
 
+    expect(updates).toEqual([{ id: "thr_1", title: "RFC v2" }]);
+
     // Archive post error & success
     rtl.fireEvent.click(getAllByRole("button", { name: "Archive post" })[0] as HTMLElement);
     await rtl.waitFor(() => expect(getByText("Archive post error")).toBeTruthy());
     rtl.fireEvent.click(getAllByRole("button", { name: "Archive post" })[0] as HTMLElement);
 
-    // Body @mention autocomplete & click/keyUp caret handlers
-    const bodyEl = getByPlaceholderText("Body");
-    rtl.fireEvent.click(bodyEl);
-    rtl.fireEvent.keyUp(bodyEl);
-    rtl.fireEvent.change(bodyEl, { target: { value: "@Cl", selectionStart: 3 } });
-    rtl.fireEvent.keyDown(bodyEl, { key: "Enter" });
+    await rtl.waitFor(() => expect(archived).toEqual(["thr_1"]));
 
-    // Create thread with initial body + multipart file + error recovery
+    // Repositioning the caret by mouse and keyboard must update mention suggestions.
+    const bodyEl = getByPlaceholderText("Body") as HTMLTextAreaElement;
+    const draft = "Please review @Cl";
+    rtl.fireEvent.change(bodyEl, { target: { value: draft, selectionStart: draft.length } });
+    expect(getByText("Claude Code")).toBeTruthy();
+    bodyEl.setSelectionRange(0, 0);
+    rtl.fireEvent.click(bodyEl);
+    expect(queryByText("Claude Code")).toBeNull();
+    bodyEl.setSelectionRange(draft.length, draft.length);
+    rtl.fireEvent.keyUp(bodyEl, { key: "End" });
+    expect(getByText("Claude Code")).toBeTruthy();
+    rtl.fireEvent.keyDown(bodyEl, { key: "Enter" });
+    expect(bodyEl.value.trim()).toBe("Please review @Claude Code");
+
+    // Create with the actual autocomplete result and retry after a failed upload.
     rtl.fireEvent.change(getByPlaceholderText("Title"), { target: { value: "Attachment Thread" } });
-    rtl.fireEvent.change(bodyEl, { target: { value: "Please review @Claude Code" } });
     const fileInput = container.querySelector('input[type="file"]') as HTMLInputElement;
     const file = new File(["hello"], "notes.txt", { type: "text/plain" });
     rtl.fireEvent.change(fileInput, { target: { files: [file] } });
@@ -219,74 +233,77 @@ describe("ThreadForum, PostShareActions & ProjectSearchDialog (M-FE3 TDD)", () =
     const { postExportFilename, PostShareActions, SHARE_TIMERS } = await import(
       "../src/components/shell/PostShareActions.tsx"
     );
-    const origCopyReset = SHARE_TIMERS.copyResetMs;
-    const origRevoke = SHARE_TIMERS.revokeMs;
-    SHARE_TIMERS.copyResetMs = 10;
-    SHARE_TIMERS.revokeMs = 10;
-    expect(postExportFilename({ id: "thr_1", title: "???" })).toBe("thr_1.md");
+    const originalRevoke = SHARE_TIMERS.revokeMs;
+    const revoked: string[] = [];
+    SHARE_TIMERS.revokeMs = 0;
+    try {
+      expect(postExportFilename({ id: "thr_1", title: "???" })).toBe("thr_1.md");
 
-    const exportUrls: string[] = [];
-    let copiedText = "";
-    let failCopy = true;
-    let failExport = true;
+      const exportUrls: string[] = [];
+      let copiedText = "";
+      let failCopy = true;
+      let failExport = true;
 
-    Object.defineProperty(navigator, "clipboard", {
-      value: {
-        writeText: async (text: string) => {
-          if (failCopy) {
-            failCopy = false;
-            throw new Error("no clipboard");
-          }
-          copiedText = text;
+      Object.defineProperty(navigator, "clipboard", {
+        value: {
+          writeText: async (text: string) => {
+            if (failCopy) {
+              failCopy = false;
+              throw new Error("no clipboard");
+            }
+            copiedText = text;
+          },
         },
-      },
-      configurable: true,
-    });
-    URL.createObjectURL = () => "blob:export-md";
-    URL.revokeObjectURL = () => {};
-
-    globalThis.fetch = (async (input: string | URL | Request) => {
-      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
-      exportUrls.push(url);
-      if (failExport) {
-        failExport = false;
-        return new Response("export fail", { status: 500 });
-      }
-      return new Response("# Kernel Migration Plan\n\nContent", {
-        status: 200,
-        headers: { "content-type": "text/markdown" },
+        configurable: true,
       });
-    }) as typeof fetch;
+      URL.createObjectURL = () => "blob:export-md";
+      URL.revokeObjectURL = (url) => {
+        revoked.push(url);
+      };
 
-    const { getByRole, getByLabelText, getByText } = rtl.render(
-      <PostShareActions thread={threads[0]} />,
-    );
+      globalThis.fetch = (async (input: string | URL | Request) => {
+        const url =
+          typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+        exportUrls.push(url);
+        if (failExport) {
+          failExport = false;
+          return new Response("export fail", { status: 500 });
+        }
+        return new Response("# Kernel Migration Plan\n\nContent", {
+          status: 200,
+          headers: { "content-type": "text/markdown" },
+        });
+      }) as typeof fetch;
 
-    rtl.fireEvent.click(getByRole("button", { name: "Copy post ID" }));
-    rtl.fireEvent.click(getByRole("button", { name: "Copy post ID" }));
-    await rtl.waitFor(() => expect(copiedText).toBe("thr_1"));
+      const { getByRole, getByLabelText, getByText, queryByRole } = rtl.render(
+        <PostShareActions thread={threads[0]} />,
+      );
 
-    rtl.fireEvent.click(getByRole("button", { name: "Export post as Markdown" }));
-    rtl.fireEvent.click(getByLabelText("Include thinking and tool calls"));
-    rtl.fireEvent.click(getByRole("button", { name: "Export" }));
-    await rtl.waitFor(() => expect(getByText(/HTTP 500/)).toBeTruthy());
+      rtl.fireEvent.click(getByRole("button", { name: "Copy post ID" }));
+      rtl.fireEvent.click(getByRole("button", { name: "Copy post ID" }));
+      await rtl.waitFor(() => expect(copiedText).toBe("thr_1"));
 
-    rtl.fireEvent.click(getByRole("button", { name: "Export" }));
-    await rtl.waitFor(() => {
-      expect(
-        exportUrls.some((u) =>
-          u.includes("/api/core/threads/thr_1/export?format=markdown&process=1"),
-        ),
-      ).toBe(true);
-    });
+      rtl.fireEvent.click(getByRole("button", { name: "Export post as Markdown" }));
+      rtl.fireEvent.click(getByLabelText("Include thinking and tool calls"));
+      rtl.fireEvent.click(getByRole("button", { name: "Export" }));
+      await rtl.waitFor(() => expect(getByText(/HTTP 500/)).toBeTruthy());
 
-    rtl.fireEvent.click(getByRole("button", { name: "Export post as Markdown" }));
-    rtl.fireEvent.click(getByRole("button", { name: "Cancel" }));
-    rtl.fireEvent.click(getByRole("button", { name: "Export post as Markdown" }));
-    rtl.fireEvent.keyDown(getByRole("dialog"), { key: "Escape" });
-    await Bun.sleep(25);
-    SHARE_TIMERS.copyResetMs = origCopyReset;
-    SHARE_TIMERS.revokeMs = origRevoke;
+      rtl.fireEvent.click(getByRole("button", { name: "Export" }));
+      await rtl.waitFor(() => expect(revoked).toEqual(["blob:export-md"]));
+      expect(downloads).toEqual(["Kernel-Migration-Plan-thr_1.md"]);
+      expect(exportUrls).toHaveLength(2);
+      expect(exportUrls[1]).toContain("/api/core/threads/thr_1/export?format=markdown&process=1");
+      expect(queryByRole("dialog")).toBeNull();
+
+      rtl.fireEvent.click(getByRole("button", { name: "Export post as Markdown" }));
+      rtl.fireEvent.click(getByRole("button", { name: "Cancel" }));
+      expect(queryByRole("dialog")).toBeNull();
+      rtl.fireEvent.click(getByRole("button", { name: "Export post as Markdown" }));
+      rtl.fireEvent.keyDown(getByRole("dialog"), { key: "Escape" });
+      await rtl.waitFor(() => expect(queryByRole("dialog")).toBeNull());
+    } finally {
+      SHARE_TIMERS.revokeMs = originalRevoke;
+    }
   });
 
   test("ProjectSearchDialog handles empty project, no results, keyboard arrows, and jump to hit", async () => {
@@ -365,6 +382,9 @@ describe("ThreadForum, PostShareActions & ProjectSearchDialog (M-FE3 TDD)", () =
     expect(open).toBe(false);
 
     rtl.fireEvent.mouseMove(getByText("Token Rotation"));
+    expect(rtl.within(document.body).getByRole("option", { selected: true }).textContent).toContain(
+      "Token Rotation",
+    );
     rtl.fireEvent.click(getByText("Token Rotation"));
     expect(useNavStore.getState().threadId).toBe("thr_100");
   });

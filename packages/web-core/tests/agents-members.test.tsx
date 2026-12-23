@@ -314,7 +314,9 @@ describe("Agents & Members UI (M-FE4 TDD)", () => {
     // Add invalid key -> error -> discard
     rtl.fireEvent.click(getByRole("button", { name: "Add" }));
     const keyInputs = document.querySelectorAll('input[aria-label="Variable name"]');
+    expect(keyInputs).toHaveLength(Object.keys(original).length + 1);
     const lastKeyInput = keyInputs[keyInputs.length - 1] as HTMLInputElement;
+    expect(lastKeyInput.value).toBe("");
     rtl.fireEvent.change(lastKeyInput, { target: { value: "BAD KEY" } });
     rtl.fireEvent.click(getByRole("button", { name: "Save env" }));
     expect(getByText(/Invalid variable name/i)).toBeTruthy();
@@ -432,7 +434,7 @@ describe("Agents & Members UI (M-FE4 TDD)", () => {
 
   test("AgentManagerModal validates, creates, edits all fields, resets avatar, and handles delete/cancel", async () => {
     const { AgentManagerModal } = await import("../src/components/agents/AgentManagerModal.tsx");
-    const { getAgentAvatar } = await import("../src/components/AgentAvatar.tsx");
+    const { getAgentAvatar, AVATAR_COLORS } = await import("../src/components/AgentAvatar.tsx");
 
     let failNext = false;
     const apiCalls: Array<{ method: string; path: string; body?: unknown }> = [];
@@ -468,23 +470,22 @@ describe("Agents & Members UI (M-FE4 TDD)", () => {
 
     const qc = trackQc();
     let open = true;
-    const { getByLabelText, queryByLabelText, getAllByRole, getByRole, getByText, rerender } =
-      rtl.render(
-        <QueryClientProvider client={qc}>
-          <AgentManagerModal
-            open={open}
-            mode="create"
-            workspaces={sampleWorkspaces}
-            runtimes={[
-              { kind: "claude", displayName: "Claude" },
-              { kind: "codex", displayName: "Codex" },
-            ]}
-            onOpenChange={(v) => {
-              open = v;
-            }}
-          />
-        </QueryClientProvider>,
-      );
+    const { getByLabelText, queryByLabelText, getByRole, getByText, rerender } = rtl.render(
+      <QueryClientProvider client={qc}>
+        <AgentManagerModal
+          open={open}
+          mode="create"
+          workspaces={sampleWorkspaces}
+          runtimes={[
+            { kind: "claude", displayName: "Claude" },
+            { kind: "codex", displayName: "Codex" },
+          ]}
+          onOpenChange={(v) => {
+            open = v;
+          }}
+        />
+      </QueryClientProvider>,
+    );
 
     // Validation errors
     rtl.fireEvent.click(getByRole("button", { name: "Create agent" }));
@@ -511,7 +512,7 @@ describe("Agents & Members UI (M-FE4 TDD)", () => {
     rtl.fireEvent.click(getByLabelText("Agent fast mode"));
     rtl.fireEvent.click(getByLabelText("Agent YOLO mode"));
     rtl.fireEvent.change(getByLabelText("Agent avatar"), { target: { value: "🦊" } });
-    rtl.fireEvent.click(getAllByRole("button", { name: /Avatar color/i })[0] as HTMLElement);
+    rtl.fireEvent.click(getByRole("button", { name: `Avatar color ${AVATAR_COLORS[1]}` }));
     rtl.fireEvent.click(getByRole("button", { name: "Create agent" }));
 
     await rtl.waitFor(() => expect(open).toBe(false));
@@ -533,7 +534,7 @@ describe("Agents & Members UI (M-FE4 TDD)", () => {
       systemPromptMode: "replace",
       flags: { enabled: false, fastMode: true, yoloMode: true },
     });
-    expect(getAgentAvatar("ag_new")?.emoji).toBe("🦊");
+    expect(getAgentAvatar("ag_new")).toEqual({ emoji: "🦊", color: AVATAR_COLORS[1] });
 
     // Edit, error handling, Keep/Cancel, and Delete
     open = true;
@@ -721,18 +722,17 @@ describe("Agents & Members UI (M-FE4 TDD)", () => {
     let selectedId = "";
 
     // Empty agents view
-    const { getByLabelText, queryByLabelText, getAllByRole, getByRole, getByText, rerender } =
-      rtl.render(
-        <QueryClientProvider client={qc}>
-          <AgentDetailsPanel
-            agents={[]}
-            workspaces={sampleWorkspaces}
-            onOpenCreateAgent={() => {
-              createOpened += 1;
-            }}
-          />
-        </QueryClientProvider>,
-      );
+    const { getByLabelText, queryByLabelText, getByRole, getByText, rerender } = rtl.render(
+      <QueryClientProvider client={qc}>
+        <AgentDetailsPanel
+          agents={[]}
+          workspaces={sampleWorkspaces}
+          onOpenCreateAgent={() => {
+            createOpened += 1;
+          }}
+        />
+      </QueryClientProvider>,
+    );
     expect(getByText(/No agents configured/i)).toBeTruthy();
     rtl.fireEvent.click(getByRole("button", { name: "Create new agent" }));
     expect(createOpened).toBe(1);
@@ -767,8 +767,8 @@ describe("Agents & Members UI (M-FE4 TDD)", () => {
     rtl.fireEvent.click(getByLabelText("Agent fast mode"));
     rtl.fireEvent.click(getByLabelText("Agent YOLO mode"));
     rtl.fireEvent.change(getByLabelText("Agent avatar"), { target: { value: "🤖" } });
-    rtl.fireEvent.click(getAllByRole("button", { name: /Avatar color/i })[0] as HTMLElement);
     rtl.fireEvent.click(getByRole("button", { name: "Reset" }));
+    expect(getByLabelText("Agent avatar")).toHaveProperty("value", "");
     rtl.fireEvent.change(getByLabelText("Agent system prompt mode"), {
       target: { value: "replace" },
     });
@@ -804,7 +804,8 @@ describe("Agents & Members UI (M-FE4 TDD)", () => {
     rtl.fireEvent.change(getByLabelText("Select agent"), { target: { value: "ag_2" } });
     expect(selectedId).toBe("ag_2");
 
-    // Channels tab + jump
+    // Start on another channel so the jump has an observable effect.
+    rtl.act(() => useNavStore.getState().selectChannel("prj_1", "ch_other"));
     const user = userEventMod.default.setup({ document });
     await user.click(getByRole("tab", { name: /Channels/i }));
     await rtl.waitFor(() => expect(getByText("#engineering")).toBeTruthy());

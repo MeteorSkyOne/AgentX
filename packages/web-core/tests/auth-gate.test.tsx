@@ -37,12 +37,14 @@ function renderWithQuery(node: React.ReactNode) {
 
 describe("AuthGate & PluginConfigForm UI rendering & interactions (TDD)", () => {
   test("AuthGate renders setup mode, preserves E2E selectors, and creates admin", async () => {
+    const setups: unknown[] = [];
     globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
       const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
       if (url.endsWith("/api/core/auth/status")) {
         return new Response(JSON.stringify({ needsSetup: true }), { status: 200 });
       }
       if (url.endsWith("/api/core/auth/setup") && init?.method === "POST") {
+        setups.push(JSON.parse(String(init.body)));
         return new Response(
           JSON.stringify({
             token: "tok_setup",
@@ -90,21 +92,30 @@ describe("AuthGate & PluginConfigForm UI rendering & interactions (TDD)", () => 
     rtl.fireEvent.click(submitBtn);
 
     await findByText("Authenticated Shell");
+    expect(setups).toEqual([
+      {
+        setupToken: "setup-secret",
+        orgName: "Acme Org",
+        displayName: "Root Admin",
+        username: "root",
+        password: "supersecret123",
+      },
+    ]);
     expect(queryByText("AgentX v2 Initial Setup")).toBeNull();
     expect(useAuthStore.getState().token).toBe("tok_setup");
     expect(useAuthStore.getState().orgId).toBe("org_1");
   });
 
   test("AuthGate renders sign-in mode, surfaces error, and logs in cleanly", async () => {
-    let attempts = 0;
-    globalThis.fetch = (async (input: string | URL | Request) => {
+    const attempts: unknown[] = [];
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
       const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
       if (url.endsWith("/api/core/auth/status")) {
         return new Response(JSON.stringify({ needsSetup: false }), { status: 200 });
       }
       if (url.endsWith("/api/core/auth/login")) {
-        attempts += 1;
-        if (attempts === 1) {
+        attempts.push(JSON.parse(String(init?.body)));
+        if (attempts.length === 1) {
           return new Response(JSON.stringify({ error: "Invalid credentials" }), { status: 401 });
         }
         return new Response(
@@ -143,12 +154,16 @@ describe("AuthGate & PluginConfigForm UI rendering & interactions (TDD)", () => 
     rtl.fireEvent.click(await findByRole("button", { name: "Sign In" }));
 
     await findByText("Workspace Ready");
+    expect(attempts).toEqual([
+      { username: "alice", password: "wrongpass" },
+      { username: "alice", password: "rightpass123" },
+    ]);
     expect(useAuthStore.getState().token).toBe("tok_login");
   });
 
   test("PluginConfigForm loads schema fields, edits values, saves, and handles retry", async () => {
     let failFirstGet = true;
-    let savedBody: unknown = null;
+    const writes: unknown[] = [];
     globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
       const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
       if (url.includes("/config") && (!init?.method || init.method === "GET")) {
@@ -165,14 +180,9 @@ describe("AuthGate & PluginConfigForm UI rendering & interactions (TDD)", () => 
         );
       }
       if (url.includes("/config") && init?.method === "PUT") {
-        savedBody = JSON.parse(String(init.body));
-        return new Response(
-          JSON.stringify({
-            config: (savedBody as { config: Record<string, unknown> }).config,
-            effectiveConfig: (savedBody as { config: Record<string, unknown> }).config,
-          }),
-          { status: 200 },
-        );
+        const body = JSON.parse(String(init.body));
+        writes.push(body);
+        return Response.json({ config: body.config, effectiveConfig: body.config });
       }
       return new Response(JSON.stringify({ error: "not found" }), { status: 404 });
     }) as typeof fetch;
@@ -208,26 +218,34 @@ describe("AuthGate & PluginConfigForm UI rendering & interactions (TDD)", () => 
       expect(labelInput.disabled).toBe(false);
     });
     rtl.fireEvent.change(labelInput, { target: { value: "updated" } });
-    rtl.fireEvent.click(getByRole("button", { name: "Save Config" }));
-
-    await findByText("Configuration saved");
-    expect((savedBody as { config: Record<string, unknown> })?.config?.label).toBe("updated");
-
-    // Also exercise checkbox, number, enum, scope switch, and Close button
-    const enabledBox = getByLabelText("Enabled") as HTMLInputElement;
-    rtl.fireEvent.click(enabledBox);
+    rtl.fireEvent.click(getByLabelText("Enabled"));
     const retriesInput = getByLabelText("Retries") as HTMLInputElement;
-    rtl.fireEvent.change(retriesInput, { target: { value: "5" } });
     rtl.fireEvent.change(retriesInput, { target: { value: "" } });
-    const modeSelect = getByLabelText("Mode") as HTMLSelectElement;
-    rtl.fireEvent.change(modeSelect, { target: { value: "opt:1" } });
-    const scopeSelect = getByLabelText("Config scope for demo-plugin") as HTMLSelectElement;
-    rtl.fireEvent.change(scopeSelect, { target: { value: "global" } });
-    await findByText("Save Config");
-    await rtl.waitFor(() => expect(labelInput.disabled).toBe(false));
-
+    expect(retriesInput.value).toBe("");
+    rtl.fireEvent.change(retriesInput, { target: { value: "5" } });
+    rtl.fireEvent.change(getByLabelText("Mode"), { target: { value: "opt:1" } });
     rtl.fireEvent.click(getByRole("button", { name: "Save Config" }));
     await findByText("Configuration saved");
+    expect(writes).toEqual([
+      {
+        scopeType: "org",
+        scopeId: "org_1",
+        config: { label: "updated", enabled: true, retries: 5, mode: "safe" },
+      },
+    ]);
+
+    rtl.fireEvent.change(getByLabelText("Config scope for demo-plugin"), {
+      target: { value: "global" },
+    });
+    await rtl.waitFor(() => expect(labelInput.value).toBe("demo"));
+    rtl.fireEvent.click(getByRole("button", { name: "Save Config" }));
+    await rtl.waitFor(() =>
+      expect(writes[1]).toEqual({
+        scopeType: "global",
+        scopeId: "",
+        config: { label: "demo", enabled: false, retries: 2, mode: "fast" },
+      }),
+    );
   });
 
   test("AuthGate restores session from token and destroys session on /me error", async () => {
@@ -257,7 +275,7 @@ describe("AuthGate & PluginConfigForm UI rendering & interactions (TDD)", () => 
       return new Response(JSON.stringify({ error: "not found" }), { status: 404 });
     }) as typeof fetch;
 
-    useAuthStore.getState().setSession("tok_restore", null as never);
+    useAuthStore.setState({ token: "tok_restore", user: null });
     const first = renderWithQuery(
       <AuthGate>
         <div>Session Restored</div>
@@ -269,7 +287,7 @@ describe("AuthGate & PluginConfigForm UI rendering & interactions (TDD)", () => 
     first.unmount();
 
     meFails = true;
-    useAuthStore.getState().setSession("tok_expired", null as never);
+    useAuthStore.setState({ token: "tok_expired", user: null });
     const second = renderWithQuery(
       <AuthGate>
         <div>Should Not Show</div>

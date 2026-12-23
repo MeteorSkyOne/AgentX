@@ -211,9 +211,15 @@ describe("CommandPalette (M-FE3 TDD)", () => {
     // Search in Project via keyboard arrows
     rtl.act(() => emitWebAction("commandPalette:toggle", {}));
     const input3 = getByPlaceholderText("Type a command or search...");
-    rtl.fireEvent.change(input3, { target: { value: "Search in Project" } });
+    const selected = () =>
+      rtl.within(document.body).getByRole("option", { selected: true }).textContent;
+    expect(selected()).toContain("Search in Project");
     rtl.fireEvent.keyDown(input3, { key: "ArrowDown" });
+    expect(selected()).toContain("Go to Chat");
     rtl.fireEvent.keyDown(input3, { key: "ArrowUp" });
+    expect(selected()).toContain("Search in Project");
+    rtl.fireEvent.change(input3, { target: { value: "Search in Project" } });
+    expect(rtl.within(document.body).getAllByRole("option")).toHaveLength(1);
     rtl.fireEvent.keyDown(input3, { key: "Enter" });
     expect(searchTriggered).toBe(true);
   });
