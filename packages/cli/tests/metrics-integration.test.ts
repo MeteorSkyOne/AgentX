@@ -8,10 +8,20 @@ import { type AgentRuntimeProvider, hc, type RuntimeEvent } from "@agentx/plugin
 import { applyPiEvent, createPiTurnState } from "../../../plugins/runtime-pi/src/events.ts";
 import { getBuiltinPlugins } from "../src/builtins.ts";
 
+function registerPlugins(kernel: ReturnType<typeof createKernel>, now: () => number) {
+  for (const plugin of getBuiltinPlugins()) {
+    kernel.engine.register(
+      plugin.manifest.id === "metrics" ? createMetricsPlugin({ now }) : plugin,
+    );
+  }
+}
+
 function createUsageTestRuntime(): AgentRuntimeProvider & {
+  now(): number;
   blocked: Promise<void>;
   startBackground(): boolean;
 } {
+  let clock = 1_000_000;
   const blocked = Promise.withResolvers<void>();
   let bgHandler: ((sessionKey: string) => boolean) | null = null;
   const bgPayloads = new Map<string, { text: string; tokens: number }>();
@@ -19,6 +29,7 @@ function createUsageTestRuntime(): AgentRuntimeProvider & {
   return {
     kind: "metrics-pro",
     displayName: "Metrics Pro Test Runtime",
+    now: () => clock,
     blocked: blocked.promise,
     startBackground() {
       const key = bgPayloads.keys().next().value;
@@ -111,7 +122,11 @@ function createUsageTestRuntime(): AgentRuntimeProvider & {
             }
             while (queue.length > 0) {
               const ev = queue.shift();
-              if (ev) yield ev;
+              if (ev) {
+                // Advance on delivery. The two deltas and completion can all run in one real millisecond.
+                clock += ev.type === "delta" ? 20 : 10;
+                yield ev;
+              }
             }
           }
         },
@@ -134,10 +149,8 @@ describe("@agentx/plugin-metrics full Kernel + SQLite integration (M3 Batch 3)",
     const dbPath = join(dir, "agentx.db");
 
     let kernel = createKernel({ dbPath, setupToken: "metrics-setup" });
-    for (const plugin of getBuiltinPlugins()) {
-      kernel.engine.register(plugin);
-    }
     const runtime = createUsageTestRuntime();
+    registerPlugins(kernel, runtime.now);
     kernel.runtimes.register(runtime);
     await kernel.start();
     let server = kernel.listen(0, "127.0.0.1");
@@ -293,13 +306,16 @@ describe("@agentx/plugin-metrics full Kernel + SQLite integration (M3 Batch 3)",
       expect(fgPro?.model).toBe("pro-model-v2");
       expect(fgPro?.cacheHitRate).toBeCloseTo(0.7, 5);
       expect(fgPro?.tps).toBeCloseTo(200, 3); // 80 tokens / 0.4s durationApiMs
-      expect(fgPro?.ttftMs).not.toBeNull();
+      expect(fgPro?.ttftMs).toBe(20);
+      expect(fgPro?.durationMs).toBe(50);
       expect(fgPro?.projectName).toBe("Metrics Project");
       expect(fgPro?.channelName).toBe("general");
 
       // Background turn recorded with replyToId === "" and 40 output tokens
       const bgPro = completedPro.find((m) => m.outputTokens === 40);
       expect(bgPro?.messageId).toBe("");
+      expect(bgPro?.ttftMs).toBe(20);
+      expect(bgPro?.durationMs).toBe(30);
       expect(bgPro?.responseMessageId).toBeTruthy();
 
       // Grouped agent summary across project
@@ -379,7 +395,7 @@ describe("@agentx/plugin-metrics full Kernel + SQLite integration (M3 Batch 3)",
       ).toBe(404);
 
       // Reload plugin -> no duplicate recording on next run, existing rows preserved
-      await kernel.engine.reloadPlugin("metrics", createMetricsPlugin());
+      await kernel.engine.reloadPlugin("metrics", createMetricsPlugin({ now: runtime.now }));
       await kernel.orchestrator.sendMessage({
         orgId: alice.org.id,
         conversationType: "channel",
@@ -401,9 +417,7 @@ describe("@agentx/plugin-metrics full Kernel + SQLite integration (M3 Batch 3)",
       await kernel.shutdown();
 
       kernel = createKernel({ dbPath, setupToken: "metrics-setup" });
-      for (const plugin of getBuiltinPlugins()) {
-        kernel.engine.register(plugin);
-      }
+      registerPlugins(kernel, runtime.now);
       await kernel.start();
       server = kernel.listen(0, "127.0.0.1");
 
@@ -426,10 +440,9 @@ describe("@agentx/plugin-metrics full Kernel + SQLite integration (M3 Batch 3)",
     const dbPath = join(dir, "agentx.db");
 
     const kernel = createKernel({ dbPath, setupToken: "metrics-reload" });
-    for (const plugin of getBuiltinPlugins()) {
-      kernel.engine.register(plugin);
-    }
-    kernel.runtimes.register(createUsageTestRuntime());
+    const runtime = createUsageTestRuntime();
+    registerPlugins(kernel, runtime.now);
+    kernel.runtimes.register(runtime);
     await kernel.start();
     const server = kernel.listen(0, "127.0.0.1");
 
@@ -479,7 +492,7 @@ describe("@agentx/plugin-metrics full Kernel + SQLite integration (M3 Batch 3)",
           const rec = payload as { message?: { senderType?: string } };
           if (rec.message?.senderType === "agent") {
             reloadsTriggered += 1;
-            await kernel.engine.reloadPlugin("metrics", createMetricsPlugin());
+            await kernel.engine.reloadPlugin("metrics", createMetricsPlugin({ now: runtime.now }));
           }
         },
       );
@@ -529,9 +542,8 @@ describe("@agentx/plugin-metrics full Kernel + SQLite integration (M3 Batch 3)",
         expect(row?.cacheHitRate).toBeCloseTo(0.7, 5);
         expect(row?.model).toBe("pro-model-v2");
         expect(row?.responseMessageId).toBeTruthy();
-        expect(row?.durationMs).not.toBeNull();
-        expect((row?.durationMs ?? 0) > 0).toBe(true);
-        expect(row?.ttftMs).not.toBeNull();
+        expect(row?.durationMs).toBe(50);
+        expect(row?.ttftMs).toBe(20);
         expect(row?.tps).toBeCloseTo(200, 3);
       }
     } finally {
@@ -547,11 +559,7 @@ describe("@agentx/plugin-metrics full Kernel + SQLite integration (M3 Batch 3)",
 
     let clock = 1_000_000;
     const kernel = createKernel({ dbPath, setupToken: "metrics-timing" });
-    for (const plugin of getBuiltinPlugins()) {
-      kernel.engine.register(
-        plugin.manifest.id === "metrics" ? createMetricsPlugin({ now: () => clock }) : plugin,
-      );
-    }
+    registerPlugins(kernel, () => clock);
 
     // Advance only when the kernel asks for the next event. This keeps each event's
     // timestamp stable until the real collector and all other listeners have handled it.
@@ -780,11 +788,7 @@ describe("@agentx/plugin-metrics full Kernel + SQLite integration (M3 Batch 3)",
 
     let clock = 1_000_000;
     const kernel = createKernel({ dbPath, setupToken: "metrics-pi-plan" });
-    for (const plugin of getBuiltinPlugins()) {
-      kernel.engine.register(
-        plugin.manifest.id === "metrics" ? createMetricsPlugin({ now: () => clock }) : plugin,
-      );
-    }
+    registerPlugins(kernel, () => clock);
 
     // Drive real Pi event conversion (applyPiEvent) through real Kernel orchestrator-runner & handleDeltaEvent
     kernel.runtimes.register({
