@@ -28,9 +28,16 @@ export function buildConversationTimeline(
   streams: ActiveStreamRun[],
 ): ConversationRow[] {
   const rows: ConversationRow[] = [];
-  const users = items.flatMap((item) =>
-    item.type === "message" && item.message.senderType === "user" ? [item.message] : [],
-  );
+  const users: Message[] = [];
+  const savedRuns = new Set<string>();
+  for (const item of items) {
+    if (item.type === "message" && item.message.senderType === "user") users.push(item.message);
+    if (!streams.length) continue;
+    for (const message of item.type === "team" ? item.messages : [item.message]) {
+      const runId = message.metadata?.runId;
+      if (message.senderType === "agent" && typeof runId === "string") savedRuns.add(runId);
+    }
+  }
   const before = new Map<string, ConversationRow[]>();
 
   function split(
@@ -95,19 +102,23 @@ export function buildConversationTimeline(
     return { ...item, display: tail };
   });
 
-  const live = streams.map((item) => {
-    const tail = split((item.process ?? []) as ExtendedProcessItem[], item.text, item.runId, {
-      agentID: item.agentId,
+  // message.created can arrive before run.completed or run.failed. Drop the
+  // corresponding preview before split() can insert duplicate process rows.
+  const live = streams
+    .filter((item) => !savedRuns.has(item.runId))
+    .map((item) => {
+      const tail = split((item.process ?? []) as ExtendedProcessItem[], item.text, item.runId, {
+        agentID: item.agentId,
+      });
+      return {
+        type: "stream" as const,
+        item: {
+          ...item,
+          ...tail,
+          thinking: item.process?.length ? "" : item.thinking,
+        },
+      };
     });
-    return {
-      type: "stream" as const,
-      item: {
-        ...item,
-        ...tail,
-        thinking: item.process?.length ? "" : item.thinking,
-      },
-    };
-  });
 
   for (const item of tails) {
     if (item.type === "message") {

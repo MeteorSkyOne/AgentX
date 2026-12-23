@@ -1,5 +1,5 @@
 import { beforeAll, describe, expect, test } from "bun:test";
-import type { ProcessItem } from "@agentx/protocol";
+import type { Message, ProcessItem } from "@agentx/protocol";
 import { installDomTestEnvironment } from "./setup-dom.ts";
 
 installDomTestEnvironment();
@@ -11,6 +11,47 @@ beforeAll(async () => {
 });
 
 describe("ProcessTimeline, RunProgress, QuestionPrompt & Subagent grouping", () => {
+  test("a persisted reply replaces only its own preview before the terminal event", async () => {
+    const { buildConversationTimeline } = await import(
+      "../src/components/chat/conversationTimeline.ts"
+    );
+    const message = (id: string, runId: string): Message => ({
+      id,
+      orgId: "o",
+      conversationType: "channel",
+      conversationId: "c",
+      senderType: "agent",
+      senderId: "a",
+      kind: "text",
+      body: "same reply",
+      metadata: { runId },
+      replyToId: null,
+      attachments: [],
+      createdAt: 2,
+      updatedAt: 2,
+    });
+    const preview = { agentId: "a", text: "same reply", thinking: "", process: [] };
+    const rows = buildConversationTimeline(
+      [
+        { type: "message", message: { ...message("question", "live"), senderType: "user" } },
+        { type: "message", message: message("reply", "done") },
+        { type: "team", sessionID: "team", messages: [message("member", "grouped")] },
+      ],
+      [
+        // The preview's process fragment must also disappear above the question.
+        { ...preview, runId: "done", process: [{ type: "thinking", text: "stale", createdAt: 1 }] },
+        { ...preview, runId: "grouped" },
+        { ...preview, runId: "live" },
+      ],
+    );
+    expect(rows.map((row) => (row.type === "stream" ? row.item.runId : row.type))).toEqual([
+      "message",
+      "message",
+      "team",
+      "live",
+    ]);
+  });
+
   test("renders the server duration, interpolates between updates and freezes on error", async () => {
     const { StreamingItem } = await import("../src/components/chat/ProcessTimeline.tsx");
     const item = {

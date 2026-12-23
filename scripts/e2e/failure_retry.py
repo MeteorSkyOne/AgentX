@@ -1,4 +1,4 @@
-from actions import button, row, expect_saved_reply, press, provider_channel, send
+from actions import button, expect_saved_reply, press, provider_channel, row, send
 from playwright.sync_api import expect
 
 
@@ -25,7 +25,23 @@ def run(s):
     # covers: plugins/runtime-codex/src/rpc.ts plugins/runtime-codex/src/session.ts
     expect(broken).to_contain_text("Codex app-server stdout closed")
     expect(broken).not_to_contain_text("unrelated startup warning")
+    # Reproduce a delayed terminal event after the persisted message has arrived.
+    s.page.evaluate("""() => {
+        const ws = window.__testSockets.find(s => s.readyState === WebSocket.OPEN && s.onmessage);
+        const handle = ws.onmessage;
+        ws.onmessage = event => {
+            if (JSON.parse(event.data).type !== "run.completed") return handle.call(ws, event);
+            ws.onmessage = handle;
+            window.releaseCompletion = () => handle.call(ws, event);
+        };
+    }""")
     send(s, "recover transport")
+    s.page.wait_for_function("() => !!window.releaseCompletion")
+    expect(row(s, "Reconnected")).to_be_visible()
+    # covers: packages/web-core/src/components/chat/conversationTimeline.ts
+    expect(s.page.get_by_text("Reconnected", exact=True)).to_have_count(1)
+    expect(s.page.get_by_text("streaming...", exact=True)).to_have_count(0)
+    s.page.evaluate("window.releaseCompletion()")
     expect_saved_reply(s, "Reconnected")
     assert sum(message["body"] == "**Reconnected**" for message in s.api(path)) == 1
     bold = row(s, "Reconnected").locator("strong").filter(has_text="Reconnected")
