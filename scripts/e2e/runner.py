@@ -148,6 +148,13 @@ def run_one(name, args, output, stop):
     }
 
 
+def failure_excerpt(log):
+    # Playwright's internal stack often pushes the scenario source line out of the tail.
+    if len(log) <= 5000:
+        return log
+    return log[:1500] + "\n...\n" + log[-3500:]
+
+
 def run_cases(names, args, output):
     stop = threading.Event()
     results = []
@@ -163,7 +170,7 @@ def run_cases(names, args, output):
                 status = "PASS" if result["passed"] else "FAIL"
                 print(f"{status} {result['case']} ({result['seconds']}s) {result['error']}".rstrip(), flush=True)
                 if not result["passed"]:
-                    print((output / result["log"]).read_text(errors="replace")[-1800:], flush=True)
+                    print(failure_excerpt((output / result["log"]).read_text(errors="replace")), flush=True)
         except KeyboardInterrupt:
             print("Stopping workers...", file=sys.stderr)
         finally:

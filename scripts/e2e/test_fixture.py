@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from fixture import Session, WebKitRequests, server
+from fixture import BrowserRequests, Session, server
 
 
 class FixtureTest(unittest.TestCase):
@@ -32,12 +32,15 @@ class FixtureTest(unittest.TestCase):
         with (
             tempfile.TemporaryDirectory() as tmp,
             patch("fixture.time.monotonic", side_effect=[0, 21]),
-            self.assertRaisesRegex(RuntimeError, "AgentX failed to start"),
+            self.assertRaisesRegex(RuntimeError, "AgentX failed to start") as error,
             server(tmp, tmp) as wait_ready,
         ):
+            Path(tmp, "kernel.log").write_text("Initial admin setup token: secret-value\nSQLite busy")
             wait_ready()
         proc.terminate.assert_called_once()
         proc.wait.assert_called_once()
+        self.assertNotIn("secret-value", str(error.exception))
+        self.assertIn("SQLite busy", str(error.exception))
 
     @patch("fixture.subprocess.Popen")
     def test_browser_failure_stops_server_before_readiness_check(self, start):
@@ -76,9 +79,10 @@ class FixtureTest(unittest.TestCase):
 
     def test_wait_includes_late_imports_and_releases_failed_requests(self):
         page = Mock()
-        requests = WebKitRequests(page)
+        requests = BrowserRequests(page)
         listeners = dict(call.args for call in page.on.call_args_list)
-        api, script = Mock(resource_type="fetch"), Mock(resource_type="script")
+        api = Mock(resource_type="fetch", method="GET", url="http://localhost/api")
+        script = Mock(resource_type="script", method="GET", url="http://localhost/main.js")
         listeners["request"](Mock(resource_type="websocket"))
         listeners["request"](api)
 
@@ -95,9 +99,30 @@ class FixtureTest(unittest.TestCase):
         self.assertEqual(page.wait_for_function.call_count, 3)
 
     def test_timeout_names_unfinished_requests_without_query_parameters(self):
-        requests = WebKitRequests(Mock())
+        requests = BrowserRequests(Mock())
         requests.start(Mock(resource_type="xhr", url="http://localhost/api/queue?token=test"))
         with patch("fixture.time.monotonic", side_effect=[0, 11]), self.assertRaises(AssertionError) as exc:
             requests.wait()
         self.assertIn("/api/queue", str(exc.exception))
         self.assertNotIn("token", str(exc.exception))
+
+    def test_browser_diagnostics_show_slow_and_failed_requests_without_query_strings(self):
+        page = Mock()
+        requests = BrowserRequests(page)
+        events = dict(call.args for call in page.on.call_args_list)
+        for i in range(10):
+            req = Mock(resource_type="xhr", method="GET", url=f"http://localhost/api/{i}?token=hidden")
+            events["request"](req)
+            events["response"](Mock(request=req, status=409))
+            events["requestfinished"](req)
+        for state in ("broken", "slow"):
+            req = Mock(resource_type="fetch", method="POST", url=f"http://localhost/{state}?token=hidden")
+            events["request"](req)
+            if state == "broken":
+                events["requestfailed"](req)
+        log = requests.diagnostics()
+        self.assertIn("GET /api/9 409", log)
+        self.assertIn("POST /broken failed", log)
+        self.assertIn("POST /slow pending", log)
+        self.assertNotIn("hidden", log)
+        self.assertNotIn("/api/0", log)

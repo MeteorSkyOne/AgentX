@@ -7,28 +7,49 @@ import sqlite3
 import subprocess
 import time
 import urllib.parse
-from contextlib import contextmanager
+from collections import deque
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
 from ui import BINARY, api_req, wait_until
 
 
-class WebKitRequests:
-    """Prevent a reload from canceling a lazy import or a React query."""
+class BrowserRequests:
+    """Track navigation readiness and retain a bounded history for failed scenarios."""
 
     def __init__(self, page):
-        self.page, self.pending, self.started = page, set(), 0
+        self.page, self.pending, self.started = page, {}, 0
+        self.recent = deque(maxlen=8)
         page.on("request", self.start)
+        page.on("response", self.response)
         page.on("requestfinished", self.finish)
-        page.on("requestfailed", self.finish)
+        page.on("requestfailed", lambda request: self.finish(request, failed=True))
 
     def start(self, request):
         if request.resource_type in ("script", "fetch", "xhr"):
-            self.pending.add(request)
+            self.pending[request] = (time.monotonic(), None)
             self.started += 1
 
-    def finish(self, request):
-        self.pending.discard(request)
+    def response(self, response):
+        request = response.request
+        if request in self.pending:
+            self.pending[request] = (self.pending[request][0], response.status)
+
+    @staticmethod
+    def describe(request, start, status):
+        # No query strings, request headers or payloads in CI diagnostics.
+        path = urllib.parse.urlsplit(request.url).path[:140]
+        return f"{request.method} {path} {status} ({time.monotonic() - start:.2f}s)"
+
+    def finish(self, request, failed=False):
+        timing = self.pending.pop(request, None)
+        if timing:
+            start, status = timing
+            self.recent.append(self.describe(request, start, "failed" if failed else status))
+
+    def diagnostics(self):
+        pending = [self.describe(req, start, "pending") for req, (start, _) in list(self.pending.items())[:6]]
+        return "\n".join([*self.recent, *pending])
 
     def wait(self):
         # networkidle can already have fired before the latest React update.
@@ -47,7 +68,7 @@ class WebKitRequests:
 
 
 @contextmanager
-def server(tmp_dir, data_dir):
+def server(tmp_dir, data_dir, *, environment=None):
     """Start the kernel now and yield a readiness check so the browser can start in parallel."""
     # Port 0 lets the OS allocate the port atomically, including during simultaneous CI runs.
     log = Path(tmp_dir, "kernel.log")
@@ -60,12 +81,14 @@ def server(tmp_dir, data_dir):
         shutil.copyfile(Path(__file__).with_name(name + "_stub.py"), cmd)
         cmd.chmod(0o700)
     path = str(bin_dir) + os.pathsep + os.environ["PATH"]
-    with log.open("w") as out:
+    env = environment(bin_dir) if environment else nullcontext({})
+    with env as overrides, log.open("w") as out:
         proc = subprocess.Popen(
             [BINARY, "start", "--port", "0", "--host", "127.0.0.1", "--data-dir", data_dir],
             cwd=tmp_dir,
             env={
                 **os.environ,
+                **overrides,
                 "HOME": tmp_dir,
                 "SHELL": "/bin/bash",
                 "XDG_CONFIG_HOME": tmp_dir,
@@ -85,7 +108,8 @@ def server(tmp_dir, data_dir):
                     token = re.search(r"Initial admin setup token:\s*(\S+)", text)
                     return match[1], token[1] if token else None, proc
                 time.sleep(0.03)
-            raise RuntimeError("AgentX failed to start: " + log.read_text()[-1200:])
+            text = re.sub(r"Initial admin setup token:\s*\S+", "[setup token hidden]", log.read_text())
+            raise RuntimeError("AgentX failed to start: " + text[-1200:])
 
         try:
             yield wait_ready
@@ -132,7 +156,7 @@ class Session:
         self.page.on("crash", lambda _: print(f"{engine} page crashed", flush=True))
         self.page.on("pageerror", lambda err: self.page_errors.append(str(err)))
         self.page.on("console", lambda msg: self.console_errors.append(msg.text) if msg.type == "error" else None)
-        self.requests = WebKitRequests(self.page) if engine == "webkit" else None
+        self.requests = BrowserRequests(self.page)
 
     def new_context(self, **options):
         context = self.browser.new_context(**options)
@@ -195,11 +219,11 @@ class Session:
         self.page.goto(self.base_url, wait_until="domcontentloaded")
         self.page.get_by_label("Message", exact=True).wait_for()
         self.page.wait_for_function("() => window.__testSockets.some(s => s.readyState === 1)")
-        if self.requests:
+        if self.engine == "webkit":
             self.requests.wait()
 
     def reload(self, **options):
-        if self.requests:
+        if self.engine == "webkit":
             self.requests.wait()
         self.page.reload(**options)
 
@@ -273,7 +297,8 @@ def execute(case, device, engine, tmp_dir, artifacts):
         from demo_plugins import install
 
         install(tmp_dir)
-    with server(tmp_dir, data_dir) as wait_ready:
+    environment = getattr(scenario, "server_environment", None)
+    with server(tmp_dir, data_dir, environment=environment) as wait_ready:
         from playwright.sync_api import sync_playwright
 
         with sync_playwright() as p, getattr(p, engine).launch(headless=True) as browser:
@@ -289,7 +314,9 @@ def execute(case, device, engine, tmp_dir, artifacts):
                     prepare(s)
                 scenario.run(s)
                 s.check()
-            except Exception:
+            except Exception as exc:
+                if details := s.requests.diagnostics():
+                    exc.add_note("Recent and pending browser requests:\n" + details)
                 if not s.page.is_closed():
                     try:
                         s.page.screenshot(path=str(artifacts / "failure.png"), timeout=3000)

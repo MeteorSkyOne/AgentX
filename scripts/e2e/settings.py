@@ -1,7 +1,31 @@
 import json
+import socket
 import urllib.request
+from contextlib import contextmanager
 
+from playwright.sync_api import expect
 from ui import navigate, open_mobile_nav
+
+
+@contextmanager
+def server_environment(bin_dir):
+    # Exercise the real update endpoints. Only the external tools and network are isolated.
+    for tool in ("claude", "codex", "pi", "agy"):
+        (bin_dir / tool).write_text('#!/bin/sh\n[ "$1" = --version ] || exit 1\necho 1.2.3\n')
+    npm = bin_dir / "npm"
+    npm.write_text('#!/bin/sh\n[ "$1" = view ] && [ "$3" = version ] || exit 1\necho 2.0.0\n')
+    npm.chmod(0o700)
+
+    # Bind without listening so external HTTPS checks get an immediate connection refusal.
+    with socket.socket() as offline:
+        offline.bind(("127.0.0.1", 0))
+        proxy = f"http://127.0.0.1:{offline.getsockname()[1]}"
+        yield {
+            "https_proxy": proxy,
+            "HTTPS_PROXY": proxy,
+            "no_proxy": "localhost,127.0.0.1",
+            "NO_PROXY": "localhost,127.0.0.1",
+        }
 
 
 def run(s):
@@ -67,16 +91,17 @@ def run(s):
     settings_dlg.get_by_test_id("system-ops-save-server-btn").click()
     settings_dlg.get_by_test_id("system-ops-server-card").locator('[role="status"]').wait_for(timeout=5000)
 
-    settings_dlg.get_by_test_id("system-ops-tool-check-btn").click()
-    page.wait_for_function(
-        "() => !document.querySelector('[data-testid=\"system-ops-tool-check-btn\"]')?.disabled",
-        timeout=10000,
-    )
-    settings_dlg.get_by_test_id("system-ops-self-check-btn").click()
-    page.wait_for_function(
-        "() => !document.querySelector('[data-testid=\"system-ops-self-check-btn\"]')?.disabled",
-        timeout=10000,
-    )
+    tools = settings_dlg.get_by_test_id("system-ops-tool-check-btn")
+    tools.click()
+    expect(settings_dlg.get_by_text("Runtime versions checked")).to_be_visible()
+    for name in ("claude", "codex", "pi"):
+        expect(settings_dlg.get_by_test_id(f"system-ops-tool-row-{name}")).to_contain_text("1.2.3 -> 2.0.0")
+    expect(settings_dlg.get_by_test_id("system-ops-tool-row-agy")).to_contain_text("Latest version unavailable")
+    expect(tools).to_be_enabled()
+    release = settings_dlg.get_by_test_id("system-ops-self-check-btn")
+    release.click()
+    expect(settings_dlg.get_by_test_id("system-ops-self-card").get_by_role("alert")).to_be_visible()
+    expect(release).to_be_enabled()
     page.keyboard.press("Escape")
     settings_dlg.wait_for(state="detached", timeout=5000)
 

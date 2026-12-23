@@ -9,10 +9,18 @@ from pathlib import Path
 from unittest.mock import patch
 
 from catalog import CASES
-from runner import default_jobs, launch_local_webkit, select_cases, worker_python
+from runner import default_jobs, failure_excerpt, launch_local_webkit, select_cases, worker_python
 
 
 class RunnerTest(unittest.TestCase):
+    def test_long_failure_keeps_scenario_line_and_error(self):
+        log = "settings.py:71\n" + "playwright internals\n" * 500 + "timed out\nPOST /check pending"
+        excerpt = failure_excerpt(log)
+        self.assertTrue(excerpt.startswith("settings.py:71"))
+        self.assertTrue(excerpt.endswith("timed out\nPOST /check pending"))
+        self.assertLess(len(excerpt), len(log))
+        self.assertEqual(failure_excerpt("short"), "short")
+
     def test_standalone_jobs_respect_cpu_affinity_and_limit_browser_count(self):
         for cpus, chromium, webkit in [(1, 1, 1), (4, 2, 2), (7, 3, 3), (24, 12, 8), (40, 20, 12), (128, 20, 12)]:
             with self.subTest(cpus=cpus), patch(
