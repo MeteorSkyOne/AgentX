@@ -221,34 +221,6 @@ describe("@agentx/plugin-terminal UI (TDD)", () => {
           },
         });
       }
-      if (url.pathname.endsWith("/workspaces/ws_1/sessions") && method === "POST") {
-        createCalls += 1;
-        if (createCalls === 1) {
-          return Response.json(
-            {
-              session: {
-                id: "trm_cmd",
-                orgId: "org_1",
-                workspaceId: "ws_1",
-                title: "Cmd",
-                shell: "/bin/sh",
-                cwd: "/repo",
-                status: "running",
-                cols: 80,
-                rows: 24,
-                exitCode: null,
-                createdAt: 1,
-                updatedAt: 1,
-                lastActiveAt: 1,
-                exitedAt: null,
-                latestSeq: 0,
-              },
-            },
-            { status: 201 },
-          );
-        }
-        return new Response("boom", { status: 500 });
-      }
       if (url.pathname.endsWith("/resize") && method === "POST") {
         return Response.json({
           session: {

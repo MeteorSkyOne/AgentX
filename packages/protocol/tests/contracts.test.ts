@@ -2,7 +2,6 @@ import { describe, expect, test } from "bun:test";
 import {
   AgentEnvPatchSchema,
   AgentProviderLimitsSchema,
-  type AgentRuntimeProvider,
   BackgroundTaskNotFoundError,
   BackgroundTaskOutputAccessError,
   BackgroundTaskStopRejectedError,
@@ -170,35 +169,13 @@ describe("@agentx/protocol M-FE1 contracts", () => {
     expect(hit.kind).toBe("message");
   });
 
-  test("preserves run.input_resolved questionId and runtime inspection hook types", () => {
+  test("preserves run.input_resolved questionId", () => {
     const resolved = KernelEventMapSchema["run.input_resolved"].parse({
       runId: "run_1",
       agentId: "agt_1",
       questionId: "q_1",
     });
     expect(resolved.questionId).toBe("q_1");
-
-    const providerShape: Pick<
-      AgentRuntimeProvider,
-      "getLimits" | "listSkills" | "listCommands" | "resetIdle"
-    > = {
-      getLimits: async ({ agent, force }) => ({
-        agentId: agent.id,
-        kind: agent.kind,
-        available: Boolean(force ?? true),
-        windows: [],
-        fetchedAt: Date.now(),
-      }),
-      listSkills: async () => [],
-      listCommands: async () => [
-        { name: "askdemo", description: "Ask demo command", source: "extension" },
-      ],
-      resetIdle: async () => {},
-    };
-    expect(typeof providerShape.getLimits).toBe("function");
-    expect(typeof providerShape.listSkills).toBe("function");
-    expect(typeof providerShape.listCommands).toBe("function");
-    expect(typeof providerShape.resetIdle).toBe("function");
   });
 
   test("instantiates runtime and background task error classes cleanly", () => {

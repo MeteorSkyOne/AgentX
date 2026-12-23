@@ -18,19 +18,21 @@ interface TestBatch {
   timeoutMs: number;
 }
 
-interface PackageBucket {
+interface TestCounts {
+  pass: number;
+  skip: number;
+  fail: number;
+}
+
+interface PackageBucket extends TestCounts {
   pkgDir: string;
   totalFiles: number;
   remainingBatches: number;
   startedAt: number;
-  pass: number;
-  fail: number;
 }
 
-interface PackageSummary {
+interface PackageSummary extends TestCounts {
   pkgDir: string;
-  pass: number;
-  fail: number;
   files: number;
   durationMs: number;
 }
@@ -136,11 +138,13 @@ function buildBatchesForPackage(pkgDir: string, files: string[]): TestBatch[] {
   return batches;
 }
 
-function parseBunTestCounts(output: string): { pass: number; fail: number } {
+function parseBunTestCounts(output: string): TestCounts {
   const passMatch = output.match(/^\s*(\d+)\s+pass\s*$/m);
+  const skipMatch = output.match(/^\s*(\d+)\s+skip\s*$/m);
   const failMatch = output.match(/^\s*(\d+)\s+fail\s*$/m);
   return {
     pass: passMatch?.[1] ? Number.parseInt(passMatch[1], 10) : 0,
+    skip: skipMatch?.[1] ? Number.parseInt(skipMatch[1], 10) : 0,
     fail: failMatch?.[1] ? Number.parseInt(failMatch[1], 10) : 0,
   };
 }
@@ -258,16 +262,13 @@ class BatchFailureError extends Error {
   }
 }
 
-async function runBatch(
-  batch: TestBatch,
-  scratchDir: string,
-): Promise<{ pass: number; fail: number }> {
+async function runBatch(batch: TestBatch, scratchDir: string): Promise<TestCounts> {
   const result = await spawnBunTest(batch.targets, batch.timeoutMs, scratchDir);
   const counts = parseBunTestCounts(`${result.stdout}\n${result.stderr}`);
   if (result.timedOut || result.exitCode !== 0) {
     const reason = result.timedOut ? `timeout=${batch.timeoutMs}ms` : `exit=${result.exitCode}`;
     throw new BatchFailureError(
-      `FAIL ${batch.label} (${reason}, ${counts.pass} pass, ${counts.fail} fail, ${(result.durationMs / 1000).toFixed(2)}s)\nFiles: ${batch.targets.join(", ")}`,
+      `FAIL ${batch.label} (${reason}, ${counts.pass} pass, ${counts.skip} skip, ${counts.fail} fail, ${(result.durationMs / 1000).toFixed(2)}s)\nFiles: ${batch.targets.join(", ")}`,
       result.exitCode === 0 ? 1 : result.exitCode,
       result.stdout,
       result.stderr,
@@ -314,6 +315,7 @@ async function main(): Promise<void> {
       remainingBatches: batches.length,
       startedAt: 0,
       pass: 0,
+      skip: 0,
       fail: 0,
     });
     queue.push(...batches);
@@ -354,16 +356,18 @@ async function main(): Promise<void> {
         const counts = await runBatch(batch, scratchDir);
         if (!bucket) continue;
         bucket.pass += counts.pass;
+        bucket.skip += counts.skip;
         bucket.fail += counts.fail;
         bucket.remainingBatches -= 1;
         if (bucket.remainingBatches === 0) {
           const durationMs = performance.now() - bucket.startedAt;
           console.log(
-            `PASS ${bucket.pkgDir}: ${bucket.pass} pass, ${bucket.fail} fail across ${bucket.totalFiles} file(s) [${(durationMs / 1000).toFixed(2)}s]`,
+            `PASS ${bucket.pkgDir}: ${bucket.pass} pass, ${bucket.skip} skip, ${bucket.fail} fail across ${bucket.totalFiles} file(s) [${(durationMs / 1000).toFixed(2)}s]`,
           );
           summaries.push({
             pkgDir: bucket.pkgDir,
             pass: bucket.pass,
+            skip: bucket.skip,
             fail: bucket.fail,
             files: bucket.totalFiles,
             durationMs,
@@ -395,12 +399,13 @@ async function main(): Promise<void> {
   if (failures[0]) process.exit(failures[0].exitCode);
 
   const totalPass = summaries.reduce((sum, s) => sum + s.pass, 0);
+  const totalSkip = summaries.reduce((sum, s) => sum + s.skip, 0);
   const totalFail = summaries.reduce((sum, s) => sum + s.fail, 0);
   const totalFiles = summaries.reduce((sum, s) => sum + s.files, 0);
   const totalSecs = ((performance.now() - totalStart) / 1000).toFixed(2);
 
   console.log(
-    `\nAll ${summaries.length} workspace package(s) passed: ${totalPass} pass, ${totalFail} fail across ${totalFiles} file(s) in ${totalSecs}s.`,
+    `\nAll ${summaries.length} workspace package(s) passed: ${totalPass} pass, ${totalSkip} skip, ${totalFail} fail across ${totalFiles} file(s) in ${totalSecs}s.`,
   );
 }
 

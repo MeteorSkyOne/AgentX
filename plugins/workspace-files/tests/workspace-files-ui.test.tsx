@@ -598,6 +598,7 @@ describe("@agentx/plugin-workspace-files UI (TDD)", () => {
 
     const movedCalls: Array<{ fromPath: string; toPath: string }> = [];
     const deletedCalls: string[] = [];
+    const searches: Record<string, string>[] = [];
     const revokedUrls: string[] = [];
     const origCreateObjUrl = URL.createObjectURL;
     const origRevokeObjUrl = URL.revokeObjectURL;
@@ -714,6 +715,7 @@ describe("@agentx/plugin-workspace-files UI (TDD)", () => {
           return Response.json({ path: "a", deleted: true });
         }
         if (p.endsWith("/workspaces/ws_1/search")) {
+          searches.push(Object.fromEntries(url.searchParams));
           return Response.json({
             workspaceId: "ws_1",
             query: url.searchParams.get("q") ?? "",
@@ -881,7 +883,9 @@ describe("@agentx/plugin-workspace-files UI (TDD)", () => {
       const renameInput = await rtl.waitFor(() => overlayView.getByLabelText("Entry path"));
       rtl.fireEvent.change(renameInput, { target: { value: "mixed-renamed.txt" } });
       rtl.fireEvent.click(overlayView.getByRole("button", { name: "Confirm" }));
-      await rtl.waitFor(() => expect(movedCalls.length).toBe(1));
+      await rtl.waitFor(() =>
+        expect(movedCalls).toEqual([{ fromPath: "mixed.txt", toPath: "mixed-renamed.txt" }]),
+      );
 
       rtl.fireEvent.contextMenu(overlayView.getByTestId("ws-entry-mixed.txt"));
       const deleteItem = await rtl.waitFor(() => overlayView.getByText("Delete"));
@@ -890,7 +894,7 @@ describe("@agentx/plugin-workspace-files UI (TDD)", () => {
         overlayView.getByRole("button", { name: "Delete" }),
       );
       rtl.fireEvent.click(confirmDelete);
-      await rtl.waitFor(() => expect(deletedCalls.length).toBe(1));
+      await rtl.waitFor(() => expect(deletedCalls).toEqual(["mixed.txt"]));
 
       // Inline search toggles & mode
       rtl.fireEvent.click(overlayView.getByRole("button", { name: "Match case" }));
@@ -902,8 +906,21 @@ describe("@agentx/plugin-workspace-files UI (TDD)", () => {
       });
       rtl.fireEvent.click(overlayView.getByRole("button", { name: "Run search" }));
       const searchHit = await rtl.waitFor(() => overlayView.getByText("src/app.ts"));
+      expect(searches.at(-1)).toMatchObject({
+        q: "app",
+        mode: "files",
+        caseSensitive: "true",
+        regex: "true",
+        includeHidden: "true",
+      });
       rtl.fireEvent.click(searchHit);
+      await rtl.waitFor(() =>
+        expect(
+          overlayView.getByTestId("ws-file-tab-src/app.ts").getAttribute("aria-selected"),
+        ).toBe("true"),
+      );
       rtl.fireEvent.click(overlayView.getByRole("button", { name: "Clear search" }));
+      expect(overlayView.queryByRole("button", { name: "Clear search" })).toBeNull();
 
       // Git branch & commit scopes + raw patch toggle + workspace:openDiff
       webCore.emitWebAction("workspace:openDiff", {
@@ -1113,10 +1130,17 @@ describe("@agentx/plugin-workspace-files UI (TDD)", () => {
     await rtl.waitFor(() => expect(screen.getByText("Copy Path")).toBeDefined());
     await user.click(screen.getByText("Copy Path"));
 
-    expect(tabEvents).toContain("select:src/b.ts");
-    expect(tabEvents).toContain("close:src/b.ts");
-    expect(tabEvents).toContain("closeOthers:src/b.ts");
-    expect(tabEvents).toContain("closeAll");
+    // Mouse, Enter and Space must each select once. The close button must not also select.
+    expect(tabEvents).toEqual([
+      "select:src/b.ts",
+      "select:src/b.ts",
+      "select:src/b.ts",
+      "close:src/b.ts",
+      "close:src/a.ts",
+      "close:src/b.ts",
+      "closeOthers:src/b.ts",
+      "closeAll",
+    ]);
     expect(copiedPath).toBe("src/b.ts");
     tabsView.unmount();
 

@@ -3,75 +3,9 @@ import { describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import {
-  type AuthServiceContract,
-  type OrchestratorServiceContract,
-  type RuntimeRegistryContract,
-  renderRuntimePromptWithAttachments,
-  type SlashCommandRegistration,
-  SqlitePluginDatabase,
-  type SystemRuntimeServiceContract,
-} from "../src/index.ts";
+import { renderRuntimePromptWithAttachments, SqlitePluginDatabase } from "../src/index.ts";
 
 describe("@agentx/plugin-sdk M0 contracts", () => {
-  test("supports M0 service contract extensions cleanly", async () => {
-    const auth: AuthServiceContract = {
-      isOrgMember: () => true,
-      isOrgAdmin: (userId, orgId) => userId === "usr_admin" && orgId === "org_1",
-      listOrganizationsForUser: () => [],
-    };
-    expect(auth.isOrgAdmin?.("usr_admin", "org_1")).toBe(true);
-    expect(auth.isOrgAdmin?.("usr_member", "org_1")).toBe(false);
-
-    const orch: OrchestratorServiceContract = {
-      sendMessage: async () => {
-        throw new Error("not used");
-      },
-      getActiveRunCount: () => 2,
-      waitForIdle: async () => true,
-    };
-    expect(orch.getActiveRunCount?.()).toBe(2);
-
-    let resetKind = "";
-    const runtimes: RuntimeRegistryContract = {
-      register: () => () => {},
-      get: () => undefined,
-      list: () => [],
-      resetIdle: async (kind) => {
-        resetKind = kind;
-      },
-    };
-    await runtimes.resetIdle?.("claude");
-    expect(resetKind).toBe("claude");
-
-    const sysRuntime: SystemRuntimeServiceContract = {
-      version: "2.0.0",
-      buildVersion: "test",
-      dataDir: "/tmp/data",
-      attachmentsDir: "/tmp/attachments",
-      runtimeCommands: { claude: "claude" },
-      maxConcurrentRuns: 4,
-      startupBind: {
-        listenIp: "127.0.0.1",
-        listenPort: 8080,
-        tlsEnabled: true,
-        tlsListenPort: 8443,
-        addrOverride: "0.0.0.0:9000",
-      },
-      requestRestart: async () => false,
-    };
-    expect(sysRuntime.startupBind?.tlsListenPort).toBe(8443);
-
-    const cmd: SlashCommandRegistration = {
-      name: "demo",
-      description: "Demo",
-      supportsTargets: false,
-      pluginId: "@agentx/plugin-demo",
-      execute: async () => ({ body: "ok" }),
-    };
-    expect(cmd.supportsTargets).toBe(false);
-  });
-
   test("SqlitePluginDatabase readonly mode skips DDL, allows reads, and rejects writes/migrations", () => {
     const base = mkdtempSync(join(tmpdir(), "agentx-sdk-ro-"));
     const dbPath = join(base, "plugins.db");

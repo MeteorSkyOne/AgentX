@@ -884,10 +884,12 @@ describe("Orchestrator v1 Parity Regressions (D-17..D-24, D-41b)", () => {
     const chain = env.kernel.chat.listMessages("channel", env.channel.id).slice(-6);
     expect(chain).toHaveLength(6);
     expect(chain.every((m) => m.metadata.suppressNotifications === true)).toBe(true);
+    const first = chain[0];
+    if (!first) throw new Error("Missing first reply");
     await expect(
-      env.kernel.orchestrator.retryRun("channel", env.channel.id, chain[0]?.id),
+      env.kernel.orchestrator.retryRun("channel", env.channel.id, first.id),
     ).rejects.toThrow("No matching");
-    expect(env.kernel.chat.getMessage(chain[0]?.id ?? "")).toBeDefined();
+    expect(env.kernel.chat.getMessage(first.id)).toEqual(first);
 
     // Command turns (e.g. /plan) do NOT chain @mentions even if reply mentions @beta
     hops = 0;

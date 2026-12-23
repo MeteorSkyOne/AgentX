@@ -1110,7 +1110,7 @@ describe("Kernel Slash Commands v1 Parity", () => {
       releaseSoft();
       releaseHard();
       const [r1, r2] = await Promise.all([run1.completion, queuedForFake.completion]);
-      expect(r1.every((x) => x.status === "canceled")).toBe(true);
+      expect(r1.map((x) => x.status)).toEqual(["canceled", "canceled"]);
       expect(r2[0]?.status).toBe("canceled");
     } finally {
       await env.cleanup();

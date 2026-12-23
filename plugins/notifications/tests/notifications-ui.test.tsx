@@ -335,18 +335,22 @@ describe("@agentx/plugin-notifications UI (M-FE6c TDD)", () => {
     expect(getByTestId("notification-delivery-ndl_1").textContent).toContain("delivered (204)");
     expect(getByTestId("notification-delivery-ndl_2").textContent).toContain("Timeout");
 
-    // Create channel (exercising Enabled / Agent replies / Input requests checkboxes)
+    // Create a disabled webhook subscribed to agent replies only.
     rtl.fireEvent.change(getByLabelText("Webhook name"), { target: { value: "Pager" } });
     rtl.fireEvent.change(getByLabelText("Webhook URL"), {
       target: { value: "https://pager.example.com" },
     });
     rtl.fireEvent.change(getByLabelText("Webhook secret"), { target: { value: "sec_123" } });
     rtl.fireEvent.click(getByLabelText("Enabled"));
-    rtl.fireEvent.click(getByLabelText("Enabled"));
-    rtl.fireEvent.click(getByLabelText("Input requests"));
     rtl.fireEvent.click(getByLabelText("Input requests"));
     rtl.fireEvent.submit(getByTestId("notifications-channel-form"));
-    await rtl.waitFor(() => expect(getByText("Pager (Enabled)")).toBeTruthy());
+    await rtl.waitFor(() => expect(getByText("Pager (Disabled)")).toBeTruthy());
+    expect(channels.find((c) => c.id === "nch_new")).toMatchObject({
+      url: "https://pager.example.com",
+      secretConfigured: true,
+      enabled: false,
+      events: ["agent.message.created"],
+    });
 
     // Test, toggle, delete
     const chRow = rtl.within(getByTestId("notification-channel-nch_1"));
@@ -373,14 +377,14 @@ describe("@agentx/plugin-notifications UI (M-FE6c TDD)", () => {
         return Response.json({ error: "Forbidden org" }, { status: 403 });
       }
       return Response.json({
-        items: [],
-        unreadCount: 0,
-        totalCount: 0,
+        items: [makeItem()],
+        unreadCount: 1,
+        totalCount: 1,
         canManageChannels: false,
       });
     }) as typeof fetch;
 
-    const { getByRole, queryByTestId, getByTestId } = rtl.render(
+    const { getByRole, queryByRole, queryByTestId, getByTestId } = rtl.render(
       <notificationsWeb.NotificationsView token="tok_m" orgId="org_1" />,
     );
 
@@ -388,11 +392,8 @@ describe("@agentx/plugin-notifications UI (M-FE6c TDD)", () => {
 
     failNext = false;
     rtl.fireEvent.click(getByRole("button", { name: "Refresh" }));
-    await rtl.waitFor(() =>
-      expect(getByTestId("notifications-inbox-panel").textContent).toContain(
-        "No notifications yet.",
-      ),
-    );
+    await rtl.waitFor(() => expect(getByTestId("notification-item-ntf_1")).toBeTruthy());
+    expect(queryByRole("alert")).toBeNull();
     expect(queryByTestId("notifications-tab-channels")).toBeNull();
   });
 

@@ -9,9 +9,7 @@ from ui import answer_question_option, api_req, navigate, open_view
 
 
 def run(s):
-    s.seed_bob()
     s.seed_runs()
-    alice_hash = s.alice_hash
     alice_token = s.alice_token
     base_url = s.base_url
     bot1 = s.bot1
@@ -262,9 +260,7 @@ def run(s):
         # P1 #1 & P1 #2 (R2): Plain org member sees Enable Browser Alerts (no Channels tab,
         # 0 admin API requests), grants permission, and receives ONLY non-suppressed browser alerts.
         conn_m = sqlite3.connect(db_path)
-        alice_org_id = conn_m.execute(
-            "SELECT org_id FROM org_members WHERE user_id = (SELECT id FROM users WHERE username = 'alice') LIMIT 1"
-        ).fetchone()[0]
+        alice_hash = conn_m.execute("SELECT password_hash FROM users WHERE username='alice'").fetchone()[0]
         now_m = int(time.time() * 1000)
         conn_m.execute(
             "INSERT INTO users (id, username, display_name, password_hash, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
@@ -272,7 +268,7 @@ def run(s):
         )
         conn_m.execute(
             "INSERT INTO org_members (org_id, user_id, role, created_at) VALUES (?, ?, ?, ?)",
-            (alice_org_id, "usr_member_notif", "member", now_m),
+            (s.org_id, "usr_member_notif", "member", now_m),
         )
         conn_m.commit()
         conn_m.close()

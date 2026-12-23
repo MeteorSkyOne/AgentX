@@ -60,9 +60,16 @@ class VerificationTest(unittest.TestCase):
 
         result = run("--jobs", "1")
         self.assertIn("jobs=1", result)
-        self.assertIn("3 pass, 0 fail across 3 file(s)", result)
+        self.assertIn("3 pass, 0 skip, 0 fail across 3 file(s)", result)
         self.assertEqual((self.output / "order").read_text(), "bca")
-        self.assertIn("jobs=2", run())
+        # Count skipped optional integrations separately across the three CLI batches.
+        for path in tests.glob("*.test.ts"):
+            with path.open("a") as file:
+                file.write('\ntest.skip("missing external CLI", () => {});\n')
+        parallel = run()
+        self.assertIn("jobs=2", parallel)
+        self.assertIn("packages/cli: 3 pass, 3 skip, 0 fail across 3 file(s)", parallel)
+        self.assertIn("workspace package(s) passed: 3 pass, 3 skip, 0 fail", parallel)
         if hasattr(os, "sched_getaffinity") and shutil.which("taskset"):
             del env["AGENTX_TEST_JOBS"]
             cpu = min(os.sched_getaffinity(0))

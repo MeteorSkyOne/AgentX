@@ -157,6 +157,8 @@ describe("@agentx/plugin-system-ops UI (TDD)", () => {
     const user = userEventMod.default.setup({ document: globalThis.document });
     const state = createDefaultMockPayloads();
     const calls: Array<{ method: string; path: string; body?: unknown }> = [];
+    const saved = (suffix: string) =>
+      calls.find((call) => call.method === "PUT" && call.path.endsWith(suffix))?.body;
 
     globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
       const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
@@ -284,14 +286,35 @@ describe("@agentx/plugin-system-ops UI (TDD)", () => {
     );
     await user.upload(view.getByLabelText("Upload certificate PEM"), certFile);
     await user.upload(view.getByLabelText("Upload private key PEM"), keyFile);
-    await user.type(view.getByLabelText("Certificate PEM"), "\n");
-    await user.type(view.getByLabelText("Private key PEM"), "\n");
+    const certPem = await certFile.text();
+    const keyPem = await keyFile.text();
+    const certBox = view.getByLabelText("Certificate PEM");
+    const keyBox = view.getByLabelText("Private key PEM");
+    await rtl.waitFor(() => {
+      expect(certBox).toHaveProperty("value", certPem);
+      expect(keyBox).toHaveProperty("value", keyPem);
+    });
+    const editedCert = certPem.replace("\nCERT\n", "\nEDITED_CERT\n");
+    const editedKey = keyPem.replace("\nKEY\n", "\nEDITED_KEY\n");
+    rtl.fireEvent.change(certBox, { target: { value: editedCert } });
+    rtl.fireEvent.change(keyBox, { target: { value: editedKey } });
 
     await user.click(view.getByTestId("system-ops-save-server-btn"));
     await rtl.waitFor(() => {
-      expect(calls.some((c) => c.path.endsWith("/server-settings") && c.method === "PUT")).toBe(
-        true,
-      );
+      expect(saved("/server-settings")).toMatchObject({
+        listenIp: "0.0.0.0",
+        listenPort: 8080,
+        maxConcurrentRuns: 6,
+        runtimeCommands: { claude: "/usr/local/bin/claude" },
+        tls: {
+          enabled: true,
+          listenPort: 9443,
+          certFile: "/etc/agentx/cert.pem",
+          keyFile: "/etc/agentx/key.pem",
+          certPem: editedCert,
+          keyPem: editedKey,
+        },
+      });
     });
 
     await user.click(view.getByTestId("system-ops-restart-btn"));
@@ -321,9 +344,15 @@ describe("@agentx/plugin-system-ops UI (TDD)", () => {
     await user.click(view.getByTestId("system-ops-tool-check-btn"));
     await user.click(view.getByTestId("system-ops-tool-update-btn"));
     await rtl.waitFor(() => {
-      expect(
-        calls.some((c) => c.path.endsWith("/tool-updates/settings") && c.method === "PUT"),
-      ).toBe(true);
+      expect(saved("/tool-updates/settings")).toMatchObject({
+        autoEnabled: true,
+        timeOfDay: "05:30",
+        timezone: "Asia/Shanghai",
+        claudeEnabled: false,
+        codexEnabled: false,
+        piEnabled: false,
+        agyEnabled: false,
+      });
       expect(calls.some((c) => c.path.endsWith("/tool-updates/check") && c.method === "POST")).toBe(
         true,
       );
@@ -343,7 +372,7 @@ describe("@agentx/plugin-system-ops UI (TDD)", () => {
       selector: "#system-ops-self-tz",
     });
     await user.clear(selfTz);
-    await user.type(selfTz, "UTC");
+    await user.type(selfTz, "Europe/Paris");
     await user.selectOptions(view.getByLabelText("Channel"), "dev");
     await user.type(view.getByLabelText("Proxy URL"), "http://127.0.0.1:7890");
     await user.type(view.getByLabelText("Additional CA certificate file (PEM)"), "/etc/ssl/ca.pem");
@@ -351,9 +380,14 @@ describe("@agentx/plugin-system-ops UI (TDD)", () => {
     await user.click(view.getByTestId("system-ops-self-check-btn"));
     await user.click(view.getByTestId("system-ops-self-update-btn"));
     await rtl.waitFor(() => {
-      expect(
-        calls.some((c) => c.path.endsWith("/self-update/settings") && c.method === "PUT"),
-      ).toBe(true);
+      expect(saved("/self-update/settings")).toMatchObject({
+        autoEnabled: true,
+        timeOfDay: "06:15",
+        timezone: "Europe/Paris",
+        channel: "dev",
+        proxyUrl: "http://127.0.0.1:7890",
+        proxyCaFile: "/etc/ssl/ca.pem",
+      });
       expect(calls.some((c) => c.path.endsWith("/self-update/check") && c.method === "POST")).toBe(
         true,
       );

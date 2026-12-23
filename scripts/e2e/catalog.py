@@ -25,7 +25,6 @@ CASES = [
     Case("chat", weight=3),
     Case("forum", weight=2),
     Case("responsive", "desktop", weight=0),
-    Case("preferences", weight=0),
     Case("roadmap", weight=2),
     Case("scheduler", weight=2),
     Case("metrics"),

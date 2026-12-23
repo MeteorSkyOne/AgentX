@@ -6,10 +6,9 @@ from ui import BINARY, api_req, navigate, open_view
 
 
 def run(s):
-    s.seed_bob()
+    bob_token = s.login_bob()
     alice_token = s.alice_token
     base_url = s.base_url
-    bob_token_dgm = s.bob_token_dgm
     db_path = s.db_path
     page = s.page
     project_id = s.project_id
@@ -200,7 +199,7 @@ def run(s):
         (f"/api/plugins/mcp-bridge/projects/{project_id}/rpc", "POST"),
     ]:
         req_data = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "ping"}).encode("utf-8") if method == "POST" else None
-        req_headers = {"authorization": f"Bearer {bob_token_dgm}"}
+        req_headers = {"authorization": f"Bearer {bob_token}"}
         if req_data is not None:
             req_headers["content-type"] = "application/json"
         foreign_req = urllib.request.Request(

@@ -1,4 +1,3 @@
-import json
 import socket
 import urllib.request
 from contextlib import contextmanager
@@ -29,10 +28,9 @@ def server_environment(bin_dir):
 
 
 def run(s):
-    s.seed_bob()
+    bob_token = s.login_bob()
     base_url = s.base_url
     page = s.page
-    # M-FE6 Comprehensive Frontend Suite: Theme, AccountSettings, CommandPalette, ProjectSearch, Members, AgentDetails, Entity Edit/Archive, Core Chat, Forum Export, System-Ops, Mobile 390px
     # 1. Theme dark/light toggle + reload persistence (agentx.theme)
     was_dark = page.evaluate("() => document.documentElement.classList.contains('dark')")
     toggle_label = "Switch to light mode" if was_dark else "Switch to dark mode"
@@ -71,6 +69,9 @@ def run(s):
     settings_dlg.get_by_label("Density").select_option("comfortable")
     settings_dlg.get_by_role("tab", name="Plugins").click()
     settings_dlg.get_by_test_id("plugin-card-roadmap").wait_for(timeout=5000)
+    for tab, section in (("Notifications", "notifications"), ("MCP & Tools", "mcp-bridge")):
+        settings_dlg.get_by_role("tab", name=tab).click()
+        expect(settings_dlg.get_by_test_id(f"settings-section-{section}")).to_be_visible()
     settings_dlg.get_by_role("tab", name="System & Updates").click()
     settings_dlg.get_by_test_id("settings-section-system-ops").wait_for(timeout=5000)
     settings_dlg.get_by_test_id("system-ops-view").wait_for(timeout=5000)
@@ -106,19 +107,11 @@ def run(s):
     settings_dlg.wait_for(state="detached", timeout=5000)
 
     # Non-admin RBAC check on system-ops API
-    bob_login_req_sys = urllib.request.Request(
-        f"{base_url}/api/core/auth/login",
-        data=json.dumps({"username": "bob", "password": "alicepass"}).encode("utf-8"),
-        headers={"content-type": "application/json"},
-        method="POST",
-    )
-    with urllib.request.urlopen(bob_login_req_sys) as r_bob:
-        bob_tok_sys = json.loads(r_bob.read().decode("utf-8"))["token"]
     try:
         urllib.request.urlopen(
             urllib.request.Request(
                 f"{base_url}/api/plugins/system-ops/orgs/org_bob/server-settings",
-                headers={"authorization": f"Bearer {bob_tok_sys}"},
+                headers={"authorization": f"Bearer {bob_token}"},
             )
         )
         raise AssertionError("Expected 403 for secondary-org Bob reading system-ops server-settings")

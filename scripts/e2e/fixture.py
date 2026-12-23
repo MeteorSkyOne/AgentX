@@ -245,11 +245,11 @@ class Session:
     def seed_bob(self):
         now = int(time.time() * 1000)
         with sqlite3.connect(self.db_path) as db:
-            self.alice_hash = db.execute("SELECT password_hash FROM users WHERE username='alice'").fetchone()[0]
+            alice_hash = db.execute("SELECT password_hash FROM users WHERE username='alice'").fetchone()[0]
             db.execute(
                 "INSERT INTO users (id, username, display_name, password_hash, created_at, updated_at) "
                 "VALUES ('usr_bob','bob','Bob',?,?,?)",
-                (self.alice_hash, now, now),
+                (alice_hash, now, now),
             )
             db.execute(
                 "INSERT INTO organizations (id, name, created_at, updated_at) VALUES ('org_bob','Bob Org',?,?)",
@@ -260,7 +260,10 @@ class Session:
                 "VALUES ('org_bob','usr_bob','owner',?)",
                 (now,),
             )
-        self.bob_token_dgm = self.api("auth/login", {"username": "bob", "password": "alicepass"})["token"]
+
+    def login_bob(self):
+        self.seed_bob()
+        return self.api("auth/login", {"username": "bob", "password": "alicepass"})["token"]
 
     def seed_diagrams(self, title):
         path = f"/api/plugins/diagrams/projects/{self.project_id}/diagrams"

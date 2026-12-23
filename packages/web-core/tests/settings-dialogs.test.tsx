@@ -158,11 +158,12 @@ describe("Settings Dialogs, PreferencesTab & Upgraded PluginsSettingsView (M-FE4
     }) as typeof fetch;
 
     const qc = trackQc();
-    const { getByTestId, getByLabelText, getByRole, getByText, queryByTestId } = rtl.render(
-      <QueryClientProvider client={qc}>
-        <PluginsSettingsView />
-      </QueryClientProvider>,
-    );
+    const { getByTestId, getByLabelText, getByRole, getByText, queryByTestId, queryByText } =
+      rtl.render(
+        <QueryClientProvider client={qc}>
+          <PluginsSettingsView />
+        </QueryClientProvider>,
+      );
 
     expect(getByTestId("plugins-settings-view")).toBeTruthy();
     await rtl.waitFor(() => expect(getByTestId("plugin-card-roadmap")).toBeTruthy());
@@ -183,31 +184,33 @@ describe("Settings Dialogs, PreferencesTab & Upgraded PluginsSettingsView (M-FE4
     );
 
     rtl.fireEvent.change(getByLabelText("Filter plugins by source"), { target: { value: "all" } });
-    const roadmapCard = getByTestId("plugin-card-roadmap");
-    const buttons = Array.from(roadmapCard.querySelectorAll("button"));
-    const reloadBtn = buttons.find((b) => b.textContent?.trim() === "Reload");
-    const configBtn = buttons.find((b) => b.textContent?.trim() === "Configure");
-    const disableBtn = buttons.find((b) => b.textContent?.trim() === "Disable");
+    const roadmap = rtl.within(getByTestId("plugin-card-roadmap"));
+    rtl.fireEvent.click(roadmap.getByRole("button", { name: "Reload" }));
+    await rtl.waitFor(() => expect(apiCalls).toContain("POST /api/core/plugins/roadmap/reload"));
 
-    if (reloadBtn) rtl.fireEvent.click(reloadBtn);
-    await rtl.waitFor(() =>
-      expect(apiCalls.includes("POST /api/core/plugins/roadmap/reload")).toBe(true),
-    );
-
-    if (disableBtn) rtl.fireEvent.click(disableBtn);
+    const disableButton = roadmap.getByRole<HTMLButtonElement>("button", { name: "Disable" });
+    await rtl.waitFor(() => expect(disableButton.disabled).toBe(false));
+    rtl.fireEvent.click(disableButton);
     await rtl.waitFor(() => expect(getByText(/Cannot disable/)).toBeTruthy());
 
-    if (disableBtn) rtl.fireEvent.click(disableBtn);
-    await rtl.waitFor(() =>
-      expect(apiCalls.includes("POST /api/core/plugins/roadmap/disable")).toBe(true),
-    );
+    rtl.fireEvent.click(disableButton);
+    await rtl.waitFor(() => {
+      expect(apiCalls.filter((c) => c === "POST /api/core/plugins/roadmap/disable")).toHaveLength(
+        2,
+      );
+      expect(queryByText(/Cannot disable/)).toBeNull();
+      expect(disableButton.disabled).toBe(false);
+    });
 
-    if (configBtn) rtl.fireEvent.click(configBtn);
+    rtl.fireEvent.click(roadmap.getByRole("button", { name: "Configure" }));
     expect(getByTestId("plugin-config-form-roadmap")).toBeTruthy();
     rtl.fireEvent.click(getByRole("button", { name: "Close" }));
     expect(queryByTestId("plugin-config-form-roadmap")).toBeNull();
 
+    const listRequests = () => apiCalls.filter((call) => call === "GET /api/core/plugins").length;
+    const beforeRefresh = listRequests();
     rtl.fireEvent.click(getByRole("button", { name: "Refresh" }));
+    await rtl.waitFor(() => expect(listRequests()).toBe(beforeRefresh + 1));
   });
 
   test("PreferencesTab syncs GET/PUT /me/preferences, surfaces errors, and triggers Sign Out", async () => {

@@ -100,7 +100,7 @@ bun run e2e --case settings
 | 功能                                                 | 两端共用                                                                                                 | 端特有或补充                                  |
 | ---------------------------------------------------- | -------------------------------------------------------------------------------------------------------- | --------------------------------------------- |
 | 单文件离线资源、Gzip、缓存、字体与公式渲染           | web_assets                                                                                               |                                               |
-| 初始设置、登录、组织隔离、偏好                       | switch_account、settings、preferences                                                                    | 桌面 signin，移动 onboarding                  |
+| 初始设置、登录、组织隔离、偏好                       | switch_account、settings                                                                                 | 桌面 signin，移动 onboarding                  |
 | 项目、频道、成员、代理管理                           | management、agents、forum_members                                                                        | 移动 drawer、sheets                           |
 | 聊天、富文本、附件、输入法、草稿、编辑和引用         | chat、input_methods、delivery、drafts、mentions、quotes                                                  | 移动 messaging、timeline                      |
 | 取消、断线恢复、并发快照、历史翻页                   | dual_cancel、reconnect、reconnect_race、pagination                                                       |                                               |

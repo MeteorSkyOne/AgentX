@@ -7,10 +7,9 @@ from ui import api_req, open_settings_view
 
 
 def run(s):
-    s.seed_bob()
+    bob_token = s.login_bob()
     alice_token = s.alice_token
     base_url = s.base_url
-    bob_token_dgm = s.bob_token_dgm
     page = s.page
     tmp_dir = s.tmp_dir
     # M3 Batch 8: Plugin Installer CLI + Kernel Plugin Management/Config API + Web Plugins Panel + External Web Module Loader
@@ -342,7 +341,7 @@ def run(s):
     bob_disable_req = urllib.request.Request(
         f"{base_url}/api/core/plugins/e2e-ext-widget/disable",
         data=b"",
-        headers={"authorization": f"Bearer {bob_token_dgm}"},
+        headers={"authorization": f"Bearer {bob_token}"},
         method="POST",
     )
     try:

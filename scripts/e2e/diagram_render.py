@@ -1,11 +1,10 @@
-import json
 import urllib.request
 
 from ui import api_req, navigate
 
 
 def run(s):
-    s.seed_bob()
+    bob_token = s.login_bob()
     s.seed_diagrams("Arch Diagram")
     expected_dgm_400 = "Failed to load resource: the server responded with a status of 400 (Bad Request)"
     alice_token = s.alice_token
@@ -115,21 +114,13 @@ def run(s):
     )
 
     # 6. Cross-org isolation over real HTTP (Bob in Org B gets 404 on Alice's project & diagram)
-    bob_login_req = urllib.request.Request(
-        f"{base_url}/api/core/auth/login",
-        data=json.dumps({"username": "bob", "password": "alicepass"}).encode("utf-8"),
-        headers={"content-type": "application/json"},
-        method="POST",
-    )
-    with urllib.request.urlopen(bob_login_req) as bob_login_resp:
-        bob_token_dgm = json.loads(bob_login_resp.read().decode("utf-8"))["token"]
     for foreign_path in [
         f"/api/plugins/diagrams/projects/{project_id}/diagrams",
         f"/api/plugins/diagrams/diagrams/{xss_dgm['id']}",
     ]:
         foreign_req = urllib.request.Request(
             f"{base_url}{foreign_path}",
-            headers={"authorization": f"Bearer {bob_token_dgm}"},
+            headers={"authorization": f"Bearer {bob_token}"},
             method="GET",
         )
         try:

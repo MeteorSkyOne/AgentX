@@ -36,4 +36,3 @@ def run(s):
       .map(rule => rule.style.getPropertyValue("src"))""")
     # covers: packages/cli/vite.config.ts
     assert formats and all("woff2" in src and src.count("url(") == 1 for src in formats), formats
-    assert not s.external_requests

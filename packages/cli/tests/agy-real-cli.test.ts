@@ -20,9 +20,13 @@ function isPidAlive(pid: number): boolean {
 }
 
 describe("Real Agy ACP CLI + Kernel Integration (M2 Batch 2b)", () => {
-  test("real agy acp binary initializes cleanly in isolated HOME, surfaces non-stale auth error without retry loop, and shuts down cleanly", async () => {
-    if (!hasAgyBinary()) return;
+  test.skipIf(!hasAgyBinary())(
+    "real agy acp binary initializes cleanly in isolated HOME, surfaces non-stale auth error without retry loop, and shuts down cleanly",
+    verifyAgyHandshake,
+    25_000,
+  );
 
+  async function verifyAgyHandshake() {
     const fakeHome = mkdtempSync(join(tmpdir(), "agentx-agy-home-"));
     const workspaceDir = mkdtempSync(join(tmpdir(), "agentx-agy-ws-"));
     const kernel = createKernel({ dbPath: ":memory:", setupToken: "tok-real-agy" });
@@ -93,7 +97,7 @@ describe("Real Agy ACP CLI + Kernel Integration (M2 Batch 2b)", () => {
       rmSync(fakeHome, { recursive: true, force: true });
       rmSync(workspaceDir, { recursive: true, force: true });
     }
-  }, 25_000);
+  }
 
   test("Kernel + Agy ACP integration: stale session recovery, non-stale prompt error preservation, hook control.abort() releases turn lock, YOLO batch cancel declines queued permission, and shutdown kills unresponsive child", async () => {
     const mockScript = join(tmpdir(), `mock-agy-kernel-${Date.now()}.ts`);

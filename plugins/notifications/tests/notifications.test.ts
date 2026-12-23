@@ -462,7 +462,7 @@ describe("@agentx/plugin-notifications (North Star #1 isolated TDD)", () => {
         await req("/api/plugins/notifications/orgs/org_a/inbox", "tok_bob")
       ).json()) as NotificationInboxResponse;
       expect(bobInbox.unreadCount).toBe(3);
-      expect(bobInbox.items.every((i) => !i.read)).toBe(true);
+      expect(bobInbox.items.map((i) => i.read)).toEqual([false, false, false]);
 
       // Alice marks all read -> Alice=0, Bob=3
       const readAllRes = await req(

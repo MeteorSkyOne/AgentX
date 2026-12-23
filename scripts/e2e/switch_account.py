@@ -1,4 +1,4 @@
-from actions import button, composer, press, send
+from actions import button, composer, expect_saved_reply, press, send
 from playwright.sync_api import expect
 from ui import navigate, open_mobile_nav
 
@@ -7,6 +7,7 @@ def run(s):
     s.seed_bob()
     page = s.page
     send(s, "Alice private message")
+    expect_saved_reply(s, "Alice private message")
     composer(s).fill("Alice draft")
     password = page.locator('input[name="password"]')
     for username in ("bob", "alice"):

@@ -203,7 +203,7 @@ describe("Agents & Members UI (M-FE4 TDD)", () => {
         .getState()
         .applyEvent(
           "run.delta",
-          { runId: "run_1", text: "streaming token" },
+          { runId: "run_1", agentId: "ag_1", text: "streaming token" },
           { conversationType: "channel", conversationId: "ch_1" },
         );
     });
@@ -214,7 +214,7 @@ describe("Agents & Members UI (M-FE4 TDD)", () => {
         .getState()
         .applyEvent(
           "run.completed",
-          { runId: "run_1", status: "completed" },
+          { runId: "run_1", agentId: "ag_1" },
           { conversationType: "channel", conversationId: "ch_1" },
         );
     });
@@ -514,17 +514,26 @@ describe("Agents & Members UI (M-FE4 TDD)", () => {
     rtl.fireEvent.click(getAllByRole("button", { name: /Avatar color/i })[0] as HTMLElement);
     rtl.fireEvent.click(getByRole("button", { name: "Create agent" }));
 
-    await rtl.waitFor(() =>
-      expect(
-        apiCalls.some((c) => c.method === "POST" && c.path === "/api/core/orgs/org_1/agents"),
-      ).toBe(true),
-    );
-    const createCall = apiCalls.find(
-      (c) => c.method === "POST" && c.path === "/api/core/orgs/org_1/agents",
-    );
-    expect((createCall?.body as { kind?: string } | undefined)?.kind).toBe("codex");
+    await rtl.waitFor(() => expect(open).toBe(false));
+    expect(
+      apiCalls.find((c) => c.method === "POST" && c.path === "/api/core/orgs/org_1/agents")?.body,
+    ).toMatchObject({
+      name: "Builder",
+      handle: "builder",
+      kind: "codex",
+      description: "Builds apps",
+      defaultWorkspaceId: "ws_2",
+      systemPrompt: "Build cleanly",
+    });
+    expect(
+      apiCalls.find((c) => c.method === "PATCH" && c.path === "/api/core/agents/ag_new")?.body,
+    ).toMatchObject({
+      model: "gpt-5",
+      effort: "xhigh",
+      systemPromptMode: "replace",
+      flags: { enabled: false, fastMode: true, yoloMode: true },
+    });
     expect(getAgentAvatar("ag_new")?.emoji).toBe("🦊");
-    expect(open).toBe(false);
 
     // Edit, error handling, Keep/Cancel, and Delete
     open = true;
@@ -593,11 +602,10 @@ describe("Agents & Members UI (M-FE4 TDD)", () => {
     await rtl.waitFor(() => expect(getByText(/Server boom/)).toBeTruthy());
 
     rtl.fireEvent.click(getByRole("button", { name: "Confirm delete" }));
-    await rtl.waitFor(() =>
-      expect(
-        apiCalls.some((c) => c.method === "DELETE" && c.path === "/api/core/agents/ag_1"),
-      ).toBe(true),
-    );
+    await rtl.waitFor(() => expect(open).toBe(false));
+    expect(
+      apiCalls.filter((c) => c.method === "DELETE" && c.path === "/api/core/agents/ag_1"),
+    ).toHaveLength(2);
 
     open = true;
     rerender(
@@ -776,6 +784,22 @@ describe("Agents & Members UI (M-FE4 TDD)", () => {
     rtl.fireEvent.click(getByRole("button", { name: "Save" }));
     await rtl.waitFor(() => expect(getByText("Saved")).toBeTruthy());
 
+    const edits = apiCalls.filter(
+      (c) => c.method === "PATCH" && c.path === "/api/core/agents/ag_1",
+    );
+    expect(edits).toHaveLength(2);
+    expect(edits[1]?.body).toMatchObject({
+      name: "Architect Pro",
+      description: "New desc",
+      kind: "codex",
+      model: "o3",
+      effort: "medium",
+      systemPrompt: "Custom full prompt",
+      systemPromptMode: "replace",
+      defaultWorkspaceId: "ws_2",
+      flags: { enabled: false, fastMode: true, yoloMode: true },
+    });
+
     // Switch agent dropdown
     rtl.fireEvent.change(getByLabelText("Select agent"), { target: { value: "ag_2" } });
     expect(selectedId).toBe("ag_2");
@@ -812,7 +836,9 @@ describe("Agents & Members UI (M-FE4 TDD)", () => {
     await rtl.waitFor(() => expect(getByText(/Del err/)).toBeTruthy());
     rtl.fireEvent.click(getByRole("button", { name: "Confirm delete" }));
     await rtl.waitFor(() =>
-      expect(apiCalls.some((c) => c.method === "DELETE" && c.path.includes("/agents/"))).toBe(true),
+      expect(
+        apiCalls.filter((c) => c.method === "DELETE" && c.path === "/api/core/agents/ag_2"),
+      ).toHaveLength(2),
     );
 
     const { AgentChannelsTab } = await import("../src/components/agents/AgentChannelsTab.tsx");
@@ -961,11 +987,15 @@ describe("Agents & Members UI (M-FE4 TDD)", () => {
     await rtl.waitFor(() => expect(getByText(/Op failed/)).toBeTruthy());
 
     rtl.fireEvent.click(getByRole("button", { name: "Save members" }));
-    await rtl.waitFor(() =>
-      expect(
-        apiCalls.some((c) => c.method === "PUT" && c.path === "/api/core/channels/ch_1/members"),
-      ).toBe(true),
-    );
+    const writes = () =>
+      apiCalls.filter((c) => c.method === "PUT" && c.path === "/api/core/channels/ch_1/members");
+    await rtl.waitFor(() => expect(writes()).toHaveLength(2));
+    expect(writes()[1]?.body).toEqual({
+      members: [
+        { agentId: "ag_1", runWorkspaceId: "ws_2" },
+        { agentId: "ag_2", runWorkspaceId: null },
+      ],
+    });
 
     // Thread mode
     rerender(

@@ -751,9 +751,13 @@ export default function (pi: ExtensionAPI) {
     30_000,
   );
 
-  test("M2 Batch 2a R2 real pi CLI: merged stdout batch never drops dialog, new_session confirm handles deny/cancel/confirm, and native UUID isolates workspaces", async () => {
-    if (!hasPiBinary()) return;
+  maybeTest(
+    "M2 Batch 2a R2 real pi CLI: merged stdout batch never drops dialog, new_session confirm handles deny/cancel/confirm, and native UUID isolates workspaces",
+    verifyDialogAndSessionIsolation,
+    30_000,
+  );
 
+  async function verifyDialogAndSessionIsolation() {
     const agentDir = mkdtempSync(join(tmpdir(), "agentx-pi-r2-agent-"));
     const sessionDir = mkdtempSync(join(tmpdir(), "agentx-pi-r2-sess-"));
     const extDir = mkdtempSync(join(tmpdir(), "agentx-pi-r2-ext-"));
@@ -1168,5 +1172,5 @@ process.exit(code);
       rmSync(wsADir, { recursive: true, force: true });
       rmSync(wsBDir, { recursive: true, force: true });
     }
-  }, 30_000);
+  }
 });
