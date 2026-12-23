@@ -1,4 +1,4 @@
-import { afterEach, beforeAll, describe, expect, test } from "bun:test";
+import { afterEach, beforeAll, describe, expect, spyOn, test } from "bun:test";
 import { installDomTestEnvironment } from "../../../packages/web-core/tests/setup-dom.ts";
 import type { MonacoDiffEditorProps, MonacoEditorProps } from "../src/web/monacoContext.tsx";
 
@@ -26,6 +26,17 @@ const testSpies = {
   lastSaveCommand: null as (() => void) | null,
   disposedModelUris: [] as string[],
 };
+
+// Workspace downloads use detached anchors, so document click handlers cannot see them.
+function captureFileDownloads() {
+  const clicks: { name: string; url: string }[] = [];
+  const click = spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(function (
+    this: HTMLAnchorElement,
+  ) {
+    clicks.push({ name: this.download, url: this.href });
+  });
+  return { clicks, restore: () => click.mockRestore() };
+}
 
 function runSaveCommand() {
   if (!testSpies.lastSaveCommand) throw new Error("Editor did not register its save command");
@@ -271,6 +282,7 @@ describe("@agentx/plugin-workspace-files UI (TDD)", () => {
     const savedCalls: Array<{ path: string; content: string }> = [];
     const createdCalls: Array<{ path: string; type: string }> = [];
     const searchQueries: string[] = [];
+    let treeRequests = 0;
 
     globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       const urlStr =
@@ -287,6 +299,7 @@ describe("@agentx/plugin-workspace-files UI (TDD)", () => {
         });
       }
       if (p.endsWith("/workspaces/ws_1/tree")) {
+        treeRequests += 1;
         return Response.json({
           workspaceId: "ws_1",
           path: "",
@@ -506,10 +519,14 @@ describe("@agentx/plugin-workspace-files UI (TDD)", () => {
     const searchInput = view.getByLabelText("Search workspace");
     rtl.fireEvent.change(searchInput, { target: { value: "const" } });
     rtl.fireEvent.click(view.getByRole("button", { name: "Match whole word" }));
-    rtl.fireEvent.keyDown(searchInput, { key: "Enter" });
-    await rtl.waitFor(() => {
-      expect(searchQueries.some((q) => q.includes("wholeWord=true"))).toBe(true);
+    // Let the automatic query finish. Enter must send another request on its own.
+    await rtl.waitFor(() => expect(searchQueries.at(-1)).toContain("wholeWord=true"), {
+      timeout: 2000,
     });
+    const beforeEnter = searchQueries.length;
+    rtl.fireEvent.keyDown(searchInput, { key: "Enter" });
+    await rtl.waitFor(() => expect(searchQueries).toHaveLength(beforeEnter + 1));
+    expect(searchQueries[beforeEnter]).toBe(searchQueries[beforeEnter - 1]);
 
     // Switch to Changes tab and inspect DiffEditor
     rtl.fireEvent.click(view.getByRole("button", { name: "Changes" }));
@@ -528,11 +545,13 @@ describe("@agentx/plugin-workspace-files UI (TDD)", () => {
     expect(testSpies.goToDiffCalls).toEqual(["next"]);
 
     // workspace:openPath reveals line/col
-    webCore.emitWebAction("workspace:openPath", {
-      workspaceId: "ws_1",
-      path: "src/app.ts",
-      line: 12,
-      column: 4,
+    await rtl.act(async () => {
+      webCore.emitWebAction("workspace:openPath", {
+        workspaceId: "ws_1",
+        path: "src/app.ts",
+        line: 12,
+        column: 4,
+      });
     });
     await rtl.waitFor(() => {
       expect(testSpies.revealedPos).toEqual({ lineNumber: 12, column: 4 });
@@ -558,7 +577,9 @@ describe("@agentx/plugin-workspace-files UI (TDD)", () => {
     await compact.findByTestId("mock-monaco-editor");
     rtl.fireEvent.click(compact.getByLabelText("Preview Markdown"));
     expect(compact.getByLabelText("Preview Markdown").getAttribute("aria-pressed")).toBe("true");
+    const beforeRefresh = treeRequests;
     rtl.fireEvent.click(compact.getByLabelText("Refresh tree"));
+    await rtl.waitFor(() => expect(treeRequests).toBeGreaterThan(beforeRefresh));
     rtl.fireEvent.change(compact.getByLabelText("File path"), { target: { value: "src/app.ts" } });
     rtl.fireEvent.click(compact.getByRole("button", { name: "Open" }));
     await rtl.waitFor(() =>
@@ -591,6 +612,10 @@ describe("@agentx/plugin-workspace-files UI (TDD)", () => {
     const movedCalls: Array<{ fromPath: string; toPath: string }> = [];
     const deletedCalls: string[] = [];
     const searches: Record<string, string>[] = [];
+    const downloadRequests: string[] = [];
+    const download = captureFileDownloads();
+    const gitStatus: Record<string, string>[] = [];
+    const gitDiffs: Record<string, string>[] = [];
     const revokedUrls: string[] = [];
     const origCreateObjUrl = URL.createObjectURL;
     const origRevokeObjUrl = URL.revokeObjectURL;
@@ -669,6 +694,8 @@ describe("@agentx/plugin-workspace-files UI (TDD)", () => {
           });
         }
         if (p.endsWith("/workspaces/ws_1/files/content")) {
+          if (url.searchParams.get("download") === "1")
+            downloadRequests.push(url.searchParams.get("path") ?? "");
           return new Response(new Uint8Array([1, 2, 3]), {
             status: 200,
             headers: { "content-type": "image/png" },
@@ -717,6 +744,7 @@ describe("@agentx/plugin-workspace-files UI (TDD)", () => {
           });
         }
         if (p.endsWith("/workspaces/ws_1/git/status")) {
+          gitStatus.push(Object.fromEntries(url.searchParams));
           return Response.json({
             workspaceId: "ws_1",
             isGitRepo: true,
@@ -731,17 +759,18 @@ describe("@agentx/plugin-workspace-files UI (TDD)", () => {
           });
         }
         if (p.endsWith("/workspaces/ws_1/git/history")) {
+          const offset = Number(url.searchParams.get("offset") ?? 0);
+          const hash = `c${offset + 1}`;
           return Response.json({
             workspaceId: "ws_1",
             isGitRepo: true,
-            offset: Number(url.searchParams.get("offset") ?? 0),
-            hasMore: true,
-            commits: [
-              { hash: "c1", shortHash: "c1", author: "A", date: "2026-01-01", subject: "c1" },
-            ],
+            offset,
+            hasMore: offset === 0,
+            commits: [{ hash, shortHash: hash, author: "A", date: "2026-01-01", subject: hash }],
           });
         }
         if (p.endsWith("/workspaces/ws_1/git/diff")) {
+          gitDiffs.push(Object.fromEntries(url.searchParams));
           return Response.json({
             workspaceId: "ws_1",
             isGitRepo: true,
@@ -806,12 +835,14 @@ describe("@agentx/plugin-workspace-files UI (TDD)", () => {
       rtl.fireEvent.click(overlayView.getByTestId("ws-entry-src"));
       await rtl.waitFor(() => expect(overlayView.getByTestId("ws-entry-src/app.ts")).toBeDefined());
       rtl.fireEvent.click(overlayView.getByTestId("ws-entry-src"));
+      expect(overlayView.queryByTestId("ws-entry-src/app.ts")).toBeNull();
 
       rtl.fireEvent.click(overlayView.getByTestId("ws-entry-src-link"));
       await rtl.waitFor(() =>
         expect(overlayView.getByTestId("ws-entry-src-link/app.ts")).toBeDefined(),
       );
       rtl.fireEvent.click(overlayView.getByTestId("ws-entry-src-link"));
+      expect(overlayView.queryByTestId("ws-entry-src-link/app.ts")).toBeNull();
 
       rtl.fireEvent.click(overlayView.getByTestId("ws-entry-CLAUDE.md"));
       await rtl.waitFor(() =>
@@ -825,7 +856,8 @@ describe("@agentx/plugin-workspace-files UI (TDD)", () => {
       );
       // Close the error preview tab before continuing tab tests
       rtl.fireEvent.mouseDown(overlayView.getByTestId("ws-file-tab-escape.txt"), { button: 1 });
-      expect(overlayView.getByTestId("ws-entry-logo.png")).toBeDefined();
+      expect(overlayView.queryByTestId("ws-file-tab-escape.txt")).toBeNull();
+      expect(overlayView.queryByTestId("ws-file-load-error")).toBeNull();
 
       // Collapsible file tree & collapsible file path bar
       rtl.fireEvent.click(overlayView.getByRole("button", { name: "Hide project file tree" }));
@@ -852,6 +884,10 @@ describe("@agentx/plugin-workspace-files UI (TDD)", () => {
       rtl.fireEvent.keyDown(logoTab, { key: "Enter" });
       await rtl.waitFor(() => expect(overlayView.getByAltText("logo.png")).toBeDefined());
       rtl.fireEvent.click(overlayView.getByRole("button", { name: "Download file" }));
+      await rtl.waitFor(() =>
+        expect(download.clicks).toEqual([{ name: "logo.png", url: "blob:mock-img" }]),
+      );
+      expect(downloadRequests).toEqual(["logo.png"]);
 
       // Context menu on tab: Close Others & Close All
       rtl.fireEvent.contextMenu(logoTab);
@@ -896,8 +932,10 @@ describe("@agentx/plugin-workspace-files UI (TDD)", () => {
       rtl.fireEvent.change(overlayView.getByLabelText("Search workspace"), {
         target: { value: "app" },
       });
+      await overlayView.findByText("src/app.ts", {}, { timeout: 2000 });
+      const beforeSearch = searches.length;
       rtl.fireEvent.click(overlayView.getByRole("button", { name: "Run search" }));
-      const searchHit = await rtl.waitFor(() => overlayView.getByText("src/app.ts"));
+      await rtl.waitFor(() => expect(searches).toHaveLength(beforeSearch + 1));
       expect(searches.at(-1)).toMatchObject({
         q: "app",
         mode: "files",
@@ -905,7 +943,13 @@ describe("@agentx/plugin-workspace-files UI (TDD)", () => {
         regex: "true",
         includeHidden: "true",
       });
-      rtl.fireEvent.click(searchHit);
+      await rtl.waitFor(() =>
+        expect(overlayView.getByRole("button", { name: "Run search" })).toHaveProperty(
+          "disabled",
+          false,
+        ),
+      );
+      rtl.fireEvent.click(overlayView.getByText("src/app.ts"));
       await rtl.waitFor(() =>
         expect(
           overlayView.getByTestId("ws-file-tab-src/app.ts").getAttribute("aria-selected"),
@@ -915,10 +959,12 @@ describe("@agentx/plugin-workspace-files UI (TDD)", () => {
       expect(overlayView.queryByRole("button", { name: "Clear search" })).toBeNull();
 
       // Git branch & commit scopes + raw patch toggle + workspace:openDiff
-      webCore.emitWebAction("workspace:openDiff", {
-        workspaceId: "ws_1",
-        path: "src/app.ts",
-        scope: "branch",
+      await rtl.act(async () => {
+        webCore.emitWebAction("workspace:openDiff", {
+          workspaceId: "ws_1",
+          path: "src/app.ts",
+          scope: "branch",
+        });
       });
       await rtl.waitFor(() => expect(overlayView.getByLabelText("Base branch")).toBeDefined());
       rtl.fireEvent.change(overlayView.getByLabelText("Git diff scope"), {
@@ -926,8 +972,20 @@ describe("@agentx/plugin-workspace-files UI (TDD)", () => {
       });
       const commitBtn = await rtl.waitFor(() => overlayView.getByTestId("git-commit-c1"));
       rtl.fireEvent.click(commitBtn);
+      await rtl.waitFor(() =>
+        expect(gitStatus.at(-1)).toMatchObject({ scope: "commit", commit: "c1" }),
+      );
       rtl.fireEvent.click(overlayView.getByRole("button", { name: "More" }));
+      await overlayView.findByTestId("git-commit-c2");
+      expect(overlayView.getByTestId("git-commit-c1")).toBeTruthy();
       rtl.fireEvent.click(overlayView.getByTestId("git-change-src/app.ts"));
+      await rtl.waitFor(() =>
+        expect(gitDiffs.at(-1)).toMatchObject({
+          scope: "commit",
+          commit: "c1",
+          path: "src/app.ts",
+        }),
+      );
       await rtl.waitFor(() =>
         expect(
           (overlayView.getByRole("button", { name: "Previous change" }) as HTMLButtonElement)
@@ -935,6 +993,7 @@ describe("@agentx/plugin-workspace-files UI (TDD)", () => {
         ).toBe(false),
       );
       rtl.fireEvent.click(overlayView.getByRole("button", { name: "Previous change" }));
+      expect(testSpies.goToDiffCalls).toEqual(["previous"]);
       rtl.fireEvent.click(overlayView.getByRole("button", { name: "Raw patch" }));
       await rtl.waitFor(() => expect(overlayView.getByText("+new")).toBeDefined());
 
@@ -943,6 +1002,7 @@ describe("@agentx/plugin-workspace-files UI (TDD)", () => {
       expect(overlayClosed).toBe(true);
       overlayView.unmount();
     } finally {
+      download.restore();
       URL.createObjectURL = origCreateObjUrl;
       URL.revokeObjectURL = origRevokeObjUrl;
     }
@@ -1032,8 +1092,8 @@ describe("@agentx/plugin-workspace-files UI (TDD)", () => {
       cancelable: true,
     }) as PromiseRejectionEvent;
     Object.defineProperty(normalEvt, "reason", { value: new Error("Real error") });
-    window.dispatchEvent(normalEvt);
-    expect(normalEvt.defaultPrevented).toBe(false);
+    // A genuine rejection must still propagate to the browser.
+    expect(window.dispatchEvent(normalEvt)).toBe(true);
 
     stopGuard();
   });
@@ -1462,13 +1522,15 @@ describe("@agentx/plugin-workspace-files UI (TDD)", () => {
     dialogDiv.appendChild(dialogBtn);
     document.body.appendChild(dialogDiv);
 
-    rtl.fireEvent.keyDown(monacoInput, { key: "Escape" });
-    rtl.fireEvent.keyDown(dialogBtn, { key: "Escape" });
+    // The overlay must not consume Escape in nested editors or dialogs.
+    expect(rtl.fireEvent.keyDown(monacoInput, { key: "Escape" })).toBe(true);
+    expect(overlayCloses).toBe(0);
+    expect(rtl.fireEvent.keyDown(dialogBtn, { key: "Escape" })).toBe(true);
     expect(overlayCloses).toBe(0);
 
     const preventedEvt = new KeyboardEvent("keydown", { key: "Escape", cancelable: true });
     preventedEvt.preventDefault();
-    window.dispatchEvent(preventedEvt);
+    expect(window.dispatchEvent(preventedEvt)).toBe(false);
     expect(overlayCloses).toBe(0);
 
     rtl.fireEvent.keyDown(window, { key: "Escape" });
@@ -1732,6 +1794,8 @@ describe("@agentx/plugin-workspace-files UI (TDD)", () => {
     );
     // Collapsing editor header in compact mode still keeps the File tree back button accessible
     rtl.fireEvent.click(compactView.getByRole("button", { name: "Hide file path bar" }));
+    expect(compactView.getByRole("button", { name: "Show file path bar" })).toBeTruthy();
+    expect(compactView.queryByLabelText("File path")).toBeNull();
     expect(compactView.getByRole("button", { name: "File tree" })).toBeTruthy();
     rtl.fireEvent.click(compactView.getByRole("button", { name: "File tree" }));
     await rtl.waitFor(() => expect(compactView.queryByTestId("race-editor")).toBeNull());
@@ -1909,7 +1973,9 @@ describe("@agentx/plugin-workspace-files UI (TDD)", () => {
     ]);
     const moved: Array<{ fromPath: string; toPath: string }> = [];
     let failNextUpload = false;
-    let searchModeOverride: "normal" | "error" | "empty" = "normal";
+    const searches: string[] = [];
+    const statusRequests: Record<string, string>[] = [];
+    const commitQueries: string[] = [];
 
     const listDirEntries = (dir: string) => {
       const dirs = new Set<string>();
@@ -2066,10 +2132,12 @@ describe("@agentx/plugin-workspace-files UI (TDD)", () => {
         );
       }
       if (p.endsWith("/workspaces/ws_up/search")) {
-        if (searchModeOverride === "error") {
+        const q = url.searchParams.get("q") ?? "";
+        searches.push(q);
+        if (q === "boom") {
           return Response.json({ error: "search_failed" }, { status: 500 });
         }
-        if (searchModeOverride === "empty") {
+        if (q === "nothing") {
           return Response.json({
             workspaceId: "ws_up",
             query: url.searchParams.get("q") ?? "",
@@ -2087,6 +2155,7 @@ describe("@agentx/plugin-workspace-files UI (TDD)", () => {
         });
       }
       if (p.endsWith("/workspaces/ws_up/git/status")) {
+        statusRequests.push(Object.fromEntries(url.searchParams));
         return Response.json({
           workspaceId: "ws_up",
           isGitRepo: true,
@@ -2096,10 +2165,11 @@ describe("@agentx/plugin-workspace-files UI (TDD)", () => {
           staged: [],
           unstaged: [{ path: "README.md", status: "M" }],
           untracked: [],
-          branches: ["main", "dev"],
+          branches: ["main", "dev", "release"],
         });
       }
       if (p.endsWith("/workspaces/ws_up/git/history")) {
+        commitQueries.push(url.searchParams.get("q") ?? "");
         return Response.json({
           workspaceId: "ws_up",
           isGitRepo: true,
@@ -2140,7 +2210,6 @@ describe("@agentx/plugin-workspace-files UI (TDD)", () => {
       rtl.fireEvent.dragLeave(dropzone, { relatedTarget: document.body });
       expect(view.queryByTestId("ws-tree-drop-hint")).toBeNull();
 
-      rtl.fireEvent.dragOver(dropzone, { dataTransfer: dtRoot });
       rtl.fireEvent.drop(dropzone, { dataTransfer: dtRoot });
       await rtl.waitFor(() => {
         expect(view.getByTestId("ws-entry-dragged.txt")).toBeDefined();
@@ -2227,19 +2296,37 @@ describe("@agentx/plugin-workspace-files UI (TDD)", () => {
       // 5. Toolbar "Upload files" button & input onChange while on Changes tab -> switches back to Files tab
       rtl.fireEvent.click(view.getByRole("button", { name: "Changes" }));
       await rtl.waitFor(() => expect(view.getByTestId("git-change-README.md")).toBeDefined());
+      const statusCount = statusRequests.length;
       rtl.fireEvent.click(view.getByRole("button", { name: "Refresh git status" }));
+      await rtl.waitFor(() => expect(statusRequests[statusCount]?.scope).toBe("working_tree"));
       rtl.fireEvent.change(view.getByLabelText("Git diff scope"), { target: { value: "branch" } });
       await rtl.waitFor(() => expect(view.getByLabelText("Base branch")).toBeDefined());
       rtl.fireEvent.change(view.getByLabelText("Base branch"), { target: { value: "dev" } });
-      rtl.fireEvent.change(view.getByLabelText("Compare branch"), { target: { value: "dev" } });
+      await rtl.waitFor(() =>
+        expect(statusRequests.at(-1)).toMatchObject({ scope: "branch", target: "dev" }),
+      );
+      rtl.fireEvent.change(view.getByLabelText("Compare branch"), { target: { value: "release" } });
+      await rtl.waitFor(() =>
+        expect(statusRequests.at(-1)).toMatchObject({
+          scope: "branch",
+          target: "dev",
+          compare: "release",
+        }),
+      );
       rtl.fireEvent.change(view.getByLabelText("Git diff scope"), { target: { value: "commit" } });
       await rtl.waitFor(() => expect(view.getByLabelText("Filter commits")).toBeDefined());
       rtl.fireEvent.change(view.getByLabelText("Filter commits"), {
         target: { value: "init" },
       });
 
-      rtl.fireEvent.click(view.getByRole("button", { name: "Upload files" }));
+      await rtl.waitFor(() => expect(commitQueries.at(-1)).toBe("init"));
       const uploadInput = view.getByTestId("ws-upload-input") as HTMLInputElement;
+      let pickerOpens = 0;
+      uploadInput.addEventListener("click", () => {
+        pickerOpens++;
+      });
+      rtl.fireEvent.click(view.getByRole("button", { name: "Upload files" }));
+      expect(pickerOpens).toBe(1);
       const pickedFile = new File(["picked"], "from-picker.txt");
       Object.defineProperty(uploadInput, "files", { configurable: true, value: [pickedFile] });
       rtl.fireEvent.change(uploadInput);
@@ -2247,12 +2334,14 @@ describe("@agentx/plugin-workspace-files UI (TDD)", () => {
         expect(view.getByTestId("ws-entry-from-picker.txt")).toBeDefined();
       });
 
-      // 6. Context menu on directory 'src' (and touch pointerDown): Upload Files, New Folder, Download on file
-      rtl.fireEvent.click(view.getByRole("button", { name: "Files" }));
-      rtl.fireEvent.pointerDown(view.getByTestId("ws-entry-src"), { pointerType: "touch" });
-      rtl.fireEvent.contextMenu(view.getByTestId("ws-entry-src"));
-      const uploadMenuItem = await rtl.waitFor(() => screen.getByText("Upload Files"));
+      // 6. Long-press must pick the directory before a native contextmenu event arrives.
+      rtl.fireEvent.pointerDown(view.getByTestId("ws-entry-src"), {
+        pointerType: "touch",
+        pointerId: 1,
+      });
+      const uploadMenuItem = await screen.findByText("Upload Files", {}, { timeout: 2500 });
       rtl.fireEvent.click(uploadMenuItem);
+      expect(pickerOpens).toBe(2);
       const ctxPicked = new File(["ctx"], "ctx-uploaded.ts");
       Object.defineProperty(uploadInput, "files", { configurable: true, value: [ctxPicked] });
       rtl.fireEvent.change(uploadInput);
@@ -2270,55 +2359,57 @@ describe("@agentx/plugin-workspace-files UI (TDD)", () => {
 
       const origCreateObjUrl = URL.createObjectURL;
       const origRevokeObjUrl = URL.revokeObjectURL;
+      const revoked: string[] = [];
+      const download = captureFileDownloads();
       URL.createObjectURL = () => "blob:dl";
-      URL.revokeObjectURL = () => {};
+      URL.revokeObjectURL = (url) => {
+        revoked.push(url);
+      };
       try {
         rtl.fireEvent.contextMenu(view.getByTestId("ws-entry-README.md"));
         const dlItem = await rtl.waitFor(() => screen.getByText("Download"));
         rtl.fireEvent.click(dlItem);
+        await rtl.waitFor(() => expect(revoked).toContain("blob:dl"));
+        expect(download.clicks).toEqual([{ name: "README.md", url: "blob:dl" }]);
       } finally {
+        download.restore();
         URL.createObjectURL = origCreateObjUrl;
         URL.revokeObjectURL = origRevokeObjUrl;
       }
 
       // 7. Internal tree entry drag-and-drop move (dragged.txt -> src/dragged.txt)
-      const moveData = new Map<string, string>();
-      const dtMove = {
-        types: ["text/plain"],
-        effectAllowed: "all",
-        dropEffect: "none",
-        setData: (k: string, v: string) => moveData.set(k, v),
-        getData: (k: string) => moveData.get(k) ?? "",
-      };
+      const dtMove = new DataTransfer();
       rtl.fireEvent.dragStart(view.getByTestId("ws-entry-dragged.txt"), { dataTransfer: dtMove });
-      rtl.fireEvent.dragOver(dropzone, { dataTransfer: dtMove });
-      rtl.fireEvent.dragOver(view.getByTestId("ws-entry-src"), { dataTransfer: dtMove });
-      rtl.fireEvent.drop(view.getByTestId("ws-entry-src"), { dataTransfer: dtMove });
+      expect(dtMove.getData("text/plain")).toBe("dragged.txt");
+      // Testing Library copies DataTransfer into each event. Check the actual drop target's effect.
+      const sameDir = rtl.createEvent.dragOver(dropzone, { dataTransfer: dtMove });
+      expect(rtl.fireEvent(dropzone, sameDir)).toBe(true);
+      expect(sameDir).toHaveProperty("dataTransfer.dropEffect", "none");
+      const dest = view.getByTestId("ws-entry-src");
+      const moveOver = rtl.createEvent.dragOver(dest, { dataTransfer: dtMove });
+      rtl.fireEvent(dest, moveOver);
+      expect(moveOver.defaultPrevented).toBe(true);
+      expect(moveOver).toHaveProperty("dataTransfer.dropEffect", "move");
+      rtl.fireEvent.drop(dest, { dataTransfer: dtMove });
       await rtl.waitFor(() => {
         expect(moved).toContainEqual({ fromPath: "dragged.txt", toPath: "src/dragged.txt" });
       });
-      rtl.fireEvent.dragEnd(view.getByTestId("ws-entry-src"));
 
       // 8. Search controls & results states (debounced search, error, empty, Escape clear, mode toggle)
       const searchInput = view.getByLabelText("Search workspace");
       rtl.fireEvent.click(view.getByRole("button", { name: "Search filenames" }));
+      expect(searchInput).toHaveProperty("placeholder", "Search files");
       rtl.fireEvent.click(view.getByRole("button", { name: "Search file content" }));
+      expect(searchInput).toHaveProperty("placeholder", "Search content");
 
-      searchModeOverride = "error";
+      // Exercise the debounce alone. Explicit Enter and Run search are covered separately.
       rtl.fireEvent.change(searchInput, { target: { value: "boom" } });
-      await rtl.waitFor(() => expect(view.getByText("Search failed")).toBeDefined(), {
-        timeout: 2000,
-      });
-
-      searchModeOverride = "empty";
+      await view.findByText("Search failed", {}, { timeout: 2000 });
       rtl.fireEvent.change(searchInput, { target: { value: "nothing" } });
-      rtl.fireEvent.keyDown(searchInput, { key: "Enter" });
-      await rtl.waitFor(() => expect(view.getByText("No results.")).toBeDefined());
-
-      searchModeOverride = "normal";
+      await view.findByText("No results.", {}, { timeout: 2000 });
       rtl.fireEvent.change(searchInput, { target: { value: "const" } });
-      rtl.fireEvent.keyDown(searchInput, { key: "Enter" });
-      await rtl.waitFor(() => expect(view.getByText(/1 result \(limited\)/)).toBeDefined());
+      await view.findByText(/1 result \(limited\)/, {}, { timeout: 2000 });
+      expect(searches).toEqual(["boom", "nothing", "const"]);
       rtl.fireEvent.keyDown(searchInput, { key: "Escape" });
       expect((searchInput as HTMLInputElement).value).toBe("");
     } finally {
